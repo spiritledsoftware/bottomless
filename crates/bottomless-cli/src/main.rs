@@ -1,14 +1,18 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use bottomless_core::clock::SystemClock;
-use bottomless_core::config::{KeyStoreConfig, PlatformPaths};
+use bottomless_core::config::{AppConfig, KeyStoreConfig, PlatformPaths};
 use bottomless_core::init::{InitOptions, init_volume};
 use bottomless_core::keystore::{
     KeyStore, KeyfileKeyStore, OsKeychainKeyStore, RECOVERY_KEY_ENV_VAR,
 };
+use bottomless_core::local_vfs::LocalVfs;
 use bottomless_core::remote::OpenDalRemoteStore;
-use bottomless_core::vfs::CasePolicy;
+use bottomless_core::vfs::{CasePolicy, Vfs};
+use bottomless_fuse::platform::unmount_path;
+use bottomless_fuse::{MountConfig, mount_volume};
 use clap::{Parser, Subcommand, ValueEnum};
 
 const DEFAULT_PASSPHRASE_ENV: &str = "BOTTOMLESS_KEYFILE_PASSPHRASE";
@@ -28,6 +32,10 @@ struct Cli {
 enum Commands {
     /// Initialize a new encrypted Bottomless Volume
     Init(InitArgs),
+    /// Mount a Bottomless Volume in the foreground
+    Mount(MountArgs),
+    /// Unmount a mounted Bottomless Volume
+    Unmount(UnmountArgs),
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -91,6 +99,29 @@ struct InitArgs {
     passphrase_env: String,
 }
 
+#[derive(Debug, Parser)]
+struct MountArgs {
+    /// Local Volume name from config.toml
+    volume: String,
+
+    /// Directory where the Volume will be mounted
+    mountpoint: PathBuf,
+
+    /// Override configuration directory (defaults to platform config dir)
+    #[arg(long, env = "BOTTOMLESS_CONFIG_DIR")]
+    config_dir: Option<PathBuf>,
+
+    /// Mount the Volume read-only
+    #[arg(long, default_value_t = false)]
+    readonly: bool,
+}
+
+#[derive(Debug, Parser)]
+struct UnmountArgs {
+    /// Mounted directory path to unmount
+    mountpoint: PathBuf,
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -106,6 +137,8 @@ async fn main() -> ExitCode {
 async fn run(cli: Cli) -> Result<(), String> {
     match cli.command {
         Commands::Init(args) => run_init(args).await,
+        Commands::Mount(args) => run_mount(args).await,
+        Commands::Unmount(args) => run_unmount(args),
     }
 }
 
@@ -182,5 +215,86 @@ async fn run_init(args: InitArgs) -> Result<(), String> {
         );
     }
 
+    Ok(())
+}
+
+async fn run_mount(args: MountArgs) -> Result<(), String> {
+    let paths = PlatformPaths::resolve(args.config_dir, None).map_err(|e| e.to_string())?;
+    let config_path = paths.config_file();
+    let app_cfg = AppConfig::load(&config_path).map_err(|e| e.to_string())?;
+
+    let vol_cfg = app_cfg.volumes.get(&args.volume).ok_or_else(|| {
+        format!(
+            "volume '{}' not found in {}",
+            args.volume,
+            config_path.display()
+        )
+    })?;
+
+    if !args.mountpoint.exists() {
+        std::fs::create_dir_all(&args.mountpoint).map_err(|e| {
+            format!(
+                "failed to create mountpoint '{}': {e}",
+                args.mountpoint.display()
+            )
+        })?;
+    }
+
+    let clock = Arc::new(SystemClock::new());
+    let vfs: Arc<dyn Vfs> =
+        Arc::new(LocalVfs::open(&vol_cfg.data_dir, clock.clone()).map_err(|e| e.to_string())?);
+
+    let mut mount_cfg = MountConfig::new(args.volume.clone());
+    mount_cfg.data_dir = Some(vol_cfg.data_dir.clone());
+    mount_cfg.read_only = args.readonly;
+
+    let mounted =
+        mount_volume(vfs, clock, &args.mountpoint, mount_cfg).map_err(|e| e.to_string())?;
+
+    for warning in mounted.time_machine_warnings() {
+        eprintln!("warning: {warning}");
+    }
+    if let Some(guidance) = mounted.spotlight_warning() {
+        eprintln!("warning: {guidance}");
+    }
+
+    println!(
+        "Mounted Bottomless Volume '{}' at {} (press Ctrl-C to unmount)",
+        args.volume,
+        args.mountpoint.display()
+    );
+
+    mounted
+        .wait_or_shutdown(wait_for_shutdown_signal())
+        .await
+        .map_err(|e| e.to_string())?;
+
+    Ok(())
+}
+
+async fn wait_for_shutdown_signal() -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = signal(SignalKind::terminate())
+            .map_err(|e| format!("failed to install SIGTERM handler: {e}"))?;
+        tokio::select! {
+            res = tokio::signal::ctrl_c() => {
+                res.map_err(|e| format!("failed to listen for SIGINT: {e}"))
+            }
+            _ = sigterm.recv() => Ok(()),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::signal::ctrl_c()
+            .await
+            .map_err(|e| format!("failed to listen for Ctrl-C: {e}"))
+    }
+}
+
+fn run_unmount(args: UnmountArgs) -> Result<(), String> {
+    unmount_path(&args.mountpoint).map_err(|e| e.to_string())?;
+    println!("Unmounted {}", args.mountpoint.display());
     Ok(())
 }
