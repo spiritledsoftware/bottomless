@@ -1512,7 +1512,8 @@ impl Replicator {
         let vfs = self.vfs.clone();
         let checkpoint_ts_ns = spawn_blocking_rep(move || {
             let cp = vfs.meta_store().checkpoint_truncate_quiesced()?;
-            vfs.local_cache().reset_wal_progress_keep_needs_snapshot()?;
+            vfs.local_cache()
+                .reset_wal_progress_keep_needs_snapshot(cp.checkpoint_ts_ns)?;
             sweep_wal_stage_dir(vfs.local_cache().data_dir());
             Ok(cp.checkpoint_ts_ns)
         })
@@ -1612,8 +1613,9 @@ impl Replicator {
         self.persist_needs_full_snapshot(true).await?;
         let vfs = self.vfs.clone();
         spawn_blocking_rep(move || {
-            let _ = vfs.meta_store().checkpoint_truncate_quiesced()?;
-            vfs.local_cache().reset_wal_progress_keep_needs_snapshot()?;
+            let cp = vfs.meta_store().checkpoint_truncate_quiesced()?;
+            vfs.local_cache()
+                .reset_wal_progress_keep_needs_snapshot(cp.checkpoint_ts_ns)?;
             sweep_wal_stage_dir(vfs.local_cache().data_dir());
             Ok(())
         })

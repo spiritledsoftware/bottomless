@@ -181,7 +181,8 @@ CREATE TABLE IF NOT EXISTS local_state (
     last_shipped_frame INTEGER NOT NULL,
     last_shipped_wal_salt1 INTEGER NOT NULL,
     last_shipped_wal_salt2 INTEGER NOT NULL,
-    pin_sync_gen INTEGER NOT NULL
+    pin_sync_gen INTEGER NOT NULL,
+    last_checkpoint_ts_ns INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS local_chunks (
@@ -303,7 +304,31 @@ pub fn open_local_db(path: &Path) -> Result<Connection, DbError> {
          PRAGMA temp_store = MEMORY;
          PRAGMA busy_timeout = 5000;",
     )?;
+    migrate_local_db(&conn)?;
     Ok(conn)
+}
+
+/// Apply additive schema migrations to an existing `local.db` if needed.
+fn migrate_local_db(conn: &Connection) -> Result<(), DbError> {
+    let table_exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'local_state')",
+        [],
+        |r| r.get(0),
+    )?;
+    if table_exists {
+        let has_last_checkpoint: bool = conn
+            .prepare("PRAGMA table_info(local_state)")?
+            .query_map([], |r| r.get::<_, String>(1))?
+            .filter_map(Result::ok)
+            .any(|col| col == "last_checkpoint_ts_ns");
+        if !has_last_checkpoint {
+            conn.execute(
+                "ALTER TABLE local_state ADD COLUMN last_checkpoint_ts_ns INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+    }
+    Ok(())
 }
 
 /// Initialize a fresh `meta.db` with schema, root inode `1`, and optional
@@ -421,8 +446,9 @@ pub fn init_local_db(path: &Path, holder_id: Uuid, now_ns: i64) -> Result<Connec
         "INSERT INTO local_state (
             id, lease_epoch, lease_holder_id, lease_verified_at_ns, lease_fenced,
             needs_full_snapshot, active_snap_gen, last_shipped_bwal_seq,
-            last_shipped_frame, last_shipped_wal_salt1, last_shipped_wal_salt2, pin_sync_gen
-        ) VALUES (1, 1, ?1, ?2, 0, 1, 0, 0, 0, 0, 0, 0)",
+            last_shipped_frame, last_shipped_wal_salt1, last_shipped_wal_salt2, pin_sync_gen,
+            last_checkpoint_ts_ns
+        ) VALUES (1, 1, ?1, ?2, 0, 1, 0, 0, 0, 0, 0, 0, 0)",
         params![holder_id.to_string(), now_ns],
     )?;
     tx.commit()?;
@@ -450,8 +476,9 @@ pub fn ensure_local_db(path: &Path, now_ns: i64) -> Result<Connection, DbError> 
         "INSERT OR IGNORE INTO local_state (
             id, lease_epoch, lease_holder_id, lease_verified_at_ns, lease_fenced,
             needs_full_snapshot, active_snap_gen, last_shipped_bwal_seq,
-            last_shipped_frame, last_shipped_wal_salt1, last_shipped_wal_salt2, pin_sync_gen
-        ) VALUES (1, 1, ?1, ?2, 0, 1, 0, 0, 0, 0, 0, 0)",
+            last_shipped_frame, last_shipped_wal_salt1, last_shipped_wal_salt2, pin_sync_gen,
+            last_checkpoint_ts_ns
+        ) VALUES (1, 1, ?1, ?2, 0, 1, 0, 0, 0, 0, 0, 0, 0)",
         params![Uuid::new_v4().to_string(), now_ns],
     )?;
     tx.commit()?;

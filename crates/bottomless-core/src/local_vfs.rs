@@ -376,11 +376,13 @@ impl LocalVfs {
             }),
         };
 
-        let meta = Arc::new(MetaStore::open(
+        let min_commit_ts_ns = local_cache.last_checkpoint_ts_ns()?;
+        let meta = Arc::new(MetaStore::open_with_min_commit_ts(
             data_dir,
             cache,
             handle_hooks,
             clock.clone(),
+            min_commit_ts_ns,
         )?);
         let keys = Arc::new(keys);
 

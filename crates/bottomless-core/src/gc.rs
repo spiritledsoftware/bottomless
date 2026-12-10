@@ -489,12 +489,15 @@ impl PackGc {
             let new_pack_meta = match step2_res {
                 Ok(meta_opt) => meta_opt,
                 Err(err) => {
-                    let meta = self.vfs.meta_store().clone();
-                    let rollback_ids = batch_ids.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        meta.reset_compacting_packs(Some(rollback_ids))
-                    })
-                    .await;
+                    // A fenced host must perform zero further local `meta.db` writes.
+                    if !matches!(err, GcError::LeaseFenced) {
+                        let meta = self.vfs.meta_store().clone();
+                        let rollback_ids = batch_ids.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            meta.reset_compacting_packs(Some(rollback_ids))
+                        })
+                        .await;
+                    }
                     return Err(err);
                 }
             };
@@ -631,6 +634,33 @@ impl PackGc {
         }
     }
 
+    async fn delete_batch_checked(&self, paths: &[&str]) -> Result<usize, GcError> {
+        match self.lease_manager.delete_batch_checked(paths).await {
+            Ok(n) => {
+                if let Some(ref slot) = self.auth_error {
+                    *slot.write() = None;
+                }
+                if let Some(ref cb) = self.circuit_breaker {
+                    cb.record_external_success();
+                }
+                Ok(n)
+            }
+            Err(LeaseError::Fenced { .. }) => Err(GcError::LeaseFenced),
+            Err(LeaseError::Remote(rerr)) => {
+                if let RemoteError::InvalidGrant(ref msg) = rerr
+                    && let Some(ref slot) = self.auth_error
+                {
+                    *slot.write() = Some(format!("invalid_grant: {msg}"));
+                }
+                if let Some(ref cb) = self.circuit_breaker {
+                    cb.record_external_remote_error(&rerr);
+                }
+                Err(GcError::Lease(LeaseError::Remote(rerr)))
+            }
+            Err(e) => Err(GcError::Lease(e)),
+        }
+    }
+
     async fn list_packs_by_state(&self, state: i64) -> Result<Vec<PackRow>, GcError> {
         let meta = self.vfs.meta_store().clone();
         tokio::task::spawn_blocking(move || meta.list_packs_by_state(state))
@@ -723,12 +753,15 @@ impl PackGc {
         }
 
         // Drop any trailing 1-Pack batch unless that single Pack is itself sparse
-        // (`live_raw_bytes * 2 < payload_raw_bytes`).
+        // (`live_raw_bytes / payload_raw_bytes < live_ratio_threshold`).
         if let Some(last) = batches.last()
             && last.len() == 1
         {
             let p = last[0];
-            if p.live_raw_bytes.saturating_mul(2) >= p.payload_raw_bytes {
+            if p.payload_raw_bytes == 0
+                || (p.live_raw_bytes as f64) / (p.payload_raw_bytes as f64)
+                    >= self.config.live_ratio_threshold
+            {
                 batches.pop();
             }
         }
@@ -1055,11 +1088,7 @@ impl PackGc {
         let path_refs: Vec<&str> = remote_paths.iter().map(String::as_str).collect();
 
         // Mandatory uncached `verify_lease()` immediately before remote `DELETE`.
-        match self.lease_manager.delete_batch_checked(&path_refs).await {
-            Ok(_) => {}
-            Err(LeaseError::Fenced { .. }) => return Err(GcError::LeaseFenced),
-            Err(e) => return Err(GcError::Lease(e)),
-        }
+        let _ = self.delete_batch_checked(&path_refs).await?;
 
         let deleted_ids: Vec<PackId> = eligible.iter().map(|p| p.pack_id).collect();
         let meta = self.vfs.meta_store().clone();
@@ -1175,11 +1204,7 @@ impl PackGc {
         }
 
         let path_refs: Vec<&str> = to_delete.iter().map(String::as_str).collect();
-        let deleted = match self.lease_manager.delete_batch_checked(&path_refs).await {
-            Ok(n) => n,
-            Err(LeaseError::Fenced { .. }) => return Err(GcError::LeaseFenced),
-            Err(e) => return Err(GcError::Lease(e)),
-        };
+        let deleted = self.delete_batch_checked(&path_refs).await?;
         report.orphans_swept += deleted;
 
         Ok(())

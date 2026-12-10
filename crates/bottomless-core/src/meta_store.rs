@@ -501,6 +501,20 @@ impl MetaStore {
         handle_hooks: HandleHooks,
         clock: Arc<dyn Clock>,
     ) -> Result<Self, VfsError> {
+        Self::open_with_min_commit_ts(data_dir, cache, handle_hooks, clock, 0)
+    }
+
+    /// Open `meta.db` with an explicit monotonic commit-timestamp floor (`min_commit_ts_ns`,
+    /// typically seeded from `local.db`'s `last_checkpoint_ts_ns`) so subsequent checkpoints
+    /// and Pack GC cutovers strictly post-date prior snapshots even after a restart + backward
+    /// wall-clock step.
+    pub fn open_with_min_commit_ts(
+        data_dir: &Path,
+        cache: Arc<HotCache>,
+        handle_hooks: HandleHooks,
+        clock: Arc<dyn Clock>,
+        min_commit_ts_ns: i64,
+    ) -> Result<Self, VfsError> {
         let meta_db_path = data_dir.join("meta.db");
         let mut writer_conn =
             open_meta_db(&meta_db_path).map_err(|e| VfsError::Io(e.to_string()))?;
@@ -523,15 +537,17 @@ impl MetaStore {
             (handle_hooks.on_dead_dirty_chunks)(dead_dirty);
         }
 
-        // Seed the writer thread's monotonic commit timestamp from any previously recorded
-        // `cutover_commit_ns` so checkpoints after a reopen strictly post-date prior cutovers.
-        let initial_commit_ts_ns: i64 = writer_conn
+        // Seed the writer thread's monotonic commit timestamp from both any previously recorded
+        // `cutover_commit_ns` in `meta.db` and the persisted `last_checkpoint_ts_ns` floor from
+        // `local.db` so checkpoints and cutovers after a reopen strictly post-date prior ones.
+        let max_cutover_ts_ns: i64 = writer_conn
             .query_row(
                 "SELECT COALESCE(MAX(cutover_commit_ns), 0) FROM packs",
                 [],
                 |r| r.get(0),
             )
             .map_err(sqlite_err)?;
+        let initial_commit_ts_ns = max_cutover_ts_ns.max(min_commit_ts_ns);
 
         let checkpoint_guard = Arc::new(RwLock::new(()));
         let read_pool = ReadPool::open(&meta_db_path, checkpoint_guard.clone())?;

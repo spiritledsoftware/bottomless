@@ -25,7 +25,7 @@ use bottomless_core::remote::{
     BackendProfile, FaultInjectingRemoteStore, OpenDalRemoteStore, RemoteError, RemoteStore,
 };
 use bottomless_core::replicator::{
-    Replicator, ReplicatorConfig, snapshot_manifest_path, snapshots_prefix,
+    Replicator, ReplicatorConfig, SnapshotManifest, snapshot_manifest_path, snapshots_prefix,
 };
 use bottomless_core::restore::{RestoreOptions, restore_volume};
 use bottomless_core::space_manager::SpaceManagerConfig;
@@ -1653,4 +1653,236 @@ async fn ipc_gc_returns_erofs_on_readonly_or_fenced_and_rolls_back_compacting_on
         "fenced mount must return EROFS, got: {fenced_err}"
     );
     server2.shutdown().await;
+}
+
+#[tokio::test]
+async fn backward_clock_step_after_snapshot_reopen_preserves_step6_barrier() {
+    let env = setup_env("gc-backward-clock-reopen").await;
+    let p_old_id;
+    let p_old_path;
+    let s1_created_at_ns;
+
+    {
+        let (vfs, lm, packer, rep, _pack_gc) = open_services(&env);
+        write_chunked_file(&vfs, "keep.bin", 131, 64 * 1024);
+        write_chunked_file(&vfs, "drop1.bin", 132, 128 * 1024);
+        write_chunked_file(&vfs, "drop2.bin", 133, 128 * 1024);
+        packer.flush().await.unwrap();
+
+        let packs = vfs.meta_store().list_packs().unwrap();
+        assert_eq!(packs.len(), 1);
+        p_old_id = packs[0].pack_id;
+        p_old_path = pack_remote_path(packs[0].created_epoch, p_old_id);
+
+        vfs.unlink(ROOT_INODE, b"drop1.bin").unwrap();
+        vfs.unlink(ROOT_INODE, b"drop2.bin").unwrap();
+
+        // Advance past min pack age and take snapshot S1 at T_s1.
+        env.clock
+            .advance_ns(DEFAULT_GC_MIN_PACK_AGE_NS + 2_000_000_000);
+        let s1_sum = rep.force_snapshot().await.unwrap();
+        let s1_gen = s1_sum.snapshot_uploaded.expect("S1 uploaded");
+        let s1_manifest_path =
+            snapshot_manifest_path(lm.local_epoch(), lm.local_holder_id(), s1_gen);
+        let s1_raw = env.remote.get(&s1_manifest_path).await.unwrap();
+        let s1_manifest = SnapshotManifest::decrypt(&s1_manifest_path, &s1_raw, &env.keys).unwrap();
+        s1_created_at_ns = s1_manifest.created_at_ns;
+
+        assert_eq!(
+            vfs.local_cache().last_checkpoint_ts_ns().unwrap(),
+            s1_created_at_ns,
+            "local.db must persist last_checkpoint_ts_ns for S1"
+        );
+    }
+
+    // Close & reopen with ManualClock stepped backward below S1.created_at_ns (while P_old is
+    // still older than DEFAULT_GC_MIN_PACK_AGE_NS).
+    env.clock.set_ns(s1_created_at_ns - 500_000_000);
+    let (vfs, _lm, _packer, rep, pack_gc) = open_services(&env);
+
+    // Run GC cutover on P_old; persisted `last_checkpoint_ts_ns` floor MUST guarantee
+    // `P_old.cutover_commit_ns > S1.created_at_ns`.
+    let r1 = pack_gc.run(false).await.unwrap();
+    assert_eq!(r1.packs_compacted, 1);
+    assert_eq!(r1.packs_deleted, 0);
+
+    let draining = vfs
+        .meta_store()
+        .list_packs_by_state(PACK_STATE_DRAINING_GRACE)
+        .unwrap();
+    let p_old_row = draining
+        .iter()
+        .find(|p| p.pack_id == p_old_id)
+        .expect("P_old must be in DrainingGrace");
+    let cutover_ns = p_old_row.cutover_commit_ns.expect("cutover_commit_ns set");
+    assert!(
+        cutover_ns > s1_created_at_ns,
+        "cutover_commit_ns ({cutover_ns}) must strictly exceed S1.created_at_ns ({s1_created_at_ns}) even after reopen + backward clock step"
+    );
+
+    // Advance past 24h grace; Step 6 MUST still defer deletion of P_old because S1 is retained
+    // and S1.created_at_ns < cutover_commit_ns.
+    env.clock.advance_ns(DEFAULT_GC_GRACE_NS + 2_000_000_000);
+    let r2 = pack_gc.run(false).await.unwrap();
+    assert_eq!(r2.packs_deleted, 0);
+    assert!(
+        r2.packs_deferred_by_snapshot_barrier >= 1,
+        "Step 6 must defer P_old until S1 is pruned"
+    );
+    assert!(
+        env.remote.exists(&p_old_path).await.unwrap(),
+        "P_old must remain remotely while S1 is retained"
+    );
+
+    // Take S2 and S3 so S1 is pruned (retain_snapshots = 2), unblocking Step 6 deletion.
+    rep.force_snapshot().await.unwrap();
+    rep.force_snapshot().await.unwrap();
+
+    let r3 = pack_gc.run(false).await.unwrap();
+    assert_eq!(r3.packs_deleted, 1);
+    assert!(
+        !env.remote.exists(&p_old_path).await.unwrap(),
+        "P_old must be deleted once S1 is pruned"
+    );
+}
+
+#[tokio::test]
+async fn restore_and_prune_older_epoch_snapshots_unblocks_step6_pack_deletion() {
+    let env = setup_env("gc-restore-prune-older-epoch").await;
+    let keep_data;
+    let p_old_id;
+    let p_old_path;
+    let e1_s1_manifest_path;
+
+    // 1. Host A (epoch 1): create P_old and epoch-1 snapshot E1_S1 referencing P_old.
+    {
+        let (vfs_a, lm_a, packer_a, rep_a, _gc_a) = open_services(&env);
+        keep_data = write_chunked_file(&vfs_a, "keep.bin", 141, 64 * 1024);
+        write_chunked_file(&vfs_a, "drop1.bin", 142, 128 * 1024);
+        write_chunked_file(&vfs_a, "drop2.bin", 143, 128 * 1024);
+        packer_a.flush().await.unwrap();
+
+        let packs = vfs_a.meta_store().list_packs().unwrap();
+        assert_eq!(packs.len(), 1);
+        p_old_id = packs[0].pack_id;
+        p_old_path = pack_remote_path(packs[0].created_epoch, p_old_id);
+
+        let e1_sum = rep_a.force_snapshot().await.unwrap();
+        assert_eq!(e1_sum.snapshot_uploaded, Some(1));
+        e1_s1_manifest_path = snapshot_manifest_path(lm_a.local_epoch(), lm_a.local_holder_id(), 1);
+    }
+
+    // 2. Host B: `restore_volume` into epoch 2 (uploads baseline snapshot E2_S1).
+    let tmp_b = tempdir().unwrap();
+    let data_b = tmp_b.path().join("data");
+    let mut opts_b = RestoreOptions::new("gc-restore-prune-older-epoch", "memory://")
+        .with_recovery_key(&env.recovery_key);
+    opts_b.config_dir = Some(tmp_b.path().join("config"));
+    opts_b.data_dir = Some(data_b.clone());
+    opts_b.key_store_config = KeyStoreConfig::Env;
+    opts_b.settle_window = Duration::ZERO;
+    let restore_res = restore_volume(opts_b, env.remote.as_ref(), None, env.clock.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(restore_res.new_epoch, 2);
+    assert_eq!(restore_res.baseline_snap_gen, 1);
+    let e2_s1_manifest_path = snapshot_manifest_path(2, restore_res.new_holder_id, 1);
+    assert!(env.remote.exists(&e1_s1_manifest_path).await.unwrap());
+    assert!(env.remote.exists(&e2_s1_manifest_path).await.unwrap());
+
+    // 3. Open Host B services, make P_old sparse, age it, and compact it in epoch 2.
+    let vfs_b = Arc::new(
+        LocalVfs::open_with_runtime(
+            &data_b,
+            env.keys.clone(),
+            env.clock.clone(),
+            0,
+            env.remote.clone(),
+            SpaceManagerConfig::for_data_dir(&data_b),
+        )
+        .unwrap(),
+    );
+    let lm_b = Arc::new(
+        LeaseManager::open(
+            &data_b,
+            env.remote.clone(),
+            env.volume_id,
+            env.keys.clone(),
+            env.clock.clone(),
+        )
+        .unwrap()
+        .with_settle_window(Duration::ZERO),
+    );
+    let rep_b = Arc::new(Replicator::new(
+        vfs_b.clone(),
+        env.remote.clone(),
+        lm_b.clone(),
+        ReplicatorConfig {
+            retry_base_backoff: Duration::ZERO,
+            ..Default::default()
+        },
+    ));
+    let pack_gc_b = Arc::new(PackGc::new(
+        vfs_b.clone(),
+        env.remote.clone(),
+        lm_b.clone(),
+        rep_b.clone(),
+        GcConfig {
+            retry_base_backoff: Duration::ZERO,
+            ..Default::default()
+        },
+    ));
+
+    vfs_b.unlink(ROOT_INODE, b"drop1.bin").unwrap();
+    vfs_b.unlink(ROOT_INODE, b"drop2.bin").unwrap();
+    env.clock.advance_ns(DEFAULT_GC_MIN_PACK_AGE_NS + 10_000);
+
+    let r_compact = pack_gc_b.run(false).await.unwrap();
+    assert_eq!(r_compact.packs_compacted, 1);
+    assert_eq!(r_compact.packs_deleted, 0);
+
+    // 4. Take two snapshots in epoch 2 (`E2_S2` + `E2_S3`, noting Step 4's flush may already
+    // have uploaded `E2_S2` on the 6h interval) so `Replicator::prune_old_snapshots` prunes
+    // both `E1_S1` and `E2_S1`.
+    let snap_a = rep_b.force_snapshot().await.unwrap();
+    assert!(snap_a.snapshot_uploaded.is_some());
+    let snap_b = rep_b.force_snapshot().await.unwrap();
+    assert!(snap_b.snapshot_uploaded.is_some());
+    assert!(
+        !env.remote.exists(&e1_s1_manifest_path).await.unwrap(),
+        "epoch-1 snapshot E1_S1 must be pruned once epoch 2 has >= 2 complete snapshots"
+    );
+    assert!(
+        !env.remote.exists(&e2_s1_manifest_path).await.unwrap(),
+        "baseline epoch-2 snapshot E2_S1 must be pruned once superseded by 2 newer snapshots"
+    );
+
+    // 5. Advance 24h grace and run Step 6: P_old MUST now be cleanly deleted.
+    env.clock.advance_ns(DEFAULT_GC_GRACE_NS + 10_000);
+    let r_delete = pack_gc_b.run(false).await.unwrap();
+    assert_eq!(r_delete.packs_deleted, 1);
+    assert!(
+        !env.remote.exists(&p_old_path).await.unwrap(),
+        "P_old must be deleted once E1_S1 and E2_S1 are pruned"
+    );
+
+    // 6. Verify epoch 2 remains 100% verifiable (deep check) and `keep.bin` reads cleanly.
+    let verify = verify_volume(&data_b, env.remote.as_ref(), env.volume_id, &env.keys, true)
+        .await
+        .unwrap();
+    assert!(
+        verify.ok,
+        "epoch 2 must remain 100% verifiable after P_old deletion, errors: {:?}",
+        verify.errors
+    );
+    assert!(verify.errors.is_empty());
+
+    let attr = vfs_b.lookup(ROOT_INODE, b"keep.bin").unwrap();
+    let fh = vfs_b.open(attr.inode, OpenFlags::READ).unwrap();
+    let read_back = vfs_b
+        .read_async(fh.fh, 0, keep_data.len() as u32)
+        .await
+        .unwrap();
+    vfs_b.release(fh.fh).unwrap();
+    assert_eq!(read_back, keep_data);
 }
