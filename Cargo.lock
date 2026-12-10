@@ -372,9 +372,11 @@ dependencies = [
  "bech32",
  "blake3",
  "chacha20poly1305",
+ "fastcdc",
  "hex",
  "icu_casemap",
  "keyring",
+ "libc",
  "lru",
  "opendal",
  "parking_lot",
@@ -382,6 +384,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "smallvec",
  "tempfile",
  "thiserror",
  "tokio",
@@ -765,6 +768,12 @@ name = "fallible-streaming-iterator"
 version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7360491ce676a36bf9bb3c56c1aa791658183a54d2744120f27285738d90465a"
+
+[[package]]
+name = "fastcdc"
+version = "3.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bf51ceb43e96afbfe4dd5c6f6082af5dfd60e220820b8123792d61963f2ce6bc"
 
 [[package]]
 name = "fastrand"

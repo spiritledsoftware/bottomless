@@ -6,8 +6,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use lru::LruCache;
 use parking_lot::RwLock;
+use smallvec::SmallVec;
 
-use crate::vfs::{FileAttr, InodeId, NodeKind};
+use crate::db::{STORAGE_KIND_CHUNKS, STORAGE_KIND_INLINE};
+use crate::vfs::{FileAttr, FileExtent, InodeId, NodeKind};
 
 /// Number of cache shards and matching per-shard seqlock epochs.
 pub const CACHE_SHARDS: usize = 64;
@@ -23,6 +25,30 @@ pub const DENTRY_CACHE_PER_SHARD: usize = 8192;
 pub struct CachedInode {
     pub attr: FileAttr,
     pub write_generation: u64,
+    pub has_pending: bool,
+    pub committed_storage_kind: i64,
+    /// Inline cached extents for 1–2 `Chunk` files (DESIGN.md §3.3) so 1–2 Chunk reads
+    /// skip SQLite extent queries. `None` when the file has `> 2` extents.
+    pub inline_extents: Option<SmallVec<[FileExtent; 2]>>,
+}
+
+impl CachedInode {
+    /// Construct a `CachedInode` for an inline/non-chunked inode.
+    pub fn inline(attr: FileAttr, write_generation: u64) -> Self {
+        Self {
+            attr,
+            write_generation,
+            has_pending: false,
+            committed_storage_kind: STORAGE_KIND_INLINE,
+            inline_extents: Some(SmallVec::new()),
+        }
+    }
+
+    /// Returns `true` if this inode's data is stored as `Chunks` (either pending or committed).
+    #[inline]
+    pub const fn is_chunked(&self) -> bool {
+        self.has_pending || self.committed_storage_kind == STORAGE_KIND_CHUNKS
+    }
 }
 
 /// Dentry lookup key `(parent_inode, name_folded)`.

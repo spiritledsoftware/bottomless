@@ -16,6 +16,9 @@ pub const SPOTLIGHT_MARKER_NAME: &str = ".metadata_never_index";
 /// Storage kind stored in `inodes.committed_storage_kind`.
 pub const STORAGE_KIND_INLINE: i64 = 0;
 
+/// Storage kind for chunked (`> 4 KiB`) files in `inodes.committed_storage_kind`.
+pub const STORAGE_KIND_CHUNKS: i64 = 1;
+
 /// Errors initializing or opening SQLite metadata databases.
 #[derive(Debug, Error)]
 pub enum DbError {
@@ -387,6 +390,23 @@ pub fn init_local_db(path: &Path, holder_id: Uuid, now_ns: i64) -> Result<Connec
             last_shipped_frame, last_shipped_wal_salt1, last_shipped_wal_salt2, pin_sync_gen
         ) VALUES (1, 1, ?1, ?2, 0, 1, 0, 0, 0, 0, 0, 0)",
         params![holder_id.to_string(), now_ns],
+    )?;
+    tx.commit()?;
+    Ok(conn)
+}
+
+/// Open `local.db`, creating its schema and default `local_state` row if missing.
+pub fn ensure_local_db(path: &Path, now_ns: i64) -> Result<Connection, DbError> {
+    let mut conn = open_local_db(path)?;
+    conn.execute_batch(LOCAL_DB_SCHEMA)?;
+    let tx = conn.transaction()?;
+    tx.execute(
+        "INSERT OR IGNORE INTO local_state (
+            id, lease_epoch, lease_holder_id, lease_verified_at_ns, lease_fenced,
+            needs_full_snapshot, active_snap_gen, last_shipped_bwal_seq,
+            last_shipped_frame, last_shipped_wal_salt1, last_shipped_wal_salt2, pin_sync_gen
+        ) VALUES (1, 1, ?1, ?2, 0, 1, 0, 0, 0, 0, 0, 0)",
+        params![Uuid::new_v4().to_string(), now_ns],
     )?;
     tx.commit()?;
     Ok(conn)

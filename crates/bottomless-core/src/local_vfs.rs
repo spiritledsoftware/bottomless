@@ -1,16 +1,24 @@
 //! Concrete local POSIX `Vfs` engine backed by `meta.db`, 64-shard [`HotCache`],
-//! and local advisory [`LockManager`].
+//! content-addressed [`LocalCache`], per-inode [`StagingTable`], and local advisory [`LockManager`].
 
 use std::collections::{HashMap, HashSet};
+use std::fs;
 use std::path::Path;
 use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
-use parking_lot::RwLock;
+use parking_lot::{Condvar, Mutex, RwLock};
 
 use crate::clock::Clock;
+use crate::crypto::{MasterKey, VolumeKeys};
 use crate::hot_cache::HotCache;
+use crate::local_cache::{ChunkSyncMode, LocalCache};
 use crate::locks::LockManager;
 use crate::meta_store::{HandleHooks, MetaStore, WriteOp, WriteOutcome};
+use crate::staging::{
+    SealPlan, StagedFile, StagingTable, compute_sealed_extents, read_from_extents,
+};
 use crate::vfs::{
     ByteRangeLock, CasePolicy, DEFAULT_VIRTUAL_CAPACITY_BYTES, DirEntry, DirEntryPlus, FileAttr,
     FileHandle, FlockOp, INLINE_MAX_BYTES, InodeId, LockOwner, NodeKind, OpenFlags, OpenResult,
@@ -18,10 +26,22 @@ use crate::vfs::{
     fold_filename, validate_filename_bytes, validate_xattr_name,
 };
 
+/// Default sealing debounce after the last writable handle closes (`3s`, within DESIGN.md §5 `2–5s`).
+pub const DEFAULT_SEAL_DEBOUNCE_NS: i64 = 3_000_000_000;
+
+/// Poll interval for the background debounced sealer thread.
+const SEALER_POLL_INTERVAL: Duration = Duration::from_millis(250);
+
 #[derive(Debug, Clone, Copy)]
 struct OpenHandleState {
     inode: InodeId,
     flags: OpenFlags,
+}
+
+impl OpenHandleState {
+    const fn is_writable(self) -> bool {
+        self.flags.contains(OpenFlags::WRITE) || self.flags.contains(OpenFlags::APPEND)
+    }
 }
 
 #[derive(Default)]
@@ -29,6 +49,8 @@ struct HandleTable {
     next_fh: u64,
     handles: HashMap<FileHandle, OpenHandleState>,
     inode_counts: HashMap<InodeId, usize>,
+    /// Number of currently open writable handles per inode (suppresses sealing while `> 0`).
+    write_counts: HashMap<InodeId, usize>,
     /// Inodes that reached `nlink == 0` while still open; swept when the final handle closes.
     pending_unlinks: HashSet<InodeId>,
     /// Inodes currently undergoing hard deletion inside the writer batch until after
@@ -56,7 +78,11 @@ impl HandleTable {
     fn promote_reservation(&mut self, inode: InodeId, flags: OpenFlags) -> FileHandle {
         self.next_fh = self.next_fh.wrapping_add(1).max(1);
         let fh = FileHandle(self.next_fh);
-        self.handles.insert(fh, OpenHandleState { inode, flags });
+        let state = OpenHandleState { inode, flags };
+        if state.is_writable() {
+            *self.write_counts.entry(inode).or_insert(0) += 1;
+        }
+        self.handles.insert(fh, state);
         fh
     }
 
@@ -78,10 +104,25 @@ impl HandleTable {
         self.handles.get(&fh).copied()
     }
 
-    fn release(&mut self, fh: FileHandle) -> Option<(InodeId, bool)> {
+    fn has_writable_handles(&self, inode: InodeId) -> bool {
+        self.write_counts.get(&inode).copied().unwrap_or(0) > 0
+    }
+
+    /// Release `fh`; returns `(inode, should_sweep, last_writer_closed)`.
+    fn release(&mut self, fh: FileHandle) -> Option<(InodeId, bool, bool)> {
         let state = self.handles.remove(&fh)?;
+        let mut last_writer_closed = false;
+        if state.is_writable()
+            && let Some(wc) = self.write_counts.get_mut(&state.inode)
+        {
+            *wc -= 1;
+            if *wc == 0 {
+                self.write_counts.remove(&state.inode);
+                last_writer_closed = true;
+            }
+        }
         let should_sweep = self.release_reservation(state.inode);
-        Some((state.inode, should_sweep))
+        Some((state.inode, should_sweep, last_writer_closed))
     }
 
     /// Atomically checks whether `inode` has open handles/reservations; if so, marks it for
@@ -108,26 +149,92 @@ impl HandleTable {
     }
 }
 
+struct SealerShared {
+    meta: Arc<MetaStore>,
+    local_cache: Arc<LocalCache>,
+    staging: Arc<StagingTable>,
+    handles: Arc<RwLock<HandleTable>>,
+    keys: Arc<VolumeKeys>,
+    clock: Arc<dyn Clock>,
+    shutdown: Mutex<bool>,
+    cvar: Condvar,
+}
+
 /// Local POSIX VFS implementation for `bottomless-core`.
 pub struct LocalVfs {
-    meta: MetaStore,
+    meta: Arc<MetaStore>,
+    local_cache: Arc<LocalCache>,
+    staging: Arc<StagingTable>,
     locks: LockManager,
     clock: Arc<dyn Clock>,
     handles: Arc<RwLock<HandleTable>>,
+    keys: Arc<VolumeKeys>,
+    seal_debounce_ns: i64,
     virtual_capacity_bytes: u64,
+    sealer_shared: Arc<SealerShared>,
+    sealer_thread: Option<JoinHandle<()>>,
 }
 
 impl std::fmt::Debug for LocalVfs {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LocalVfs")
             .field("case_policy", &self.meta.case_policy())
+            .field("seal_debounce_ns", &self.seal_debounce_ns)
             .finish_non_exhaustive()
     }
 }
 
+impl Drop for LocalVfs {
+    fn drop(&mut self) {
+        *self.sealer_shared.shutdown.lock() = true;
+        self.sealer_shared.cvar.notify_all();
+        if let Some(handle) = self.sealer_thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 impl LocalVfs {
-    /// Open a Volume's `meta.db` in `data_dir`, sweeping any orphaned `nlink == 0` inodes.
+    /// Open a Volume's `meta.db` in `data_dir` using a deterministic default key derived from
+    /// `volume_meta.volume_id` (convenience wrapper for tests and keyless local mounts).
     pub fn open(data_dir: &Path, clock: Arc<dyn Clock>) -> Result<Self, VfsError> {
+        let meta_conn = crate::db::open_meta_db(&data_dir.join("meta.db"))
+            .map_err(|e| VfsError::Io(e.to_string()))?;
+        let volume_id_str: String = meta_conn
+            .query_row("SELECT volume_id FROM volume_meta WHERE id = 1", [], |r| {
+                r.get(0)
+            })
+            .map_err(|e| VfsError::Io(format!("sqlite error: {e}")))?;
+        drop(meta_conn);
+        let volume_id = volume_id_str
+            .parse::<crate::crypto::VolumeId>()
+            .map_err(|e| VfsError::Io(format!("invalid volume_id: {e}")))?;
+        let default_key = MasterKey::from_bytes([0u8; 32]);
+        let keys = VolumeKeys::derive(&default_key, &volume_id);
+        Self::open_with_keys(data_dir, keys, clock)
+    }
+
+    /// Open a Volume with explicit [`VolumeKeys`] and the default `3s` sealing debounce.
+    pub fn open_with_keys(
+        data_dir: &Path,
+        keys: VolumeKeys,
+        clock: Arc<dyn Clock>,
+    ) -> Result<Self, VfsError> {
+        Self::open_with_config(data_dir, keys, clock, DEFAULT_SEAL_DEBOUNCE_NS)
+    }
+
+    /// Open a Volume with explicit [`VolumeKeys`] and configurable sealing debounce (`ns`).
+    ///
+    /// Performs mount-time crash recovery: sweeps `tmp/`, sweeps orphaned `nlink == 0` inodes,
+    /// and seals any surviving live `work/<inode>.dat` working files.
+    pub fn open_with_config(
+        data_dir: &Path,
+        keys: VolumeKeys,
+        clock: Arc<dyn Clock>,
+        seal_debounce_ns: i64,
+    ) -> Result<Self, VfsError> {
+        let now_ns = clock.now_ns();
+        let local_cache = Arc::new(LocalCache::open(data_dir, now_ns)?);
         let cache = Arc::new(HotCache::new());
         let handles = Arc::new(RwLock::new(HandleTable::default()));
 
@@ -135,6 +242,7 @@ impl LocalVfs {
         let h_finish_del = handles.clone();
         let h_reserve = handles.clone();
         let h_cancel = handles.clone();
+        let lc_dead = local_cache.clone();
         let handle_hooks = HandleHooks {
             retain_if_open: Arc::new(move |inode| h_retain.write().retain_if_open(inode)),
             finish_delete: Arc::new(move |inode| h_finish_del.write().finish_delete(inode)),
@@ -142,19 +250,51 @@ impl LocalVfs {
             cancel_reservation: Arc::new(move |inode| {
                 let _ = h_cancel.write().release_reservation(inode);
             }),
+            on_dead_dirty_chunks: Arc::new(move |dead| {
+                let _ = lc_dead.delete_chunks(&dead);
+            }),
         };
 
-        let meta = MetaStore::open(data_dir, cache, handle_hooks)?;
+        let meta = Arc::new(MetaStore::open(data_dir, cache, handle_hooks)?);
+        let staging = Arc::new(StagingTable::new());
+        let keys = Arc::new(keys);
+
+        // Mount-time crash recovery: seal any surviving live working files in `work/`.
+        recover_surviving_work_files(&meta, &local_cache, &keys)?;
+
+        let sealer_shared = Arc::new(SealerShared {
+            meta: meta.clone(),
+            local_cache: local_cache.clone(),
+            staging: staging.clone(),
+            handles: handles.clone(),
+            keys: keys.clone(),
+            clock: clock.clone(),
+            shutdown: Mutex::new(false),
+            cvar: Condvar::new(),
+        });
+
+        let bg = sealer_shared.clone();
+        let sealer_thread = thread::Builder::new()
+            .name("bottomless-sealer".into())
+            .spawn(move || sealer_loop(bg))
+            .map_err(|e| VfsError::Io(format!("failed to spawn sealer thread: {e}")))?;
+
         Ok(Self {
             meta,
+            local_cache,
+            staging,
             locks: LockManager::new(),
             clock,
             handles,
+            keys,
+            seal_debounce_ns,
             virtual_capacity_bytes: DEFAULT_VIRTUAL_CAPACITY_BYTES,
+            sealer_shared,
+            sealer_thread: Some(sealer_thread),
         })
     }
 
-    pub const fn case_policy(&self) -> CasePolicy {
+    pub fn case_policy(&self) -> CasePolicy {
         self.meta.case_policy()
     }
 
@@ -162,16 +302,346 @@ impl LocalVfs {
         self.meta.cache()
     }
 
+    pub fn local_cache(&self) -> &Arc<LocalCache> {
+        &self.local_cache
+    }
+
     pub fn commit_batches(&self) -> u64 {
         self.meta.commit_batches()
+    }
+
+    /// Seal all staged inodes whose debounce deadline has elapsed (and have no open writable
+    /// handles). Returns the number of inodes sealed.
+    pub fn seal_due_inodes(&self) -> Result<usize, VfsError> {
+        seal_due_inodes_impl(&self.sealer_shared)
+    }
+
+    /// Bypass the debounce timer and seal all live (`nlink > 0`) staged inodes immediately
+    /// (used by `bottomless flush`, clean `unmount`, backpressure, and tests).
+    pub fn seal_all_now(&self) -> Result<usize, VfsError> {
+        let inodes = self.staging.active_inodes();
+        let mut sealed = 0usize;
+        for inode in inodes {
+            if seal_single_inode(
+                &self.meta,
+                &self.local_cache,
+                &self.staging,
+                &self.handles,
+                &self.keys,
+                &*self.clock,
+                inode,
+                true,
+                ChunkSyncMode::Full,
+            )? {
+                sealed += 1;
+            }
+        }
+        Ok(sealed)
     }
 
     fn release_open_reservation(&self, inode: InodeId) {
         let should_sweep = self.handles.write().release_reservation(inode);
         if should_sweep {
+            self.discard_stage_for_unlinked(inode);
             let _ = self.meta.submit(WriteOp::SweepIfUnlinked { inode });
         }
     }
+
+    fn discard_stage_for_unlinked(&self, inode: InodeId) {
+        if let Some(slot) = self.staging.get_existing_slot(inode) {
+            let mut guard = slot.lock();
+            if let Some(stage) = guard.stage.take() {
+                stage.remove_work_file();
+                let _ = self.local_cache.remove_active_write_file(inode);
+            }
+            drop(guard);
+            self.staging.prune_if_idle(inode);
+        }
+    }
+
+    /// Ensure `slot.stage` is initialized for `inode`, seeding from either existing `base_extents`
+    /// (if chunked) or `inline_payloads` (if inline).
+    fn ensure_stage<'a>(
+        &self,
+        slot: &'a mut crate::staging::InodeStageSlot,
+        inode: InodeId,
+        now_ns: i64,
+    ) -> Result<&'a mut StagedFile, VfsError> {
+        if slot.stage.is_none() {
+            let entry = self.meta.get_inode(inode)?;
+            if entry.is_chunked() {
+                let base_extents = self.meta.read_extents(inode)?;
+                let stage = StagedFile::create(
+                    &self.local_cache,
+                    inode,
+                    entry.attr.size,
+                    base_extents,
+                    None,
+                    now_ns,
+                )?;
+                slot.stage = Some(stage);
+            } else {
+                let inline = self.meta.read_inline_payload(inode)?;
+                let stage = StagedFile::create(
+                    &self.local_cache,
+                    inode,
+                    inline.len() as u64,
+                    Vec::new(),
+                    Some(&inline),
+                    now_ns,
+                )?;
+                slot.stage = Some(stage);
+            }
+        }
+        Ok(slot.stage.as_mut().expect("stage initialized"))
+    }
+}
+
+fn sealer_loop(shared: Arc<SealerShared>) {
+    let mut shutdown = shared.shutdown.lock();
+    while !*shutdown {
+        let _ = shared.cvar.wait_for(&mut shutdown, SEALER_POLL_INTERVAL);
+        if *shutdown {
+            break;
+        }
+        drop(shutdown);
+        let _ = seal_due_inodes_impl(&shared);
+        shutdown = shared.shutdown.lock();
+    }
+}
+
+fn seal_due_inodes_impl(shared: &SealerShared) -> Result<usize, VfsError> {
+    let inodes = shared.staging.active_inodes();
+    let mut sealed = 0usize;
+    for inode in inodes {
+        if seal_single_inode(
+            &shared.meta,
+            &shared.local_cache,
+            &shared.staging,
+            &shared.handles,
+            &shared.keys,
+            &*shared.clock,
+            inode,
+            false,
+            ChunkSyncMode::Barrier,
+        )? {
+            sealed += 1;
+        }
+    }
+    Ok(sealed)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn seal_single_inode(
+    meta: &MetaStore,
+    local_cache: &LocalCache,
+    staging: &StagingTable,
+    handles: &RwLock<HandleTable>,
+    keys: &VolumeKeys,
+    clock: &dyn Clock,
+    inode: InodeId,
+    force: bool,
+    sync_mode: ChunkSyncMode,
+) -> Result<bool, VfsError> {
+    let Some(slot) = staging.get_existing_slot(inode) else {
+        return Ok(false);
+    };
+    let mut guard = slot.lock();
+    let Some(stage) = guard.stage.as_ref() else {
+        drop(guard);
+        staging.prune_if_idle(inode);
+        return Ok(false);
+    };
+
+    if !force {
+        if handles.read().has_writable_handles(inode) {
+            return Ok(false);
+        }
+        let Some(deadline_ns) = stage.seal_after_ns else {
+            return Ok(false);
+        };
+        if clock.now_ns() < deadline_ns {
+            return Ok(false);
+        }
+    }
+
+    // DESIGN.md §5: NEVER seal nlink == 0 open-unlinked inodes!
+    let entry = match meta.get_inode(inode) {
+        Ok(e) => e,
+        Err(VfsError::NotFound) => {
+            if let Some(s) = guard.stage.take() {
+                s.remove_work_file();
+                let _ = local_cache.remove_active_write_file(inode);
+            }
+            drop(guard);
+            staging.prune_if_idle(inode);
+            return Ok(false);
+        }
+        Err(e) => return Err(e),
+    };
+    if entry.attr.nlink == 0 {
+        return Ok(false);
+    }
+
+    let now_ns = clock.now_ns();
+    let effective_sync = if stage.was_fsynced {
+        ChunkSyncMode::Full
+    } else {
+        sync_mode
+    };
+    let fdatasync_wal = stage.was_fsynced;
+    let staged_size = stage.staged_size;
+    let mtime_ns = stage.mtime_ns;
+    let ctime_ns = stage.ctime_ns;
+
+    let plan = compute_sealed_extents(stage, local_cache, keys)?;
+
+    match plan {
+        SealPlan::Inline(data) => {
+            meta.submit(WriteOp::SealInline {
+                inode,
+                data,
+                mtime_ns,
+                ctime_ns,
+                fdatasync_wal,
+            })?;
+        }
+        SealPlan::Chunks {
+            extents,
+            new_chunks,
+        } => {
+            let batch_slices: Vec<_> = new_chunks
+                .iter()
+                .map(|(cid, bytes)| (*cid, bytes.as_slice()))
+                .collect();
+            local_cache.write_dirty_chunks_batch(&batch_slices, effective_sync, now_ns)?;
+
+            let chunk_raw_lens: Vec<_> = new_chunks
+                .iter()
+                .map(|(cid, bytes)| (*cid, bytes.len() as u64))
+                .collect();
+            meta.submit(WriteOp::SealChunks {
+                inode,
+                size: staged_size,
+                mtime_ns,
+                ctime_ns,
+                extents,
+                chunk_raw_lens,
+                fdatasync_wal,
+            })?;
+        }
+    }
+
+    // DESIGN.md §5: unlink work/<inode>.dat ONLY AFTER the sealing commit lands in meta.db-wal!
+    if let Some(done_stage) = guard.stage.take() {
+        done_stage.remove_work_file();
+        local_cache.remove_active_write_file(inode)?;
+    }
+    drop(guard);
+    staging.prune_if_idle(inode);
+    Ok(true)
+}
+
+fn recover_surviving_work_files(
+    meta: &MetaStore,
+    local_cache: &LocalCache,
+    keys: &VolumeKeys,
+) -> Result<(), VfsError> {
+    let mut candidates: HashMap<InodeId, i64> = HashMap::new();
+    for (inode, _rel, dirty_since_ns) in local_cache.list_active_write_files()? {
+        candidates.insert(inode, dirty_since_ns);
+    }
+
+    if let Ok(entries) = fs::read_dir(local_cache.work_dir()) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if let Some(stem) = name_str.strip_suffix(".dat")
+                && let Ok(raw_id) = stem.parse::<u64>()
+            {
+                candidates.entry(InodeId(raw_id)).or_insert(0);
+            }
+        }
+    }
+
+    for (inode, dirty_since_ns) in candidates {
+        let work_path = local_cache.work_file_path(inode);
+        let entry = match meta.get_inode(inode) {
+            Ok(e) if e.attr.nlink > 0 && e.attr.kind == NodeKind::RegularFile => e,
+            _ => {
+                let _ = fs::remove_file(&work_path);
+                let _ = local_cache.remove_active_write_file(inode);
+                continue;
+            }
+        };
+
+        if !work_path.exists() {
+            let _ = local_cache.remove_active_write_file(inode);
+            continue;
+        }
+
+        let base_extents = if entry.is_chunked() {
+            meta.read_extents(inode)?
+        } else {
+            Vec::new()
+        };
+
+        let stage = StagedFile::open_for_recovery(
+            local_cache,
+            inode,
+            base_extents,
+            dirty_since_ns,
+            entry.attr.mtime_ns,
+            entry.attr.ctime_ns,
+        )?;
+
+        let plan = compute_sealed_extents(&stage, local_cache, keys)?;
+        match plan {
+            SealPlan::Inline(data) => {
+                meta.submit(WriteOp::SealInline {
+                    inode,
+                    data,
+                    mtime_ns: stage.mtime_ns,
+                    ctime_ns: stage.ctime_ns,
+                    fdatasync_wal: true,
+                })?;
+            }
+            SealPlan::Chunks {
+                extents,
+                new_chunks,
+            } => {
+                let batch_slices: Vec<_> = new_chunks
+                    .iter()
+                    .map(|(cid, bytes)| (*cid, bytes.as_slice()))
+                    .collect();
+                local_cache.write_dirty_chunks_batch(
+                    &batch_slices,
+                    ChunkSyncMode::Full,
+                    stage.mtime_ns,
+                )?;
+                let chunk_raw_lens: Vec<_> = new_chunks
+                    .iter()
+                    .map(|(cid, bytes)| (*cid, bytes.len() as u64))
+                    .collect();
+                meta.submit(WriteOp::SealChunks {
+                    inode,
+                    size: stage.staged_size,
+                    mtime_ns: stage.mtime_ns,
+                    ctime_ns: stage.ctime_ns,
+                    extents,
+                    chunk_raw_lens,
+                    fdatasync_wal: true,
+                })?;
+            }
+        }
+
+        stage.remove_work_file();
+        local_cache.remove_active_write_file(inode)?;
+    }
+
+    Ok(())
 }
 
 impl Vfs for LocalVfs {
@@ -204,23 +674,98 @@ impl Vfs for LocalVfs {
             .meta
             .lookup_dentry(parent, &folded)?
             .ok_or(VfsError::NotFound)?;
-        Ok(self.meta.get_inode(child_inode)?.attr)
+        self.getattr(child_inode)
     }
 
     fn getattr(&self, inode: InodeId) -> Result<FileAttr, VfsError> {
-        Ok(self.meta.get_inode(inode)?.attr)
+        let mut attr = self.meta.get_inode(inode)?.attr;
+        if let Some((staged_size, mtime_ns, ctime_ns)) = self.staging.staged_attr_overlay(inode) {
+            attr.size = staged_size;
+            attr.mtime_ns = mtime_ns;
+            attr.ctime_ns = ctime_ns;
+        }
+        Ok(attr)
     }
 
     fn setattr(&self, inode: InodeId, attr: SetAttr) -> Result<FileAttr, VfsError> {
         let now_ns = self.clock.now_ns();
-        match self.meta.submit(WriteOp::SetAttr {
+
+        if let Some(new_size) = attr.size {
+            let slot = self.staging.slot(inode);
+            let mut guard = slot.lock();
+            let entry = self.meta.get_inode(inode)?;
+            match entry.attr.kind {
+                NodeKind::RegularFile => {}
+                NodeKind::Directory => return Err(VfsError::IsDirectory),
+                NodeKind::Symlink => {
+                    return Err(VfsError::InvalidArgument(
+                        "cannot truncate a symlink".into(),
+                    ));
+                }
+            }
+
+            let needs_staging =
+                guard.stage.is_some() || entry.is_chunked() || new_size > INLINE_MAX_BYTES as u64;
+
+            if needs_staging {
+                let stage = self.ensure_stage(&mut guard, inode, now_ns)?;
+                let mtime_ns = attr.mtime_ns.unwrap_or(now_ns);
+                let ctime_ns = attr.ctime_ns.unwrap_or(now_ns);
+                stage.truncate(new_size, mtime_ns, ctime_ns)?;
+                if !self.handles.read().has_writable_handles(inode) {
+                    stage.seal_after_ns = Some(now_ns.saturating_add(self.seal_debounce_ns));
+                }
+                let staged_size = stage.staged_size;
+                let staged_mtime = stage.mtime_ns;
+                let staged_ctime = stage.ctime_ns;
+
+                // Apply any non-size attribute changes (mode/owner/flags/atime/crtime) in meta.db
+                // without touching committed_size or file_extents.
+                let non_size = SetAttr { size: None, ..attr };
+                let has_non_size = non_size.mode.is_some()
+                    || non_size.owner.is_some()
+                    || non_size.atime_ns.is_some()
+                    || non_size.crtime_ns.is_some()
+                    || non_size.flags.is_some();
+
+                let mut updated_attr = if has_non_size {
+                    match self.meta.submit(WriteOp::SetAttr {
+                        inode,
+                        attr: non_size,
+                        now_ns,
+                    })? {
+                        WriteOutcome::Attr(updated) => updated.attr,
+                        _ => {
+                            return Err(VfsError::Io(
+                                "unexpected writer outcome for setattr".into(),
+                            ));
+                        }
+                    }
+                } else {
+                    entry.attr
+                };
+
+                updated_attr.size = staged_size;
+                updated_attr.mtime_ns = staged_mtime;
+                updated_attr.ctime_ns = staged_ctime;
+                return Ok(updated_attr);
+            }
+        }
+
+        let mut updated = match self.meta.submit(WriteOp::SetAttr {
             inode,
             attr,
             now_ns,
         })? {
-            WriteOutcome::Attr(entry) => Ok(entry.attr),
-            _ => Err(VfsError::Io("unexpected writer outcome for setattr".into())),
+            WriteOutcome::Attr(entry) => entry.attr,
+            _ => return Err(VfsError::Io("unexpected writer outcome for setattr".into())),
+        };
+        if let Some((staged_size, mtime_ns, ctime_ns)) = self.staging.staged_attr_overlay(inode) {
+            updated.size = staged_size;
+            updated.mtime_ns = mtime_ns;
+            updated.ctime_ns = ctime_ns;
         }
+        Ok(updated)
     }
 
     fn readdir(&self, inode: InodeId, offset: u64) -> Result<Vec<DirEntry>, VfsError> {
@@ -236,13 +781,23 @@ impl Vfs for LocalVfs {
         if dir.attr.kind != NodeKind::Directory {
             return Err(VfsError::NotDirectory);
         }
-        self.meta.readdirplus(inode, offset)
+        let mut entries = self.meta.readdirplus(inode, offset)?;
+        for item in &mut entries {
+            if let Some((staged_size, mtime_ns, ctime_ns)) =
+                self.staging.staged_attr_overlay(item.entry.inode)
+            {
+                item.attr.size = staged_size;
+                item.attr.mtime_ns = mtime_ns;
+                item.attr.ctime_ns = ctime_ns;
+            }
+        }
+        Ok(entries)
     }
 
     fn open(&self, inode: InodeId, flags: OpenFlags) -> Result<OpenResult, VfsError> {
         // Reserve an open-ref BEFORE reading metadata so a concurrent `unlink`/`rename`
         // cannot hard-delete `inode` while `open` is in flight, and fail fast if an
-        // uncommited hard-deletion has already claimed `inode`.
+        // uncommitted hard-deletion has already claimed `inode`.
         self.handles.write().reserve_for_open(inode)?;
 
         let result = (|| {
@@ -266,18 +821,42 @@ impl Vfs for LocalVfs {
                     Ok(entry.write_generation)
                 }
                 NodeKind::RegularFile => {
+                    let is_writable =
+                        flags.contains(OpenFlags::WRITE) || flags.contains(OpenFlags::APPEND);
                     if flags.contains(OpenFlags::TRUNCATE) {
                         let now_ns = self.clock.now_ns();
-                        match self
-                            .meta
-                            .submit(WriteOp::TruncateOnOpen { inode, now_ns })?
-                        {
-                            WriteOutcome::Attr(updated) => Ok(updated.write_generation),
-                            _ => Err(VfsError::Io(
-                                "unexpected writer outcome for truncate_on_open".into(),
-                            )),
+                        let slot = self.staging.slot(inode);
+                        let mut guard = slot.lock();
+                        if guard.stage.is_some() || entry.is_chunked() {
+                            // DESIGN.md §5: O_TRUNC stages inside work/<inode>.dat without
+                            // dropping committed file_extents until seal confirms size <= 4 KiB!
+                            let stage = self.ensure_stage(&mut guard, inode, now_ns)?;
+                            stage.truncate(0, now_ns, now_ns)?;
+                            if is_writable {
+                                stage.seal_after_ns = None;
+                            }
+                            Ok(entry.write_generation)
+                        } else {
+                            drop(guard);
+                            self.staging.prune_if_idle(inode);
+                            match self
+                                .meta
+                                .submit(WriteOp::TruncateOnOpen { inode, now_ns })?
+                            {
+                                WriteOutcome::Attr(updated) => Ok(updated.write_generation),
+                                _ => Err(VfsError::Io(
+                                    "unexpected writer outcome for truncate_on_open".into(),
+                                )),
+                            }
                         }
                     } else {
+                        if is_writable
+                            && let Some(slot) = self.staging.get_existing_slot(inode)
+                            && let Some(stage) = slot.lock().stage.as_mut()
+                        {
+                            // Suppress debounced sealing while a new writable handle is open.
+                            stage.seal_after_ns = None;
+                        }
                         Ok(entry.write_generation)
                     }
                 }
@@ -302,7 +881,17 @@ impl Vfs for LocalVfs {
 
     fn read(&self, fh: FileHandle, offset: u64, size: u32) -> Result<Vec<u8>, VfsError> {
         let state = self.handles.read().get(fh).ok_or(VfsError::BadFileHandle)?;
-        let entry = self.meta.get_inode(state.inode)?;
+        let inode = state.inode;
+
+        // Serialize with any active staging/sealing on this inode.
+        if let Some(slot) = self.staging.get_existing_slot(inode) {
+            let guard = slot.lock();
+            if let Some(stage) = guard.stage.as_ref() {
+                return stage.read_at(offset, size as usize, &self.local_cache);
+            }
+        }
+
+        let entry = self.meta.get_inode(inode)?;
         match entry.attr.kind {
             NodeKind::RegularFile => {}
             NodeKind::Directory => return Err(VfsError::IsDirectory),
@@ -311,9 +900,31 @@ impl Vfs for LocalVfs {
             }
         }
 
+        if entry.is_chunked() {
+            // Fast path (DESIGN.md §3.3): serve 1–2 Chunk files directly from HotCache inline_extents
+            // without querying SQLite!
+            if let Some(ref inline_extents) = entry.inline_extents {
+                return read_from_extents(
+                    inline_extents,
+                    entry.attr.size,
+                    offset,
+                    size as usize,
+                    &self.local_cache,
+                );
+            }
+            let extents = self.meta.read_extents(inode)?;
+            return read_from_extents(
+                &extents,
+                entry.attr.size,
+                offset,
+                size as usize,
+                &self.local_cache,
+            );
+        }
+
         // DESIGN.md §9: allow reads on any valid open regular-file handle (including O_WRONLY)
         // to support Linux FUSE_WRITEBACK_CACHE read-modify-write page fills.
-        let payload = self.meta.read_inline_payload(state.inode)?;
+        let payload = self.meta.read_inline_payload(inode)?;
         let start = usize::try_from(offset).unwrap_or(usize::MAX);
         if start >= payload.len() || size == 0 {
             return Ok(Vec::new());
@@ -324,12 +935,13 @@ impl Vfs for LocalVfs {
 
     fn write(&self, fh: FileHandle, offset: u64, data: &[u8]) -> Result<u32, VfsError> {
         let state = self.handles.read().get(fh).ok_or(VfsError::BadFileHandle)?;
-        if !state.flags.contains(OpenFlags::WRITE) && !state.flags.contains(OpenFlags::APPEND) {
+        if !state.is_writable() {
             return Err(VfsError::BadFileHandle);
         }
 
+        let inode = state.inode;
         if data.is_empty() {
-            let entry = self.meta.get_inode(state.inode)?;
+            let entry = self.meta.get_inode(inode)?;
             return match entry.attr.kind {
                 NodeKind::RegularFile => Ok(0),
                 NodeKind::Directory => Err(VfsError::IsDirectory),
@@ -340,26 +952,54 @@ impl Vfs for LocalVfs {
         }
 
         let append = state.flags.contains(OpenFlags::APPEND);
-        if !append {
-            let end = offset
-                .checked_add(data.len() as u64)
-                .ok_or(VfsError::FileTooLarge)?;
-            if end > INLINE_MAX_BYTES as u64 {
-                return Err(VfsError::FileTooLarge);
+        let now_ns = self.clock.now_ns();
+
+        // Serialize per-inode write against read, setattr, fsync, and sealing.
+        let slot = self.staging.slot(inode);
+        let mut guard = slot.lock();
+
+        if let Some(stage) = guard.stage.as_mut() {
+            let effective_offset = if append { stage.staged_size } else { offset };
+            stage.write_at(effective_offset, data, now_ns)?;
+            return Ok(data.len() as u32);
+        }
+
+        let entry = self.meta.get_inode(inode)?;
+        match entry.attr.kind {
+            NodeKind::RegularFile => {}
+            NodeKind::Directory => return Err(VfsError::IsDirectory),
+            NodeKind::Symlink => {
+                return Err(VfsError::InvalidArgument(
+                    "cannot write to a symlink".into(),
+                ));
             }
         }
 
-        let now_ns = self.clock.now_ns();
-        match self.meta.submit(WriteOp::WriteInline {
-            inode: state.inode,
-            offset,
-            append,
-            data: data.to_vec(),
-            now_ns,
-        })? {
-            WriteOutcome::Written(n) => Ok(n),
-            _ => Err(VfsError::Io("unexpected writer outcome for write".into())),
+        let effective_offset = if append { entry.attr.size } else { offset };
+        let end = effective_offset
+            .checked_add(data.len() as u64)
+            .ok_or(VfsError::FileTooLarge)?;
+
+        if !entry.is_chunked() && end <= INLINE_MAX_BYTES as u64 {
+            drop(guard);
+            self.staging.prune_if_idle(inode);
+            return match self.meta.submit(WriteOp::WriteInline {
+                inode,
+                offset,
+                append,
+                data: data.to_vec(),
+                now_ns,
+            })? {
+                WriteOutcome::Written(n) => Ok(n),
+                _ => Err(VfsError::Io("unexpected writer outcome for write".into())),
+            };
         }
+
+        // Transition to staged working file (`work/<inode>.dat`).
+        let stage = self.ensure_stage(&mut guard, inode, now_ns)?;
+        let staged_off = if append { stage.staged_size } else { offset };
+        stage.write_at(staged_off, data, now_ns)?;
+        Ok(data.len() as u32)
     }
 
     fn create(
@@ -386,13 +1026,27 @@ impl Vfs for LocalVfs {
             _ => return Err(VfsError::Io("unexpected writer outcome for create".into())),
         };
 
+        let mut attr = created.attr.clone();
+        if flags.contains(OpenFlags::TRUNCATE) {
+            let slot = self.staging.slot(attr.inode);
+            let mut guard = slot.lock();
+            if guard.stage.is_some() || created.is_chunked() {
+                let stage = self.ensure_stage(&mut guard, attr.inode, now_ns)?;
+                stage.truncate(0, now_ns, now_ns)?;
+                stage.seal_after_ns = None;
+                attr.size = 0;
+                attr.mtime_ns = now_ns;
+                attr.ctime_ns = now_ns;
+            }
+        }
+
         let fh = self
             .handles
             .write()
             .promote_reservation(created.attr.inode, flags);
         self.locks.register_handle(fh);
         Ok((
-            created.attr,
+            attr,
             OpenResult {
                 fh,
                 write_generation: created.write_generation,
@@ -589,7 +1243,30 @@ impl Vfs for LocalVfs {
     }
 
     fn fsync(&self, fh: FileHandle, _datasync: bool) -> Result<(), VfsError> {
-        let _ = self.handles.read().get(fh).ok_or(VfsError::BadFileHandle)?;
+        let state = self.handles.read().get(fh).ok_or(VfsError::BadFileHandle)?;
+        let inode = state.inode;
+
+        if let Some(slot) = self.staging.get_existing_slot(inode) {
+            let mut guard = slot.lock();
+            if let Some(stage) = guard.stage.as_mut() {
+                // DESIGN.md §5: fsync() syncs work/<inode>.dat, updates inodes (size, mtime_ns,
+                // ctime_ns — never mutating committed_*) + active_write_files, and calls
+                // fdatasync(meta.db-wal) in O(1).
+                stage.sync_work_file()?;
+                self.local_cache.upsert_active_write_file(
+                    inode,
+                    &stage.work_rel_path,
+                    stage.dirty_since_ns,
+                )?;
+                self.meta.submit(WriteOp::SyncStagedAttr {
+                    inode,
+                    size: stage.staged_size,
+                    mtime_ns: stage.mtime_ns,
+                    ctime_ns: stage.ctime_ns,
+                })?;
+            }
+        }
+
         self.meta.submit(WriteOp::FsyncWal)?;
         Ok(())
     }
@@ -604,7 +1281,7 @@ impl Vfs for LocalVfs {
     }
 
     fn release(&self, fh: FileHandle) -> Result<(), VfsError> {
-        let (inode, should_sweep) = self
+        let (inode, should_sweep, last_writer_closed) = self
             .handles
             .write()
             .release(fh)
@@ -612,8 +1289,19 @@ impl Vfs for LocalVfs {
         self.locks.release_flock_handle(fh);
 
         if should_sweep {
+            self.discard_stage_for_unlinked(inode);
             self.meta.submit(WriteOp::SweepIfUnlinked { inode })?;
+            return Ok(());
         }
+
+        if last_writer_closed && let Some(slot) = self.staging.get_existing_slot(inode) {
+            let mut guard = slot.lock();
+            if let Some(stage) = guard.stage.as_mut() {
+                stage.seal_after_ns =
+                    Some(self.clock.now_ns().saturating_add(self.seal_debounce_ns));
+            }
+        }
+
         Ok(())
     }
 }

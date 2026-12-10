@@ -84,26 +84,10 @@ fn inline_file_crud_truncate_writeback_read_and_metadata_invariants() {
     assert_eq!(&full[11..20], &[0u8; 9]);
     assert_eq!(full[20], b'!');
 
-    // Exact 4096 B boundary succeeds
+    // Exact 4096 B boundary succeeds on the inline path
     let max_buf = vec![0xABu8; INLINE_MAX_BYTES];
     vfs.write(open_res.fh, 0, &max_buf).unwrap();
     assert_eq!(vfs.read(open_res.fh, 0, 8192).unwrap(), max_buf);
-
-    // > 4096 B returns FileTooLarge until large-file staging (#14)
-    assert!(matches!(
-        vfs.write(open_res.fh, INLINE_MAX_BYTES as u64, b"x"),
-        Err(VfsError::FileTooLarge)
-    ));
-    assert!(matches!(
-        vfs.setattr(
-            attr.inode,
-            SetAttr {
-                size: Some(INLINE_MAX_BYTES as u64 + 1),
-                ..Default::default()
-            }
-        ),
-        Err(VfsError::FileTooLarge)
-    ));
 
     // Truncate shrink and extend (zero-fill) via setattr + flags update
     clock.advance_ns(10_000);
@@ -555,22 +539,24 @@ fn hot_cache_per_shard_seqlock_isolation_and_stale_fill_rejection() {
         inode_b = InodeId(inode_b.0 + 1);
     }
 
-    let make_attr = |inode: InodeId, size: u64| CachedInode {
-        attr: FileAttr {
-            inode,
-            kind: NodeKind::RegularFile,
-            size,
-            mode: 0o644,
-            nlink: 1,
-            owner: PrincipalId::default(),
-            atime_ns: 0,
-            mtime_ns: 0,
-            ctime_ns: 0,
-            crtime_ns: 0,
-            flags: InodeFlags::NONE,
-            generation: 1,
-        },
-        write_generation: 0,
+    let make_attr = |inode: InodeId, size: u64| {
+        CachedInode::inline(
+            FileAttr {
+                inode,
+                kind: NodeKind::RegularFile,
+                size,
+                mode: 0o644,
+                nlink: 1,
+                owner: PrincipalId::default(),
+                atime_ns: 0,
+                mtime_ns: 0,
+                ctime_ns: 0,
+                crtime_ns: 0,
+                flags: InodeFlags::NONE,
+                generation: 1,
+            },
+            0,
+        )
     };
 
     // Capture epochs for both shards before a concurrent write to shard A
@@ -970,22 +956,24 @@ fn hot_cache_promotes_lru_recency_on_hit() {
         candidate += 1;
     }
 
-    let make = |inode: InodeId| CachedInode {
-        attr: FileAttr {
-            inode,
-            kind: NodeKind::RegularFile,
-            size: inode.0,
-            mode: 0o644,
-            nlink: 1,
-            owner: PrincipalId::default(),
-            atime_ns: 0,
-            mtime_ns: 0,
-            ctime_ns: 0,
-            crtime_ns: 0,
-            flags: InodeFlags::NONE,
-            generation: 1,
-        },
-        write_generation: 0,
+    let make = |inode: InodeId| {
+        CachedInode::inline(
+            FileAttr {
+                inode,
+                kind: NodeKind::RegularFile,
+                size: inode.0,
+                mode: 0o644,
+                nlink: 1,
+                owner: PrincipalId::default(),
+                atime_ns: 0,
+                mtime_ns: 0,
+                ctime_ns: 0,
+                crtime_ns: 0,
+                flags: InodeFlags::NONE,
+                generation: 1,
+            },
+            0,
+        )
     };
 
     cache.update_inode(make(same_shard[0]));
