@@ -464,6 +464,30 @@ pub fn read_from_extents(
     Ok(out)
 }
 
+/// Return any `ChunkIds` from `stage.base_extents` overlapping `< valid_base_len.min(staged_size)`
+/// that are currently absent from `LocalCache` and would be needed if `compute_sealed_extents`
+/// re-chunks or collapses the staged file into an `Inline Payload`.
+pub fn missing_base_chunks_for_seal(stage: &StagedFile, local_cache: &LocalCache) -> Vec<ChunkId> {
+    let clip_len = stage.valid_base_len.min(stage.staged_size);
+    if clip_len == 0 || stage.base_extents.is_empty() {
+        return Vec::new();
+    }
+    let mut missing = Vec::new();
+    let mut seen = HashSet::new();
+    for ext in &stage.base_extents {
+        if ext.logical_offset >= clip_len {
+            break;
+        }
+        if let Some(cid) = ext.chunk_id
+            && seen.insert(cid)
+            && !local_cache.is_chunk_cached(&cid)
+        {
+            missing.push(cid);
+        }
+    }
+    missing
+}
+
 /// Compute the sealed representation ([`SealPlan::Inline`] or [`SealPlan::Chunks`]) for a
 /// [`StagedFile`], using:
 /// - Pure-append optimization (materializing only the tail `Chunk`, leaving prefix untouched)

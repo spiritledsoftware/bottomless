@@ -43,6 +43,8 @@ pub struct BackendProfile {
     pub max_hydrates: usize,
     pub max_uploads: usize,
     pub if_not_exists: bool,
+    pub max_prefetch_window: usize,
+    pub max_coalesce_gap_bytes: u64,
 }
 
 impl BackendProfile {
@@ -52,6 +54,8 @@ impl BackendProfile {
         max_hydrates: 32,
         max_uploads: 8,
         if_not_exists: true,
+        max_prefetch_window: 4,
+        max_coalesce_gap_bytes: 128 * 1024,
     };
 
     /// Profile for S3-compatible remotes (AWS S3, Cloudflare R2, MinIO; `pack_target = 16 MiB`).
@@ -60,6 +64,8 @@ impl BackendProfile {
         max_hydrates: 16,
         max_uploads: 4,
         if_not_exists: true,
+        max_prefetch_window: 4,
+        max_coalesce_gap_bytes: 128 * 1024,
     };
 
     /// Profile for Backblaze B2 S3-compatible remotes (`pack_target = 16 MiB`, `if_not_exists = false`).
@@ -68,6 +74,8 @@ impl BackendProfile {
         max_hydrates: 16,
         max_uploads: 4,
         if_not_exists: false,
+        max_prefetch_window: 4,
+        max_coalesce_gap_bytes: 128 * 1024,
     };
 
     /// Profile for Google Drive remotes (`pack_target = 24 MiB`, `if_not_exists = false`).
@@ -76,6 +84,8 @@ impl BackendProfile {
         max_hydrates: 4,
         max_uploads: 2,
         if_not_exists: false,
+        max_prefetch_window: 8,
+        max_coalesce_gap_bytes: 256 * 1024,
     };
 }
 

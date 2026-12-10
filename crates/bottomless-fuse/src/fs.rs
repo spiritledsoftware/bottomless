@@ -276,6 +276,10 @@ impl BottomlessFs {
         let mut parents = HashMap::new();
         parents.insert(ROOT_INODE, ROOT_INODE);
 
+        // Wire `remote_rt`'s persistent handle into `Vfs` so inline warm/prefetched reads on
+        // `fuser-{i}` OS threads can still spawn background sequential prefetch onto `remote_rt`.
+        vfs.attach_remote_runtime(remote_rt.handle().clone());
+
         Ok(Self {
             vfs,
             clock,
@@ -791,10 +795,13 @@ impl Filesystem for BottomlessFs {
         let vfs_fh = VfsFileHandle(fh.0);
         match self.vfs.try_read_inline(vfs_fh, offset, size) {
             Ok(ReadOutcome::Ready(data)) => reply.data(&data),
-            Ok(ReadOutcome::NeedsHydrate) => {
+            Ok(ReadOutcome::NeedsHydrate(missing_chunks)) => {
                 let vfs = self.vfs.clone();
                 self.spawn_remote(async move {
-                    match vfs.read_cold_async(vfs_fh, offset, size).await {
+                    match vfs
+                        .read_cold_async(vfs_fh, offset, size, missing_chunks)
+                        .await
+                    {
                         Ok(data) => reply.data(&data),
                         Err(err) => reply.error(vfs_error_to_errno(&err)),
                     }

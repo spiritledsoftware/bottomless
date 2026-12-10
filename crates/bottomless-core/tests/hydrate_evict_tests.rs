@@ -3,17 +3,20 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use bottomless_core::bpack::PackId;
 use bottomless_core::circuit_breaker::{
-    BREAKER_INITIAL_PROBE_BACKOFF_NS, BREAKER_MAX_PROBE_BACKOFF_NS, BreakerState,
+    BREAKER_INITIAL_PROBE_BACKOFF_NS, BREAKER_MAX_PROBE_BACKOFF_NS, BreakerState, CircuitBreaker,
 };
 use bottomless_core::clock::{Clock, ManualClock};
-use bottomless_core::crypto::{MasterKey, VolumeId, VolumeKeys};
+use bottomless_core::crypto::{ChunkId, MasterKey, VolumeId, VolumeKeys};
 use bottomless_core::db::{init_local_db, init_meta_db};
 use bottomless_core::hydrate::{
-    GDRIVE_COALESCE_MAX_GAP_BYTES, HydrateError, ReadAheadTracker, S3_COALESCE_MAX_GAP_BYTES,
-    plan_coalesced_runs,
+    GDRIVE_COALESCE_MAX_GAP_BYTES, HydrateError, MAX_COALESCED_RANGE_BYTES, ReadAheadTracker,
+    S3_COALESCE_MAX_GAP_BYTES, plan_coalesced_runs,
 };
+use bottomless_core::local_cache::LocalCache;
 use bottomless_core::local_vfs::{DEFAULT_SEAL_DEBOUNCE_NS, LocalVfs};
+use bottomless_core::meta_store::ChunkLocation;
 use bottomless_core::packer::{Packer, PackerConfig};
 use bottomless_core::remote::{
     BackendProfile, FaultInjectingRemoteStore, OpenDalRemoteStore, RemoteError,
@@ -21,10 +24,10 @@ use bottomless_core::remote::{
 use bottomless_core::space_manager::{
     ASYNC_HOST_FLOOR_MARGIN_BYTES, ASYNC_HOST_TARGET_MARGIN_BYTES, NEAR_FLOOR_MARGIN_BYTES,
     STATVFS_NORMAL_BYTES, STATVFS_NORMAL_INTERVAL_NS, STATVFS_TIGHT_BYTES,
-    STATVFS_TIGHT_INTERVAL_NS, SpaceManagerConfig,
+    STATVFS_TIGHT_INTERVAL_NS, SpaceManager, SpaceManagerConfig,
 };
 use bottomless_core::vfs::{
-    CasePolicy, InodeId, OpenFlags, PrincipalId, ROOT_INODE, ReadOutcome, Vfs, VfsError,
+    CasePolicy, InodeId, OpenFlags, PrincipalId, ROOT_INODE, ReadOutcome, SetAttr, Vfs, VfsError,
 };
 use rand::rngs::StdRng;
 use rand::{RngCore, SeedableRng};
@@ -146,10 +149,10 @@ async fn write_pack_evict_and_8way_singleflight_hydrate() {
     assert!(!extents.is_empty());
     let chunk_id = extents[0].chunk_id.expect("non-hole chunk");
 
-    // Warm the FD cache via an inline read, then verify manual Evict drops FD + unlinks file.
+    // Populate the FD cache via an inline read, then verify manual Evict removes FD + unlinks file.
     let open = env.vfs.open(inode, OpenFlags::READ).unwrap();
-    let warm = env.vfs.try_read_inline(open.fh, 0, 4096).unwrap();
-    assert_eq!(warm, ReadOutcome::Ready(payload[..4096].to_vec()));
+    let cached_read = env.vfs.try_read_inline(open.fh, 0, 4096).unwrap();
+    assert_eq!(cached_read, ReadOutcome::Ready(payload[..4096].to_vec()));
     assert!(env.vfs.local_cache().fd_cache().contains(&chunk_id));
 
     let evictor = env.vfs.evictor().unwrap();
@@ -164,7 +167,7 @@ async fn write_pack_evict_and_8way_singleflight_hydrate() {
         .vfs
         .try_read_inline(open.fh, 0, payload.len() as u32)
         .unwrap();
-    assert_eq!(inline, ReadOutcome::NeedsHydrate);
+    assert_eq!(inline, ReadOutcome::NeedsHydrate(vec![chunk_id]));
     assert_eq!(env.remote.counts().get_range, 0);
 
     // Add a short artificial delay so all 8 concurrent callers overlap in singleflight.
@@ -622,5 +625,269 @@ async fn circuit_breaker_trips_only_on_transport_errors_and_backs_off_5_10_20_30
     assert_eq!(recovered, payload);
     assert_eq!(breaker.state(), BreakerState::Closed);
     assert_eq!(breaker.consecutive_transport_failures(), 0);
+    env.vfs.release(open.fh).unwrap();
+}
+
+#[test]
+fn coalescing_gap_boundaries_span_cap_and_multi_pack_isolation() {
+    let pack_a = PackId::from_bytes([1u8; 16]);
+    let pack_b = PackId::from_bytes([2u8; 16]);
+    let make_loc = |id: u8, pack_id: PackId, offset: u64, enc_len: u32| ChunkLocation {
+        chunk_id: ChunkId::from_bytes([id; 32]),
+        pack_id,
+        created_epoch: 1,
+        pack_offset: offset,
+        pack_enc_len: enc_len,
+        raw_len: enc_len,
+        compression: 0,
+        is_pinned: false,
+    };
+
+    // Gap == 128 KiB coalesces under S3; gap == 128 KiB + 1 splits under S3 but coalesces under Drive!
+    let c1 = make_loc(1, pack_a, 32, 4096);
+    let c2_exact_s3 = make_loc(2, pack_a, 32 + 4096 + S3_COALESCE_MAX_GAP_BYTES, 4096);
+    let runs_s3_exact = plan_coalesced_runs(&[c1, c2_exact_s3], S3_COALESCE_MAX_GAP_BYTES);
+    assert_eq!(runs_s3_exact.len(), 1);
+
+    let c2_over_s3 = make_loc(3, pack_a, 32 + 4096 + S3_COALESCE_MAX_GAP_BYTES + 1, 4096);
+    let runs_s3_split = plan_coalesced_runs(&[c1, c2_over_s3], S3_COALESCE_MAX_GAP_BYTES);
+    assert_eq!(runs_s3_split.len(), 2);
+    let runs_drive_coalesce = plan_coalesced_runs(&[c1, c2_over_s3], GDRIVE_COALESCE_MAX_GAP_BYTES);
+    assert_eq!(runs_drive_coalesce.len(), 1);
+
+    // Gap == 256 KiB + 1 splits even under Drive.
+    let c2_over_drive = make_loc(
+        4,
+        pack_a,
+        32 + 4096 + GDRIVE_COALESCE_MAX_GAP_BYTES + 1,
+        4096,
+    );
+    assert_eq!(
+        plan_coalesced_runs(&[c1, c2_over_drive], GDRIVE_COALESCE_MAX_GAP_BYTES).len(),
+        2
+    );
+
+    // Span exceeding MAX_COALESCED_RANGE_BYTES (8 MiB) splits even with 0-byte gaps.
+    let big_len = 5 * 1024 * 1024u32;
+    let big1 = make_loc(10, pack_a, 32, big_len);
+    let big2 = make_loc(11, pack_a, 32 + u64::from(big_len), big_len);
+    assert!(u64::from(big_len) * 2 > MAX_COALESCED_RANGE_BYTES);
+    assert_eq!(
+        plan_coalesced_runs(&[big1, big2], S3_COALESCE_MAX_GAP_BYTES).len(),
+        2
+    );
+
+    // Chunks in different Packs NEVER coalesce even at identical offsets.
+    let p1 = make_loc(20, pack_a, 32, 4096);
+    let p2 = make_loc(21, pack_b, 32 + 4096, 4096);
+    assert_eq!(
+        plan_coalesced_runs(&[p1, p2], GDRIVE_COALESCE_MAX_GAP_BYTES).len(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn host_free_floor_enforces_enospc_when_no_clean_chunks_evictable() {
+    let floor = 5 * 1024 * 1024 * 1024u64;
+    let host_free = Arc::new(AtomicU64::new(floor - 4096));
+    let cb = host_free.clone();
+    let cfg = SpaceManagerConfig {
+        cache_max_bytes: 50 * 1024 * 1024 * 1024,
+        host_free_floor_bytes: floor,
+        host_free_bytes_override: Some(Arc::new(move || cb.load(Ordering::SeqCst))),
+    };
+    let env = setup_runtime_env(11_000 * SEC_NS, BackendProfile::S3, cfg);
+
+    let (_attr, open) = env
+        .vfs
+        .create(
+            ROOT_INODE,
+            b"floor_enospc.bin",
+            0o644,
+            OpenFlags(OpenFlags::READ.0 | OpenFlags::WRITE.0),
+            PrincipalId { uid: 0, gid: 0 },
+        )
+        .unwrap();
+    let data = deterministic_bytes(88, 64 * 1024);
+    let err = env.vfs.write(open.fh, 0, &data).unwrap_err();
+    assert!(
+        matches!(err, VfsError::NoSpace),
+        "expected ENOSPC at host_free_floor_bytes, got {err:?}"
+    );
+
+    // Once host free space rises above floor + write size, write succeeds cleanly.
+    host_free.store(floor + 1024 * 1024, Ordering::SeqCst);
+    env.vfs.space_manager().unwrap().force_refresh_host_free();
+    let written = env.vfs.write(open.fh, 0, &data).unwrap();
+    assert_eq!(written as usize, data.len());
+    env.vfs.release(open.fh).unwrap();
+}
+
+#[tokio::test]
+async fn breaker_ignores_unsupported_and_rejects_concurrent_half_open_and_stale_permits() {
+    let clock = Arc::new(ManualClock::new(20_000 * SEC_NS));
+    let breaker = Arc::new(CircuitBreaker::new(clock.clone()));
+
+    // Unsupported, Permanent, and InvalidGrant NEVER trip the breaker.
+    for _ in 0..5 {
+        let p = breaker.acquire().unwrap();
+        p.record_remote_error(&RemoteError::Unsupported("not supported".into()));
+        assert_eq!(breaker.state(), BreakerState::Closed);
+        assert_eq!(breaker.consecutive_transport_failures(), 0);
+
+        let p2 = breaker.acquire().unwrap();
+        p2.record_remote_error(&RemoteError::Permanent("range not satisfied".into()));
+        assert_eq!(breaker.state(), BreakerState::Closed);
+
+        let p3 = breaker.acquire().unwrap();
+        p3.record_remote_error(&RemoteError::InvalidGrant("token revoked".into()));
+        assert_eq!(breaker.state(), BreakerState::Closed);
+    }
+
+    // Grab a pre-open permit BEFORE tripping Open to verify stale permit isolation.
+    let stale_pre_open = breaker.acquire().unwrap();
+
+    for _ in 0..3 {
+        let p = breaker.acquire().unwrap();
+        p.record_remote_error(&RemoteError::Backend("timeout".into()));
+    }
+    assert!(matches!(breaker.state(), BreakerState::Open { .. }));
+
+    // Advance 5s -> first acquire transitions Open -> HalfOpen; second concurrent acquire fails!
+    clock.advance_ns(BREAKER_INITIAL_PROBE_BACKOFF_NS);
+    let probe = breaker.acquire().unwrap();
+    assert!(probe.is_probe());
+    assert_eq!(breaker.state(), BreakerState::HalfOpen);
+    assert!(breaker.acquire().is_err());
+    assert!(breaker.acquire_closed_only().is_err());
+
+    // Stale pre-open permit finishing while HalfOpen MUST NOT close or re-open the breaker!
+    stale_pre_open.record_success();
+    assert_eq!(breaker.state(), BreakerState::HalfOpen);
+
+    // Real probe succeeds -> breaker returns to Closed.
+    probe.record_success();
+    assert_eq!(breaker.state(), BreakerState::Closed);
+}
+
+#[tokio::test]
+async fn seal_and_truncate_staged_file_with_evicted_base_extents_hydrates_cleanly() {
+    let env = setup_runtime_env(
+        12_000 * SEC_NS,
+        BackendProfile::S3,
+        default_space_config(64 * 1024 * 1024),
+    );
+
+    let payload = deterministic_bytes(303, 300 * 1024);
+    let inode = write_and_seal(&env.vfs, b"evicted_base.bin", &payload);
+    env.packer.flush().await.unwrap();
+
+    // Evict all base chunks from Local Cache.
+    let evicted = env.vfs.evictor().unwrap().evict_inode(inode).unwrap();
+    assert!(evicted.chunks_evicted >= 1);
+
+    // Truncate to 1 KiB (<= 4 KiB Inline Payload) and seal: sealing must hydrate the evicted base
+    // chunk to read the surviving 1 KiB prefix instead of failing with NotFound/EIO!
+    env.vfs
+        .setattr(
+            inode,
+            SetAttr {
+                size: Some(1024),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    env.vfs.seal_all_now().unwrap();
+
+    let open = env.vfs.open(inode, OpenFlags::READ).unwrap();
+    let got = env.vfs.read_async(open.fh, 0, 1024).await.unwrap();
+    assert_eq!(got, &payload[..1024]);
+    env.vfs.release(open.fh).unwrap();
+}
+
+#[test]
+fn space_manager_init_sparse_work_file_and_open_o_trunc_dirty_non_leak() {
+    let env = setup_runtime_env(
+        13_000 * SEC_NS,
+        BackendProfile::S3,
+        default_space_config(64 * 1024 * 1024),
+    );
+    let sm = env.vfs.space_manager().unwrap();
+
+    // Create a file, write 128 KiB (staged in work/<inode>.dat), do NOT seal yet.
+    let (attr, open) = env
+        .vfs
+        .create(
+            ROOT_INODE,
+            b"trunc_test.bin",
+            0o644,
+            OpenFlags(OpenFlags::READ.0 | OpenFlags::WRITE.0),
+            PrincipalId { uid: 0, gid: 0 },
+        )
+        .unwrap();
+    let data = deterministic_bytes(404, 128 * 1024);
+    env.vfs.write(open.fh, 0, &data).unwrap();
+    assert_eq!(sm.dirty_bytes(), 128 * 1024);
+    env.vfs.release(open.fh).unwrap();
+
+    // Re-open with O_TRUNC: staged dirty_bytes must be decremented back to 0!
+    let trunc_open = env
+        .vfs
+        .open(
+            attr.inode,
+            OpenFlags(OpenFlags::WRITE.0 | OpenFlags::TRUNCATE.0),
+        )
+        .unwrap();
+    assert_eq!(sm.dirty_bytes(), 0);
+    env.vfs.release(trunc_open.fh).unwrap();
+
+    // Also test sparse work file initialization in SpaceManager::from_local_cache:
+    // a 100 MiB sparse file with 0 dirty ranges must report 0 dirty_bytes, not 100 MiB!
+    let tmp2 = tempdir().unwrap();
+    let lc = LocalCache::open(tmp2.path(), 1_000).unwrap();
+    let sparse_path = lc.work_file_path(InodeId(77));
+    let sparse_file = std::fs::File::create(&sparse_path).unwrap();
+    sparse_file.set_len(100 * 1024 * 1024).unwrap();
+    drop(sparse_file);
+
+    let sm2 = SpaceManager::from_local_cache(
+        &lc,
+        Arc::new(ManualClock::new(1_000)),
+        default_space_config(64 * 1024 * 1024),
+    )
+    .unwrap();
+    assert!(
+        sm2.dirty_bytes() < 1024 * 1024,
+        "sparse 100 MiB work file should not be counted as 100 MiB dirty, got {}",
+        sm2.dirty_bytes()
+    );
+}
+
+#[test]
+fn non_tokio_os_thread_cold_read_does_not_wedge_in_flight() {
+    // Set up and pack a file inside a temporary runtime, then perform a synchronous Vfs::read
+    // on a plain non-Tokio OS thread (no runtime handle attached) and verify clean completion
+    // with 0 wedged `in_flight` entries!
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let env = setup_runtime_env(
+        14_000 * SEC_NS,
+        BackendProfile::S3,
+        default_space_config(64 * 1024 * 1024),
+    );
+    let payload = deterministic_bytes(909, 300 * 1024);
+    let inode = write_and_seal(&env.vfs, b"sync_cold.bin", &payload);
+    rt.block_on(env.packer.flush()).unwrap();
+    env.vfs.evictor().unwrap().evict_inode(inode).unwrap();
+    drop(rt);
+
+    // Now on a plain OS thread with no Tokio runtime active:
+    let open = env.vfs.open(inode, OpenFlags::READ).unwrap();
+    let got = env.vfs.read(open.fh, 0, payload.len() as u32).unwrap();
+    assert_eq!(got, payload);
+    assert_eq!(env.vfs.hydrator().unwrap().in_flight_count(), 0);
     env.vfs.release(open.fh).unwrap();
 }

@@ -293,8 +293,9 @@ pub struct LocalCache {
     open_chunk_refs: Box<[RwLock<HashMap<ChunkId, usize>>]>,
     local_db: Mutex<Connection>,
     in_flight_writes: Arc<Mutex<HashMap<ChunkId, usize>>>,
-    /// Coalesced read-path `last_access_ns` map flushed every `5s` or `4,096` touches.
-    access_touches: Mutex<HashMap<ChunkId, i64>>,
+    /// 64-shard coalesced read-path `last_access_ns` map flushed asynchronously every `5s` or
+    /// `4,096` touches and synchronously before LRU candidate queries (never inline on `pread`).
+    access_touches: Box<[Mutex<HashMap<ChunkId, i64>>]>,
     access_touch_count: AtomicUsize,
     last_access_flush_ns: AtomicI64,
     space_manager: RwLock<Option<Arc<SpaceManager>>>,
@@ -337,6 +338,10 @@ impl LocalCache {
             .map(|_| RwLock::new(HashMap::new()))
             .collect::<Vec<_>>()
             .into_boxed_slice();
+        let access_touches = (0..FD_CACHE_SHARDS)
+            .map(|_| Mutex::new(HashMap::new()))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
 
         Ok(Self {
             data_dir: data_dir.to_path_buf(),
@@ -347,7 +352,7 @@ impl LocalCache {
             open_chunk_refs,
             local_db: Mutex::new(local_db),
             in_flight_writes: Arc::new(Mutex::new(HashMap::new())),
-            access_touches: Mutex::new(HashMap::new()),
+            access_touches,
             access_touch_count: AtomicUsize::new(0),
             last_access_flush_ns: AtomicI64::new(now_ns),
             space_manager: RwLock::new(None),
@@ -696,11 +701,15 @@ impl LocalCache {
         }
     }
 
-    /// Record a read-path access timestamp for `chunk_id`, coalescing in memory and flushing
-    /// to `local.db` every `5s` or `4,096` touches (DESIGN.md §3.3).
+    /// Record a read-path access timestamp for `chunk_id` in the 64-shard in-memory map.
+    ///
+    /// Never runs a synchronous `local.db` (`PRAGMA synchronous = FULL`) transaction inline on
+    /// the hot `pread` path; the background `Evictor` flushes touches every `5s` or `4,096`
+    /// touches and before LRU candidate selection (DESIGN.md §3.3).
     pub fn record_chunk_access(&self, chunk_id: ChunkId, now_ns: i64) {
-        let should_flush = {
-            let mut touches = self.access_touches.lock();
+        let shard = &self.access_touches[Self::ref_shard_index(&chunk_id)];
+        {
+            let mut touches = shard.lock();
             touches
                 .entry(chunk_id)
                 .and_modify(|ts| {
@@ -709,30 +718,44 @@ impl LocalCache {
                     }
                 })
                 .or_insert(now_ns);
-            let count = self.access_touch_count.fetch_add(1, Ordering::Relaxed) + 1;
-            let last_flush = self.last_access_flush_ns.load(Ordering::Relaxed);
-            count >= ACCESS_FLUSH_TOUCH_THRESHOLD
-                || now_ns.saturating_sub(last_flush) >= ACCESS_FLUSH_INTERVAL_NS
-        };
-        if should_flush {
-            let _ = self.flush_access_times(now_ns);
+        }
+        let count = self.access_touch_count.fetch_add(1, Ordering::Relaxed) + 1;
+        if count >= ACCESS_FLUSH_TOUCH_THRESHOLD
+            && let Some(sm) = self.space_manager()
+        {
+            sm.notify_evictor();
         }
     }
 
+    /// Returns `true` if coalesced read-path access touches should be flushed to `local.db`
+    /// (`>= 4,096` touches or `>= 5s` since last flush with pending touches).
+    pub fn should_flush_access_times(&self, now_ns: i64) -> bool {
+        let count = self.access_touch_count.load(Ordering::Relaxed);
+        if count == 0 {
+            return false;
+        }
+        let last_flush = self.last_access_flush_ns.load(Ordering::Relaxed);
+        count >= ACCESS_FLUSH_TOUCH_THRESHOLD
+            || now_ns.saturating_sub(last_flush) >= ACCESS_FLUSH_INTERVAL_NS
+    }
+
     /// Flush all coalesced in-memory `last_access_ns` touches into `local.db`.
-    /// Called automatically every `5s` / `4,096` touches and explicitly before LRU candidate
+    /// Called asynchronously by the background `Evictor` and explicitly before LRU candidate
     /// selection so recency ordering is accurate.
     pub fn flush_access_times(&self, now_ns: i64) -> Result<usize, VfsError> {
-        let drained: Vec<(ChunkId, i64)> = {
-            let mut touches = self.access_touches.lock();
-            if touches.is_empty() {
-                self.last_access_flush_ns.store(now_ns, Ordering::Relaxed);
-                return Ok(0);
+        let mut drained: Vec<(ChunkId, i64)> = Vec::new();
+        for shard in &self.access_touches {
+            let mut touches = shard.lock();
+            if !touches.is_empty() {
+                drained.extend(touches.drain());
             }
-            self.access_touch_count.store(0, Ordering::Relaxed);
-            self.last_access_flush_ns.store(now_ns, Ordering::Relaxed);
-            touches.drain().collect()
-        };
+        }
+        self.access_touch_count.store(0, Ordering::Relaxed);
+        self.last_access_flush_ns.store(now_ns, Ordering::Relaxed);
+
+        if drained.is_empty() {
+            return Ok(0);
+        }
 
         let count = drained.len();
         let mut conn = self.local_db.lock();
@@ -1193,7 +1216,9 @@ impl LocalCache {
             return Ok(None);
         }
 
-        // Verify Clean & unpinned inside `local.db` before touching disk.
+        // Hold `local_db.lock()` continuously across SELECT -> fd_cache.evict -> remove_file ->
+        // DELETE so concurrent `set_chunk_pinned(cid, true)` cannot race and leave a Pinned chunk
+        // unlinked or corrupt `SpaceManager` counters.
         let disk_bytes: u64 = {
             let conn = self.local_db.lock();
             let row: Option<(i64, i64, i64)> = conn
@@ -1204,44 +1229,50 @@ impl LocalCache {
                 )
                 .optional()
                 .map_err(|e| VfsError::Io(format!("query evict_clean_chunk failed: {e}")))?;
-            match row {
+            let bytes = match row {
                 Some((bytes, state, is_pinned))
                     if state == LOCAL_CHUNK_STATE_CLEAN && is_pinned == 0 =>
                 {
                     bytes.max(0) as u64
                 }
                 _ => return Ok(None),
+            };
+
+            // DESIGN.md §6: ALWAYS evict/close from FD cache BEFORE unlink()!
+            self.fd_cache.evict(chunk_id);
+            let path = self.chunk_path(chunk_id);
+            match fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(VfsError::Io(format!(
+                        "evict unlink chunk {} failed: {e}",
+                        chunk_id.to_hex()
+                    )));
+                }
             }
+
+            let deleted = conn
+                .execute(
+                    "DELETE FROM local_chunks WHERE chunk_id = ?1 AND state = ?2 AND is_pinned = 0",
+                    params![chunk_id.as_bytes().as_slice(), LOCAL_CHUNK_STATE_CLEAN],
+                )
+                .map_err(|e| {
+                    VfsError::Io(format!("delete evicted local_chunks row failed: {e}"))
+                })?;
+            if deleted == 0 {
+                return Ok(None);
+            }
+            bytes
         };
-
-        // DESIGN.md §6: ALWAYS evict/close from FD cache BEFORE unlink()!
-        self.fd_cache.evict(chunk_id);
-        let path = self.chunk_path(chunk_id);
-        match fs::remove_file(&path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => {
-                return Err(VfsError::Io(format!(
-                    "evict unlink chunk {} failed: {e}",
-                    chunk_id.to_hex()
-                )));
-            }
-        }
-
-        {
-            let conn = self.local_db.lock();
-            conn.execute(
-                "DELETE FROM local_chunks WHERE chunk_id = ?1 AND state = ?2 AND is_pinned = 0",
-                params![chunk_id.as_bytes().as_slice(), LOCAL_CHUNK_STATE_CLEAN],
-            )
-            .map_err(|e| VfsError::Io(format!("delete evicted local_chunks row failed: {e}")))?;
-        }
 
         drop(refs_guard);
         drop(in_flight);
 
-        // Drop any stale coalesced access timestamp for this evicted chunk.
-        self.access_touches.lock().remove(chunk_id);
+        // Clear any stale coalesced access timestamp for this evicted chunk.
+        self.access_touches[Self::ref_shard_index(chunk_id)]
+            .lock()
+            .remove(chunk_id);
 
         if let Some(sm) = self.space_manager() {
             sm.sub_clean(disk_bytes, false);
@@ -1495,6 +1526,11 @@ impl LocalCache {
         }
 
         for chunk_id in &to_delete {
+            // Hold the chunk's `open_chunk_refs` shard write lock across `fd_cache.evict` +
+            // `fs::remove_file` so a concurrent reader in `ChunkFdCache::get_or_open` cannot
+            // open and re-insert an already-unlinked FD between `evict` and `remove_file`.
+            let ref_shard = &self.open_chunk_refs[Self::ref_shard_index(chunk_id)];
+            let _refs_guard = ref_shard.write();
             // DESIGN.md §6: ALWAYS evict/close from FD cache BEFORE unlink()!
             self.fd_cache.evict(chunk_id);
             let path = self.chunk_path(chunk_id);

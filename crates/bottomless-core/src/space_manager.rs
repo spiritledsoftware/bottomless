@@ -4,6 +4,7 @@
 use std::ffi::CString;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
@@ -13,6 +14,7 @@ use tokio::sync::Notify;
 use crate::clock::Clock;
 use crate::local_cache::LocalCache;
 use crate::packer::{DEFAULT_CACHE_MAX_BYTES, DEFAULT_HOST_FREE_FLOOR_BYTES, HostFreeSpaceFn};
+use crate::staging::StageMeta;
 use crate::vfs::VfsError;
 
 /// Async eviction trigger watermark: `90%` of `cache_max_bytes`.
@@ -134,7 +136,7 @@ impl SpaceManager {
         config: SpaceManagerConfig,
     ) -> Result<Self, VfsError> {
         let (clean_unpinned, clean_pinned, dirty_chunks) = local_cache.local_chunk_byte_totals()?;
-        let work_bytes = compute_work_dir_bytes(local_cache.work_dir());
+        let work_bytes = compute_work_dir_bytes(local_cache)?;
         let now_ns = clock.now_ns();
         let initial_host_free = probe_host_free(&config, local_cache.data_dir());
 
@@ -206,28 +208,19 @@ impl SpaceManager {
         }
     }
 
-    /// `90%` of `cache_max_bytes`.
+    /// `90%` of `cache_max_bytes` (using `u128` to avoid overflow near `u64::MAX`).
     pub const fn async_trigger_bytes(&self) -> u64 {
-        self.config
-            .cache_max_bytes
-            .saturating_mul(ASYNC_EVICT_TRIGGER_PCT)
-            / 100
+        ((self.config.cache_max_bytes as u128 * ASYNC_EVICT_TRIGGER_PCT as u128) / 100) as u64
     }
 
-    /// `80%` of `cache_max_bytes`.
+    /// `80%` of `cache_max_bytes` (using `u128` to avoid overflow near `u64::MAX`).
     pub const fn async_target_bytes(&self) -> u64 {
-        self.config
-            .cache_max_bytes
-            .saturating_mul(ASYNC_EVICT_TARGET_PCT)
-            / 100
+        ((self.config.cache_max_bytes as u128 * ASYNC_EVICT_TARGET_PCT as u128) / 100) as u64
     }
 
-    /// `98%` of `cache_max_bytes`.
+    /// `98%` of `cache_max_bytes` (using `u128` to avoid overflow near `u64::MAX`).
     pub const fn sync_trigger_bytes(&self) -> u64 {
-        self.config
-            .cache_max_bytes
-            .saturating_mul(SYNC_RECLAIM_TRIGGER_PCT)
-            / 100
+        ((self.config.cache_max_bytes as u128 * SYNC_RECLAIM_TRIGGER_PCT as u128) / 100) as u64
     }
 
     /// Refresh `cached_host_free_bytes` if the amortized time or byte-written threshold has elapsed.
@@ -326,19 +319,41 @@ impl SpaceManager {
     pub fn sync_reclaim_bytes_needed(&self, additional_bytes: u64) -> u64 {
         let projected_total = self.total_cache_bytes().saturating_add(additional_bytes);
         let host_free = self.force_refresh_host_free();
-        let projected_free = host_free.saturating_sub(additional_bytes);
 
         let cache_need = projected_total.saturating_sub(self.async_target_bytes());
         let host_target = self
             .config
             .host_free_floor_bytes
             .saturating_add(ASYNC_HOST_TARGET_MARGIN_BYTES);
-        let host_need = if projected_free <= self.config.host_free_floor_bytes {
-            host_target.saturating_sub(projected_free)
+        // Use u128 so `additional_bytes > host_free` never saturates away the deficit.
+        let required_floor =
+            u128::from(self.config.host_free_floor_bytes) + u128::from(additional_bytes);
+        let host_need = if u128::from(host_free) <= required_floor {
+            let desired_free = u128::from(host_target) + u128::from(additional_bytes);
+            desired_free
+                .saturating_sub(u128::from(host_free))
+                .min(u128::from(u64::MAX)) as u64
         } else {
             0
         };
         cache_need.max(host_need)
+    }
+
+    /// Returns `true` if host free space is currently at or below `host_free_floor_bytes + 512 MiB`.
+    pub fn is_under_host_floor_pressure(&self) -> bool {
+        let host_free = self.cached_host_free_bytes();
+        let host_trigger = self
+            .config
+            .host_free_floor_bytes
+            .saturating_add(ASYNC_HOST_FLOOR_MARGIN_BYTES);
+        host_free <= host_trigger
+    }
+
+    /// Record bytes written to inline payloads so amortized `statvfs` advances on inline writes too.
+    pub fn record_inline_write_bytes(&self, bytes: u64) {
+        if bytes > 0 {
+            self.refresh_host_free_if_due(bytes);
+        }
     }
 
     /// Returns `true` if `additional_bytes` can be admitted without violating `cache_max_bytes`
@@ -425,6 +440,8 @@ impl SpaceManager {
         } else {
             self.clean_unpinned_bytes
                 .fetch_add(bytes, Ordering::Relaxed);
+            // Newly clean unpinned bytes may now be evictable if cache is above watermark.
+            self.maybe_notify_evictor();
         }
     }
 
@@ -453,6 +470,8 @@ impl SpaceManager {
             saturating_sub_atomic(&self.clean_pinned_bytes, bytes);
             self.clean_unpinned_bytes
                 .fetch_add(bytes, Ordering::Relaxed);
+            // Newly unpinned bytes may now be evictable if cache is above watermark.
+            self.maybe_notify_evictor();
         }
     }
 }
@@ -477,19 +496,49 @@ fn probe_host_free(config: &SpaceManagerConfig, data_dir: &Path) -> u64 {
         .unwrap_or(u64::MAX)
 }
 
-fn compute_work_dir_bytes(work_dir: &Path) -> u64 {
-    let Ok(entries) = fs::read_dir(work_dir) else {
-        return 0;
-    };
+fn compute_work_dir_bytes(local_cache: &LocalCache) -> Result<u64, VfsError> {
+    let mut accounted_files = std::collections::HashSet::new();
     let mut total = 0u64;
-    for entry in entries.flatten() {
-        if let Ok(meta) = entry.metadata()
-            && meta.is_file()
+
+    // Prefer persisted `stage_meta` dirty ranges so sparse working files do not over-count
+    // unallocated holes as dirty disk usage.
+    for row in local_cache.list_active_write_files()? {
+        let path = local_cache.work_file_path(row.inode);
+        if !path.exists() {
+            continue;
+        }
+        accounted_files.insert(path.clone());
+        if let Some(ref json) = row.stage_meta
+            && let Ok(meta) = serde_json::from_str::<StageMeta>(json)
         {
-            total = total.saturating_add(meta.len());
+            let dirty: u64 = meta
+                .dirty_ranges
+                .iter()
+                .map(|(s, e)| e.saturating_sub(*s))
+                .sum();
+            total = total.saturating_add(dirty);
+            continue;
+        }
+        if let Ok(md) = fs::metadata(&path) {
+            total = total.saturating_add(md.blocks().saturating_mul(512));
         }
     }
-    total
+
+    if let Ok(entries) = fs::read_dir(local_cache.work_dir()) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if accounted_files.contains(&path) {
+                continue;
+            }
+            if let Ok(md) = entry.metadata()
+                && md.is_file()
+            {
+                // Use allocated 512-byte disk blocks rather than logical sparse `md.len()`.
+                total = total.saturating_add(md.blocks().saturating_mul(512));
+            }
+        }
+    }
+    Ok(total)
 }
 
 /// Query `(total_bytes, available_bytes)` for the host filesystem containing `path`.

@@ -14,6 +14,7 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::Duration;
 
 use parking_lot::Mutex;
 use tokio::sync::watch;
@@ -21,7 +22,7 @@ use tokio::task::JoinHandle;
 
 use crate::clock::Clock;
 use crate::crypto::ChunkId;
-use crate::local_cache::LocalCache;
+use crate::local_cache::{ACCESS_FLUSH_INTERVAL_NS, LocalCache};
 use crate::meta_store::MetaStore;
 use crate::space_manager::SpaceManager;
 use crate::vfs::{InodeId, VfsError};
@@ -152,11 +153,13 @@ impl Evictor {
 
         while summary.bytes_freed < needed_bytes {
             // Request enough rows to look past any chunks skipped because they are open for read.
-            let limit = EVICT_BATCH_LIMIT.saturating_add(skipped_in_pass.len());
+            let prev_skipped = skipped_in_pass.len();
+            let limit = EVICT_BATCH_LIMIT.saturating_add(prev_skipped);
             let candidates = self.local_cache.list_eviction_candidates(limit)?;
             if candidates.is_empty() {
                 break;
             }
+            let fetched_len = candidates.len();
 
             let mut progressed = false;
             for (cid, _disk_bytes) in candidates {
@@ -179,9 +182,13 @@ impl Evictor {
                 }
             }
 
-            if !progressed {
+            if !progressed && (fetched_len < limit || skipped_in_pass.len() == prev_skipped) {
                 break;
             }
+        }
+
+        if summary.bytes_freed > 0 && self.space_manager.is_under_host_floor_pressure() {
+            self.space_manager.force_refresh_host_free();
         }
 
         Ok(summary)
@@ -201,12 +208,19 @@ impl Evictor {
     }
 
     /// Spawn the background Tokio task woken by [`SpaceManager::evict_notify`] to perform
-    /// async `90% -> 80%` / `floor + 512 MiB -> floor + 1 GiB` eviction.
+    /// async `90% -> 80%` / `floor + 512 MiB -> floor + 1 GiB` eviction and periodic `5s`
+    /// coalesced `last_access_ns` flushing off the hot read path.
     pub fn spawn_background(self: Arc<Self>) -> EvictorHandle {
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let notify = self.space_manager.evict_notify().clone();
+        let flush_interval = Duration::from_nanos(ACCESS_FLUSH_INTERVAL_NS as u64);
 
         let join_handle = tokio::spawn(async move {
+            let mut access_tick = tokio::time::interval(flush_interval);
+            access_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // Consume immediate first tick.
+            access_tick.tick().await;
+
             loop {
                 tokio::select! {
                     _ = shutdown_rx.changed() => {
@@ -216,7 +230,24 @@ impl Evictor {
                     }
                     _ = notify.notified() => {
                         let evictor = self.clone();
-                        let _ = tokio::task::spawn_blocking(move || evictor.run_async_pass()).await;
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let now_ns = evictor.clock.now_ns();
+                            if evictor.local_cache.should_flush_access_times(now_ns) {
+                                let _ = evictor.local_cache.flush_access_times(now_ns);
+                            }
+                            evictor.run_async_pass()
+                        })
+                        .await;
+                    }
+                    _ = access_tick.tick() => {
+                        let evictor = self.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let now_ns = evictor.clock.now_ns();
+                            if evictor.local_cache.should_flush_access_times(now_ns) {
+                                let _ = evictor.local_cache.flush_access_times(now_ns);
+                            }
+                        })
+                        .await;
                     }
                 }
             }

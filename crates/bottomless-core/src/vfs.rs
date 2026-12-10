@@ -467,7 +467,7 @@ pub enum ReadOutcome {
     /// All requested bytes were served inline from `Local Cache` / `Inline Payload` / staging.
     Ready(Vec<u8>),
     /// One or more `Chunks` are evicted from `Local Cache` and must be hydrated asynchronously.
-    NeedsHydrate,
+    NeedsHydrate(Vec<ChunkId>),
 }
 
 /// Explicit platform-neutral VFS seam implemented by `bottomless-core` and
@@ -501,10 +501,16 @@ pub trait Vfs: Send + Sync {
         fh: FileHandle,
         offset: u64,
         size: u32,
+        missing_chunks: Vec<ChunkId>,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, VfsError>> + Send + '_>> {
+        let _ = missing_chunks;
         let res = self.read(fh, offset, size);
         Box::pin(async move { res })
     }
+
+    /// Attach the mount adapter's persistent `remote_rt` Tokio handle so inline reads on OS
+    /// worker threads can dispatch background sequential prefetch onto `remote_rt`.
+    fn attach_remote_runtime(&self, _handle: tokio::runtime::Handle) {}
     fn write(&self, fh: FileHandle, offset: u64, data: &[u8]) -> Result<u32, VfsError>;
     fn create(
         &self,
