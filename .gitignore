@@ -1,0 +1,6 @@
+/target
+.DS_Store
+.worktrees/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
