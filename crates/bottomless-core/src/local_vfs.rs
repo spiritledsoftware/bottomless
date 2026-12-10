@@ -245,6 +245,7 @@ impl LocalVfs {
         let h_reserve = handles.clone();
         let h_cancel = handles.clone();
         let lc_dead = local_cache.clone();
+        let lc_sync = local_cache.clone();
         let handle_hooks = HandleHooks {
             retain_if_open: Arc::new(move |inode| h_retain.write().retain_if_open(inode)),
             finish_delete: Arc::new(move |inode| h_finish_del.write().finish_delete(inode)),
@@ -255,14 +256,21 @@ impl LocalVfs {
             on_dead_dirty_chunks: Arc::new(move |dead| {
                 let _ = lc_dead.delete_chunks(&dead);
             }),
+            on_chunk_states_changed: Arc::new(move |dirty, clean, sync_now_ns| {
+                let _ = lc_sync.sync_chunk_states(&dirty, &clean, sync_now_ns);
+            }),
         };
 
         let meta = Arc::new(MetaStore::open(data_dir, cache, handle_hooks)?);
         let staging = Arc::new(StagingTable::new());
         let keys = Arc::new(keys);
 
-        // Mount-time crash recovery: seal any surviving live working files in `work/`.
+        // Mount-time crash recovery: seal any surviving live working files in `work/`, then
+        // reconcile `local.db` + on-disk `chunks/` against `meta.db` so mid-upload/post-commit
+        // crashes self-heal cleanly.
         recover_surviving_work_files(&meta, &local_cache, &keys)?;
+        let meta_states = meta.chunk_pack_states()?;
+        let _ = local_cache.reconcile_with_meta(&meta_states, clock.now_ns())?;
 
         let sealer_shared = Arc::new(SealerShared {
             meta: meta.clone(),
@@ -307,14 +315,48 @@ impl LocalVfs {
         &self.local_cache
     }
 
+    pub fn meta_store(&self) -> &Arc<MetaStore> {
+        &self.meta
+    }
+
+    pub fn keys(&self) -> &Arc<VolumeKeys> {
+        &self.sealer_shared.keys
+    }
+
+    pub fn clock(&self) -> &Arc<dyn Clock> {
+        &self.clock
+    }
+
     pub fn commit_batches(&self) -> u64 {
         self.meta.commit_batches()
+    }
+
+    /// Total dirty bytes currently staged in active `work/<inode>.dat` working files.
+    pub fn total_staged_bytes(&self) -> u64 {
+        self.staging.total_staged_bytes()
     }
 
     /// Seal all staged inodes whose debounce deadline has elapsed (and have no open writable
     /// handles). Returns the number of inodes sealed.
     pub fn seal_due_inodes(&self) -> Result<usize, VfsError> {
         seal_due_inodes_impl(&self.sealer_shared)
+    }
+
+    /// Bypass the `2–5s` seal debounce timer and seal all live (`nlink > 0`) closed staged
+    /// inodes (no open writable handles) immediately. Used under cache/host-disk backpressure
+    /// per DESIGN.md §5.
+    pub fn seal_closed_staged_now(&self) -> Result<usize, VfsError> {
+        let inodes = self.staging.active_inodes();
+        let mut sealed = 0usize;
+        for inode in inodes {
+            if self.handles.read().has_writable_handles(inode) {
+                continue;
+            }
+            if seal_single_inode(&self.sealer_shared, inode, true, ChunkSyncMode::Barrier)? {
+                sealed += 1;
+            }
+        }
+        Ok(sealed)
     }
 
     /// Bypass the debounce timer and seal all live (`nlink > 0`) staged inodes immediately
@@ -328,6 +370,11 @@ impl LocalVfs {
             }
         }
         Ok(sealed)
+    }
+
+    /// Alias for [`LocalVfs::seal_all_now`] used by the coalescing Packer on explicit `flush()`.
+    pub fn flush_all_staged(&self) -> Result<usize, VfsError> {
+        self.seal_all_now()
     }
 
     fn release_open_reservation(&self, inode: InodeId) {
@@ -471,6 +518,7 @@ fn commit_seal_plan(
                 size: stage.staged_size,
                 mtime_ns,
                 ctime_ns,
+                now_ns,
                 extents,
                 chunk_raw_lens,
                 fdatasync_wal,

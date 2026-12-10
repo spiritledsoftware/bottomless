@@ -1,5 +1,6 @@
 //! Core storage, cryptography, metadata, and platform-neutral VFS seams for Bottomless.
 
+pub mod bpack;
 pub mod chunker;
 pub mod clock;
 pub mod config;
@@ -13,6 +14,7 @@ pub mod local_vfs;
 pub mod locks;
 pub mod manifest;
 pub mod meta_store;
+pub mod packer;
 pub mod remote;
 pub mod staging;
 pub mod vfs;

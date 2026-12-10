@@ -19,6 +19,7 @@ Local-first, object-storage-backed virtual filesystem in Rust for macOS and Linu
 - **Linux `keyring`:** Use pure-Rust `async-secret-service` + `async-io` + `crypto-rust` (not `sync-secret-service`, which fails Ubuntu CI without `libdbus-1-dev`, and not `tokio`, which deadlocks main-thread calls).
 - **Pinned `fuser`:** `cberner/fuser` rev `5654258d7f9ce3883ad2cb30063de732384252b3` (`default = []`, zero `libfuse` C library dep). On macOS, `MFMount.framework` is loaded from `/Library/Filesystems/macfuse.fs/Contents/Frameworks/MFMount.framework/MFMount`; macOS `< 27` requires `SessionACL::All`.
 - **Linux `FUSE_WRITEBACK_CACHE`:** Strip `OpenFlags::APPEND` on `open`/`create` (kernel flushes dirty pages from offset 0), preserve kernel-driven `mtime` on `FUSE_WRITE_CACHE` flushes serialized against `setattr`, and remap seeded `(0, 0)` owner to mounting `(euid, egid)` under `DefaultPermissions`.
+- **`.bpack` codec & coalescing Packer:** `crates/bottomless-core/src/bpack.rs` (`zstd` 0.13 + `uuid` v7, 71 B Chunk AAD, 42 B Footer AAD, bounded `<= 2 MiB` decompression) and `crates/bottomless-core/src/packer.rs` (immutable retry buffers, `10s`/`60s`/`pack_target`/`50%` backpressure policy, per-`pending_generation` promotion, mount-time `local_chunks` reconciliation). Reusable `FaultInjectingRemoteStore` lives in `crates/bottomless-core/src/remote.rs`.
 
 ## Agent skills
 
