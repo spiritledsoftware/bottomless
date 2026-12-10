@@ -10,6 +10,7 @@ pub mod platform;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use bottomless_core::clock::Clock;
@@ -37,6 +38,9 @@ pub struct MountConfig {
     pub data_dir: Option<PathBuf>,
     /// Mount read-only (`ro`).
     pub read_only: bool,
+    /// Optional shared Lease-fenced signal (`LeaseManager::fenced_flag()`) that dynamically
+    /// transitions an active mount to read-only (`EROFS`) when another host takes over.
+    pub fenced_flag: Option<Arc<AtomicBool>>,
     /// Optional explicit FUSE worker thread count (defaults to `available_parallelism().clamp(4, 16)`).
     pub worker_threads: Option<usize>,
     /// Worker thread count for the dedicated Tokio `remote_rt` (clamped to `2..=4`).
@@ -55,6 +59,7 @@ impl MountConfig {
             volume_name: volume_name.into(),
             data_dir: None,
             read_only: false,
+            fenced_flag: None,
             worker_threads: None,
             remote_worker_threads: 2,
             entry_ttl: DEFAULT_TTL,

@@ -542,3 +542,138 @@ fn cli_flush_packs_and_uploads_dirty_chunks() {
         .unwrap();
     assert_eq!(dirty_local, 0);
 }
+
+#[test]
+fn cli_auth_gdrive_pkce_stores_credentials_in_keyfile_and_prints_affinity_guidance() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::process::Stdio;
+
+    use bottomless_core::gdrive_auth::{gdrive_keystore_account, load_gdrive_credentials};
+
+    let tmp = tempdir().unwrap();
+    let config_dir = tmp.path().join("config");
+    let keyfile = tmp.path().join("gdrive.key.json");
+    let passphrase = "cli-gdrive-test-passphrase";
+
+    // Start a local mock OAuth2 token endpoint.
+    let token_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let token_port = token_listener.local_addr().unwrap().port();
+    let token_endpoint = format!("http://127.0.0.1:{token_port}/token");
+    let token_server = std::thread::spawn(move || {
+        let (mut stream, _) = token_listener.accept().unwrap();
+        let mut buf = [0u8; 4096];
+        let _ = stream.read(&mut buf).unwrap();
+        let json = r#"{"access_token":"ya29.cli-test","refresh_token":"1//0g-cli-refresh","expires_in":3600}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+            json.len()
+        );
+        stream.write_all(resp.as_bytes()).unwrap();
+    });
+
+    let mut child = Command::new(bottomless_bin())
+        .args([
+            "auth",
+            "gdrive",
+            "--client-id",
+            "cli-client-id.apps.googleusercontent.com",
+            "--client-secret",
+            "cli-client-secret-xyz",
+            "--volume",
+            "drive-vol",
+            "--key-store",
+            "keyfile",
+            "--keyfile",
+            keyfile.to_str().unwrap(),
+            "--config-dir",
+            config_dir.to_str().unwrap(),
+            "--no-browser",
+            "--token-endpoint",
+            &token_endpoint,
+        ])
+        .env("BOTTOMLESS_KEYFILE_PASSPHRASE", passphrase)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("failed to spawn bottomless auth gdrive");
+
+    let stdout = child.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout);
+    let mut captured = String::new();
+    let mut auth_url = None;
+    loop {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).unwrap();
+        if n == 0 {
+            break;
+        }
+        captured.push_str(&line);
+        let trimmed = line.trim();
+        if trimmed.starts_with("https://accounts.google.com/") {
+            auth_url = Some(trimmed.to_string());
+            break;
+        }
+    }
+
+    let auth_url = auth_url.expect("CLI must print Google OAuth2 authorization URL");
+    assert!(auth_url.contains("code_challenge_method=S256"));
+    assert!(auth_url.contains("drive.file"));
+
+    // Extract redirect_uri and state from the printed authorization URL and simulate browser callback.
+    let extract_param = |url: &str, name: &str| -> String {
+        let query = url.split_once('?').unwrap().1;
+        for pair in query.split('&') {
+            if let Some((k, v)) = pair.split_once('=')
+                && k == name
+            {
+                return v
+                    .replace("%3A", ":")
+                    .replace("%2F", "/")
+                    .replace("%3a", ":")
+                    .replace("%2f", "/");
+            }
+        }
+        panic!("missing query param '{name}' in {url}");
+    };
+    let redirect_uri = extract_param(&auth_url, "redirect_uri");
+    let state = extract_param(&auth_url, "state");
+    let host_port = redirect_uri
+        .strip_prefix("http://")
+        .unwrap()
+        .strip_suffix("/callback")
+        .unwrap();
+
+    let mut cb_stream = TcpStream::connect(host_port).unwrap();
+    let cb_req = format!(
+        "GET /callback?code=cli-auth-code&state={state} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n"
+    );
+    cb_stream.write_all(cb_req.as_bytes()).unwrap();
+    let mut cb_resp = String::new();
+    let _ = cb_stream.read_to_string(&mut cb_resp);
+    assert!(
+        cb_resp.contains("200 OK"),
+        "unexpected callback response: {cb_resp}"
+    );
+
+    // Read remaining stdout and wait for CLI exit.
+    let _ = reader.read_to_string(&mut captured);
+    let status = child.wait().unwrap();
+    token_server.join().unwrap();
+
+    assert!(
+        status.success(),
+        "bottomless auth gdrive failed; stdout={captured}"
+    );
+    assert!(
+        captured.contains("drive.file") && captured.contains("client_id"),
+        "stdout must include drive.file client_id affinity guidance: {captured}"
+    );
+
+    // Verify encrypted KeyStore credentials round-trip cleanly.
+    let kf_store = KeyfileKeyStore::new(keyfile, passphrase);
+    let creds = load_gdrive_credentials(&kf_store, &gdrive_keystore_account("drive-vol")).unwrap();
+    assert_eq!(creds.client_id, "cli-client-id.apps.googleusercontent.com");
+    assert_eq!(creds.client_secret, "cli-client-secret-xyz");
+    assert_eq!(creds.refresh_token, "1//0g-cli-refresh");
+}

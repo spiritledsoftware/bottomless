@@ -2,12 +2,14 @@
 //! with `501` auto-latching for conditional writes and a two-lane priority HTTP rate limiter.
 
 use std::collections::VecDeque;
+use std::error::Error as StdError;
+use std::fmt;
 use std::future::Future;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Once};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use http::{Method, Request, Response, StatusCode};
@@ -19,6 +21,7 @@ use parking_lot::Mutex;
 use thiserror::Error;
 use tokio::sync::oneshot;
 use url::Url;
+use zeroize::Zeroize;
 
 use crate::config::VolumeConfig;
 use crate::gdrive_auth::{
@@ -83,6 +86,10 @@ pub enum RemoteError {
     NotFound(String),
     #[error("remote object already exists: {0}")]
     AlreadyExists(String),
+    #[error(
+        "Google Drive OAuth token expired or revoked (invalid_grant); run `bottomless auth gdrive` to re-authenticate: {0}"
+    )]
+    InvalidGrant(String),
     #[error("remote permission denied: {0}")]
     PermissionDenied(String),
     #[error("remote rate limited: {message}")]
@@ -92,36 +99,89 @@ pub enum RemoteError {
     },
     #[error("unsupported remote URI or operation: {0}")]
     Unsupported(String),
+    #[error("permanent remote error: {0}")]
+    Permanent(String),
     #[error("remote backend error: {0}")]
     Backend(String),
 }
 
 impl RemoteError {
+    /// Returns `true` if this error indicates an expired or revoked OAuth `invalid_grant` token.
+    pub fn is_invalid_grant(&self) -> bool {
+        matches!(self, Self::InvalidGrant(_))
+    }
+
     /// Returns `true` for transport or availability errors (timeouts, DNS/TLS resets, HTTP 5xx,
     /// HTTP 429 rate-limits) that should trip an offline circuit breaker, and `false` for semantic
-    /// errors (`NotFound`, `AlreadyExists`, `PermissionDenied`, `Unsupported`).
+    /// or permanent errors (`NotFound`, `AlreadyExists`, `InvalidGrant`, `PermissionDenied`,
+    /// `Unsupported`, `Permanent`).
     pub fn is_transport_or_availability(&self) -> bool {
         matches!(self, Self::RateLimited { .. } | Self::Backend(_))
     }
 }
 
+/// Walk `err` and its entire `StdError::source()` chain using both `Display` and `Debug`
+/// (required because `reqsign-google 4.0.0` stores `oauth_error: invalid_grant` in
+/// `reqsign_core::Error::context`, which `Display` omits while `Debug` prints it).
+fn has_invalid_grant_in_error_chain(err: &opendal::Error) -> bool {
+    if is_invalid_grant_error(&err.to_string()) {
+        return true;
+    }
+    let debug_root = format!("{err:?}");
+    if is_invalid_grant_error(&debug_root)
+        || debug_root
+            .to_ascii_lowercase()
+            .contains("credentialinvalid")
+    {
+        return true;
+    }
+    let mut cur: Option<&(dyn StdError + 'static)> = err.source();
+    while let Some(src) = cur {
+        let disp = src.to_string();
+        let dbg = format!("{src:?}");
+        if is_invalid_grant_error(&disp)
+            || is_invalid_grant_error(&dbg)
+            || dbg.to_ascii_lowercase().contains("credentialinvalid")
+        {
+            return true;
+        }
+        cur = src.source();
+    }
+    false
+}
+
+fn extract_retry_after_secs(msg: &str) -> Option<u64> {
+    let needle = "retry_after_secs: ";
+    let start = msg.find(needle)? + needle.len();
+    let digits: String = msg[start..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    digits.parse::<u64>().ok()
+}
+
 impl From<opendal::Error> for RemoteError {
     fn from(err: opendal::Error) -> Self {
         let msg = err.to_string();
-        if is_invalid_grant_error(&msg) {
-            return Self::PermissionDenied(format!(
-                "Google Drive OAuth token expired or revoked (invalid_grant); run `bottomless auth gdrive` to re-authenticate: {msg}"
-            ));
+        if has_invalid_grant_in_error_chain(&err) {
+            return Self::InvalidGrant(msg);
         }
         match err.kind() {
             ErrorKind::NotFound => Self::NotFound(msg),
             ErrorKind::AlreadyExists | ErrorKind::ConditionNotMatch => Self::AlreadyExists(msg),
             ErrorKind::PermissionDenied => Self::PermissionDenied(msg),
             ErrorKind::RateLimited => Self::RateLimited {
+                retry_after_secs: extract_retry_after_secs(&msg),
                 message: msg,
-                retry_after_secs: None,
             },
             ErrorKind::Unsupported => Self::Unsupported(msg),
+            ErrorKind::ConfigInvalid
+            | ErrorKind::RangeNotSatisfied
+            | ErrorKind::ChecksumMismatch
+            | ErrorKind::IsADirectory
+            | ErrorKind::NotADirectory
+            | ErrorKind::Conflict => Self::Permanent(msg),
+            _ if !err.is_temporary() => Self::Permanent(msg),
             _ => Self::Backend(msg),
         }
     }
@@ -195,6 +255,7 @@ impl PriorityLimiterConfig {
 struct SchedulerState {
     tokens: f64,
     last_refill: Instant,
+    cooldown_until: Option<Instant>,
     fg_waiters: VecDeque<oneshot::Sender<()>>,
     bg_waiters: VecDeque<oneshot::Sender<()>>,
     drainer_running: bool,
@@ -216,6 +277,7 @@ impl PriorityScheduler {
             state: Mutex::new(SchedulerState {
                 tokens: burst,
                 last_refill: Instant::now(),
+                cooldown_until: None,
                 fg_waiters: VecDeque::new(),
                 bg_waiters: VecDeque::new(),
                 drainer_running: false,
@@ -223,7 +285,24 @@ impl PriorityScheduler {
         })
     }
 
+    fn set_cooldown(&self, delay: Duration) {
+        if delay.is_zero() {
+            return;
+        }
+        let target = Instant::now() + delay;
+        let mut st = self.state.lock();
+        match st.cooldown_until {
+            Some(existing) if existing >= target => {}
+            _ => st.cooldown_until = Some(target),
+        }
+    }
+
     fn refill_locked(&self, st: &mut SchedulerState, now: Instant) {
+        if let Some(until) = st.cooldown_until
+            && now >= until
+        {
+            st.cooldown_until = None;
+        }
         let elapsed = now.saturating_duration_since(st.last_refill).as_secs_f64();
         if elapsed > 0.0 {
             st.tokens = (st.tokens + elapsed * self.rate_per_sec).min(self.burst_capacity);
@@ -231,26 +310,35 @@ impl PriorityScheduler {
         }
     }
 
-    fn time_until_next_token(&self, st: &SchedulerState) -> Duration {
-        if st.tokens >= 1.0 {
-            return Duration::ZERO;
-        }
-        let missing = 1.0 - st.tokens;
-        let secs = (missing / self.rate_per_sec).max(0.001);
-        Duration::from_secs_f64(secs)
+    fn time_until_next_dispatch(&self, st: &SchedulerState, now: Instant) -> Duration {
+        let cooldown_wait = st
+            .cooldown_until
+            .map(|until| until.saturating_duration_since(now))
+            .unwrap_or(Duration::ZERO);
+        let token_wait = if st.tokens >= 1.0 {
+            Duration::ZERO
+        } else {
+            let missing = 1.0 - st.tokens;
+            let secs = (missing / self.rate_per_sec).max(0.001);
+            Duration::from_secs_f64(secs)
+        };
+        cooldown_wait.max(token_wait)
     }
 
     async fn acquire(self: &Arc<Self>, lane: RemoteLane) {
         let rx = {
             let mut st = self.state.lock();
-            self.refill_locked(&mut st, Instant::now());
+            let now = Instant::now();
+            self.refill_locked(&mut st, now);
 
-            let can_take_fast = match lane {
-                RemoteLane::Foreground => st.fg_waiters.is_empty() && st.tokens >= 1.0,
-                RemoteLane::Background => {
-                    st.fg_waiters.is_empty() && st.bg_waiters.is_empty() && st.tokens >= 1.0
-                }
-            };
+            let cooled_down = st.cooldown_until.is_none();
+            let can_take_fast = cooled_down
+                && match lane {
+                    RemoteLane::Foreground => st.fg_waiters.is_empty() && st.tokens >= 1.0,
+                    RemoteLane::Background => {
+                        st.fg_waiters.is_empty() && st.bg_waiters.is_empty() && st.tokens >= 1.0
+                    }
+                };
             if can_take_fast {
                 st.tokens -= 1.0;
                 return;
@@ -279,23 +367,26 @@ impl PriorityScheduler {
         loop {
             let sleep_for = {
                 let mut st = self.state.lock();
-                self.refill_locked(&mut st, Instant::now());
+                let now = Instant::now();
+                self.refill_locked(&mut st, now);
 
-                // Dispatch foreground waiters first while tokens remain.
-                while st.tokens >= 1.0 {
-                    if let Some(tx) = st.fg_waiters.pop_front() {
-                        if tx.send(()).is_ok() {
-                            st.tokens -= 1.0;
+                // Dispatch foreground waiters first while cooled down and tokens remain.
+                if st.cooldown_until.is_none() {
+                    while st.tokens >= 1.0 {
+                        if let Some(tx) = st.fg_waiters.pop_front() {
+                            if tx.send(()).is_ok() {
+                                st.tokens -= 1.0;
+                            }
+                            continue;
                         }
-                        continue;
-                    }
-                    if let Some(tx) = st.bg_waiters.pop_front() {
-                        if tx.send(()).is_ok() {
-                            st.tokens -= 1.0;
+                        if let Some(tx) = st.bg_waiters.pop_front() {
+                            if tx.send(()).is_ok() {
+                                st.tokens -= 1.0;
+                            }
+                            continue;
                         }
-                        continue;
+                        break;
                     }
-                    break;
                 }
 
                 if st.fg_waiters.is_empty() && st.bg_waiters.is_empty() {
@@ -303,7 +394,7 @@ impl PriorityScheduler {
                     return;
                 }
 
-                self.time_until_next_token(&st)
+                self.time_until_next_dispatch(&st, now)
             };
 
             if !sleep_for.is_zero() {
@@ -322,8 +413,8 @@ pub struct PriorityHttpTransport {
     config: PriorityLimiterConfig,
 }
 
-impl std::fmt::Debug for PriorityHttpTransport {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for PriorityHttpTransport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PriorityHttpTransport")
             .field("config", &self.config)
             .finish_non_exhaustive()
@@ -352,14 +443,79 @@ impl PriorityHttpTransport {
     }
 }
 
+/// Parse an HTTP `Retry-After` header value as either integer delta-seconds or an RFC 7231
+/// IMF-fixdate (`Day, DD Mon YYYY HH:MM:SS GMT`).
+pub fn parse_retry_after_header(raw: &str, now: SystemTime) -> Option<Duration> {
+    let trimmed = raw.trim();
+    if let Ok(secs) = trimmed.parse::<u64>() {
+        return Some(Duration::from_secs(secs));
+    }
+    let target_unix_secs = parse_imf_fixdate(trimmed)?;
+    let now_unix_secs = now.duration_since(UNIX_EPOCH).ok()?.as_secs();
+    Some(Duration::from_secs(
+        target_unix_secs.saturating_sub(now_unix_secs),
+    ))
+}
+
 fn parse_retry_after(headers: &http::HeaderMap) -> Option<Duration> {
-    let raw = headers
-        .get(http::header::RETRY_AFTER)?
-        .to_str()
-        .ok()?
-        .trim();
-    let secs = raw.parse::<u64>().ok()?;
-    Some(Duration::from_secs(secs))
+    let raw = headers.get(http::header::RETRY_AFTER)?.to_str().ok()?;
+    parse_retry_after_header(raw, SystemTime::now())
+}
+
+/// Minimal RFC 7231 IMF-fixdate parser (`Sun, 06 Nov 1994 08:49:37 GMT`).
+fn parse_imf_fixdate(s: &str) -> Option<u64> {
+    // Expected tokens after ", ": DD Mon YYYY HH:MM:SS GMT
+    let (_, rest) = s.split_once(", ")?;
+    let mut parts = rest.split_whitespace();
+    let day: i64 = parts.next()?.parse().ok()?;
+    let mon_str = parts.next()?;
+    let year: i64 = parts.next()?.parse().ok()?;
+    let hms = parts.next()?;
+    let tz = parts.next()?;
+    if !tz.eq_ignore_ascii_case("GMT") || parts.next().is_some() {
+        return None;
+    }
+    let month: i64 = match mon_str {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let mut tparts = hms.split(':');
+    let hour: i64 = tparts.next()?.parse().ok()?;
+    let minute: i64 = tparts.next()?.parse().ok()?;
+    let second: i64 = tparts.next()?.parse().ok()?;
+    if tparts.next().is_some()
+        || !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+        || !(0..=60).contains(&second)
+        || year < 1970
+    {
+        return None;
+    }
+    // Howard Hinnant's civil-from-days inverse algorithm.
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let m = month;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days_since_epoch = era * 146_097 + doe - 719_468;
+    if days_since_epoch < 0 {
+        return None;
+    }
+    let secs = days_since_epoch * 86_400 + hour * 3_600 + minute * 60 + second;
+    u64::try_from(secs).ok()
 }
 
 fn is_gdrive_rate_limit_body(bytes: &[u8]) -> bool {
@@ -375,9 +531,27 @@ fn clone_request(req: &Request<Buffer>) -> opendal::Result<Request<Buffer>> {
     if let Some(headers) = builder.headers_mut() {
         *headers = req.headers().clone();
     }
+    if let Some(extensions) = builder.extensions_mut() {
+        *extensions = req.extensions().clone();
+    }
     builder.body(req.body().clone()).map_err(|e| {
         opendal::Error::new(ErrorKind::Unexpected, "failed to clone HTTP request").set_source(e)
     })
+}
+
+fn rate_limited_opendal_error(status: StatusCode, retry_after: Option<Duration>) -> opendal::Error {
+    let mut err = opendal::Error::new(
+        ErrorKind::RateLimited,
+        format!(
+            "remote HTTP rate limit exhausted (status {})",
+            status.as_u16()
+        ),
+    )
+    .set_temporary();
+    if let Some(ra) = retry_after {
+        err = err.with_context("retry_after_secs", ra.as_secs().to_string());
+    }
+    err
 }
 
 impl HttpTransport for PriorityHttpTransport {
@@ -391,28 +565,36 @@ impl HttpTransport for PriorityHttpTransport {
             let resp = self.inner.fetch(attempt_req).await?;
             let status = resp.status();
 
-            if status == StatusCode::TOO_MANY_REQUESTS && attempt < self.config.max_retries {
+            if status == StatusCode::TOO_MANY_REQUESTS {
                 let retry_after = parse_retry_after(resp.headers());
                 let delay = self.compute_backoff(retry_after, attempt);
-                attempt += 1;
-                if !delay.is_zero() {
-                    tokio::time::sleep(delay).await;
+                self.scheduler.set_cooldown(delay);
+                if attempt < self.config.max_retries {
+                    attempt += 1;
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
+                    continue;
                 }
-                continue;
+                return Err(rate_limited_opendal_error(status, retry_after));
             }
 
             if status == StatusCode::FORBIDDEN {
                 let (parts, mut body) = resp.into_parts();
                 let buf = body.to_buffer().await?;
                 let bytes = buf.to_bytes();
-                if is_gdrive_rate_limit_body(&bytes) && attempt < self.config.max_retries {
+                if is_gdrive_rate_limit_body(&bytes) {
                     let retry_after = parse_retry_after(&parts.headers);
                     let delay = self.compute_backoff(retry_after, attempt);
-                    attempt += 1;
-                    if !delay.is_zero() {
-                        tokio::time::sleep(delay).await;
+                    self.scheduler.set_cooldown(delay);
+                    if attempt < self.config.max_retries {
+                        attempt += 1;
+                        if !delay.is_zero() {
+                            tokio::time::sleep(delay).await;
+                        }
+                        continue;
                     }
-                    continue;
+                    return Err(rate_limited_opendal_error(status, retry_after));
                 }
                 let len = bytes.len() as u64;
                 let replay = Buffer::from(bytes);
@@ -429,7 +611,7 @@ impl HttpTransport for PriorityHttpTransport {
 }
 
 /// Explicit configuration for S3-compatible remotes (AWS S3, Cloudflare R2, Backblaze B2, MinIO).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct S3StoreConfig {
     pub bucket: String,
     pub root: String,
@@ -442,6 +624,40 @@ pub struct S3StoreConfig {
     pub allow_anonymous: bool,
     pub disable_config_load: bool,
     pub custom_transport: Option<HttpTransporter>,
+}
+
+impl Drop for S3StoreConfig {
+    fn drop(&mut self) {
+        if let Some(sk) = &mut self.secret_access_key {
+            sk.zeroize();
+        }
+        if let Some(st) = &mut self.session_token {
+            st.zeroize();
+        }
+    }
+}
+
+impl fmt::Debug for S3StoreConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("S3StoreConfig")
+            .field("bucket", &self.bucket)
+            .field("root", &self.root)
+            .field("endpoint", &self.endpoint)
+            .field("region", &self.region)
+            .field("access_key_id", &self.access_key_id)
+            .field(
+                "secret_access_key",
+                &self.secret_access_key.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "session_token",
+                &self.session_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("profile", &self.profile)
+            .field("allow_anonymous", &self.allow_anonymous)
+            .field("disable_config_load", &self.disable_config_load)
+            .finish_non_exhaustive()
+    }
 }
 
 impl S3StoreConfig {
@@ -494,8 +710,8 @@ pub struct OpenDalRemoteStore {
     if_not_exists_latched_off: Arc<AtomicBool>,
 }
 
-impl std::fmt::Debug for OpenDalRemoteStore {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for OpenDalRemoteStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("OpenDalRemoteStore")
             .field("scheme", &self.op.info().scheme())
             .field("profile", &self.profile())
@@ -513,6 +729,16 @@ fn is_http_501_not_implemented(err: &opendal::Error) -> bool {
         || msg.contains("NotImplemented")
 }
 
+fn is_conditional_conflict(err: &opendal::Error) -> bool {
+    matches!(
+        err.kind(),
+        ErrorKind::ConditionNotMatch | ErrorKind::AlreadyExists | ErrorKind::Conflict
+    ) || {
+        let msg = err.to_string();
+        msg.contains("status: 409") || msg.contains("ConditionalRequestConflict")
+    }
+}
+
 fn env_non_empty(key: &str) -> Option<String> {
     std::env::var(key).ok().filter(|v| !v.is_empty())
 }
@@ -520,11 +746,18 @@ fn env_non_empty(key: &str) -> Option<String> {
 fn parse_s3_uri(
     uri: &str,
     default_profile: BackendProfile,
+    is_b2: bool,
     endpoint_override: Option<&str>,
     region_override: Option<&str>,
 ) -> Result<S3StoreConfig, RemoteError> {
     let parsed = Url::parse(uri)
         .map_err(|e| RemoteError::Unsupported(format!("invalid S3/B2 URI '{uri}': {e}")))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(RemoteError::Unsupported(
+            "remote URI must not embed credentials (user:pass@); supply credentials via KeyStore or environment variables"
+                .into(),
+        ));
+    }
     let bucket = parsed
         .host_str()
         .filter(|h| !h.is_empty())
@@ -542,16 +775,31 @@ fn parse_s3_uri(
         }
     }
 
-    let endpoint = endpoint_override
-        .map(str::to_string)
-        .or(query_endpoint)
-        .or_else(|| env_non_empty("AWS_ENDPOINT_URL"));
-    let region = region_override
+    let explicit_region = region_override
         .map(str::to_string)
         .or(query_region)
         .or_else(|| env_non_empty("AWS_REGION"))
-        .or_else(|| env_non_empty("AWS_DEFAULT_REGION"))
-        .or_else(|| Some("us-east-1".to_string()));
+        .or_else(|| env_non_empty("AWS_DEFAULT_REGION"));
+
+    let mut endpoint = endpoint_override
+        .map(str::to_string)
+        .or(query_endpoint)
+        .or_else(|| env_non_empty("AWS_ENDPOINT_URL"));
+
+    let region = if is_b2 {
+        if endpoint.is_none() {
+            let Some(ref reg) = explicit_region else {
+                return Err(RemoteError::Unsupported(
+                    "b2:// URI requires --s3-region / ?region=<b2-region> or an explicit --s3-endpoint / ?endpoint=<url>"
+                        .into(),
+                ));
+            };
+            endpoint = Some(format!("https://s3.{reg}.backblazeb2.com"));
+        }
+        explicit_region.or_else(|| Some("us-west-004".to_string()))
+    } else {
+        explicit_region.or_else(|| Some("us-east-1".to_string()))
+    };
 
     let mut cfg = S3StoreConfig::new(bucket, root);
     cfg.endpoint = endpoint;
@@ -563,21 +811,37 @@ fn parse_s3_uri(
     Ok(cfg)
 }
 
+/// Parse `gdrive://<root_path>[?account=<name>]` while preserving exact path case
+/// (unlike `url::Url::parse`, which lowercases the authority/host segment) and rejecting userinfo.
 fn parse_gdrive_uri(uri: &str) -> Result<(String, Option<String>), RemoteError> {
-    let parsed = Url::parse(uri)
-        .map_err(|e| RemoteError::Unsupported(format!("invalid gdrive:// URI '{uri}': {e}")))?;
-    let host = parsed.host_str().unwrap_or("");
-    let path = parsed.path().trim_start_matches('/');
-    let root = match (host.is_empty(), path.is_empty()) {
-        (true, true) => "/".to_string(),
-        (false, true) => format!("/{host}"),
-        (true, false) => format!("/{path}"),
-        (false, false) => format!("/{host}/{path}"),
+    let rest = uri
+        .strip_prefix("gdrive://")
+        .ok_or_else(|| RemoteError::Unsupported(format!("invalid gdrive:// URI '{uri}'")))?;
+    let (raw_path, raw_query) = match rest.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (rest, None),
     };
+    let first_segment = raw_path.split('/').next().unwrap_or("");
+    if first_segment.contains('@') {
+        return Err(RemoteError::Unsupported(
+            "gdrive:// URI must not embed userinfo (user:pass@); credentials belong in KeyStore"
+                .into(),
+        ));
+    }
+
+    let trimmed = raw_path.trim_matches('/');
+    let root = if trimmed.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{trimmed}")
+    };
+
     let mut account = None;
-    for (k, v) in parsed.query_pairs() {
-        if k == "account" && !v.is_empty() {
-            account = Some(v.into_owned());
+    if let Some(query) = raw_query {
+        for (k, v) in url::form_urlencoded::parse(query.as_bytes()) {
+            if k == "account" && !v.is_empty() {
+                account = Some(v.into_owned());
+            }
         }
     }
     Ok((root, account))
@@ -651,8 +915,8 @@ impl OpenDalRemoteStore {
         }
 
         let mut op = Operator::new(builder)?;
-        if let Some(transport) = cfg.custom_transport {
-            op = op.with_context(OperationContext::new().with_http_transport(transport));
+        if let Some(transport) = &cfg.custom_transport {
+            op = op.with_context(OperationContext::new().with_http_transport(transport.clone()));
         }
 
         let supports_if_not_exists =
@@ -699,7 +963,7 @@ impl OpenDalRemoteStore {
     /// For `gdrive://`, use [`Self::from_uri_with_keystore`] or [`Self::from_config`] so OAuth
     /// credentials can be loaded from [`KeyStore`].
     pub fn from_uri(uri: &str) -> Result<Self, RemoteError> {
-        Self::from_uri_with_keystore(uri, None, None, None, None)
+        Self::from_uri_with_keystore(uri, None, None, None, None, None)
     }
 
     /// Construct an [`OpenDalRemoteStore`] from a [`VolumeConfig`] and optional [`KeyStore`].
@@ -713,18 +977,23 @@ impl OpenDalRemoteStore {
             keystore,
             vol_cfg.s3_endpoint.as_deref(),
             vol_cfg.s3_region.as_deref(),
-            vol_cfg.gdrive_account.as_deref().or(Some(volume_name)),
+            vol_cfg.gdrive_account.as_deref(),
+            Some(volume_name),
         )
     }
 
     /// Construct an [`OpenDalRemoteStore`] from a URI plus optional S3 overrides and [`KeyStore`]
     /// for Google Drive OAuth credentials.
+    ///
+    /// Account precedence for `gdrive://`: explicit `gdrive_account_override` > URI `?account=` >
+    /// `gdrive_volume_fallback` > `"default"`.
     pub fn from_uri_with_keystore(
         uri: &str,
         keystore: Option<&dyn KeyStore>,
         s3_endpoint_override: Option<&str>,
         s3_region_override: Option<&str>,
-        gdrive_profile_hint: Option<&str>,
+        gdrive_account_override: Option<&str>,
+        gdrive_volume_fallback: Option<&str>,
     ) -> Result<Self, RemoteError> {
         if uri == "memory://" || uri.starts_with("memory://") {
             return Self::in_memory();
@@ -741,6 +1010,7 @@ impl OpenDalRemoteStore {
             let cfg = parse_s3_uri(
                 uri,
                 BackendProfile::S3,
+                false,
                 s3_endpoint_override,
                 s3_region_override,
             )?;
@@ -750,6 +1020,7 @@ impl OpenDalRemoteStore {
             let cfg = parse_s3_uri(
                 uri,
                 BackendProfile::B2,
+                true,
                 s3_endpoint_override,
                 s3_region_override,
             )?;
@@ -763,24 +1034,16 @@ impl OpenDalRemoteStore {
                         .into(),
                 )
             })?;
-            let account = query_account
-                .map(|a| {
-                    if a.starts_with("gdrive:") {
-                        a
-                    } else {
-                        gdrive_keystore_account(&a)
-                    }
-                })
-                .or_else(|| {
-                    gdrive_profile_hint.map(|h| {
-                        if h.starts_with("gdrive:") {
-                            h.to_string()
-                        } else {
-                            gdrive_keystore_account(h)
-                        }
-                    })
-                })
-                .unwrap_or_else(|| gdrive_keystore_account("default"));
+            let raw_account = gdrive_account_override
+                .map(str::to_string)
+                .or(query_account)
+                .or_else(|| gdrive_volume_fallback.map(str::to_string))
+                .unwrap_or_else(|| "default".to_string());
+            let account = if raw_account.starts_with("gdrive:") {
+                raw_account
+            } else {
+                gdrive_keystore_account(&raw_account)
+            };
 
             let credentials = load_gdrive_credentials(ks, &account).map_err(|e| {
                 RemoteError::PermissionDenied(format!(
@@ -802,6 +1065,11 @@ impl OpenDalRemoteStore {
     /// Returns `true` if `if_not_exists` has been permanently latched off due to an HTTP `501` response.
     pub fn is_if_not_exists_latched_off(&self) -> bool {
         self.if_not_exists_latched_off.load(Ordering::Acquire)
+    }
+
+    /// Configured root path of the underlying OpenDAL operator (useful for tests/diagnostics).
+    pub fn root(&self) -> String {
+        self.op.info().root()
     }
 }
 
@@ -842,14 +1110,7 @@ impl RemoteStore for OpenDalRemoteStore {
         .await
         {
             Ok(_) => Ok(true),
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    ErrorKind::ConditionNotMatch | ErrorKind::AlreadyExists
-                ) =>
-            {
-                Ok(false)
-            }
+            Err(e) if is_conditional_conflict(&e) => Ok(false),
             Err(e) if is_http_501_not_implemented(&e) => {
                 self.if_not_exists_latched_off
                     .store(true, Ordering::Release);
@@ -929,8 +1190,8 @@ pub struct FaultInjectingRemoteStore {
     range_tamper: Mutex<Option<RangeTamperHook>>,
 }
 
-impl std::fmt::Debug for FaultInjectingRemoteStore {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for FaultInjectingRemoteStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("FaultInjectingRemoteStore")
             .field("counts", &self.counts())
             .finish_non_exhaustive()

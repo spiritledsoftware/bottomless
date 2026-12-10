@@ -1,6 +1,7 @@
 //! Cross-platform `KeyStore` seam: OS keychain, Argon2id keyfile, env fallback, and in-memory test store.
 
 use std::collections::{BTreeMap, HashMap};
+use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -11,7 +12,7 @@ use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::crypto::{CryptoError, MasterKey, VolumeId, decrypt_aead, encrypt_aead};
 
@@ -176,6 +177,8 @@ pub struct KeyfileKeyStore {
     #[zeroize(skip)]
     path: PathBuf,
     passphrase: String,
+    #[zeroize(skip)]
+    secrets_lock: Mutex<()>,
 }
 
 impl KeyfileKeyStore {
@@ -184,6 +187,7 @@ impl KeyfileKeyStore {
         Self {
             path,
             passphrase: passphrase.into(),
+            secrets_lock: Mutex::new(()),
         }
     }
 
@@ -248,7 +252,7 @@ impl KeyfileKeyStore {
         aad
     }
 
-    fn load_secrets_map(&self) -> Result<BTreeMap<String, String>, KeyStoreError> {
+    fn load_secrets_map(&self) -> Result<BTreeMap<String, Zeroizing<String>>, KeyStoreError> {
         let path = self.secrets_path();
         if !path.exists() {
             return Ok(BTreeMap::new());
@@ -275,13 +279,13 @@ impl KeyfileKeyStore {
         let ciphertext =
             hex::decode(&file.ciphertext_hex).map_err(|e| KeyStoreError::Keyfile(e.to_string()))?;
 
-        let mut kek = Self::derive_kek(
+        let kek = Zeroizing::new(Self::derive_kek(
             &self.passphrase,
             &salt,
             file.kdf.m_cost_kib,
             file.kdf.t_cost,
             file.kdf.p_cost,
-        )?;
+        )?);
         let aad = Self::secrets_aad_for(
             file.version,
             file.kdf.m_cost_kib,
@@ -289,16 +293,20 @@ impl KeyfileKeyStore {
             file.kdf.p_cost,
             &salt,
         );
-        let pt = decrypt_aead(&kek, &aad, &ciphertext);
-        kek.zeroize();
-        let mut plaintext = pt?;
-        let map: BTreeMap<String, String> = serde_json::from_slice(&plaintext)
+        let plaintext = Zeroizing::new(decrypt_aead(&kek, &aad, &ciphertext)?);
+        let mut raw_map: BTreeMap<String, String> = serde_json::from_slice(&plaintext)
             .map_err(|e| KeyStoreError::Keyfile(e.to_string()))?;
-        plaintext.zeroize();
-        Ok(map)
+        let mut out = BTreeMap::new();
+        for (k, v) in std::mem::take(&mut raw_map) {
+            out.insert(k, Zeroizing::new(v));
+        }
+        Ok(out)
     }
 
-    fn save_secrets_map(&self, map: &BTreeMap<String, String>) -> Result<(), KeyStoreError> {
+    fn save_secrets_map(
+        &self,
+        map: &BTreeMap<String, Zeroizing<String>>,
+    ) -> Result<(), KeyStoreError> {
         let path = self.secrets_path();
         let parent = path
             .parent()
@@ -309,13 +317,13 @@ impl KeyfileKeyStore {
         let mut salt = [0u8; 16];
         OsRng.fill_bytes(&mut salt);
 
-        let mut kek = Self::derive_kek(
+        let kek = Zeroizing::new(Self::derive_kek(
             &self.passphrase,
             &salt,
             ARGON2_M_COST_KIB,
             ARGON2_T_COST,
             ARGON2_P_COST,
-        )?;
+        )?);
         let aad = Self::secrets_aad_for(
             SECRETS_FILE_FORMAT_VERSION,
             ARGON2_M_COST_KIB,
@@ -323,12 +331,12 @@ impl KeyfileKeyStore {
             ARGON2_P_COST,
             &salt,
         );
-        let mut plaintext =
-            serde_json::to_vec(map).map_err(|e| KeyStoreError::Keyfile(e.to_string()))?;
-        let ct = encrypt_aead(&kek, &aad, &plaintext);
-        plaintext.zeroize();
-        kek.zeroize();
-        let ciphertext = ct?;
+        let plain_ref: BTreeMap<&str, &str> =
+            map.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        let plaintext = Zeroizing::new(
+            serde_json::to_vec(&plain_ref).map_err(|e| KeyStoreError::Keyfile(e.to_string()))?,
+        );
+        let ciphertext = encrypt_aead(&kek, &aad, &plaintext)?;
 
         let payload = EncryptedSecretsFile {
             version: SECRETS_FILE_FORMAT_VERSION,
@@ -488,19 +496,31 @@ impl KeyStore for KeyfileKeyStore {
     }
 
     fn store_secret(&self, account: &str, secret: &str) -> Result<(), KeyStoreError> {
+        let _guard = self
+            .secrets_lock
+            .lock()
+            .expect("KeyfileKeyStore secrets mutex poisoned");
         let mut map = self.load_secrets_map()?;
-        map.insert(account.to_string(), secret.to_string());
+        map.insert(account.to_string(), Zeroizing::new(secret.to_string()));
         self.save_secrets_map(&map)
     }
 
     fn load_secret(&self, account: &str) -> Result<String, KeyStoreError> {
+        let _guard = self
+            .secrets_lock
+            .lock()
+            .expect("KeyfileKeyStore secrets mutex poisoned");
         let map = self.load_secrets_map()?;
         map.get(account)
-            .cloned()
+            .map(|v| (**v).clone())
             .ok_or_else(|| KeyStoreError::SecretNotFound(account.to_string()))
     }
 
     fn delete_secret(&self, account: &str) -> Result<(), KeyStoreError> {
+        let _guard = self
+            .secrets_lock
+            .lock()
+            .expect("KeyfileKeyStore secrets mutex poisoned");
         let mut map = self.load_secrets_map()?;
         if map.remove(account).is_some() {
             self.save_secrets_map(&map)?;
@@ -609,10 +629,21 @@ impl KeyStore for EnvKeyStore {
 }
 
 /// In-memory `KeyStore` adapter for unit and integration tests.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct InMemoryKeyStore {
     keys: Mutex<HashMap<VolumeId, MasterKey>>,
-    secrets: Mutex<HashMap<String, String>>,
+    secrets: Mutex<HashMap<String, Zeroizing<String>>>,
+}
+
+impl fmt::Debug for InMemoryKeyStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let key_count = self.keys.lock().map(|g| g.len()).unwrap_or(0);
+        let secret_count = self.secrets.lock().map(|g| g.len()).unwrap_or(0);
+        f.debug_struct("InMemoryKeyStore")
+            .field("key_count", &key_count)
+            .field("secret_count", &secret_count)
+            .finish()
+    }
 }
 
 impl InMemoryKeyStore {
@@ -647,7 +678,7 @@ impl KeyStore for InMemoryKeyStore {
             .secrets
             .lock()
             .expect("InMemoryKeyStore mutex poisoned");
-        guard.insert(account.to_string(), secret.to_string());
+        guard.insert(account.to_string(), Zeroizing::new(secret.to_string()));
         Ok(())
     }
 
@@ -658,7 +689,7 @@ impl KeyStore for InMemoryKeyStore {
             .expect("InMemoryKeyStore mutex poisoned");
         guard
             .get(account)
-            .cloned()
+            .map(|v| (**v).clone())
             .ok_or_else(|| KeyStoreError::SecretNotFound(account.to_string()))
     }
 

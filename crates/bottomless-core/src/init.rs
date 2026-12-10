@@ -32,6 +32,9 @@ pub struct InitOptions {
     pub case_policy: CasePolicy,
     pub allow_spotlight: bool,
     pub key_store_config: KeyStoreConfig,
+    pub s3_endpoint: Option<String>,
+    pub s3_region: Option<String>,
+    pub gdrive_account: Option<String>,
 }
 
 /// Result returned by [`init_volume`].
@@ -177,9 +180,9 @@ pub async fn init_volume(
             data_dir: data_dir.clone(),
             case_policy: opts.case_policy,
             key_store: opts.key_store_config,
-            s3_endpoint: None,
-            s3_region: None,
-            gdrive_account: None,
+            s3_endpoint: opts.s3_endpoint,
+            s3_region: opts.s3_region,
+            gdrive_account: opts.gdrive_account,
         },
     );
     app_config.save(&config_path)?;

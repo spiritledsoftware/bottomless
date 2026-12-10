@@ -4,6 +4,7 @@
 //! through [`KeyStore`] and are never written to `config.toml`.
 
 use std::fmt;
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -17,7 +18,7 @@ use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use url::Url;
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::keystore::{KeyStore, KeyStoreError};
 
@@ -38,6 +39,9 @@ Important (drive.file client_id affinity):
   used here so a future `bottomless restore` on a new machine can authenticate
   with the same OAuth client and read this Volume's remote objects.";
 
+/// Default timeout waiting for the browser OAuth2 loopback callback (`5 minutes`).
+pub const DEFAULT_OAUTH_CALLBACK_TIMEOUT: Duration = Duration::from_secs(300);
+
 /// Errors returned by Google Drive OAuth2 authentication and credential storage.
 #[derive(Debug, Error)]
 pub enum GdriveAuthError {
@@ -51,6 +55,8 @@ pub enum GdriveAuthError {
     StateMismatch,
     #[error("OAuth2 callback missing authorization code")]
     MissingAuthorizationCode,
+    #[error("timed out waiting for OAuth2 loopback callback")]
+    CallbackTimeout,
     #[error(
         "token response did not include a refresh_token (ensure prompt=consent & access_type=offline)"
     )]
@@ -230,70 +236,114 @@ impl LoopbackRedirectListener {
         &self.redirect_uri
     }
 
-    /// Wait for the browser OAuth2 redirect, verify `expected_state`, and return the auth `code`.
+    /// Wait for the browser OAuth2 redirect using [`DEFAULT_OAUTH_CALLBACK_TIMEOUT`], verify
+    /// `expected_state`, and return the authorization `code`.
     pub async fn wait_for_code(self, expected_state: &str) -> Result<String, GdriveAuthError> {
-        let (mut stream, _) = self.listener.accept().await?;
-        let mut buf = vec![0u8; 8192];
-        let n = stream.read(&mut buf).await?;
-        let req_text = String::from_utf8_lossy(&buf[..n]);
-        let request_line = req_text.lines().next().unwrap_or("");
-        let target = request_line.split_whitespace().nth(1).unwrap_or("/");
+        self.wait_for_code_with_timeout(expected_state, DEFAULT_OAUTH_CALLBACK_TIMEOUT)
+            .await
+    }
 
-        let full_url = format!("http://127.0.0.1{target}");
-        let parsed =
-            Url::parse(&full_url).map_err(|e| GdriveAuthError::InvalidUrl(e.to_string()))?;
-
-        let mut code = None;
-        let mut state = None;
-        let mut oauth_error = None;
-        let mut oauth_error_desc = None;
-
-        for (k, v) in parsed.query_pairs() {
-            match k.as_ref() {
-                "code" => code = Some(v.into_owned()),
-                "state" => state = Some(v.into_owned()),
-                "error" => oauth_error = Some(v.into_owned()),
-                "error_description" => oauth_error_desc = Some(v.into_owned()),
-                _ => {}
+    /// Wait for the browser OAuth2 `/callback` redirect up to `timeout`, ignoring empty
+    /// speculative preconnects and replying `404 Not Found` to `/favicon.ico` or other paths.
+    pub async fn wait_for_code_with_timeout(
+        self,
+        expected_state: &str,
+        timeout: Duration,
+    ) -> Result<String, GdriveAuthError> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(GdriveAuthError::CallbackTimeout);
             }
-        }
+            let accept_res = tokio::time::timeout(remaining, self.listener.accept())
+                .await
+                .map_err(|_| GdriveAuthError::CallbackTimeout)?;
+            let (mut stream, _) = accept_res?;
 
-        let result = if let Some(err) = oauth_error {
-            let desc = oauth_error_desc.unwrap_or_default();
-            if err.eq_ignore_ascii_case("invalid_grant") {
-                Err(GdriveAuthError::InvalidGrant(desc))
+            let mut buf = Zeroizing::new(vec![0u8; 8192]);
+            let read_remaining = deadline.saturating_duration_since(Instant::now());
+            let Ok(read_res) = tokio::time::timeout(read_remaining, stream.read(&mut buf)).await
+            else {
+                return Err(GdriveAuthError::CallbackTimeout);
+            };
+            let n = read_res?;
+            if n == 0 {
+                // Speculative browser preconnect closed without sending a request.
+                continue;
+            }
+
+            let req_text = String::from_utf8_lossy(&buf[..n]);
+            let request_line = req_text.lines().next().unwrap_or("");
+            let target = request_line.split_whitespace().nth(1).unwrap_or("/");
+
+            let full_url = format!("http://127.0.0.1{target}");
+            let parsed =
+                Url::parse(&full_url).map_err(|e| GdriveAuthError::InvalidUrl(e.to_string()))?;
+
+            if parsed.path() != "/callback" {
+                let body = "Not Found";
+                let response = format!(
+                    "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+                continue;
+            }
+
+            let mut code = None;
+            let mut state = None;
+            let mut oauth_error = None;
+            let mut oauth_error_desc = None;
+
+            for (k, v) in parsed.query_pairs() {
+                match k.as_ref() {
+                    "code" => code = Some(v.into_owned()),
+                    "state" => state = Some(v.into_owned()),
+                    "error" => oauth_error = Some(v.into_owned()),
+                    "error_description" => oauth_error_desc = Some(v.into_owned()),
+                    _ => {}
+                }
+            }
+
+            let result = if let Some(err) = oauth_error {
+                let desc = oauth_error_desc.unwrap_or_default();
+                if err.eq_ignore_ascii_case("invalid_grant") {
+                    Err(GdriveAuthError::InvalidGrant(desc))
+                } else {
+                    Err(GdriveAuthError::OAuthError {
+                        error: err,
+                        description: desc,
+                    })
+                }
+            } else if state.as_deref() != Some(expected_state) {
+                Err(GdriveAuthError::StateMismatch)
+            } else if let Some(c) = code.filter(|c| !c.is_empty()) {
+                Ok(c)
             } else {
-                Err(GdriveAuthError::OAuthError {
-                    error: err,
-                    description: desc,
-                })
-            }
-        } else if state.as_deref() != Some(expected_state) {
-            Err(GdriveAuthError::StateMismatch)
-        } else if let Some(c) = code.filter(|c| !c.is_empty()) {
-            Ok(c)
-        } else {
-            Err(GdriveAuthError::MissingAuthorizationCode)
-        };
+                Err(GdriveAuthError::MissingAuthorizationCode)
+            };
 
-        let (status, body) = match &result {
-            Ok(_) => (
-                "200 OK",
-                "<html><body><h2>Bottomless Google Drive authorization complete.</h2><p>You may close this tab and return to your terminal.</p></body></html>",
-            ),
-            Err(_) => (
-                "400 Bad Request",
-                "<html><body><h2>Bottomless Google Drive authorization failed.</h2><p>Check your terminal for details.</p></body></html>",
-            ),
-        };
-        let response = format!(
-            "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
-        let _ = stream.write_all(response.as_bytes()).await;
-        let _ = stream.shutdown().await;
+            let (status, body) = match &result {
+                Ok(_) => (
+                    "200 OK",
+                    "<html><body><h2>Bottomless Google Drive authorization complete.</h2><p>You may close this tab and return to your terminal.</p></body></html>",
+                ),
+                Err(_) => (
+                    "400 Bad Request",
+                    "<html><body><h2>Bottomless Google Drive authorization failed.</h2><p>Check your terminal for details.</p></body></html>",
+                ),
+            };
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+            let _ = stream.shutdown().await;
 
-        result
+            return result;
+        }
     }
 }
 
@@ -315,13 +365,31 @@ impl fmt::Debug for TokenExchangeResult {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Zeroize, ZeroizeOnDrop)]
 struct OAuthTokenResponse {
     access_token: Option<String>,
     refresh_token: Option<String>,
     expires_in: Option<u64>,
     error: Option<String>,
     error_description: Option<String>,
+}
+
+impl fmt::Debug for OAuthTokenResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OAuthTokenResponse")
+            .field(
+                "access_token",
+                &self.access_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "refresh_token",
+                &self.refresh_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("expires_in", &self.expires_in)
+            .field("error", &self.error)
+            .field("error_description", &self.error_description)
+            .finish()
+    }
 }
 
 /// Exchange an OAuth2 authorization `code` and PKCE `verifier` for a `refresh_token`.
@@ -361,11 +429,12 @@ pub async fn exchange_authorization_code(
         .map_err(|e| GdriveAuthError::Http(e.to_string()))?;
     let status = resp.status();
     let bytes = resp.into_body().to_bytes();
-    let parsed: OAuthTokenResponse = serde_json::from_slice(&bytes)?;
+    let mut parsed: OAuthTokenResponse = serde_json::from_slice(&bytes)?;
 
-    if let Some(err) = parsed.error {
+    if let Some(err) = parsed.error.take() {
         let desc = parsed
             .error_description
+            .take()
             .unwrap_or_else(|| format!("HTTP {}", status.as_u16()));
         if err.eq_ignore_ascii_case("invalid_grant") {
             return Err(GdriveAuthError::InvalidGrant(desc));
@@ -385,9 +454,10 @@ pub async fn exchange_authorization_code(
 
     let refresh_token = parsed
         .refresh_token
+        .take()
         .filter(|t| !t.is_empty())
         .ok_or(GdriveAuthError::MissingRefreshToken)?;
-    let access_token = parsed.access_token.unwrap_or_default();
+    let access_token = parsed.access_token.take().unwrap_or_default();
     let expires_in_secs = parsed.expires_in.unwrap_or(3600);
 
     Ok(TokenExchangeResult {

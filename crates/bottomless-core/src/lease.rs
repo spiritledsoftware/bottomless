@@ -1,6 +1,6 @@
 //! Universal immutable-epoch `Lease` fencing protocol (DESIGN.md §7, ADR-0001, ADR-0007, ADR-0009).
 
-use std::cmp::Ordering as CmpOrdering;
+use std::cmp::{Ordering as CmpOrdering, Reverse};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -94,12 +94,37 @@ pub fn read_local_lease_state(local_db_path: &Path) -> Result<LocalLeaseState, L
 }
 
 /// Deterministic winner selection per DESIGN.md §7:
-/// highest `epoch`, breaking same-epoch ties by lexicographically smallest canonical `holder_id`.
+/// highest `epoch`, breaking same-epoch ties by lexicographically smallest canonical `holder_id`
+/// (`Uuid`'s big-endian byte `Ord` matches lowercase canonical UUID string order without allocating).
 pub fn select_lease_winner(records: &[LeaseRecord]) -> Option<&LeaseRecord> {
     records.iter().max_by(|a, b| match a.epoch.cmp(&b.epoch) {
-        CmpOrdering::Equal => b.holder_id.to_string().cmp(&a.holder_id.to_string()),
+        CmpOrdering::Equal => b.holder_id.cmp(&a.holder_id),
         other => other,
     })
+}
+
+/// Parse `<epoch:06>_<holder_id>.json.enc` from a canonical path under `meta/leases/`.
+fn parse_lease_record_path(canonical_path: &str) -> Option<(u64, Uuid)> {
+    let file_name = canonical_path.strip_prefix(LEASE_REMOTE_PREFIX)?;
+    let stem = file_name.strip_suffix(".json.enc")?;
+    let (epoch_str, holder_str) = stem.split_once('_')?;
+    let epoch = epoch_str.parse::<u64>().ok()?;
+    let holder_id = Uuid::parse_str(holder_str).ok()?;
+    if lease_path(epoch, holder_id) != canonical_path {
+        return None;
+    }
+    Some((epoch, holder_id))
+}
+
+/// Parse `<epoch:06>.claim` from a canonical path under `meta/leases/`.
+fn parse_lease_claim_path(canonical_path: &str) -> Option<u64> {
+    let file_name = canonical_path.strip_prefix(LEASE_REMOTE_PREFIX)?;
+    let epoch_str = file_name.strip_suffix(".claim")?;
+    let epoch = epoch_str.parse::<u64>().ok()?;
+    if lease_claim_path(epoch) != canonical_path {
+        return None;
+    }
+    Some(epoch)
 }
 
 /// List and AEAD-verify all valid [`LeaseRecord`] objects under `meta/leases/` for `volume_id`.
@@ -112,7 +137,7 @@ pub async fn list_verified_leases(
     let mut records = Vec::new();
     for path in paths {
         let canonical_path = path.trim_start_matches('/');
-        if !canonical_path.ends_with(".json.enc") {
+        if parse_lease_record_path(canonical_path).is_none() {
             continue;
         }
         let bytes = match with_remote_lane(RemoteLane::Foreground, remote.get(canonical_path)).await
@@ -135,16 +160,72 @@ pub async fn list_verified_leases(
     Ok(records)
 }
 
+/// Scan `meta/leases/` once, returning `(winning_verified_record, max_seen_epoch_including_claims)`.
+///
+/// Sorts `.json.enc` candidates by `(epoch desc, holder_id asc)` and stops at the FIRST AEAD-valid
+/// record so steady-state verification costs `1 LIST + 1 GET` instead of `1 LIST + N GET`s.
+/// Also folds any `<epoch>.claim` filenames into `max_seen_epoch` so an orphaned `.claim` left by
+/// a crash before `.json.enc` write never wedges future `acquire_next_epoch` attempts.
+async fn find_winning_lease_and_max_epoch(
+    remote: &dyn RemoteStore,
+    volume_id: VolumeId,
+    keys: &VolumeKeys,
+) -> Result<(Option<LeaseRecord>, u64), LeaseError> {
+    let paths = with_remote_lane(RemoteLane::Foreground, remote.list(LEASE_REMOTE_PREFIX)).await?;
+    let mut max_claim_epoch: u64 = 0;
+    let mut candidates: Vec<(u64, Uuid, String)> = Vec::new();
+
+    for path in paths {
+        let canonical = path.trim_start_matches('/');
+        if let Some(claim_epoch) = parse_lease_claim_path(canonical) {
+            max_claim_epoch = max_claim_epoch.max(claim_epoch);
+        } else if let Some((epoch, holder_id)) = parse_lease_record_path(canonical) {
+            candidates.push((epoch, holder_id, canonical.to_string()));
+        }
+    }
+
+    // Sort highest epoch first, breaking same-epoch ties by smallest holder_id.
+    candidates.sort_by_key(|(epoch, holder_id, _)| (Reverse(*epoch), *holder_id));
+
+    let mut winner: Option<LeaseRecord> = None;
+    for (expected_epoch, expected_holder, canonical_path) in candidates {
+        let bytes =
+            match with_remote_lane(RemoteLane::Foreground, remote.get(&canonical_path)).await {
+                Ok(b) => b,
+                Err(RemoteError::NotFound(_)) => continue,
+                Err(e) => return Err(LeaseError::Remote(e)),
+            };
+        let Ok(record) = LeaseRecord::decrypt(&canonical_path, &bytes, keys) else {
+            continue;
+        };
+        if record.volume_id != volume_id
+            || record.epoch != expected_epoch
+            || record.holder_id != expected_holder
+        {
+            continue;
+        }
+        winner = Some(record);
+        break;
+    }
+
+    let max_seen_epoch = winner
+        .as_ref()
+        .map_or(max_claim_epoch, |w| w.epoch.max(max_claim_epoch));
+    Ok((winner, max_seen_epoch))
+}
+
 /// Acquire the next monotonic Lease epoch (`max_seen_epoch + 1`) for `bottomless restore` / takeover.
 ///
-/// 1. Lists and AEAD-verifies all existing records under `meta/leases/`.
+/// 1. Lists `meta/leases/`, finds the highest epoch across valid `.json.enc` records AND any
+///    orphaned `.claim` objects (preventing crash deadlocks), and chooses `new_epoch = max_seen + 1`.
 /// 2. If `remote.profile().if_not_exists` is `true`, attempts an atomic `.claim` fast-fail gate via
 ///    `put_if_not_exists`. On `Ok(false)`, aborts immediately with [`LeaseError::Contention`]. On
 ///    `Err(RemoteError::Unsupported)` (including `501` auto-latch), falls through cleanly to the
 ///    universal settle-window protocol.
 /// 3. Writes the immutable AEAD-encrypted `meta/leases/<new_epoch:06>_<holder_id>.json.enc`.
-/// 4. If `.claim` was not confirmed atomically, waits `settle_window`, re-lists `meta/leases/`, and
-///    verifies `(new_epoch, holder_id)` won under [`select_lease_winner`].
+/// 4. If `.claim` was NOT confirmed atomically, waits `settle_window`. In ALL cases (even when
+///    `.claim` was confirmed), performs a post-write verification against `meta/leases/` to ensure
+///    no concurrent host won a higher epoch or same-epoch tie.
 pub async fn acquire_next_epoch(
     remote: &dyn RemoteStore,
     volume_id: VolumeId,
@@ -153,8 +234,7 @@ pub async fn acquire_next_epoch(
     clock: &dyn Clock,
     settle_window: Duration,
 ) -> Result<LeaseRecord, LeaseError> {
-    let existing = list_verified_leases(remote, volume_id, keys).await?;
-    let max_seen_epoch = existing.iter().map(|r| r.epoch).max().unwrap_or(0);
+    let (_, max_seen_epoch) = find_winning_lease_and_max_epoch(remote, volume_id, keys).await?;
     let new_epoch = max_seen_epoch.saturating_add(1);
 
     let mut claim_confirmed = false;
@@ -194,18 +274,19 @@ pub async fn acquire_next_epoch(
     let (record_path, ciphertext) = record.encrypt(keys)?;
     with_remote_lane(RemoteLane::Foreground, remote.put(&record_path, ciphertext)).await?;
 
-    if !claim_confirmed {
-        if !settle_window.is_zero() {
-            tokio::time::sleep(settle_window).await;
-        }
-        let post_records = list_verified_leases(remote, volume_id, keys).await?;
-        let winner = select_lease_winner(&post_records).ok_or(LeaseError::NoValidLeases)?;
-        if winner.epoch != new_epoch || winner.holder_id != holder_id {
-            return Err(LeaseError::Contention {
-                epoch: winner.epoch,
-                winner_holder: Some(winner.holder_id),
-            });
-        }
+    if !claim_confirmed && !settle_window.is_zero() {
+        tokio::time::sleep(settle_window).await;
+    }
+
+    // Always verify post-write winner (immediately when claim_confirmed, after settle_window
+    // otherwise) to prevent split-brain against a concurrent higher-epoch or settle-window writer.
+    let (winner_opt, _) = find_winning_lease_and_max_epoch(remote, volume_id, keys).await?;
+    let winner = winner_opt.ok_or(LeaseError::NoValidLeases)?;
+    if winner.epoch != new_epoch || winner.holder_id != holder_id {
+        return Err(LeaseError::Contention {
+            epoch: winner.epoch,
+            winner_holder: Some(winner.holder_id),
+        });
     }
 
     Ok(record)
@@ -309,6 +390,25 @@ impl LeaseManager {
         self.fenced.load(Ordering::Acquire)
     }
 
+    /// Invalidate the `30s` upload burst cache (call on reconnect / after transport errors so the
+    /// next upload always performs an uncached remote Lease verification).
+    pub fn invalidate_verify_cache(&self) {
+        self.state.lock().last_verified_ns = None;
+    }
+
+    fn fenced_error(&self) -> LeaseError {
+        let (winner_epoch, winner_holder) = self
+            .state
+            .lock()
+            .fenced_by
+            .unwrap_or((self.local_epoch.saturating_add(1), Uuid::nil()));
+        LeaseError::Fenced {
+            local_epoch: self.local_epoch,
+            winner_epoch,
+            winner_holder,
+        }
+    }
+
     /// Acquire the next epoch on this manager's remote store (helper for `restore`/tests).
     pub async fn acquire_next_epoch_for(&self, holder_id: Uuid) -> Result<LeaseRecord, LeaseError> {
         acquire_next_epoch(
@@ -322,44 +422,38 @@ impl LeaseManager {
         .await
     }
 
-    /// Uncached Lease verification: ALWAYS lists `meta/leases/` and verifies that
-    /// `(local_epoch, local_holder_id)` is still the deterministic winner.
+    /// Uncached Lease verification: short-circuits if already fenced locally, otherwise ALWAYS
+    /// lists `meta/leases/` and verifies that `(local_epoch, local_holder_id)` is still the
+    /// deterministic winner.
     ///
     /// Must be called on startup/reconnect before first upload, before `flush`/snapshot, and
     /// immediately before every remote `DELETE` batch.
     pub async fn verify_lease_uncached(&self) -> Result<LeaseRecord, LeaseError> {
-        let records =
-            list_verified_leases(self.remote.as_ref(), self.volume_id, &self.keys).await?;
-        let winner = select_lease_winner(&records).ok_or(LeaseError::NoValidLeases)?;
-
-        if winner.epoch == self.local_epoch && winner.holder_id == self.local_holder_id {
-            if self.is_fenced() {
-                // Once fenced locally, stay fenced until explicit recovery/restore.
-                let (winner_epoch, winner_holder) = self
-                    .state
-                    .lock()
-                    .fenced_by
-                    .unwrap_or((winner.epoch, winner.holder_id));
-                return Err(LeaseError::Fenced {
-                    local_epoch: self.local_epoch,
-                    winner_epoch,
-                    winner_holder,
-                });
-            }
-            let now_ns = self.clock.now_ns();
-            self.persist_verified_at(now_ns)?;
-            self.state.lock().last_verified_ns = Some(now_ns);
-            return Ok(winner.clone());
+        if self.is_fenced() {
+            return Err(self.fenced_error());
         }
 
-        // Another holder has won: transition immediately and durably to fenced state.
-        self.persist_fenced()?;
+        let (winner_opt, _) =
+            find_winning_lease_and_max_epoch(self.remote.as_ref(), self.volume_id, &self.keys)
+                .await?;
+        let winner = winner_opt.ok_or(LeaseError::NoValidLeases)?;
+
+        if winner.epoch == self.local_epoch && winner.holder_id == self.local_holder_id {
+            let now_ns = self.clock.now_ns();
+            self.persist_verified_at(now_ns).await?;
+            self.state.lock().last_verified_ns = Some(now_ns);
+            return Ok(winner);
+        }
+
+        // Another holder has won: set the in-memory fence flag FIRST so concurrent writers/mounts
+        // halt immediately, then durably persist `lease_fenced = 1` in `local.db`.
         self.fenced.store(true, Ordering::Release);
         {
             let mut st = self.state.lock();
             st.last_verified_ns = None;
             st.fenced_by = Some((winner.epoch, winner.holder_id));
         }
+        self.persist_fenced().await?;
 
         Err(LeaseError::Fenced {
             local_epoch: self.local_epoch,
@@ -369,27 +463,19 @@ impl LeaseManager {
     }
 
     /// Burst-cached Lease verification for normal Pack/`.bwal` upload bursts:
-    /// skips re-listing if verified within `verify_cache_ttl_ns` (`30s` default), otherwise runs
-    /// [`Self::verify_lease_uncached`].
+    /// skips re-listing if verified within `verify_cache_ttl_ns` (`30s` default) without a
+    /// backward clock jump, otherwise runs [`Self::verify_lease_uncached`].
     pub async fn verify_lease_for_upload(&self) -> Result<(), LeaseError> {
         if self.is_fenced() {
-            let (winner_epoch, winner_holder) = self
-                .state
-                .lock()
-                .fenced_by
-                .unwrap_or((self.local_epoch.saturating_add(1), Uuid::nil()));
-            return Err(LeaseError::Fenced {
-                local_epoch: self.local_epoch,
-                winner_epoch,
-                winner_holder,
-            });
+            return Err(self.fenced_error());
         }
 
         let now_ns = self.clock.now_ns();
         let within_ttl = {
             let st = self.state.lock();
             st.last_verified_ns.is_some_and(|verified_at| {
-                now_ns.saturating_sub(verified_at) < self.verify_cache_ttl_ns
+                now_ns >= verified_at
+                    && now_ns.saturating_sub(verified_at) < self.verify_cache_ttl_ns
             })
         };
         if within_ttl {
@@ -399,20 +485,45 @@ impl LeaseManager {
         self.verify_lease_uncached().await.map(|_| ())
     }
 
-    fn persist_verified_at(&self, now_ns: i64) -> Result<(), LeaseError> {
-        let conn = open_local_db(&self.local_db_path)?;
-        conn.execute(
-            "UPDATE local_state SET lease_verified_at_ns = ?1 WHERE id = 1",
-            params![now_ns],
-        )
-        .map_err(DbError::from)?;
-        Ok(())
+    /// Run an uncached Lease verification immediately before deleting a batch of remote objects
+    /// (GC, orphan sweep, snapshot prune), enforcing the DESIGN.md §7 delete invariant.
+    pub async fn delete_batch_checked(&self, paths: &[&str]) -> Result<usize, LeaseError> {
+        self.verify_lease_uncached().await?;
+        let mut deleted = 0usize;
+        for path in paths {
+            match self.remote.delete(path).await {
+                Ok(()) => deleted += 1,
+                Err(RemoteError::NotFound(_)) => {}
+                Err(e) => return Err(LeaseError::Remote(e)),
+            }
+        }
+        Ok(deleted)
     }
 
-    fn persist_fenced(&self) -> Result<(), LeaseError> {
-        let conn = open_local_db(&self.local_db_path)?;
-        conn.execute("UPDATE local_state SET lease_fenced = 1 WHERE id = 1", [])
+    async fn persist_verified_at(&self, now_ns: i64) -> Result<(), LeaseError> {
+        let path = self.local_db_path.clone();
+        tokio::task::spawn_blocking(move || -> Result<(), LeaseError> {
+            let conn = open_local_db(&path)?;
+            conn.execute(
+                "UPDATE local_state SET lease_verified_at_ns = ?1 WHERE id = 1",
+                params![now_ns],
+            )
             .map_err(DbError::from)?;
-        Ok(())
+            Ok(())
+        })
+        .await
+        .map_err(|e| LeaseError::InvalidLocalState(format!("blocking sqlite task failed: {e}")))?
+    }
+
+    async fn persist_fenced(&self) -> Result<(), LeaseError> {
+        let path = self.local_db_path.clone();
+        tokio::task::spawn_blocking(move || -> Result<(), LeaseError> {
+            let conn = open_local_db(&path)?;
+            conn.execute("UPDATE local_state SET lease_fenced = 1 WHERE id = 1", [])
+                .map_err(DbError::from)?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| LeaseError::InvalidLocalState(format!("blocking sqlite task failed: {e}")))?
     }
 }

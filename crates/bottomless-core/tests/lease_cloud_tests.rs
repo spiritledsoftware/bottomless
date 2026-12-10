@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use bottomless_core::clock::{Clock, ManualClock};
 use bottomless_core::config::{AppConfig, KeyStoreConfig, VolumeConfig};
@@ -15,16 +15,18 @@ use bottomless_core::gdrive_auth::{
 use bottomless_core::init::{InitOptions, init_volume};
 use bottomless_core::keystore::{InMemoryKeyStore, KeyStore, KeyfileKeyStore};
 use bottomless_core::lease::{
-    LeaseError, LeaseManager, acquire_next_epoch, epoch_prefix, read_local_lease_state,
-    select_lease_winner,
+    LeaseError, LeaseManager, acquire_next_epoch, epoch_prefix, lease_claim_path,
+    read_local_lease_state, select_lease_winner,
 };
+use bottomless_core::local_vfs::LocalVfs;
 use bottomless_core::manifest::LeaseRecord;
+use bottomless_core::packer::{Packer, PackerConfig, PackerError};
 use bottomless_core::remote::{
-    BackendProfile, FaultInjectingRemoteStore, OpenDalRemoteStore, PriorityHttpTransport,
-    PriorityLimiterConfig, RemoteError, RemoteLane, RemoteStore, S3StoreConfig,
-    ensure_opendal_defaults, with_remote_lane,
+    BackendProfile, FaultInjectingRemoteStore, GdriveStoreConfig, OpenDalRemoteStore,
+    PriorityHttpTransport, PriorityLimiterConfig, RemoteError, RemoteLane, RemoteStore,
+    S3StoreConfig, ensure_opendal_defaults, parse_retry_after_header, with_remote_lane,
 };
-use bottomless_core::vfs::CasePolicy;
+use bottomless_core::vfs::{CasePolicy, OpenFlags, PrincipalId, ROOT_INODE, Vfs};
 use http::{HeaderValue, Method, Request, Response, StatusCode};
 use opendal::{Buffer, HttpBody, HttpTransport, HttpTransporter};
 use parking_lot::Mutex;
@@ -40,6 +42,7 @@ use uuid::Uuid;
 struct MockS3State {
     objects: Mutex<BTreeMap<String, Vec<u8>>>,
     reject_conditional_with_501: AtomicBool,
+    reject_conditional_with_409: AtomicBool,
     put_requests: AtomicUsize,
 }
 
@@ -62,6 +65,7 @@ impl MockS3Server {
         let state = Arc::new(MockS3State {
             objects: Mutex::new(BTreeMap::new()),
             reject_conditional_with_501: AtomicBool::new(false),
+            reject_conditional_with_409: AtomicBool::new(false),
             put_requests: AtomicUsize::new(0),
         });
         let server_state = Arc::clone(&state);
@@ -88,6 +92,12 @@ impl MockS3Server {
     fn set_501_conditional(&self, enabled: bool) {
         self.state
             .reject_conditional_with_501
+            .store(enabled, Ordering::SeqCst);
+    }
+
+    fn set_409_conditional(&self, enabled: bool) {
+        self.state
+            .reject_conditional_with_409
             .store(enabled, Ordering::SeqCst);
     }
 
@@ -232,6 +242,9 @@ async fn handle_mock_s3_connection(
                             if state.reject_conditional_with_501.load(Ordering::SeqCst) {
                                 let err_xml = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>NotImplemented</Code><Message>If-None-Match is not implemented</Message></Error>".to_vec();
                                 ("501 Not Implemented", "application/xml", vec![], err_xml)
+                            } else if state.reject_conditional_with_409.load(Ordering::SeqCst) {
+                                let err_xml = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>ConditionalRequestConflict</Code><Message>A conflicting operation occurred</Message></Error>".to_vec();
+                                ("409 Conflict", "application/xml", vec![], err_xml)
                             } else {
                                 let mut objs = state.objects.lock();
                                 if let std::collections::btree_map::Entry::Vacant(e) =
@@ -940,6 +953,9 @@ async fn lease_offline_takeover_fences_original_host_and_persists_local_db() {
             case_policy: CasePolicy::Sensitive,
             allow_spotlight: true,
             key_store_config: KeyStoreConfig::Keychain,
+            s3_endpoint: None,
+            s3_region: None,
+            gdrive_account: None,
         },
         remote.as_ref(),
         Some(&keystore),
@@ -1240,4 +1256,429 @@ fn keystore_gdrive_credentials_roundtrip_and_zero_secrets_in_config_toml() {
         OpenDalRemoteStore::from_config(vol_cfg, "photos", Some(&kf_ks as &dyn KeyStore)).unwrap();
     assert_eq!(gdrive_store.profile(), BackendProfile::GDRIVE);
     assert!(!gdrive_store.profile().if_not_exists);
+}
+
+// ---------------------------------------------------------------------------
+// 5. Cycle 1 review hardening tests
+// ---------------------------------------------------------------------------
+
+struct GdriveMockTransport {
+    mode: &'static str,
+}
+
+impl HttpTransport for GdriveMockTransport {
+    async fn fetch(&self, req: Request<Buffer>) -> opendal::Result<Response<HttpBody>> {
+        let uri = req.uri().to_string();
+        if uri.contains("oauth2.googleapis.com/token") {
+            return match self.mode {
+                "invalid_grant" => {
+                    let payload = br#"{"error":"invalid_grant","error_description":"Token has been expired or revoked."}"#;
+                    let body = HttpBody::new(
+                        futures::stream::iter(std::iter::once(Ok(Buffer::from(
+                            payload.as_slice(),
+                        )))),
+                        Some(payload.len() as u64),
+                    );
+                    Ok(Response::builder()
+                        .status(StatusCode::BAD_REQUEST)
+                        .header(
+                            http::header::CONTENT_TYPE,
+                            HeaderValue::from_static("application/json"),
+                        )
+                        .body(body)
+                        .unwrap())
+                }
+                _ => {
+                    let payload = br#"{"access_token":"ya29.mock","expires_in":3600}"#;
+                    let body = HttpBody::new(
+                        futures::stream::iter(std::iter::once(Ok(Buffer::from(
+                            payload.as_slice(),
+                        )))),
+                        Some(payload.len() as u64),
+                    );
+                    Ok(Response::builder()
+                        .status(StatusCode::OK)
+                        .header(
+                            http::header::CONTENT_TYPE,
+                            HeaderValue::from_static("application/json"),
+                        )
+                        .body(body)
+                        .unwrap())
+                }
+            };
+        }
+
+        match self.mode {
+            "429_retry_after_1" => {
+                let payload = b"Too Many Requests";
+                let body = HttpBody::new(
+                    futures::stream::iter(std::iter::once(Ok(Buffer::from(payload.as_slice())))),
+                    Some(payload.len() as u64),
+                );
+                Ok(Response::builder()
+                    .status(StatusCode::TOO_MANY_REQUESTS)
+                    .header(http::header::RETRY_AFTER, HeaderValue::from_static("1"))
+                    .body(body)
+                    .unwrap())
+            }
+            "403_rate_limit_exceeded" => {
+                let payload =
+                    br#"{"error":{"code":403,"errors":[{"reason":"rateLimitExceeded"}]}}"#;
+                let body = HttpBody::new(
+                    futures::stream::iter(std::iter::once(Ok(Buffer::from(payload.as_slice())))),
+                    Some(payload.len() as u64),
+                );
+                Ok(Response::builder()
+                    .status(StatusCode::FORBIDDEN)
+                    .body(body)
+                    .unwrap())
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[tokio::test]
+async fn gdrive_store_detects_invalid_grant_and_exhausted_rate_limits() {
+    let creds = GdriveCredentials {
+        client_id: "cid".to_string(),
+        client_secret: "csec".to_string(),
+        refresh_token: "revoked-refresh".to_string(),
+    };
+
+    // 1. OAuth2 400 invalid_grant through real OpenDAL services-gdrive + reqsign-google 4.0.0
+    let store_revoked = OpenDalRemoteStore::from_gdrive_config(GdriveStoreConfig {
+        root: "/BottomlessTest".to_string(),
+        credentials: creds.clone(),
+        limiter: PriorityLimiterConfig {
+            requests_per_sec: 100.0,
+            burst_capacity: 10.0,
+            max_retries: 1,
+            base_backoff: Duration::from_millis(5),
+            max_backoff: Duration::from_millis(20),
+        },
+        custom_transport: Some(HttpTransporter::new(GdriveMockTransport {
+            mode: "invalid_grant",
+        })),
+    })
+    .unwrap();
+    let err = store_revoked.list("meta/leases/").await.unwrap_err();
+    assert!(
+        err.is_invalid_grant(),
+        "expected RemoteError::InvalidGrant, got {err:?}"
+    );
+    assert!(
+        !err.is_transport_or_availability(),
+        "invalid_grant must NOT be treated as offline/transport error"
+    );
+    assert!(err.to_string().contains("bottomless auth gdrive"));
+
+    // 2. 429 Retry-After: 1 respects real non-zero delay and maps to RemoteError::RateLimited
+    let store_429 = OpenDalRemoteStore::from_gdrive_config(GdriveStoreConfig {
+        root: "/BottomlessTest".to_string(),
+        credentials: creds.clone(),
+        limiter: PriorityLimiterConfig {
+            requests_per_sec: 100.0,
+            burst_capacity: 10.0,
+            max_retries: 1,
+            base_backoff: Duration::from_millis(5),
+            max_backoff: Duration::from_secs(2),
+        },
+        custom_transport: Some(HttpTransporter::new(GdriveMockTransport {
+            mode: "429_retry_after_1",
+        })),
+    })
+    .unwrap();
+    let started = Instant::now();
+    let err_429 = store_429.get("meta/volume.json").await.unwrap_err();
+    assert!(
+        started.elapsed() >= Duration::from_millis(850),
+        "Retry-After: 1 must actually sleep ~1s before retrying (elapsed {:?})",
+        started.elapsed()
+    );
+    assert!(
+        matches!(
+            err_429,
+            RemoteError::RateLimited {
+                retry_after_secs: Some(1),
+                ..
+            }
+        ),
+        "expected RateLimited with retry_after_secs=1, got {err_429:?}"
+    );
+    assert!(err_429.is_transport_or_availability());
+
+    // 3. 403 rateLimitExceeded after retries exhausted -> RemoteError::RateLimited (not PermissionDenied)
+    let store_403 = OpenDalRemoteStore::from_gdrive_config(GdriveStoreConfig {
+        root: "/BottomlessTest".to_string(),
+        credentials: creds,
+        limiter: PriorityLimiterConfig {
+            requests_per_sec: 100.0,
+            burst_capacity: 10.0,
+            max_retries: 1,
+            base_backoff: Duration::from_millis(5),
+            max_backoff: Duration::from_millis(20),
+        },
+        custom_transport: Some(HttpTransporter::new(GdriveMockTransport {
+            mode: "403_rate_limit_exceeded",
+        })),
+    })
+    .unwrap();
+    let err_403 = store_403.get("meta/volume.json").await.unwrap_err();
+    assert!(
+        matches!(err_403, RemoteError::RateLimited { .. }),
+        "expected RateLimited on exhausted 403 rateLimitExceeded, got {err_403:?}"
+    );
+}
+
+#[tokio::test]
+async fn offline_vfs_packer_fenced_on_reconnect_zero_cross_epoch_puts_and_edits_readable() {
+    let tmp = TempDir::new().unwrap();
+    let remote = Arc::new(FaultInjectingRemoteStore::new(Arc::new(
+        OpenDalRemoteStore::in_memory().unwrap(),
+    )));
+    let keystore = InMemoryKeyStore::new();
+    let clock = Arc::new(ManualClock::new(20_000_000_000));
+
+    let init = init_volume(
+        InitOptions {
+            name: "offline-vol".to_string(),
+            remote_uri: "memory://".to_string(),
+            config_dir: Some(tmp.path().join("cfg")),
+            data_dir: Some(tmp.path().join("data")),
+            case_policy: CasePolicy::Sensitive,
+            allow_spotlight: true,
+            key_store_config: KeyStoreConfig::Keychain,
+            s3_endpoint: None,
+            s3_region: None,
+            gdrive_account: None,
+        },
+        remote.as_ref(),
+        Some(&keystore),
+        clock.as_ref(),
+    )
+    .await
+    .unwrap();
+
+    let master_key = keystore.load_master_key(&init.volume_id).unwrap();
+    let keys = VolumeKeys::derive(&master_key, &init.volume_id);
+
+    // Host A opens LocalVfs and writes a > 4 KiB offline file.
+    let vfs =
+        Arc::new(LocalVfs::open_with_keys(&init.data_dir, keys.clone(), clock.clone()).unwrap());
+    let owner = PrincipalId {
+        uid: 1000,
+        gid: 1000,
+    };
+    let (attr, opened) = vfs
+        .create(
+            ROOT_INODE,
+            b"offline-edit.bin",
+            0o644,
+            OpenFlags::READ.union(OpenFlags::WRITE),
+            owner,
+        )
+        .unwrap();
+    let offline_payload = vec![0xABu8; 64 * 1024];
+    vfs.write(opened.fh, 0, &offline_payload).unwrap();
+    vfs.release(opened.fh).unwrap();
+    vfs.flush_all_staged().unwrap();
+
+    // Host B takes over with epoch 2 while Host A is offline.
+    let holder_b = Uuid::new_v4();
+    let b_lease = acquire_next_epoch(
+        remote.as_ref(),
+        init.volume_id,
+        &keys,
+        holder_b,
+        clock.as_ref(),
+        Duration::ZERO,
+    )
+    .await
+    .unwrap();
+    assert_eq!(b_lease.epoch, 2);
+
+    // Host A reconnects and runs Packer wired with LeaseManager.
+    let lease_manager = Arc::new(
+        LeaseManager::open(
+            &init.data_dir,
+            remote.clone(),
+            init.volume_id,
+            keys.clone(),
+            clock.clone(),
+        )
+        .unwrap(),
+    );
+    let fenced_flag = lease_manager.fenced_flag();
+    let packer = Packer::new(vfs.clone(), remote.clone(), PackerConfig::default())
+        .with_lease_manager(Arc::clone(&lease_manager));
+
+    let puts_before = remote.counts().put;
+    clock.advance_ns(120 * 1_000_000_000);
+    let tick_err = packer.tick().await.unwrap_err();
+    assert!(matches!(tick_err, PackerError::LeaseFenced));
+
+    let flush_err = packer.flush().await.unwrap_err();
+    assert!(matches!(flush_err, PackerError::LeaseFenced));
+
+    // Zero cross-epoch Pack PUTs occurred.
+    assert_eq!(remote.counts().put, puts_before);
+    assert!(lease_manager.is_fenced());
+    assert!(fenced_flag.load(Ordering::Acquire));
+    assert!(
+        read_local_lease_state(&init.data_dir.join("local.db"))
+            .unwrap()
+            .lease_fenced
+    );
+
+    // delete_batch_checked also refuses with LeaseError::Fenced and 0 deletes.
+    let deletes_before = remote.counts().delete;
+    assert!(matches!(
+        lease_manager
+            .delete_batch_checked(&["packs/000002_test.bpack"])
+            .await,
+        Err(LeaseError::Fenced { .. })
+    ));
+    assert_eq!(remote.counts().delete, deletes_before);
+
+    // Host A's local offline edits remain completely readable!
+    let ro = vfs.open(attr.inode, OpenFlags::READ).unwrap();
+    let read_back = vfs.read(ro.fh, 0, offline_payload.len() as u32).unwrap();
+    vfs.release(ro.fh).unwrap();
+    assert_eq!(read_back, offline_payload);
+}
+
+#[tokio::test]
+async fn lease_recovers_from_orphaned_claim_and_handles_s3_409_conflict() {
+    let server = MockS3Server::start().await;
+    let store = server.s3_store("claim-bucket", "vol-claim");
+    let volume_id = VolumeId::new_v4();
+    let keys = VolumeKeys::derive(&MasterKey::generate(), &volume_id);
+    let clock = ManualClock::new(100_000);
+
+    // Seed epoch 1 record AND an orphaned epoch 2 `.claim` (simulating crash before .json.enc write).
+    let rec1 = LeaseRecord {
+        volume_id,
+        epoch: 1,
+        holder_id: Uuid::new_v4(),
+        acquired_at_ns: clock.now_ns(),
+    };
+    let (p1, b1) = rec1.encrypt(&keys).unwrap();
+    store.put(&p1, b1).await.unwrap();
+    store
+        .put(&lease_claim_path(2), b"crashed-holder".to_vec())
+        .await
+        .unwrap();
+
+    // acquire_next_epoch must advance past the orphaned epoch 2 .claim to epoch 3!
+    let holder3 = Uuid::new_v4();
+    let acquired = acquire_next_epoch(&store, volume_id, &keys, holder3, &clock, Duration::ZERO)
+        .await
+        .expect("orphaned .claim must not deadlock acquire_next_epoch");
+    assert_eq!(acquired.epoch, 3);
+    assert_eq!(acquired.holder_id, holder3);
+
+    // Mock S3 409 ConditionalRequestConflict -> put_if_not_exists returns Ok(false) (Contention).
+    server.set_409_conditional(true);
+    let won = store
+        .put_if_not_exists("meta/leases/000004.claim", b"racer".to_vec())
+        .await
+        .unwrap();
+    assert!(!won, "S3 409 Conflict must map to Ok(false)");
+}
+
+#[tokio::test]
+async fn loopback_listener_ignores_favicon_and_empty_preconnect_before_callback() {
+    ensure_opendal_defaults();
+    let listener = LoopbackRedirectListener::bind().await.unwrap();
+    let redirect_uri = listener.redirect_uri().to_string();
+    let base_addr = redirect_uri
+        .strip_prefix("http://")
+        .unwrap()
+        .strip_suffix("/callback")
+        .unwrap()
+        .to_string();
+
+    let wait_task = tokio::spawn(async move {
+        listener
+            .wait_for_code_with_timeout("state-ok", Duration::from_secs(5))
+            .await
+    });
+
+    // 1. Empty speculative preconnect (connect + immediate drop).
+    let preconnect = tokio::net::TcpStream::connect(&base_addr).await.unwrap();
+    drop(preconnect);
+
+    // 2. Browser /favicon.ico probe -> receives 404 and listener keeps waiting.
+    let transport = HttpTransporter::default();
+    let fav_req = Request::builder()
+        .method(Method::GET)
+        .uri(format!("http://{base_addr}/favicon.ico"))
+        .body(Buffer::new())
+        .unwrap();
+    let fav_resp = transport.send(fav_req).await.unwrap();
+    assert_eq!(fav_resp.status(), StatusCode::NOT_FOUND);
+
+    // 3. Real /callback arrives and succeeds.
+    let cb_req = Request::builder()
+        .method(Method::GET)
+        .uri(format!("{redirect_uri}?code=final-code&state=state-ok"))
+        .body(Buffer::new())
+        .unwrap();
+    let cb_resp = transport.send(cb_req).await.unwrap();
+    assert_eq!(cb_resp.status(), StatusCode::OK);
+
+    assert_eq!(wait_task.await.unwrap().unwrap(), "final-code");
+}
+
+#[test]
+fn uri_validation_b2_default_endpoint_gdrive_case_and_retry_after_http_date() {
+    // Reject embedded userinfo in s3://, b2://, gdrive://
+    assert!(OpenDalRemoteStore::from_uri("s3://user:pass@bucket/prefix").is_err());
+    assert!(
+        OpenDalRemoteStore::from_uri("b2://user:pass@bucket/prefix?region=us-west-004").is_err()
+    );
+    let ks = InMemoryKeyStore::new();
+    let creds = GdriveCredentials {
+        client_id: "cid".into(),
+        client_secret: "csec".into(),
+        refresh_token: "rtok".into(),
+    };
+    store_gdrive_credentials(&ks, &gdrive_keystore_account("default"), &creds).unwrap();
+    assert!(
+        OpenDalRemoteStore::from_uri_with_keystore(
+            "gdrive://user:pass@MyFolder",
+            Some(&ks),
+            None,
+            None,
+            None,
+            None,
+        )
+        .is_err()
+    );
+
+    // b2:// with region defaults endpoint to https://s3.<region>.backblazeb2.com
+    let b2_ok = OpenDalRemoteStore::from_uri("b2://my-bucket/sub?region=us-west-004").unwrap();
+    assert_eq!(b2_ok.profile(), BackendProfile::B2);
+
+    // gdrive:// preserves case of leading folder segment
+    let gd = OpenDalRemoteStore::from_uri_with_keystore(
+        "gdrive://MyMixedCaseFolder/SubDir",
+        Some(&ks),
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(gd.root(), "/MyMixedCaseFolder/SubDir/");
+
+    // Retry-After HTTP-date parsing
+    let now = UNIX_EPOCH + Duration::from_secs(1_700_000_000); // Tue, 14 Nov 2023 22:13:20 GMT
+    let parsed = parse_retry_after_header("Tue, 14 Nov 2023 22:13:25 GMT", now);
+    assert_eq!(parsed, Some(Duration::from_secs(5)));
+    assert_eq!(
+        parse_retry_after_header("12", now),
+        Some(Duration::from_secs(12))
+    );
 }

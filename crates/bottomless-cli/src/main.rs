@@ -1,3 +1,4 @@
+use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -25,6 +26,7 @@ use bottomless_core::vfs::{CasePolicy, Vfs};
 use bottomless_fuse::platform::unmount_path;
 use bottomless_fuse::{MountConfig, mount_volume};
 use clap::{Parser, Subcommand, ValueEnum};
+use zeroize::Zeroize;
 
 const DEFAULT_PASSPHRASE_ENV: &str = "BOTTOMLESS_KEYFILE_PASSPHRASE";
 
@@ -65,7 +67,7 @@ enum AuthCommands {
     Gdrive(AuthGdriveArgs),
 }
 
-#[derive(Debug, Parser)]
+#[derive(Parser)]
 struct AuthGdriveArgs {
     /// OAuth2 client ID (must be reused on future `bottomless restore` for `drive.file` affinity)
     #[arg(long, env = "BOTTOMLESS_GDRIVE_CLIENT_ID")]
@@ -108,6 +110,27 @@ struct AuthGdriveArgs {
     token_endpoint: String,
 }
 
+impl Drop for AuthGdriveArgs {
+    fn drop(&mut self) {
+        self.client_secret.zeroize();
+    }
+}
+
+impl fmt::Debug for AuthGdriveArgs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuthGdriveArgs")
+            .field("client_id", &self.client_id)
+            .field("client_secret", &"<redacted>")
+            .field("volume", &self.volume)
+            .field("key_store", &self.key_store)
+            .field("keyfile", &self.keyfile)
+            .field("passphrase_env", &self.passphrase_env)
+            .field("config_dir", &self.config_dir)
+            .field("no_browser", &self.no_browser)
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum CasePolicyArg {
     Sensitive,
@@ -136,9 +159,21 @@ struct InitArgs {
     #[arg(long, default_value = "default")]
     name: String,
 
-    /// Remote storage URI (e.g. file:///path/to/remote or memory://)
+    /// Remote storage URI (e.g. s3://bucket/prefix, b2://bucket/prefix, gdrive://folder, file:///path, or memory://)
     #[arg(long)]
     remote: String,
+
+    /// Optional S3-compatible endpoint URL override (non-secret; stored in config.toml)
+    #[arg(long)]
+    s3_endpoint: Option<String>,
+
+    /// Optional S3-compatible region override (non-secret; stored in config.toml)
+    #[arg(long)]
+    s3_region: Option<String>,
+
+    /// Optional KeyStore account name for Google Drive OAuth credentials (non-secret)
+    #[arg(long)]
+    gdrive_account: Option<String>,
 
     /// Override per-Volume local data directory
     #[arg(long)]
@@ -333,7 +368,7 @@ async fn verify_remote_manifest(
     let raw = match remote.get(MANIFEST_REMOTE_PATH).await {
         Ok(bytes) => bytes,
         Err(err) => {
-            if allow_offline {
+            if allow_offline && err.is_transport_or_availability() {
                 eprintln!(
                     "warning: unable to reach remote manifest '{MANIFEST_REMOTE_PATH}' (starting offline): {err}"
                 );
@@ -360,6 +395,7 @@ async fn run_auth_gdrive(args: AuthGdriveArgs) -> Result<(), String> {
                 PlatformPaths::resolve(args.config_dir.clone(), None).map_err(|e| e.to_string())?;
             let keyfile_path = args
                 .keyfile
+                .clone()
                 .unwrap_or_else(|| paths.config_dir.join(format!("{}.key.json", args.volume)));
             let passphrase = std::env::var(&args.passphrase_env).map_err(|_| {
                 format!(
@@ -422,11 +458,13 @@ async fn run_auth_gdrive(args: AuthGdriveArgs) -> Result<(), String> {
 
     let account = gdrive_keystore_account(&args.volume);
     let creds = GdriveCredentials {
-        client_id: args.client_id,
-        client_secret: args.client_secret,
+        client_id: args.client_id.clone(),
+        client_secret: args.client_secret.clone(),
         refresh_token: tokens.refresh_token.clone(),
     };
     store_gdrive_credentials(keystore.as_ref(), &account, &creds).map_err(|e| e.to_string())?;
+    drop(creds);
+    drop(tokens);
 
     println!("Stored Google Drive OAuth2 credentials in KeyStore under account '{account}'.");
     println!();
@@ -439,6 +477,8 @@ fn try_open_browser(url: &str) {
     let _ = std::process::Command::new("open").arg(url).spawn();
     #[cfg(all(unix, not(target_os = "macos")))]
     let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    #[cfg(not(unix))]
+    let _ = url;
 }
 
 async fn run_init(args: InitArgs) -> Result<(), String> {
@@ -479,11 +519,17 @@ async fn run_init(args: InitArgs) -> Result<(), String> {
             KeyStoreArg::Env => (None, KeyStoreConfig::Env),
         };
 
+    let env_keystore_fallback = EnvKeyStore::from_env();
+    let remote_keystore: Option<&dyn KeyStore> = match keystore.as_deref() {
+        Some(ks) => Some(ks),
+        None => Some(&env_keystore_fallback),
+    };
     let remote = OpenDalRemoteStore::from_uri_with_keystore(
         &args.remote,
-        keystore.as_deref(),
-        None,
-        None,
+        remote_keystore,
+        args.s3_endpoint.as_deref(),
+        args.s3_region.as_deref(),
+        args.gdrive_account.as_deref(),
         Some(&args.name),
     )
     .map_err(|e| e.to_string())?;
@@ -498,6 +544,9 @@ async fn run_init(args: InitArgs) -> Result<(), String> {
             case_policy: args.case_policy.into(),
             allow_spotlight: args.allow_spotlight,
             key_store_config,
+            s3_endpoint: args.s3_endpoint,
+            s3_region: args.s3_region,
+            gdrive_account: args.gdrive_account,
         },
         &remote,
         keystore.as_deref(),
@@ -557,14 +606,16 @@ async fn run_mount(args: MountArgs) -> Result<(), String> {
     verify_remote_manifest(remote.as_ref(), &keys, true).await?;
 
     let clock = Arc::new(SystemClock::new());
-    let lease_manager = LeaseManager::open(
-        &vol_cfg.data_dir,
-        remote.clone(),
-        vol_cfg.volume_id,
-        keys.clone(),
-        clock.clone(),
-    )
-    .map_err(|e| e.to_string())?;
+    let lease_manager = Arc::new(
+        LeaseManager::open(
+            &vol_cfg.data_dir,
+            remote.clone(),
+            vol_cfg.volume_id,
+            keys.clone(),
+            clock.clone(),
+        )
+        .map_err(|e| e.to_string())?,
+    );
 
     let mut effective_readonly = args.readonly;
     if lease_manager.is_fenced() {
@@ -601,11 +652,14 @@ async fn run_mount(args: MountArgs) -> Result<(), String> {
     let vfs: Arc<dyn Vfs> = local_vfs.clone();
 
     let packer_and_handle = if !effective_readonly {
-        let packer = Arc::new(Packer::new(
-            local_vfs.clone(),
-            remote,
-            PackerConfig::for_data_dir(&vol_cfg.data_dir),
-        ));
+        let packer = Arc::new(
+            Packer::new(
+                local_vfs.clone(),
+                remote,
+                PackerConfig::for_data_dir(&vol_cfg.data_dir),
+            )
+            .with_lease_manager(Arc::clone(&lease_manager)),
+        );
         let handle = packer.clone().spawn_background();
         Some((packer, handle))
     } else {
@@ -615,6 +669,7 @@ async fn run_mount(args: MountArgs) -> Result<(), String> {
     let mut mount_cfg = MountConfig::new(args.volume.clone());
     mount_cfg.data_dir = Some(vol_cfg.data_dir.clone());
     mount_cfg.read_only = effective_readonly;
+    mount_cfg.fenced_flag = Some(lease_manager.fenced_flag());
 
     let mounted = match mount_volume(vfs, clock, &args.mountpoint, mount_cfg) {
         Ok(m) => m,
@@ -706,14 +761,16 @@ async fn run_flush(args: FlushArgs) -> Result<(), String> {
     verify_remote_manifest(remote.as_ref(), &keys, false).await?;
 
     let clock = Arc::new(SystemClock::new());
-    let lease_manager = LeaseManager::open(
-        &vol_cfg.data_dir,
-        remote.clone(),
-        vol_cfg.volume_id,
-        keys.clone(),
-        clock.clone(),
-    )
-    .map_err(|e| e.to_string())?;
+    let lease_manager = Arc::new(
+        LeaseManager::open(
+            &vol_cfg.data_dir,
+            remote.clone(),
+            vol_cfg.volume_id,
+            keys.clone(),
+            clock.clone(),
+        )
+        .map_err(|e| e.to_string())?,
+    );
     lease_manager
         .verify_lease_uncached()
         .await
@@ -723,7 +780,8 @@ async fn run_flush(args: FlushArgs) -> Result<(), String> {
         LocalVfs::open_with_keys(&vol_cfg.data_dir, keys, clock).map_err(|e| e.to_string())?,
     );
 
-    let packer = Packer::new(vfs, remote, PackerConfig::for_data_dir(&vol_cfg.data_dir));
+    let packer = Packer::new(vfs, remote, PackerConfig::for_data_dir(&vol_cfg.data_dir))
+        .with_lease_manager(lease_manager);
     let summary = packer.flush().await.map_err(|e| e.to_string())?;
 
     println!(
