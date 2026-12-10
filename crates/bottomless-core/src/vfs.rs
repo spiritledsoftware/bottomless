@@ -8,6 +8,18 @@ use unicode_normalization::UnicodeNormalization;
 /// Root directory inode number (`/`).
 pub const ROOT_INODE: InodeId = InodeId(1);
 
+/// Maximum size in bytes of an `Inline Payload` stored directly in `meta.db`.
+pub const INLINE_MAX_BYTES: usize = 4096;
+
+/// Default virtual capacity reported by `statfs` (`1 PiB`).
+pub const DEFAULT_VIRTUAL_CAPACITY_BYTES: u64 = 1024 * 1024 * 1024 * 1024 * 1024;
+
+/// Default block/fragment size reported by `statfs` (`4 KiB`).
+pub const VFS_BLOCK_SIZE: u32 = 4096;
+
+/// Maximum filename length in bytes reported by `statfs` and enforced on entries.
+pub const VFS_MAX_NAME_LEN: u32 = 255;
+
 /// Opaque inode identifier within a Volume.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct InodeId(pub u64);
@@ -15,6 +27,10 @@ pub struct InodeId(pub u64);
 /// Opaque open-file handle identifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct FileHandle(pub u64);
+
+/// Opaque POSIX byte-range lock owner identifier (e.g., FUSE `lock_owner`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct LockOwner(pub u64);
 
 /// Filesystem node kind stored in `inodes.kind`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -28,6 +44,17 @@ pub enum NodeKind {
 impl NodeKind {
     pub const fn as_db_i64(self) -> i64 {
         self as i64
+    }
+
+    pub fn try_from_db_i64(value: i64) -> Result<Self, VfsError> {
+        match value {
+            1 => Ok(Self::RegularFile),
+            2 => Ok(Self::Directory),
+            3 => Ok(Self::Symlink),
+            other => Err(VfsError::Io(format!(
+                "unknown inode kind in meta.db: {other}"
+            ))),
+        }
     }
 }
 
@@ -49,6 +76,10 @@ impl InodeFlags {
 
     pub const fn contains(self, other: Self) -> bool {
         (self.0 & other.0) == other.0
+    }
+
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
     }
 }
 
@@ -78,6 +109,14 @@ impl OpenFlags {
     }
 }
 
+/// Result of opening or creating a file handle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenResult {
+    pub fh: FileHandle,
+    /// Current `inodes.write_generation` at open time so FUSE adapters can gate `FOPEN_KEEP_CACHE`.
+    pub write_generation: u64,
+}
+
 /// OS-agnostic owner identity decoupled from platform-specific `uid_t`/`gid_t` structs.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PrincipalId {
@@ -99,6 +138,16 @@ impl CasePolicy {
         match self {
             Self::Sensitive => "sensitive",
             Self::Insensitive => "insensitive",
+        }
+    }
+
+    pub fn from_db_str(value: &str) -> Result<Self, VfsError> {
+        match value {
+            "sensitive" => Ok(Self::Sensitive),
+            "insensitive" => Ok(Self::Insensitive),
+            other => Err(VfsError::Io(format!(
+                "unknown case_policy in meta.db: {other}"
+            ))),
         }
     }
 }
@@ -126,6 +175,49 @@ pub struct FileAttr {
     pub generation: u64,
 }
 
+/// Platform-neutral owner update passed inside [`SetAttr`], decoupled from raw OS fields.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct OwnerUpdate {
+    pub uid: Option<u32>,
+    pub gid: Option<u32>,
+}
+
+impl OwnerUpdate {
+    pub const fn from_principal(principal: PrincipalId) -> Self {
+        Self {
+            uid: Some(principal.uid),
+            gid: Some(principal.gid),
+        }
+    }
+
+    pub const fn uid(uid: u32) -> Self {
+        Self {
+            uid: Some(uid),
+            gid: None,
+        }
+    }
+
+    pub const fn gid(gid: u32) -> Self {
+        Self {
+            uid: None,
+            gid: Some(gid),
+        }
+    }
+}
+
+/// Partial attribute update passed to [`Vfs::setattr`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetAttr {
+    pub mode: Option<u32>,
+    pub owner: Option<OwnerUpdate>,
+    pub size: Option<u64>,
+    pub atime_ns: Option<i64>,
+    pub mtime_ns: Option<i64>,
+    pub ctime_ns: Option<i64>,
+    pub crtime_ns: Option<i64>,
+    pub flags: Option<InodeFlags>,
+}
+
 /// Platform-neutral directory entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DirEntry {
@@ -133,6 +225,96 @@ pub struct DirEntry {
     pub inode: InodeId,
     pub kind: NodeKind,
     pub name: String,
+}
+
+/// Directory entry bundled with its [`FileAttr`] for `readdirplus`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirEntryPlus {
+    pub entry: DirEntry,
+    pub attr: FileAttr,
+}
+
+/// Extended attribute creation/replacement mode for [`Vfs::setxattr`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum XattrFlags {
+    #[default]
+    CreateOrReplace,
+    Create,
+    Replace,
+}
+
+/// BSD `flock` lock kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum FlockKind {
+    Shared,
+    Exclusive,
+    Unlock,
+}
+
+/// BSD `flock` operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct FlockOp {
+    pub kind: FlockKind,
+    pub non_blocking: bool,
+}
+
+impl FlockOp {
+    pub const fn shared(non_blocking: bool) -> Self {
+        Self {
+            kind: FlockKind::Shared,
+            non_blocking,
+        }
+    }
+
+    pub const fn exclusive(non_blocking: bool) -> Self {
+        Self {
+            kind: FlockKind::Exclusive,
+            non_blocking,
+        }
+    }
+
+    pub const fn unlock() -> Self {
+        Self {
+            kind: FlockKind::Unlock,
+            non_blocking: true,
+        }
+    }
+}
+
+/// POSIX `fcntl` byte-range lock kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ByteRangeLockKind {
+    Shared,
+    Exclusive,
+    Unlock,
+}
+
+/// POSIX `fcntl` byte-range lock descriptor using inclusive `[start, end]` bounds.
+///
+/// An `end` of `u64::MAX` represents "through EOF" (matching POSIX `l_len == 0`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ByteRangeLock {
+    pub start: u64,
+    pub end: u64,
+    pub kind: ByteRangeLockKind,
+    pub pid: u32,
+}
+
+impl ByteRangeLock {
+    /// Construct a lock from POSIX `(start, len)` where `len == 0` means to EOF (`u64::MAX`).
+    pub const fn from_offset_len(start: u64, len: u64, kind: ByteRangeLockKind, pid: u32) -> Self {
+        let end = if len == 0 {
+            u64::MAX
+        } else {
+            start.saturating_add(len - 1)
+        };
+        Self {
+            start,
+            end,
+            kind,
+            pid,
+        }
+    }
 }
 
 /// Platform-neutral filesystem capacity statistics.
@@ -167,6 +349,27 @@ pub enum VfsError {
     /// Structurally invalid filename component (maps to `EINVAL`).
     #[error("invalid filename: {0}")]
     InvalidName(String),
+    /// Filename exceeds `VFS_MAX_NAME_LEN` bytes (maps to `ENAMETOOLONG`).
+    #[error("filename exceeds maximum length")]
+    NameTooLong,
+    /// Invalid argument or operation precondition (maps to `EINVAL`).
+    #[error("invalid argument: {0}")]
+    InvalidArgument(String),
+    /// Invalid or closed file handle (maps to `EBADF`).
+    #[error("bad file handle")]
+    BadFileHandle,
+    /// Non-blocking operation would block (maps to `EAGAIN`/`EWOULDBLOCK`).
+    #[error("operation would block")]
+    WouldBlock,
+    /// Blocking lock acquisition would cause a deadlock (maps to `EDEADLK`).
+    #[error("resource deadlock avoided")]
+    Deadlock,
+    /// Requested extended attribute does not exist (maps to `ENODATA`/`ENOATTR`).
+    #[error("no data available")]
+    NoData,
+    /// Write or truncate exceeds supported file size (maps to `EFBIG`).
+    #[error("file too large")]
+    FileTooLarge,
     #[error("permission denied")]
     PermissionDenied,
     #[error("no space left on device")]
@@ -182,6 +385,9 @@ pub enum VfsError {
 pub fn validate_filename_bytes(raw: &[u8]) -> Result<&str, VfsError> {
     let name = std::str::from_utf8(raw).map_err(|_| VfsError::InvalidUtf8)?;
     validate_filename(name)?;
+    if name.len() > VFS_MAX_NAME_LEN as usize {
+        return Err(VfsError::NameTooLong);
+    }
     Ok(name)
 }
 
@@ -208,6 +414,18 @@ pub fn validate_filename(name: &str) -> Result<(), VfsError> {
     Ok(())
 }
 
+/// Validate raw xattr name bytes: valid UTF-8, non-empty, no NUL bytes.
+pub fn validate_xattr_name(raw: &[u8]) -> Result<&str, VfsError> {
+    let name = std::str::from_utf8(raw).map_err(|_| VfsError::InvalidUtf8)?;
+    if name.is_empty() {
+        return Err(VfsError::InvalidName("empty xattr name".into()));
+    }
+    if name.contains('\0') {
+        return Err(VfsError::InvalidName("xattr name contains NUL byte".into()));
+    }
+    Ok(name)
+}
+
 /// Compute `dentries.name_folded`: NFC normalization, plus Unicode simple
 /// case-folding (`CaseFolding.txt` status `C` + `S`) when
 /// `case_policy == CasePolicy::Insensitive`, followed by NFC normalization.
@@ -225,35 +443,78 @@ pub fn fold_filename(name: &str, policy: CasePolicy) -> String {
 /// consumed by mount adapters (`bottomless-fuse`, future FSKit / WinFsp).
 pub trait Vfs: Send + Sync {
     fn statfs(&self) -> Result<StatFs, VfsError>;
-    fn lookup(&self, parent: InodeId, name: &str) -> Result<FileAttr, VfsError>;
+    fn lookup(&self, parent: InodeId, name: &[u8]) -> Result<FileAttr, VfsError>;
     fn getattr(&self, inode: InodeId) -> Result<FileAttr, VfsError>;
+    fn setattr(&self, inode: InodeId, attr: SetAttr) -> Result<FileAttr, VfsError>;
     fn readdir(&self, inode: InodeId, offset: u64) -> Result<Vec<DirEntry>, VfsError>;
-    fn open(&self, inode: InodeId, flags: OpenFlags) -> Result<FileHandle, VfsError>;
+    fn readdirplus(&self, inode: InodeId, offset: u64) -> Result<Vec<DirEntryPlus>, VfsError>;
+    fn open(&self, inode: InodeId, flags: OpenFlags) -> Result<OpenResult, VfsError>;
     fn read(&self, fh: FileHandle, offset: u64, size: u32) -> Result<Vec<u8>, VfsError>;
     fn write(&self, fh: FileHandle, offset: u64, data: &[u8]) -> Result<u32, VfsError>;
     fn create(
         &self,
         parent: InodeId,
-        name: &str,
+        name: &[u8],
         mode: u32,
+        flags: OpenFlags,
         owner: PrincipalId,
-    ) -> Result<(FileAttr, FileHandle), VfsError>;
+    ) -> Result<(FileAttr, OpenResult), VfsError>;
     fn mkdir(
         &self,
         parent: InodeId,
-        name: &str,
+        name: &[u8],
         mode: u32,
         owner: PrincipalId,
     ) -> Result<FileAttr, VfsError>;
-    fn unlink(&self, parent: InodeId, name: &str) -> Result<(), VfsError>;
-    fn rmdir(&self, parent: InodeId, name: &str) -> Result<(), VfsError>;
+    fn unlink(&self, parent: InodeId, name: &[u8]) -> Result<(), VfsError>;
+    fn rmdir(&self, parent: InodeId, name: &[u8]) -> Result<(), VfsError>;
     fn rename(
         &self,
         parent: InodeId,
-        name: &str,
+        name: &[u8],
         new_parent: InodeId,
-        new_name: &str,
+        new_name: &[u8],
     ) -> Result<(), VfsError>;
+    fn link(
+        &self,
+        inode: InodeId,
+        new_parent: InodeId,
+        new_name: &[u8],
+    ) -> Result<FileAttr, VfsError>;
+    fn symlink(
+        &self,
+        parent: InodeId,
+        name: &[u8],
+        target: &[u8],
+        owner: PrincipalId,
+    ) -> Result<FileAttr, VfsError>;
+    fn readlink(&self, inode: InodeId) -> Result<Vec<u8>, VfsError>;
+    fn setxattr(
+        &self,
+        inode: InodeId,
+        name: &[u8],
+        value: &[u8],
+        flags: XattrFlags,
+    ) -> Result<(), VfsError>;
+    fn getxattr(&self, inode: InodeId, name: &[u8]) -> Result<Vec<u8>, VfsError>;
+    fn listxattr(&self, inode: InodeId) -> Result<Vec<String>, VfsError>;
+    fn removexattr(&self, inode: InodeId, name: &[u8]) -> Result<(), VfsError>;
+    fn flock(&self, fh: FileHandle, op: FlockOp) -> Result<(), VfsError>;
+    fn getlk(
+        &self,
+        inode: InodeId,
+        owner: LockOwner,
+        lock: ByteRangeLock,
+    ) -> Result<Option<ByteRangeLock>, VfsError>;
+    fn setlk(
+        &self,
+        inode: InodeId,
+        owner: LockOwner,
+        lock: ByteRangeLock,
+        blocking: bool,
+    ) -> Result<(), VfsError>;
+    fn release_posix_locks(&self, inode: InodeId, owner: LockOwner) -> Result<(), VfsError>;
     fn fsync(&self, fh: FileHandle, datasync: bool) -> Result<(), VfsError>;
+    fn fsyncdir(&self, inode: InodeId, datasync: bool) -> Result<(), VfsError>;
     fn release(&self, fh: FileHandle) -> Result<(), VfsError>;
 }
