@@ -5,6 +5,25 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use unicode_normalization::UnicodeNormalization;
 
+use crate::crypto::ChunkId;
+
+/// A logical byte range of a regular file backed either by an immutable [`ChunkId`]
+/// or a sparse zero hole (`chunk_id == None`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FileExtent {
+    pub logical_offset: u64,
+    pub length: u64,
+    pub chunk_id: Option<ChunkId>,
+    pub chunk_offset: u32,
+}
+
+impl FileExtent {
+    #[inline]
+    pub const fn end(&self) -> u64 {
+        self.logical_offset.saturating_add(self.length)
+    }
+}
+
 /// Root directory inode number (`/`).
 pub const ROOT_INODE: InodeId = InodeId(1);
 

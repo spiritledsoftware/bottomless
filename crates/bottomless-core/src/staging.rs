@@ -1,0 +1,948 @@
+//! Per-inode write staging (`work/<inode>.dat`), sparse hole detection, and bounded
+//! resynchronizing FastCDC re-chunking (DESIGN.md §5).
+
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read};
+use std::os::unix::fs::FileExt;
+use std::os::unix::io::AsRawFd;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+
+use crate::chunker::{CHUNK_MAX_BYTES, chunk_stream};
+use crate::crypto::{ChunkId, VolumeKeys};
+use crate::local_cache::LocalCache;
+use crate::vfs::{FileExtent, INLINE_MAX_BYTES, InodeId, VfsError};
+
+/// Durable host-local staging metadata persisted in `local.db`'s `active_write_files.stage_meta`
+/// so mount-time crash recovery restores exact `valid_base_len`, `staged_size`, and sub-block
+/// `dirty_ranges` without block-aligned `SEEK_DATA` ambiguity.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StageMeta {
+    pub valid_base_len: u64,
+    pub staged_size: u64,
+    pub dirty_ranges: Vec<(u64, u64)>,
+    pub mtime_ns: i64,
+    pub ctime_ns: i64,
+}
+
+/// Mutable open-file staging state held under an inode's per-inode state lock.
+#[derive(Debug)]
+pub struct StagedFile {
+    pub inode: InodeId,
+    pub work_path: PathBuf,
+    pub work_rel_path: String,
+    pub file: File,
+    /// Current logical file size.
+    pub staged_size: u64,
+    /// Base extents captured when staging started (untouched bytes `< valid_base_len` read from here).
+    pub base_extents: Vec<FileExtent>,
+    /// Minimum size the file has been truncated down to since staging began.
+    /// Any bytes in `base_extents` at or beyond `valid_base_len` are discarded.
+    pub valid_base_len: u64,
+    /// Sorted, non-overlapping, coalesced byte intervals `[start, end)` written into `work/<inode>.dat`.
+    pub dirty_ranges: Vec<(u64, u64)>,
+    /// Whether `fsync()` was called on this staged file (requires `fdatasync(meta.db-wal)` on seal).
+    pub was_fsynced: bool,
+    pub dirty_since_ns: i64,
+    pub mtime_ns: i64,
+    pub ctime_ns: i64,
+    /// Deadline (`now_ns + debounce`) after last writable handle closes; `None` while open for write.
+    pub seal_after_ns: Option<i64>,
+}
+
+/// Output of preparing a [`StagedFile`] for sealing into `Local Cache` + `meta.db`.
+#[derive(Debug)]
+pub enum SealPlan {
+    /// Final size `<= INLINE_MAX_BYTES`: store directly in `inline_payloads`.
+    Inline(Vec<u8>),
+    /// Final size `> INLINE_MAX_BYTES`: commit `Dirty Chunks` + `pending_file_extents`.
+    Chunks {
+        extents: Vec<FileExtent>,
+        new_chunks: Vec<(ChunkId, Vec<u8>)>,
+    },
+}
+
+/// Per-inode state slot protected by an individual `Mutex` so `(read, write, setattr, fsync, seal)`
+/// on the same inode serialize cleanly while unrelated inodes run in parallel.
+#[derive(Debug, Default)]
+pub struct InodeStageSlot {
+    pub stage: Option<StagedFile>,
+}
+
+/// Table of per-inode staging locks.
+#[derive(Debug, Default)]
+pub struct StagingTable {
+    slots: Mutex<HashMap<InodeId, Arc<Mutex<InodeStageSlot>>>>,
+}
+
+impl StagingTable {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Return the per-inode lock slot for `inode`, creating one if absent.
+    pub fn slot(&self, inode: InodeId) -> Arc<Mutex<InodeStageSlot>> {
+        let mut map = self.slots.lock();
+        map.entry(inode)
+            .or_insert_with(|| Arc::new(Mutex::new(InodeStageSlot::default())))
+            .clone()
+    }
+
+    /// Return the per-inode slot only if one already exists (avoids allocating for read-only cold inodes).
+    pub fn get_existing_slot(&self, inode: InodeId) -> Option<Arc<Mutex<InodeStageSlot>>> {
+        self.slots.lock().get(&inode).cloned()
+    }
+
+    /// Remove an inode's slot from the table if it has no active `StagedFile` and no other holders.
+    pub fn prune_if_idle(&self, inode: InodeId) {
+        let mut map = self.slots.lock();
+        let should_remove = map.get(&inode).is_some_and(|slot| {
+            Arc::strong_count(slot) == 1
+                && slot.try_lock().is_some_and(|guard| guard.stage.is_none())
+        });
+        if should_remove {
+            map.remove(&inode);
+        }
+    }
+
+    /// Snapshot all inode IDs that currently have an active slot in the table.
+    pub fn active_inodes(&self) -> Vec<InodeId> {
+        self.slots.lock().keys().copied().collect()
+    }
+
+    /// Fast attribute overlay `(staged_size, mtime_ns, ctime_ns)` if `inode` is currently staged.
+    pub fn staged_attr_overlay(&self, inode: InodeId) -> Option<(u64, i64, i64)> {
+        let slot = self.get_existing_slot(inode)?;
+        let guard = slot.lock();
+        guard
+            .stage
+            .as_ref()
+            .map(|s| (s.staged_size, s.mtime_ns, s.ctime_ns))
+    }
+}
+
+impl StagedFile {
+    /// Create a fresh working file `work/<inode>.dat` for `inode`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create(
+        local_cache: &LocalCache,
+        inode: InodeId,
+        initial_size: u64,
+        base_extents: Vec<FileExtent>,
+        initial_inline_bytes: Option<&[u8]>,
+        now_ns: i64,
+    ) -> Result<Self, VfsError> {
+        let work_path = local_cache.work_file_path(inode);
+        let work_rel_path = LocalCache::work_rel_path(inode);
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&work_path)
+            .map_err(|e| {
+                VfsError::Io(format!(
+                    "failed to open work file {}: {e}",
+                    work_path.display()
+                ))
+            })?;
+
+        let mut dirty_ranges = Vec::new();
+        let mut valid_base_len = initial_size;
+
+        if let Some(inline) = initial_inline_bytes {
+            if !inline.is_empty() {
+                file.write_all_at(inline, 0)
+                    .map_err(|e| VfsError::Io(format!("seed work file from inline failed: {e}")))?;
+                dirty_ranges.push((0, inline.len() as u64));
+            }
+            valid_base_len = 0;
+        }
+
+        if initial_size > 0 {
+            file.set_len(initial_size)
+                .map_err(|e| VfsError::Io(format!("set_len work file failed: {e}")))?;
+        }
+
+        let stage = Self {
+            inode,
+            work_path,
+            work_rel_path,
+            file,
+            staged_size: initial_size,
+            base_extents,
+            valid_base_len,
+            dirty_ranges,
+            was_fsynced: false,
+            dirty_since_ns: now_ns,
+            mtime_ns: now_ns,
+            ctime_ns: now_ns,
+            seal_after_ns: None,
+        };
+        stage.persist_stage_meta(local_cache)?;
+        Ok(stage)
+    }
+
+    /// Persist exact staging metadata to `local.db`'s `active_write_files.stage_meta`.
+    pub fn persist_stage_meta(&self, local_cache: &LocalCache) -> Result<(), VfsError> {
+        let meta = StageMeta {
+            valid_base_len: self.valid_base_len,
+            staged_size: self.staged_size,
+            dirty_ranges: self.dirty_ranges.clone(),
+            mtime_ns: self.mtime_ns,
+            ctime_ns: self.ctime_ns,
+        };
+        let json = serde_json::to_string(&meta)
+            .map_err(|e| VfsError::Io(format!("serialize stage_meta failed: {e}")))?;
+        local_cache.upsert_active_write_file(
+            self.inode,
+            &self.work_rel_path,
+            self.dirty_since_ns,
+            Some(&json),
+        )
+    }
+
+    /// Open a surviving `work/<inode>.dat` during mount-time crash recovery.
+    ///
+    /// Uses persisted [`StageMeta`] from `local.db` when present (preserving exact sub-block
+    /// `dirty_ranges` and `valid_base_len` across `O_TRUNC` + sparse extensions), falling back
+    /// to `SEEK_DATA`/`SEEK_HOLE` only when no `stage_meta` was recorded.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_for_recovery(
+        local_cache: &LocalCache,
+        inode: InodeId,
+        base_extents: Vec<FileExtent>,
+        dirty_since_ns: i64,
+        fallback_mtime_ns: i64,
+        fallback_ctime_ns: i64,
+        stage_meta_json: Option<&str>,
+    ) -> Result<Self, VfsError> {
+        let work_path = local_cache.work_file_path(inode);
+        let work_rel_path = LocalCache::work_rel_path(inode);
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&work_path)
+            .map_err(|e| {
+                VfsError::Io(format!(
+                    "failed to open work file {} for recovery: {e}",
+                    work_path.display()
+                ))
+            })?;
+
+        let file_len = file
+            .metadata()
+            .map_err(|e| VfsError::Io(format!("stat work file failed: {e}")))?
+            .len();
+
+        let (staged_size, valid_base_len, dirty_ranges, mtime_ns, ctime_ns) = if let Some(json) =
+            stage_meta_json
+            && let Ok(mut meta) = serde_json::from_str::<StageMeta>(json)
+        {
+            // Crash safety: if a crash occurred after `file.set_len(smaller)` and before
+            // `persist_stage_meta`, clamp `dirty_ranges` to actual `file_len` so `read_exact_at`
+            // can never hit `UnexpectedEof` and brick mount. Unwritten bytes beyond `file_len`
+            // (e.g. sparse extension) remain readable as zeros.
+            clip_dirty_ranges(&mut meta.dirty_ranges, file_len);
+            (
+                meta.staged_size,
+                meta.valid_base_len,
+                meta.dirty_ranges,
+                meta.mtime_ns,
+                meta.ctime_ns,
+            )
+        } else {
+            let detected = detect_data_ranges(&file, file_len)
+                .map_err(|e| VfsError::Io(format!("SEEK_DATA recovery failed: {e}")))?;
+            let base_len = base_extents.last().map_or(0, FileExtent::end);
+            (
+                file_len,
+                base_len.min(file_len),
+                detected,
+                fallback_mtime_ns,
+                fallback_ctime_ns,
+            )
+        };
+
+        Ok(Self {
+            inode,
+            work_path,
+            work_rel_path,
+            file,
+            staged_size,
+            base_extents,
+            valid_base_len,
+            dirty_ranges,
+            was_fsynced: true,
+            dirty_since_ns,
+            mtime_ns,
+            ctime_ns,
+            seal_after_ns: Some(0),
+        })
+    }
+
+    /// Write `data` at `offset` into `work/<inode>.dat` and record `[offset, offset + data.len())`
+    /// as dirty.
+    pub fn write_at(&mut self, offset: u64, data: &[u8], now_ns: i64) -> Result<(), VfsError> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        let end = offset
+            .checked_add(data.len() as u64)
+            .ok_or(VfsError::FileTooLarge)?;
+
+        self.file
+            .write_all_at(data, offset)
+            .map_err(|e| VfsError::Io(format!("pwrite work file failed: {e}")))?;
+
+        insert_dirty_range(&mut self.dirty_ranges, offset, end);
+        if end > self.staged_size {
+            self.staged_size = end;
+        }
+        self.mtime_ns = now_ns;
+        self.ctime_ns = now_ns;
+        self.seal_after_ns = None;
+        Ok(())
+    }
+
+    /// Truncate or sparsely extend the staged file to `new_size` without writing zero bytes.
+    pub fn truncate(
+        &mut self,
+        new_size: u64,
+        mtime_ns: i64,
+        ctime_ns: i64,
+    ) -> Result<(), VfsError> {
+        self.file
+            .set_len(new_size)
+            .map_err(|e| VfsError::Io(format!("ftruncate work file failed: {e}")))?;
+
+        if new_size < self.staged_size {
+            self.valid_base_len = self.valid_base_len.min(new_size);
+            clip_dirty_ranges(&mut self.dirty_ranges, new_size);
+        }
+        self.staged_size = new_size;
+        self.mtime_ns = mtime_ns;
+        self.ctime_ns = ctime_ns;
+        Ok(())
+    }
+
+    /// Read up to `size` bytes starting at `offset`, combining dirty ranges in `work/<inode>.dat`,
+    /// untouched base extents in `LocalCache`, and sparse zero holes.
+    pub fn read_at(
+        &self,
+        offset: u64,
+        size: usize,
+        local_cache: &LocalCache,
+    ) -> Result<Vec<u8>, VfsError> {
+        if offset >= self.staged_size || size == 0 {
+            return Ok(Vec::new());
+        }
+        let to_read = (self.staged_size - offset).min(size as u64) as usize;
+        let mut out = vec![0u8; to_read];
+
+        let mut pos = offset;
+        let end = offset + to_read as u64;
+        while pos < end {
+            let out_idx = (pos - offset) as usize;
+            let remaining = (end - pos) as usize;
+
+            if let Some((_, d_end)) = find_dirty_containing(&self.dirty_ranges, pos) {
+                let take = (d_end - pos).min(remaining as u64) as usize;
+                self.file
+                    .read_exact_at(&mut out[out_idx..out_idx + take], pos)
+                    .map_err(|e| VfsError::Io(format!("pread work file failed: {e}")))?;
+                pos += take as u64;
+                continue;
+            }
+
+            // Compute upper bound before next dirty range or end of read.
+            let next_dirty_start = next_dirty_after(&self.dirty_ranges, pos).unwrap_or(end);
+            let seg_end = end.min(next_dirty_start);
+
+            if pos < self.valid_base_len {
+                let base_limit = seg_end.min(self.valid_base_len);
+                if let Some(ext) = find_extent_containing(&self.base_extents, pos) {
+                    let ext_take = (ext.end().min(base_limit) - pos) as usize;
+                    if let Some(chunk_id) = ext.chunk_id {
+                        let chunk_off = ext.chunk_offset as u64 + (pos - ext.logical_offset);
+                        local_cache.read_chunk_exact(
+                            &chunk_id,
+                            chunk_off,
+                            &mut out[out_idx..out_idx + ext_take],
+                        )?;
+                    }
+                    // Sparse hole in base_extents: `out` is already zero-initialized.
+                    pos += ext_take as u64;
+                    continue;
+                }
+            }
+
+            // Unmaterialized sparse hole: `out` is already zero-initialized.
+            pos = seg_end;
+        }
+
+        Ok(out)
+    }
+
+    /// Sync `work/<inode>.dat` to disk and mark `was_fsynced = true`.
+    pub fn sync_work_file(&mut self) -> Result<(), VfsError> {
+        self.file
+            .sync_data()
+            .map_err(|e| VfsError::Io(format!("fsync work file failed: {e}")))?;
+        self.was_fsynced = true;
+        Ok(())
+    }
+
+    /// Unlink `work/<inode>.dat` from disk (ignoring `NotFound`).
+    pub fn remove_work_file(&self) {
+        let _ = fs::remove_file(&self.work_path);
+    }
+}
+
+/// Read up to `size` bytes from an immutable extent list served via `LocalCache`.
+pub fn read_from_extents(
+    extents: &[FileExtent],
+    file_size: u64,
+    offset: u64,
+    size: usize,
+    local_cache: &LocalCache,
+) -> Result<Vec<u8>, VfsError> {
+    if offset >= file_size || size == 0 {
+        return Ok(Vec::new());
+    }
+    let to_read = (file_size - offset).min(size as u64) as usize;
+    let mut out = vec![0u8; to_read];
+
+    let mut pos = offset;
+    let end = offset + to_read as u64;
+    while pos < end {
+        let out_idx = (pos - offset) as usize;
+        let remaining = end - pos;
+        if let Some(ext) = find_extent_containing(extents, pos) {
+            let take = (ext.end() - pos).min(remaining) as usize;
+            if let Some(chunk_id) = ext.chunk_id {
+                let chunk_off = ext.chunk_offset as u64 + (pos - ext.logical_offset);
+                local_cache.read_chunk_exact(
+                    &chunk_id,
+                    chunk_off,
+                    &mut out[out_idx..out_idx + take],
+                )?;
+            }
+            pos += take as u64;
+        } else {
+            // Gap between extents or past last extent is a sparse zero hole.
+            let next_start = extents
+                .iter()
+                .find(|e| e.logical_offset > pos)
+                .map_or(end, |e| e.logical_offset.min(end));
+            pos = next_start.max(pos + 1);
+        }
+    }
+
+    Ok(out)
+}
+
+/// Compute the sealed representation ([`SealPlan::Inline`] or [`SealPlan::Chunks`]) for a
+/// [`StagedFile`], using:
+/// - Pure-append optimization (materializing only the tail `Chunk`, leaving prefix untouched)
+/// - Bounded resynchronizing FastCDC re-chunking on mid-file/header edits
+/// - Sparse hole emission (`chunk_id = None`) without reading or hashing zero pages
+pub fn compute_sealed_extents(
+    stage: &StagedFile,
+    local_cache: &LocalCache,
+    keys: &VolumeKeys,
+) -> Result<SealPlan, VfsError> {
+    if stage.staged_size <= INLINE_MAX_BYTES as u64 {
+        let data = stage.read_at(0, stage.staged_size as usize, local_cache)?;
+        return Ok(SealPlan::Inline(data));
+    }
+
+    let staged_size = stage.staged_size;
+    let clip_len = stage.valid_base_len.min(staged_size);
+
+    // Clip base_extents to `clip_len`. Track if the final data chunk was truncated mid-chunk
+    // (in which case it must be re-hashed as a smaller tail chunk).
+    let mut clipped_base: Vec<FileExtent> = Vec::new();
+    let mut truncated_tail_start: Option<u64> = None;
+    for ext in &stage.base_extents {
+        if ext.logical_offset >= clip_len {
+            break;
+        }
+        if ext.end() <= clip_len {
+            clipped_base.push(*ext);
+        } else {
+            let new_len = clip_len - ext.logical_offset;
+            if ext.chunk_id.is_some() {
+                truncated_tail_start = Some(ext.logical_offset);
+            }
+            clipped_base.push(FileExtent {
+                logical_offset: ext.logical_offset,
+                length: new_len,
+                chunk_id: ext.chunk_id,
+                chunk_offset: ext.chunk_offset,
+            });
+            break;
+        }
+    }
+
+    // Separate `dirty_ranges` (ONLY bytes actually written into `work/<inode>.dat`) from
+    // `rechunk_ranges` (ranges that must be re-chunked on seal, including any mid-chunk
+    // truncated tail whose unwritten bytes MUST still be read from `base_extents`).
+    let mut dirty_ranges = stage.dirty_ranges.clone();
+    clip_dirty_ranges(&mut dirty_ranges, staged_size);
+
+    let mut rechunk_ranges = dirty_ranges.clone();
+    if let Some(tail_start) = truncated_tail_start {
+        insert_dirty_range(&mut rechunk_ranges, tail_start, clip_len);
+    }
+
+    // Precompute valid FastCDC resynchronization boundaries: the start offset of every
+    // base extent (after index 0). If StreamCDC emits a cut landing on `ext.logical_offset`
+    // past the active rechunk range, FastCDC's rolling state resets to the exact state of the
+    // untouched suffix!
+    let resync_boundaries: HashSet<u64> = clipped_base
+        .iter()
+        .skip(1)
+        .map(|e| e.logical_offset)
+        .collect();
+
+    let last_base_idx = clipped_base.len().checked_sub(1);
+
+    let mut out_extents: Vec<FileExtent> = Vec::new();
+    let mut new_chunks: Vec<(ChunkId, Vec<u8>)> = Vec::new();
+    let mut cursor: u64 = 0;
+    let mut base_idx: usize = 0;
+    let mut rechunk_idx: usize = 0;
+
+    while cursor < staged_size {
+        while rechunk_idx < rechunk_ranges.len() && rechunk_ranges[rechunk_idx].1 <= cursor {
+            rechunk_idx += 1;
+        }
+        let next_rechunk = rechunk_ranges.get(rechunk_idx).copied();
+
+        match next_rechunk {
+            None => {
+                // No more rechunk ranges: splice all remaining base extents >= cursor in O(N),
+                // then emit trailing sparse hole if `cursor < staged_size`.
+                if base_idx < clipped_base.len() && clipped_base[base_idx].end() <= cursor {
+                    base_idx += clipped_base[base_idx..].partition_point(|e| e.end() <= cursor);
+                }
+                while base_idx < clipped_base.len() {
+                    let ext = clipped_base[base_idx];
+                    base_idx += 1;
+                    if ext.logical_offset > cursor {
+                        push_extent(
+                            &mut out_extents,
+                            FileExtent {
+                                logical_offset: cursor,
+                                length: ext.logical_offset - cursor,
+                                chunk_id: None,
+                                chunk_offset: 0,
+                            },
+                        );
+                        cursor = ext.logical_offset;
+                    }
+                    let start_in_ext = cursor - ext.logical_offset;
+                    let len = ext.length - start_in_ext;
+                    let chunk_offset = if ext.chunk_id.is_some() {
+                        ext.chunk_offset + start_in_ext as u32
+                    } else {
+                        0
+                    };
+                    push_extent(
+                        &mut out_extents,
+                        FileExtent {
+                            logical_offset: cursor,
+                            length: len,
+                            chunk_id: ext.chunk_id,
+                            chunk_offset,
+                        },
+                    );
+                    cursor += len;
+                }
+                if cursor < staged_size {
+                    push_extent(
+                        &mut out_extents,
+                        FileExtent {
+                            logical_offset: cursor,
+                            length: staged_size - cursor,
+                            chunk_id: None,
+                            chunk_offset: 0,
+                        },
+                    );
+                    cursor = staged_size;
+                }
+            }
+            Some((d_start, d_end)) => {
+                // Splice any completely untouched base extents strictly before `d_start` using
+                // monotonic `base_idx` (`O(log N)` skip + `O(1)` amortized advance).
+                if d_start > cursor {
+                    if base_idx < clipped_base.len() && clipped_base[base_idx].end() <= cursor {
+                        base_idx += clipped_base[base_idx..].partition_point(|e| e.end() <= cursor);
+                    }
+                    let mut spliced_any = false;
+                    while base_idx < clipped_base.len() {
+                        let ext = clipped_base[base_idx];
+                        if ext.logical_offset >= d_start {
+                            break;
+                        }
+                        if ext.logical_offset > cursor {
+                            push_extent(
+                                &mut out_extents,
+                                FileExtent {
+                                    logical_offset: cursor,
+                                    length: ext.logical_offset - cursor,
+                                    chunk_id: None,
+                                    chunk_offset: 0,
+                                },
+                            );
+                            cursor = ext.logical_offset;
+                            spliced_any = true;
+                        }
+                        if ext.end() < d_start {
+                            // Completely before the rechunk range: splice untouched!
+                            let start_in_ext = cursor - ext.logical_offset;
+                            let len = ext.length - start_in_ext;
+                            let chunk_offset = if ext.chunk_id.is_some() {
+                                ext.chunk_offset + start_in_ext as u32
+                            } else {
+                                0
+                            };
+                            push_extent(
+                                &mut out_extents,
+                                FileExtent {
+                                    logical_offset: cursor,
+                                    length: len,
+                                    chunk_id: ext.chunk_id,
+                                    chunk_offset,
+                                },
+                            );
+                            cursor += len;
+                            base_idx += 1;
+                            spliced_any = true;
+                        } else if ext.end() == d_start {
+                            // Touches `d_start` exactly.
+                            // For pure append right after the final non-hole base chunk (< max size),
+                            // include that tail chunk in the re-chunking window so it merges cleanly
+                            // with the appended bytes without touching earlier prefix chunks!
+                            let is_append_tail = Some(base_idx) == last_base_idx
+                                && ext.chunk_id.is_some()
+                                && ext.length < u64::from(CHUNK_MAX_BYTES);
+                            if is_append_tail {
+                                break;
+                            }
+                            let start_in_ext = cursor - ext.logical_offset;
+                            let len = ext.length - start_in_ext;
+                            let chunk_offset = if ext.chunk_id.is_some() {
+                                ext.chunk_offset + start_in_ext as u32
+                            } else {
+                                0
+                            };
+                            push_extent(
+                                &mut out_extents,
+                                FileExtent {
+                                    logical_offset: cursor,
+                                    length: len,
+                                    chunk_id: ext.chunk_id,
+                                    chunk_offset,
+                                },
+                            );
+                            cursor += len;
+                            base_idx += 1;
+                            spliced_any = true;
+                        } else {
+                            // `ext.logical_offset < d_start < ext.end()`: rechunk starts mid-extent.
+                            if ext.chunk_id.is_none() {
+                                // Prefix of a sparse hole can be spliced directly.
+                                push_extent(
+                                    &mut out_extents,
+                                    FileExtent {
+                                        logical_offset: cursor,
+                                        length: d_start - cursor,
+                                        chunk_id: None,
+                                        chunk_offset: 0,
+                                    },
+                                );
+                                cursor = d_start;
+                                spliced_any = true;
+                            }
+                            // If `ext` is a data chunk, stop splicing here so FastCDC re-chunks
+                            // from `ext.logical_offset` (which equals `cursor`).
+                            break;
+                        }
+                    }
+
+                    // If there is still a sparse gap between `cursor` and `d_start` with no base extent
+                    // covering `cursor`, emit a sparse hole extent in O(1)!
+                    if cursor < d_start && !has_non_hole_base_at(&clipped_base, cursor) {
+                        let next_base_start = clipped_base[base_idx..]
+                            .iter()
+                            .find(|e| e.logical_offset > cursor && e.chunk_id.is_some())
+                            .map_or(d_start, |e| e.logical_offset.min(d_start));
+                        if next_base_start > cursor {
+                            push_extent(
+                                &mut out_extents,
+                                FileExtent {
+                                    logical_offset: cursor,
+                                    length: next_base_start - cursor,
+                                    chunk_id: None,
+                                    chunk_offset: 0,
+                                },
+                            );
+                            cursor = next_base_start;
+                            spliced_any = true;
+                        }
+                    }
+
+                    if spliced_any
+                        && cursor < d_start
+                        && !has_non_hole_base_at(&clipped_base, cursor)
+                    {
+                        continue;
+                    }
+                }
+
+                // Now run FastCDC starting at `window_start = cursor` until either:
+                // 1. We hit a sparse hole or EOF (`WindowReader` returns 0), OR
+                // 2. A cut boundary `abs_end >= d_end` lands on an existing base extent boundary
+                //    (resynchronization!) and is not inside another rechunk range.
+                let window_start = cursor;
+                let reader = StagedWindowReader {
+                    file: &stage.file,
+                    local_cache,
+                    base_extents: &clipped_base,
+                    dirty_ranges: &dirty_ranges,
+                    staged_size,
+                    pos: window_start,
+                };
+
+                let mut cdc = chunk_stream(reader);
+                let mut produced_any = false;
+                for item in &mut cdc {
+                    let chunk =
+                        item.map_err(|e| VfsError::Io(format!("FastCDC chunking failed: {e}")))?;
+                    let abs_start = window_start + chunk.offset;
+                    let abs_end = abs_start + chunk.length as u64;
+                    let chunk_id = keys.chunk_id(&chunk.data);
+
+                    push_extent(
+                        &mut out_extents,
+                        FileExtent {
+                            logical_offset: abs_start,
+                            length: chunk.length as u64,
+                            chunk_id: Some(chunk_id),
+                            chunk_offset: 0,
+                        },
+                    );
+                    new_chunks.push((chunk_id, chunk.data));
+                    cursor = abs_end;
+                    produced_any = true;
+
+                    // Resynchronization check: once past `d_end`, if `cursor` matches a base
+                    // extent boundary and is not inside a rechunk range, stop FastCDC immediately!
+                    if cursor >= d_end
+                        && resync_boundaries.contains(&cursor)
+                        && find_dirty_containing(&rechunk_ranges, cursor).is_none()
+                    {
+                        break;
+                    }
+                }
+
+                if !produced_any {
+                    // Defensive progress guard: `cursor` was at a hole boundary.
+                    let next_pos = d_start.max(cursor + 1).min(staged_size);
+                    push_extent(
+                        &mut out_extents,
+                        FileExtent {
+                            logical_offset: cursor,
+                            length: next_pos - cursor,
+                            chunk_id: None,
+                            chunk_offset: 0,
+                        },
+                    );
+                    cursor = next_pos;
+                }
+            }
+        }
+    }
+
+    Ok(SealPlan::Chunks {
+        extents: out_extents,
+        new_chunks,
+    })
+}
+
+/// Reader adapter feeding contiguous non-hole bytes from a staged file into `StreamCDC`,
+/// stopping cleanly (EOF) at any sparse hole so zero pages are never read or hashed.
+struct StagedWindowReader<'a> {
+    file: &'a File,
+    local_cache: &'a LocalCache,
+    base_extents: &'a [FileExtent],
+    dirty_ranges: &'a [(u64, u64)],
+    staged_size: u64,
+    pos: u64,
+}
+
+impl Read for StagedWindowReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.pos >= self.staged_size || buf.is_empty() {
+            return Ok(0);
+        }
+        let max_len = (self.staged_size - self.pos).min(buf.len() as u64) as usize;
+
+        if let Some((_, d_end)) = find_dirty_containing(self.dirty_ranges, self.pos) {
+            let take = (d_end - self.pos).min(max_len as u64) as usize;
+            self.file.read_exact_at(&mut buf[..take], self.pos)?;
+            self.pos += take as u64;
+            return Ok(take);
+        }
+
+        let next_dirty = next_dirty_after(self.dirty_ranges, self.pos).unwrap_or(self.staged_size);
+        let limit = (self.pos + max_len as u64).min(next_dirty);
+
+        if let Some(ext) = find_extent_containing(self.base_extents, self.pos)
+            && let Some(chunk_id) = ext.chunk_id
+        {
+            let take = (ext.end().min(limit) - self.pos) as usize;
+            let chunk_off = ext.chunk_offset as u64 + (self.pos - ext.logical_offset);
+            self.local_cache
+                .read_chunk_exact(&chunk_id, chunk_off, &mut buf[..take])
+                .map_err(io::Error::other)?;
+            self.pos += take as u64;
+            return Ok(take);
+        }
+
+        // Hit a sparse hole: terminate this FastCDC window without reading zero pages!
+        Ok(0)
+    }
+}
+
+/// Detect allocated (non-hole) byte ranges in `file` using `SEEK_DATA` / `SEEK_HOLE`.
+pub fn detect_data_ranges(file: &File, file_len: u64) -> io::Result<Vec<(u64, u64)>> {
+    if file_len == 0 {
+        return Ok(Vec::new());
+    }
+    let fd = file.as_raw_fd();
+    let limit = i64::try_from(file_len).unwrap_or(i64::MAX);
+    let mut ranges = Vec::new();
+    let mut pos: i64 = 0;
+
+    while pos < limit {
+        // SAFETY: `fd` is a valid open file descriptor; `lseek` with `SEEK_DATA` queries data offset.
+        let data_start = unsafe { libc::lseek(fd, pos, libc::SEEK_DATA) };
+        if data_start < 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ENXIO) {
+                break;
+            }
+            if err.raw_os_error() == Some(libc::EINVAL) || err.raw_os_error() == Some(libc::ENOTSUP)
+            {
+                return Ok(vec![(0, file_len)]);
+            }
+            return Err(err);
+        }
+        if data_start >= limit {
+            break;
+        }
+        // SAFETY: `fd` is a valid open file descriptor; `lseek` with `SEEK_HOLE` queries hole offset.
+        let hole_start = unsafe { libc::lseek(fd, data_start, libc::SEEK_HOLE) };
+        let data_end = if hole_start < 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ENXIO) {
+                limit
+            } else {
+                return Err(err);
+            }
+        } else {
+            hole_start.min(limit)
+        };
+
+        if data_end > data_start {
+            ranges.push((data_start as u64, data_end as u64));
+        }
+        pos = data_end;
+    }
+
+    Ok(ranges)
+}
+
+fn push_extent(out: &mut Vec<FileExtent>, ext: FileExtent) {
+    if ext.length == 0 {
+        return;
+    }
+    if ext.chunk_id.is_none()
+        && let Some(last) = out.last_mut()
+        && last.chunk_id.is_none()
+        && last.end() == ext.logical_offset
+    {
+        last.length += ext.length;
+        return;
+    }
+    out.push(ext);
+}
+
+fn insert_dirty_range(ranges: &mut Vec<(u64, u64)>, start: u64, end: u64) {
+    if start >= end {
+        return;
+    }
+    ranges.push((start, end));
+    ranges.sort_unstable_by_key(|&(s, _)| s);
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+    for (s, e) in ranges.drain(..) {
+        if let Some(last) = merged.last_mut()
+            && s <= last.1
+        {
+            last.1 = last.1.max(e);
+            continue;
+        }
+        merged.push((s, e));
+    }
+    *ranges = merged;
+}
+
+fn clip_dirty_ranges(ranges: &mut Vec<(u64, u64)>, max_len: u64) {
+    ranges.retain_mut(|(s, e)| {
+        if *s >= max_len {
+            return false;
+        }
+        if *e > max_len {
+            *e = max_len;
+        }
+        *s < *e
+    });
+}
+
+fn find_dirty_containing(ranges: &[(u64, u64)], pos: u64) -> Option<(u64, u64)> {
+    let idx = ranges.partition_point(|&(_, end)| end <= pos);
+    if let Some(&(s, e)) = ranges.get(idx)
+        && s <= pos
+        && pos < e
+    {
+        return Some((s, e));
+    }
+    None
+}
+
+fn next_dirty_after(ranges: &[(u64, u64)], pos: u64) -> Option<u64> {
+    let idx = ranges.partition_point(|&(start, _)| start <= pos);
+    ranges.get(idx).map(|&(s, _)| s)
+}
+
+fn find_extent_containing(extents: &[FileExtent], pos: u64) -> Option<&FileExtent> {
+    let idx = extents.partition_point(|e| e.end() <= pos);
+    if let Some(ext) = extents.get(idx)
+        && ext.logical_offset <= pos
+        && pos < ext.end()
+    {
+        return Some(ext);
+    }
+    None
+}
+
+fn has_non_hole_base_at(extents: &[FileExtent], pos: u64) -> bool {
+    find_extent_containing(extents, pos).is_some_and(|e| e.chunk_id.is_some())
+}

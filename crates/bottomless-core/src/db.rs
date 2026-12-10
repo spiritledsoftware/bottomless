@@ -16,6 +16,9 @@ pub const SPOTLIGHT_MARKER_NAME: &str = ".metadata_never_index";
 /// Storage kind stored in `inodes.committed_storage_kind`.
 pub const STORAGE_KIND_INLINE: i64 = 0;
 
+/// Storage kind for chunked (`> 4 KiB`) files in `inodes.committed_storage_kind`.
+pub const STORAGE_KIND_CHUNKS: i64 = 1;
+
 /// Errors initializing or opening SQLite metadata databases.
 #[derive(Debug, Error)]
 pub enum DbError {
@@ -194,7 +197,8 @@ CREATE INDEX IF NOT EXISTS idx_local_chunks_evict
 CREATE TABLE IF NOT EXISTS active_write_files (
     inode INTEGER PRIMARY KEY,
     rel_path TEXT NOT NULL,
-    dirty_since_ns INTEGER NOT NULL
+    dirty_since_ns INTEGER NOT NULL,
+    stage_meta TEXT
 );
 "#;
 
@@ -387,6 +391,35 @@ pub fn init_local_db(path: &Path, holder_id: Uuid, now_ns: i64) -> Result<Connec
             last_shipped_frame, last_shipped_wal_salt1, last_shipped_wal_salt2, pin_sync_gen
         ) VALUES (1, 1, ?1, ?2, 0, 1, 0, 0, 0, 0, 0, 0)",
         params![holder_id.to_string(), now_ns],
+    )?;
+    tx.commit()?;
+    Ok(conn)
+}
+
+/// Open `local.db`, creating its schema and default `local_state` row if missing.
+pub fn ensure_local_db(path: &Path, now_ns: i64) -> Result<Connection, DbError> {
+    let mut conn = open_local_db(path)?;
+    conn.execute_batch(LOCAL_DB_SCHEMA)?;
+    // Migrate pre-existing local.db tables that predate `active_write_files.stage_meta`.
+    let has_stage_meta: bool = conn
+        .prepare("PRAGMA table_info(active_write_files)")?
+        .query_map([], |r| r.get::<_, String>(1))?
+        .filter_map(Result::ok)
+        .any(|col| col == "stage_meta");
+    if !has_stage_meta {
+        conn.execute(
+            "ALTER TABLE active_write_files ADD COLUMN stage_meta TEXT",
+            [],
+        )?;
+    }
+    let tx = conn.transaction()?;
+    tx.execute(
+        "INSERT OR IGNORE INTO local_state (
+            id, lease_epoch, lease_holder_id, lease_verified_at_ns, lease_fenced,
+            needs_full_snapshot, active_snap_gen, last_shipped_bwal_seq,
+            last_shipped_frame, last_shipped_wal_salt1, last_shipped_wal_salt2, pin_sync_gen
+        ) VALUES (1, 1, ?1, ?2, 0, 1, 0, 0, 0, 0, 0, 0)",
+        params![Uuid::new_v4().to_string(), now_ns],
     )?;
     tx.commit()?;
     Ok(conn)
