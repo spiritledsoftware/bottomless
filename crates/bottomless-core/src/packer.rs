@@ -13,6 +13,7 @@ use tokio::task::JoinHandle;
 
 use crate::bpack::{BpackError, PackId, encode_pack, pack_remote_path};
 use crate::crypto::ChunkId;
+use crate::lease::{LeaseError, LeaseManager};
 use crate::local_vfs::LocalVfs;
 use crate::meta_store::CommitPackRequest;
 use crate::remote::{RemoteError, RemoteStore};
@@ -160,6 +161,7 @@ pub struct Packer {
     vfs: Arc<LocalVfs>,
     remote: Arc<dyn RemoteStore>,
     config: PackerConfig,
+    lease_manager: Option<Arc<LeaseManager>>,
     /// Serializes `tick()` / `flush()` passes so concurrent callers do not duplicate-pack
     /// the same Dirty Chunks. Never blocks `LocalVfs` reads, writes, or unlinks.
     run_lock: AsyncMutex<()>,
@@ -169,6 +171,7 @@ impl std::fmt::Debug for Packer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Packer")
             .field("config", &self.config)
+            .field("has_lease_manager", &self.lease_manager.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -179,8 +182,16 @@ impl Packer {
             vfs,
             remote,
             config,
+            lease_manager: None,
             run_lock: AsyncMutex::new(()),
         }
+    }
+
+    /// Attach a [`LeaseManager`] so `tick()` verifies the Lease before uploading Packs and
+    /// `flush()` runs an uncached Lease verification before any remote writes.
+    pub fn with_lease_manager(mut self, lease_manager: Arc<LeaseManager>) -> Self {
+        self.lease_manager = Some(lease_manager);
+        self
     }
 
     pub fn config(&self) -> &PackerConfig {
@@ -285,6 +296,7 @@ impl Packer {
     pub async fn flush(&self) -> Result<PackerRunSummary, PackerError> {
         let _guard = self.run_lock.lock().await;
         self.ensure_not_fenced().await?;
+        self.verify_lease_uncached().await?;
 
         let vfs = self.vfs.clone();
         let sealed_inodes = spawn_blocking_vfs(move || vfs.flush_all_staged()).await?;
@@ -357,7 +369,14 @@ impl Packer {
                                 consecutive_errors = 0;
                                 next_delay = poll_interval;
                             }
+                            Err(PackerError::LeaseFenced) => {
+                                // Lease is durably fenced; halt background uploads permanently.
+                                break;
+                            }
                             Err(_) => {
+                                if let Some(lm) = &self.lease_manager {
+                                    lm.invalidate_verify_cache();
+                                }
                                 let shift = consecutive_errors.min(10);
                                 let backoff = BG_ERROR_BACKOFF_MIN
                                     .saturating_mul(1u32 << shift)
@@ -377,10 +396,31 @@ impl Packer {
     }
 
     async fn ensure_not_fenced(&self) -> Result<(), PackerError> {
+        if let Some(lm) = &self.lease_manager
+            && lm.is_fenced()
+        {
+            return Err(PackerError::LeaseFenced);
+        }
         let vfs = self.vfs.clone();
         let fenced = spawn_blocking_vfs(move || vfs.local_cache().is_lease_fenced()).await?;
         if fenced {
             return Err(PackerError::LeaseFenced);
+        }
+        Ok(())
+    }
+
+    async fn verify_lease_for_upload(&self) -> Result<(), PackerError> {
+        if let Some(lm) = &self.lease_manager {
+            lm.verify_lease_for_upload()
+                .await
+                .map_err(map_lease_error)?;
+        }
+        Ok(())
+    }
+
+    async fn verify_lease_uncached(&self) -> Result<(), PackerError> {
+        if let Some(lm) = &self.lease_manager {
+            lm.verify_lease_uncached().await.map_err(map_lease_error)?;
         }
         Ok(())
     }
@@ -470,6 +510,7 @@ impl Packer {
             };
 
             self.ensure_not_fenced().await?;
+            self.verify_lease_for_upload().await?;
 
             let pack_id = encoded.pack_id;
             let total_bytes = encoded.bytes.len() as u64;
@@ -526,6 +567,9 @@ impl Packer {
                     return Err(PackerError::Remote(RemoteError::Unsupported(msg)));
                 }
                 Err(err) => {
+                    if let Some(lm) = &self.lease_manager {
+                        lm.invalidate_verify_cache();
+                    }
                     if attempt >= max_retries {
                         return Err(PackerError::Remote(err));
                     }
@@ -538,6 +582,14 @@ impl Packer {
                 }
             }
         }
+    }
+}
+
+fn map_lease_error(err: LeaseError) -> PackerError {
+    match err {
+        LeaseError::Fenced { .. } => PackerError::LeaseFenced,
+        LeaseError::Remote(e) => PackerError::Remote(e),
+        other => PackerError::Vfs(VfsError::Io(other.to_string())),
     }
 }
 

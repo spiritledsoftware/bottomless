@@ -175,6 +175,16 @@ pub struct VolumeConfig {
     pub data_dir: PathBuf,
     pub case_policy: CasePolicy,
     pub key_store: KeyStoreConfig,
+    /// Optional S3-compatible endpoint override (non-secret, e.g. R2/B2/MinIO URL).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub s3_endpoint: Option<String>,
+    /// Optional S3-compatible region override (non-secret, e.g. `auto` for R2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub s3_region: Option<String>,
+    /// Optional `KeyStore` secret account name for Google Drive OAuth credentials
+    /// (stores only the account lookup key, NEVER `refresh_token`, `client_id`, or `client_secret`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gdrive_account: Option<String>,
 }
 
 /// Top-level `config.toml` document.

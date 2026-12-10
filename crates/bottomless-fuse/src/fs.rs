@@ -228,6 +228,7 @@ pub struct BottomlessFs {
     mount_gid: u32,
     writeback_cache_enabled: AtomicBool,
     read_only: bool,
+    fenced_flag: Option<Arc<AtomicBool>>,
     entry_ttl: Duration,
     attr_ttl: Duration,
 }
@@ -235,7 +236,7 @@ pub struct BottomlessFs {
 impl std::fmt::Debug for BottomlessFs {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BottomlessFs")
-            .field("read_only", &self.read_only)
+            .field("read_only", &self.is_read_only())
             .field("mount_uid", &self.mount_uid)
             .field("mount_gid", &self.mount_gid)
             .field(
@@ -287,6 +288,7 @@ impl BottomlessFs {
             mount_gid,
             writeback_cache_enabled: AtomicBool::new(false),
             read_only: config.read_only,
+            fenced_flag: config.fenced_flag.clone(),
             entry_ttl: config.entry_ttl,
             attr_ttl: config.attr_ttl,
         })
@@ -406,8 +408,17 @@ impl BottomlessFs {
         );
     }
 
+    /// Returns `true` if mounted read-only or dynamically fenced by a remote `Lease` takeover.
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+            || self
+                .fenced_flag
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Acquire))
+    }
+
     fn check_writable(&self) -> Result<(), Errno> {
-        if self.read_only {
+        if self.is_read_only() {
             Err(Errno::EROFS)
         } else {
             Ok(())
@@ -732,7 +743,7 @@ impl Filesystem for BottomlessFs {
     ) {
         let strip_append = self.is_writeback_cache_enabled();
         let vfs_flags = translate_open_flags(flags.0, strip_append);
-        if self.read_only
+        if self.is_read_only()
             && (vfs_flags.contains(VfsOpenFlags::WRITE)
                 || vfs_flags.contains(VfsOpenFlags::APPEND)
                 || vfs_flags.contains(VfsOpenFlags::TRUNCATE))
@@ -1270,7 +1281,7 @@ impl Filesystem for BottomlessFs {
     fn access(&self, _req: &Request, ino: INodeNo, mask: AccessFlags, reply: ReplyEmpty) {
         match self.vfs.getattr(InodeId(ino.0)) {
             Ok(_) => {
-                if self.read_only && mask.contains(AccessFlags::W_OK) {
+                if self.is_read_only() && mask.contains(AccessFlags::W_OK) {
                     reply.error(Errno::EROFS);
                 } else {
                     reply.ok();
