@@ -1672,3 +1672,159 @@ async fn concurrent_read_pool_quiescing_tampered_manifest_and_pinned_shared_chun
         .unwrap();
     assert_eq!((live_chunks, live_raw), (1, 4096));
 }
+
+#[tokio::test]
+async fn wal_stage_partial_reuse_flushes_both_staged_seq1_and_newer_frames_as_seq2() {
+    let env = setup_volume("wal-stage-loop").await;
+    let cfg = ReplicatorConfig {
+        retry_base_backoff: Duration::ZERO,
+        max_upload_retries: 0,
+        ..Default::default()
+    };
+    let (vfs, _lm, _packer, replicator) = open_vfs_and_services(&env, cfg);
+
+    // Baseline snapshot gen 1.
+    assert_eq!(replicator.flush().await.unwrap().snapshot_uploaded, Some(1));
+
+    // Commit batch 1 (frames 1..=K) and fail its `.bwal` PUT so seq 1 stays staged in `wal_stage/`.
+    create_and_write_file(&vfs, ROOT_INODE, "batch1.txt", b"first-batch");
+    env.remote.clear_recorded_puts();
+    env.remote.fail_next_puts(1);
+    assert!(replicator.flush().await.is_err());
+
+    let failed_puts = env.remote.recorded_puts();
+    assert_eq!(failed_puts.len(), 1);
+    let (seq1_path, seq1_staged_bytes) = failed_puts[0].clone();
+    assert_eq!(seq1_path, bwal_remote_path(1, env.holder_id, 1, 1));
+
+    // Commit MORE transactions (frames K+1..=M) BEFORE retrying `flush()`!
+    create_and_write_file(&vfs, ROOT_INODE, "batch2.txt", b"second-batch");
+    let wal_after_b2 = parse_sqlite_wal(&fs::read(vfs.meta_store().wal_path()).unwrap())
+        .unwrap()
+        .unwrap();
+    let expected_mx_frame = wal_after_b2.mx_committed_frame;
+
+    env.remote.clear_recorded_puts();
+    let summary = replicator.flush().await.unwrap();
+    assert_eq!(
+        summary.bwal_uploaded,
+        Some(2),
+        "flush must upload BOTH staged seq 1 and a new seq 2 for frames K+1..=M"
+    );
+
+    let puts = env.remote.recorded_puts();
+    assert_eq!(puts.len(), 2, "expected seq 1 (reused) + seq 2 (new)");
+    assert_eq!(puts[0].0, seq1_path);
+    assert_eq!(
+        puts[0].1, seq1_staged_bytes,
+        "seq 1 must reuse the exact staged encrypted buffer"
+    );
+    assert_eq!(puts[1].0, bwal_remote_path(1, env.holder_id, 1, 2));
+
+    let state = vfs.local_cache().replication_state().unwrap();
+    assert_eq!(state.last_shipped_bwal_seq, 2);
+    assert_eq!(state.last_shipped_frame, expected_mx_frame);
+
+    // Restore verifies both `batch1.txt` and `batch2.txt` survived cleanly!
+    drop(vfs);
+    let restore_tmp = tempdir().unwrap();
+    let mut r_opts = RestoreOptions::new("wal-stage-restored", "memory://")
+        .with_recovery_key(env.recovery_key.clone());
+    r_opts.config_dir = Some(restore_tmp.path().join("cfg"));
+    r_opts.data_dir = Some(restore_tmp.path().join("data"));
+    r_opts.settle_window = Duration::ZERO;
+    let report = restore_volume(r_opts, env.remote.as_ref(), None, env.clock.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(report.replayed_bwals, 2);
+    let restored_vfs =
+        LocalVfs::open_with_keys(&report.data_dir, env.keys.clone(), env.clock.clone()).unwrap();
+    assert!(restored_vfs.lookup(ROOT_INODE, b"batch1.txt").is_ok());
+    assert!(restored_vfs.lookup(ROOT_INODE, b"batch2.txt").is_ok());
+}
+
+#[tokio::test]
+async fn ocreat_ordonly_and_setattr_size_gt_zero_clear_freshly_created_and_rollback_on_crash() {
+    let env = setup_volume("freshly-created-edge-cases").await;
+    let cfg = ReplicatorConfig {
+        retry_base_backoff: Duration::ZERO,
+        ..Default::default()
+    };
+    let (vfs, _lm, _packer, replicator) = open_vfs_and_services(&env, cfg);
+    let owner = PrincipalId {
+        uid: 1000,
+        gid: 1000,
+    };
+
+    // Baseline snapshot.
+    assert_eq!(replicator.flush().await.unwrap().snapshot_uploaded, Some(1));
+
+    // Case 1: `O_CREAT | O_RDONLY` -> close -> reopen `O_RDWR` -> grow `> 4 KiB` -> seal (unpacked).
+    // Must NOT be marked `ever_committed = 0`; must roll back to 0 bytes, NOT unlink!
+    let (ro_attr, ro_open) = vfs
+        .create(
+            ROOT_INODE,
+            b"created_rdonly.txt",
+            0o644,
+            OpenFlags::READ,
+            owner,
+        )
+        .unwrap();
+    let ro_inode = ro_attr.inode;
+    vfs.release(ro_open.fh).unwrap();
+    {
+        let h = vfs.open(ro_inode, rw_flags()).unwrap();
+        vfs.write(h.fh, 0, &vec![0x5Au8; 8 * 1024]).unwrap();
+        vfs.release(h.fh).unwrap();
+    }
+    vfs.seal_closed_staged_now().unwrap();
+
+    // Case 2: `create(O_RDWR)` -> `setattr(size = 100)` (commits 100 inline zero bytes) ->
+    // grow `> 4 KiB` -> seal (unpacked). Must roll back to 100 zero bytes, NOT unlink!
+    let (trunc_attr, trunc_open) = vfs
+        .create(ROOT_INODE, b"sized_100.bin", 0o644, rw_flags(), owner)
+        .unwrap();
+    let trunc_inode = trunc_attr.inode;
+    vfs.setattr(
+        trunc_inode,
+        SetAttr {
+            size: Some(100),
+            ..SetAttr::default()
+        },
+    )
+    .unwrap();
+    vfs.write(trunc_open.fh, 0, &vec![0x6Bu8; 8 * 1024])
+        .unwrap();
+    vfs.release(trunc_open.fh).unwrap();
+    vfs.seal_closed_staged_now().unwrap();
+
+    // Replicate WAL WITHOUT packing!
+    replicator.flush().await.unwrap();
+    drop(vfs);
+
+    let restore_tmp = tempdir().unwrap();
+    let restored_data = restore_tmp.path().join("data");
+    let mut r_opts = RestoreOptions::new("edge-restored", "memory://")
+        .with_recovery_key(env.recovery_key.clone());
+    r_opts.config_dir = Some(restore_tmp.path().join("cfg"));
+    r_opts.data_dir = Some(restored_data.clone());
+    r_opts.settle_window = Duration::ZERO;
+    let report = restore_volume(r_opts, env.remote.as_ref(), None, env.clock.as_ref())
+        .await
+        .unwrap();
+
+    assert!(
+        report.reconcile.unlinked_uncommitted_paths.is_empty(),
+        "neither O_CREAT|O_RDONLY nor setattr(size=100) file should be unlinked, got {:?}",
+        report.reconcile.unlinked_uncommitted_paths
+    );
+
+    let restored_meta = restored_data.join("meta.db");
+    let got_ro =
+        read_restored_file_bytes(&restored_meta, ro_inode, &env.keys, env.remote.as_ref()).await;
+    assert_eq!(got_ro, b"");
+
+    let got_sized =
+        read_restored_file_bytes(&restored_meta, trunc_inode, &env.keys, env.remote.as_ref()).await;
+    assert_eq!(got_sized, vec![0u8; 100]);
+}

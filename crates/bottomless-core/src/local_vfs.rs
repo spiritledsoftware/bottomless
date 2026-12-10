@@ -122,8 +122,8 @@ impl HandleTable {
         self.write_counts.get(&inode).copied().unwrap_or(0) > 0
     }
 
-    /// Release `fh`; returns `(inode, should_sweep, last_writer_closed)`.
-    fn release(&mut self, fh: FileHandle) -> Option<(InodeId, bool, bool)> {
+    /// Release `fh`; returns `(inode, should_sweep, last_writer_closed, no_open_handles)`.
+    fn release(&mut self, fh: FileHandle) -> Option<(InodeId, bool, bool, bool)> {
         let state = self.handles.remove(&fh)?;
         let mut last_writer_closed = false;
         if state.is_writable()
@@ -136,7 +136,13 @@ impl HandleTable {
             }
         }
         let should_sweep = self.release_reservation(state.inode);
-        Some((state.inode, should_sweep, last_writer_closed))
+        let no_open_handles = !self.inode_counts.contains_key(&state.inode);
+        Some((
+            state.inode,
+            should_sweep,
+            last_writer_closed,
+            no_open_handles,
+        ))
     }
 
     /// Atomically checks whether `inode` has open handles/reservations; if so, marks it for
@@ -1145,6 +1151,7 @@ impl Vfs for LocalVfs {
         }
 
         let explicit_mtime = attr.mtime_ns;
+        let inline_size_gt_zero = attr.size.is_some_and(|s| s > 0);
         let mut updated = match self.meta.submit(WriteOp::SetAttr {
             inode,
             attr,
@@ -1163,6 +1170,9 @@ impl Vfs for LocalVfs {
             updated.mtime_ns = stage.mtime_ns;
             updated.ctime_ns = stage.ctime_ns;
         } else {
+            if inline_size_gt_zero {
+                self.handles.write().clear_freshly_created(inode);
+            }
             drop(guard);
             self.staging.prune_if_idle(inode);
         }
@@ -1481,7 +1491,7 @@ impl Vfs for LocalVfs {
             WriteOutcome::Created { entry, is_new } => (entry, is_new),
             _ => return Err(VfsError::Io("unexpected writer outcome for create".into())),
         };
-        if is_new {
+        if is_new && (flags.contains(OpenFlags::WRITE) || flags.contains(OpenFlags::APPEND)) {
             self.handles
                 .write()
                 .mark_freshly_created(created.attr.inode);
@@ -1558,6 +1568,7 @@ impl Vfs for LocalVfs {
             now_ns,
         })?;
         if let WriteOutcome::DeletedInode(Some(deleted)) = outcome {
+            self.handles.write().clear_freshly_created(deleted);
             self.discard_stage_for_unlinked(deleted);
             if let Some(h) = self.hydrator() {
                 h.read_ahead().reset(deleted);
@@ -1595,6 +1606,7 @@ impl Vfs for LocalVfs {
             now_ns,
         })?;
         if let WriteOutcome::DeletedInode(Some(deleted)) = outcome {
+            self.handles.write().clear_freshly_created(deleted);
             self.discard_stage_for_unlinked(deleted);
             if let Some(h) = self.hydrator() {
                 h.read_ahead().reset(deleted);
@@ -1766,7 +1778,7 @@ impl Vfs for LocalVfs {
     }
 
     fn release(&self, fh: FileHandle) -> Result<(), VfsError> {
-        let (inode, should_sweep, last_writer_closed) = self
+        let (inode, should_sweep, last_writer_closed, no_open_handles) = self
             .handles
             .write()
             .release(fh)
@@ -1780,12 +1792,14 @@ impl Vfs for LocalVfs {
             return Ok(());
         }
 
-        if last_writer_closed {
+        if last_writer_closed || no_open_handles {
             if let Some(slot) = self.staging.get_existing_slot(inode) {
                 let mut guard = slot.lock();
                 if let Some(stage) = guard.stage.as_mut() {
-                    stage.seal_after_ns =
-                        Some(self.clock.now_ns().saturating_add(self.seal_debounce_ns));
+                    if last_writer_closed {
+                        stage.seal_after_ns =
+                            Some(self.clock.now_ns().saturating_add(self.seal_debounce_ns));
+                    }
                 } else {
                     self.handles.write().clear_freshly_created(inode);
                 }

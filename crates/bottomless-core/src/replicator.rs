@@ -973,6 +973,7 @@ impl std::fmt::Debug for Replicator {
 struct BwalStageMeta {
     snap_gen: u64,
     bwal_seq: u64,
+    first_frame: u32,
     last_frame: u32,
     wal_salt1: u32,
     wal_salt2: u32,
@@ -992,12 +993,14 @@ fn bwal_stage_paths(data_dir: &Path, snap_gen: u64, bwal_seq: u64) -> (PathBuf, 
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_staged_bwal(
     data_dir: &Path,
     snap_gen: u64,
     bwal_seq: u64,
     salt1: u32,
     salt2: u32,
+    last_shipped_frame: u32,
     mx_committed_frame: u32,
 ) -> Option<(Vec<u8>, BwalStageMeta)> {
     let (data_path, meta_path) = bwal_stage_paths(data_dir, snap_gen, bwal_seq);
@@ -1007,6 +1010,8 @@ fn load_staged_bwal(
         || meta.bwal_seq != bwal_seq
         || meta.wal_salt1 != salt1
         || meta.wal_salt2 != salt2
+        || meta.first_frame != last_shipped_frame.saturating_add(1)
+        || meta.last_frame <= last_shipped_frame
         || meta.last_frame > mx_committed_frame
     {
         return None;
@@ -1373,72 +1378,94 @@ impl Replicator {
         // Verify Lease BEFORE shipping `.bwal`.
         self.verify_lease(uncached_lease).await?;
 
-        let bwal_seq = state.last_shipped_bwal_seq.saturating_add(1);
         let epoch = self.lease_manager.local_epoch();
         let holder_id = self.lease_manager.local_holder_id();
         let volume_id = self.vfs.meta_store().volume_id();
         let snap_gen = state.active_snap_gen;
-        let vfs = self.vfs.clone();
+        let parsed = Arc::new(parsed);
+        let mut cur_bwal_seq = state.last_shipped_bwal_seq;
+        let mut cur_last_shipped_frame = state.last_shipped_frame;
 
-        // Offload `.bwal` encoding + `wal_stage/` persistence onto blocking pool, reusing any
-        // previously staged encrypted buffer for `(snap_gen, bwal_seq)` across retries/ticks.
-        let (encrypted_bwal, stage_meta) = spawn_blocking_rep(move || {
-            let data_dir = vfs.local_cache().data_dir();
-            if let Some(reused) = load_staged_bwal(
-                data_dir,
-                snap_gen,
-                bwal_seq,
-                parsed.header.salt1,
-                parsed.header.salt2,
-                parsed.mx_committed_frame,
-            ) {
-                return Ok(reused);
-            }
+        // Loop until all committed frames up to `parsed.mx_committed_frame` are shipped:
+        // if a previously staged `.bwal` only covered `1..=K` while newer frames `K+1..=M`
+        // have since committed, we upload the exact staged `seq` first, then immediately
+        // encode and upload `seq + 1` covering `K+1..=M`.
+        while cur_last_shipped_frame < parsed.mx_committed_frame {
+            let bwal_seq = cur_bwal_seq.saturating_add(1);
+            let vfs = self.vfs.clone();
+            let parsed_for_encode = Arc::clone(&parsed);
+            let base_shipped_frame = cur_last_shipped_frame;
 
-            let start_idx = state.last_shipped_frame as usize;
-            let new_frames = &parsed.committed_frames[start_idx..];
-            let (encrypted, dedup_pages) = encode_bwal(
-                vfs.keys(),
-                &volume_id,
-                epoch,
-                &holder_id,
-                snap_gen,
-                bwal_seq,
-                &parsed.header,
-                new_frames,
-                parsed.last_commit_db_size,
-            )?;
-            let meta = BwalStageMeta {
-                snap_gen,
-                bwal_seq,
-                last_frame: parsed.mx_committed_frame,
-                wal_salt1: parsed.header.salt1,
-                wal_salt2: parsed.header.salt2,
-                frames_shipped: new_frames.len() as u32,
-                dedup_pages,
-            };
-            save_staged_bwal(data_dir, &encrypted, &meta)?;
-            Ok((encrypted, meta))
-        })
-        .await?;
+            let (encrypted_bwal, stage_meta) = spawn_blocking_rep(move || {
+                let data_dir = vfs.local_cache().data_dir();
+                if let Some(reused) = load_staged_bwal(
+                    data_dir,
+                    snap_gen,
+                    bwal_seq,
+                    parsed_for_encode.header.salt1,
+                    parsed_for_encode.header.salt2,
+                    base_shipped_frame,
+                    parsed_for_encode.mx_committed_frame,
+                ) {
+                    return Ok(reused);
+                }
 
-        let remote_path = bwal_remote_path(epoch, holder_id, snap_gen, bwal_seq);
-        self.upload_with_retries(&remote_path, encrypted_bwal)
+                let start_idx = base_shipped_frame as usize;
+                let new_frames = &parsed_for_encode.committed_frames[start_idx..];
+                let (encrypted, dedup_pages) = encode_bwal(
+                    vfs.keys(),
+                    &volume_id,
+                    epoch,
+                    &holder_id,
+                    snap_gen,
+                    bwal_seq,
+                    &parsed_for_encode.header,
+                    new_frames,
+                    parsed_for_encode.last_commit_db_size,
+                )?;
+                let meta = BwalStageMeta {
+                    snap_gen,
+                    bwal_seq,
+                    first_frame: base_shipped_frame.saturating_add(1),
+                    last_frame: parsed_for_encode.mx_committed_frame,
+                    wal_salt1: parsed_for_encode.header.salt1,
+                    wal_salt2: parsed_for_encode.header.salt2,
+                    frames_shipped: new_frames.len() as u32,
+                    dedup_pages,
+                };
+                save_staged_bwal(data_dir, &encrypted, &meta)?;
+                Ok((encrypted, meta))
+            })
             .await?;
 
-        // Durably advance `local.db` (`PRAGMA synchronous = FULL`) AFTER remote PUT succeeds,
-        // then unlink the staged `.bwal` buffer.
-        let vfs = self.vfs.clone();
-        let mx_frame = stage_meta.last_frame;
-        let salt1 = stage_meta.wal_salt1;
-        let salt2 = stage_meta.wal_salt2;
-        spawn_blocking_rep(move || {
-            vfs.local_cache()
-                .advance_bwal_progress(bwal_seq, mx_frame, salt1, salt2)?;
-            remove_staged_bwal(vfs.local_cache().data_dir(), snap_gen, bwal_seq);
-            Ok(())
-        })
-        .await?;
+            let remote_path = bwal_remote_path(epoch, holder_id, snap_gen, bwal_seq);
+            self.upload_with_retries(&remote_path, encrypted_bwal)
+                .await?;
+
+            // Durably advance `local.db` (`PRAGMA synchronous = FULL`) AFTER remote PUT succeeds,
+            // then unlink the staged `.bwal` buffer.
+            let vfs = self.vfs.clone();
+            let mx_frame = stage_meta.last_frame;
+            let salt1 = stage_meta.wal_salt1;
+            let salt2 = stage_meta.wal_salt2;
+            spawn_blocking_rep(move || {
+                vfs.local_cache()
+                    .advance_bwal_progress(bwal_seq, mx_frame, salt1, salt2)?;
+                remove_staged_bwal(vfs.local_cache().data_dir(), snap_gen, bwal_seq);
+                Ok(())
+            })
+            .await?;
+
+            cur_bwal_seq = bwal_seq;
+            cur_last_shipped_frame = stage_meta.last_frame;
+            summary.bwal_uploaded = Some(bwal_seq);
+            summary.bwal_frames_shipped = summary
+                .bwal_frames_shipped
+                .saturating_add(stage_meta.frames_shipped);
+            summary.bwal_pages_deduplicated = summary
+                .bwal_pages_deduplicated
+                .saturating_add(stage_meta.dedup_pages);
+        }
 
         {
             let mut rt = self.runtime.lock();
@@ -1446,9 +1473,6 @@ impl Replicator {
             rt.last_shipped_wal_size = synced_len;
         }
 
-        summary.bwal_uploaded = Some(bwal_seq);
-        summary.bwal_frames_shipped = stage_meta.frames_shipped;
-        summary.bwal_pages_deduplicated = stage_meta.dedup_pages;
         Ok(summary)
     }
 
