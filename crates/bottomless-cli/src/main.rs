@@ -3,12 +3,14 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use bottomless_core::clock::SystemClock;
-use bottomless_core::config::{AppConfig, KeyStoreConfig, PlatformPaths};
+use bottomless_core::config::{AppConfig, KeyStoreConfig, PlatformPaths, VolumeConfig};
+use bottomless_core::crypto::VolumeKeys;
 use bottomless_core::init::{InitOptions, init_volume};
 use bottomless_core::keystore::{
-    KeyStore, KeyfileKeyStore, OsKeychainKeyStore, RECOVERY_KEY_ENV_VAR,
+    EnvKeyStore, KeyStore, KeyfileKeyStore, OsKeychainKeyStore, RECOVERY_KEY_ENV_VAR,
 };
 use bottomless_core::local_vfs::LocalVfs;
+use bottomless_core::packer::{Packer, PackerConfig};
 use bottomless_core::remote::OpenDalRemoteStore;
 use bottomless_core::vfs::{CasePolicy, Vfs};
 use bottomless_fuse::platform::unmount_path;
@@ -36,6 +38,8 @@ enum Commands {
     Mount(MountArgs),
     /// Unmount a mounted Bottomless Volume
     Unmount(UnmountArgs),
+    /// Seal staged writes and upload all Dirty Chunks to remote Packs
+    Flush(FlushArgs),
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -114,12 +118,30 @@ struct MountArgs {
     /// Mount the Volume read-only
     #[arg(long, default_value_t = false)]
     readonly: bool,
+
+    /// Environment variable holding the keyfile passphrase (used with keyfile KeyStore)
+    #[arg(long, default_value = DEFAULT_PASSPHRASE_ENV)]
+    passphrase_env: String,
 }
 
 #[derive(Debug, Parser)]
 struct UnmountArgs {
     /// Mounted directory path to unmount
     mountpoint: PathBuf,
+}
+
+#[derive(Debug, Parser)]
+struct FlushArgs {
+    /// Local Volume name from config.toml
+    volume: String,
+
+    /// Override configuration directory (defaults to platform config dir)
+    #[arg(long, env = "BOTTOMLESS_CONFIG_DIR")]
+    config_dir: Option<PathBuf>,
+
+    /// Environment variable holding the keyfile passphrase (used with keyfile KeyStore)
+    #[arg(long, default_value = DEFAULT_PASSPHRASE_ENV)]
+    passphrase_env: String,
 }
 
 #[tokio::main]
@@ -139,7 +161,38 @@ async fn run(cli: Cli) -> Result<(), String> {
         Commands::Init(args) => run_init(args).await,
         Commands::Mount(args) => run_mount(args).await,
         Commands::Unmount(args) => run_unmount(args),
+        Commands::Flush(args) => run_flush(args).await,
     }
+}
+
+fn load_volume_keys(vol_cfg: &VolumeConfig, passphrase_env: &str) -> Result<VolumeKeys, String> {
+    let master_key = match &vol_cfg.key_store {
+        KeyStoreConfig::Keychain => OsKeychainKeyStore::new()
+            .load_master_key(&vol_cfg.volume_id)
+            .map_err(|e| format!("failed to load master key from OS keychain: {e}"))?,
+        KeyStoreConfig::Keyfile { path } => {
+            let passphrase = std::env::var(passphrase_env).map_err(|_| {
+                format!("keyfile passphrase environment variable '{passphrase_env}' is not set")
+            })?;
+            if passphrase.is_empty() {
+                return Err(format!(
+                    "keyfile passphrase environment variable '{passphrase_env}' must not be empty"
+                ));
+            }
+            KeyfileKeyStore::new(path.clone(), passphrase)
+                .load_master_key(&vol_cfg.volume_id)
+                .map_err(|e| {
+                    format!(
+                        "failed to load master key from keyfile '{}': {e}",
+                        path.display()
+                    )
+                })?
+        }
+        KeyStoreConfig::Env => EnvKeyStore::from_env()
+            .load_master_key(&vol_cfg.volume_id)
+            .map_err(|e| format!("failed to load master key from {RECOVERY_KEY_ENV_VAR}: {e}"))?,
+    };
+    Ok(VolumeKeys::derive(&master_key, &vol_cfg.volume_id))
 }
 
 async fn run_init(args: InitArgs) -> Result<(), String> {
@@ -240,9 +293,12 @@ async fn run_mount(args: MountArgs) -> Result<(), String> {
         })?;
     }
 
+    let keys = load_volume_keys(vol_cfg, &args.passphrase_env)?;
     let clock = Arc::new(SystemClock::new());
-    let vfs: Arc<dyn Vfs> =
-        Arc::new(LocalVfs::open(&vol_cfg.data_dir, clock.clone()).map_err(|e| e.to_string())?);
+    let vfs: Arc<dyn Vfs> = Arc::new(
+        LocalVfs::open_with_keys(&vol_cfg.data_dir, keys, clock.clone())
+            .map_err(|e| e.to_string())?,
+    );
 
     let mut mount_cfg = MountConfig::new(args.volume.clone());
     mount_cfg.data_dir = Some(vol_cfg.data_dir.clone());
@@ -296,5 +352,41 @@ async fn wait_for_shutdown_signal() -> Result<(), String> {
 fn run_unmount(args: UnmountArgs) -> Result<(), String> {
     unmount_path(&args.mountpoint).map_err(|e| e.to_string())?;
     println!("Unmounted {}", args.mountpoint.display());
+    Ok(())
+}
+
+async fn run_flush(args: FlushArgs) -> Result<(), String> {
+    let paths = PlatformPaths::resolve(args.config_dir, None).map_err(|e| e.to_string())?;
+    let config_path = paths.config_file();
+    let app_cfg = AppConfig::load(&config_path).map_err(|e| e.to_string())?;
+
+    let vol_cfg = app_cfg.volumes.get(&args.volume).ok_or_else(|| {
+        format!(
+            "volume '{}' not found in {}",
+            args.volume,
+            config_path.display()
+        )
+    })?;
+
+    let keys = load_volume_keys(vol_cfg, &args.passphrase_env)?;
+    let remote =
+        Arc::new(OpenDalRemoteStore::from_uri(&vol_cfg.remote_uri).map_err(|e| e.to_string())?);
+    let clock = Arc::new(SystemClock::new());
+    let vfs = Arc::new(
+        LocalVfs::open_with_keys(&vol_cfg.data_dir, keys, clock).map_err(|e| e.to_string())?,
+    );
+
+    let packer = Packer::new(vfs, remote, PackerConfig::default());
+    let summary = packer.flush().await.map_err(|e| e.to_string())?;
+
+    println!(
+        "Flushed Bottomless Volume '{}': sealed {} files, uploaded {} packs ({} chunks, {} bytes), promoted {} inodes",
+        args.volume,
+        summary.sealed_inodes,
+        summary.packs_uploaded,
+        summary.chunks_packed,
+        summary.bytes_uploaded,
+        summary.promoted_inodes
+    );
     Ok(())
 }

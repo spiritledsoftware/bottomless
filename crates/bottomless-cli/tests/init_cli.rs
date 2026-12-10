@@ -237,6 +237,7 @@ fn cli_mount_and_unmount_e2e() {
         "bottomless init failed: {}",
         String::from_utf8_lossy(&init_out.stderr)
     );
+    let recovery_key = extract_recovery_key(&String::from_utf8_lossy(&init_out.stdout));
 
     // 2. Spawn foreground `bottomless mount` with a Drop guard so panics never leak the child
     struct MountChildGuard {
@@ -263,6 +264,7 @@ fn cli_mount_and_unmount_e2e() {
             "--config-dir",
             config_dir.to_str().unwrap(),
         ])
+        .env("BOTTOMLESS_RECOVERY_KEY", &recovery_key)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -377,4 +379,166 @@ fn cli_mount_and_unmount_e2e() {
         "bottomless mount did not exit cleanly: {}",
         String::from_utf8_lossy(&mount_out.stderr)
     );
+}
+
+#[test]
+fn cli_flush_packs_and_uploads_dirty_chunks() {
+    use std::sync::Arc;
+
+    use bottomless_core::bpack::{decode_chunk_record, decode_pack_footer};
+    use bottomless_core::clock::SystemClock;
+    use bottomless_core::crypto::VolumeKeys;
+    use bottomless_core::local_vfs::LocalVfs;
+    use bottomless_core::vfs::{OpenFlags, PrincipalId, ROOT_INODE, Vfs};
+
+    let tmp = tempdir().unwrap();
+    let remote_dir = tmp.path().join("remote");
+    let config_dir = tmp.path().join("config");
+    let data_dir = tmp.path().join("data");
+
+    // 1. Initialize Volume via CLI (`--key-store env`)
+    let init_out = Command::new(bottomless_bin())
+        .args([
+            "init",
+            "--name",
+            "flush-test",
+            "--remote",
+            &format!("file://{}", remote_dir.display()),
+            "--config-dir",
+            config_dir.to_str().unwrap(),
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--key-store",
+            "env",
+        ])
+        .output()
+        .expect("failed to run bottomless init");
+    assert!(
+        init_out.status.success(),
+        "bottomless init failed: {}",
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+    let recovery_key = extract_recovery_key(&String::from_utf8_lossy(&init_out.stdout));
+    let master_key = MasterKey::from_recovery_key(&recovery_key).unwrap();
+
+    let app_cfg = AppConfig::load(&config_dir.join("config.toml")).unwrap();
+    let vol_cfg = app_cfg.volumes.get("flush-test").unwrap();
+    let keys = VolumeKeys::derive(&master_key, &vol_cfg.volume_id);
+
+    // 2. Write a >4 KiB file (256 KiB compressible payload) via LocalVfs and seal it
+    let payload: Vec<u8> = b"bottomless-cli-flush-payload-0123456789\n"
+        .iter()
+        .copied()
+        .cycle()
+        .take(256 * 1024)
+        .collect();
+    {
+        let vfs = LocalVfs::open_with_keys(&data_dir, keys.clone(), Arc::new(SystemClock::new()))
+            .unwrap();
+        let (attr, open_res) = vfs
+            .create(
+                ROOT_INODE,
+                b"big.bin",
+                0o644,
+                OpenFlags(OpenFlags::READ.0 | OpenFlags::WRITE.0),
+                PrincipalId { uid: 0, gid: 0 },
+            )
+            .unwrap();
+        vfs.write(open_res.fh, 0, &payload).unwrap();
+        vfs.release(open_res.fh).unwrap();
+        vfs.seal_all_now().unwrap();
+        assert_eq!(vfs.getattr(attr.inode).unwrap().size, payload.len() as u64);
+    }
+
+    // Confirm there is at least 1 Dirty Chunk in meta.db before `bottomless flush`
+    {
+        let meta_conn = open_meta_db(&data_dir.join("meta.db")).unwrap();
+        let dirty_before: i64 = meta_conn
+            .query_row(
+                "SELECT COUNT(*) FROM chunks WHERE pack_id IS NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(dirty_before >= 1, "expected dirty chunks before flush");
+    }
+
+    // 3. Run `bottomless flush flush-test`
+    let flush_out = Command::new(bottomless_bin())
+        .args([
+            "flush",
+            "flush-test",
+            "--config-dir",
+            config_dir.to_str().unwrap(),
+        ])
+        .env("BOTTOMLESS_RECOVERY_KEY", &recovery_key)
+        .output()
+        .expect("failed to execute bottomless flush");
+    assert!(
+        flush_out.status.success(),
+        "bottomless flush failed: stdout={}, stderr={}",
+        String::from_utf8_lossy(&flush_out.stdout),
+        String::from_utf8_lossy(&flush_out.stderr)
+    );
+
+    // 4. Verify remote `.bpack` exists under `packs/` and decodes cleanly back to `payload`
+    let pack_files: Vec<_> = std::fs::read_dir(remote_dir.join("packs"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|ext| ext == "bpack"))
+        .collect();
+    assert_eq!(
+        pack_files.len(),
+        1,
+        "expected 1 remote .bpack, found {pack_files:?}"
+    );
+    let pack_bytes = std::fs::read(&pack_files[0]).unwrap();
+    let index = decode_pack_footer(&keys, &pack_bytes).unwrap();
+    assert!(!index.entries.is_empty());
+    let mut reconstructed = Vec::new();
+    for entry in &index.entries {
+        let start = entry.pack_offset as usize;
+        let end = start + entry.pack_enc_len as usize;
+        let pt = decode_chunk_record(
+            &keys,
+            index.pack_id,
+            entry.chunk_id,
+            entry.pack_offset,
+            &pack_bytes[start..end],
+        )
+        .unwrap();
+        reconstructed.extend_from_slice(&pt);
+    }
+    assert_eq!(reconstructed.len(), payload.len());
+
+    // 5. Verify 0 Dirty Chunks remain in both `meta.db` and `local.db`
+    let meta_conn = open_meta_db(&data_dir.join("meta.db")).unwrap();
+    let dirty_meta: i64 = meta_conn
+        .query_row(
+            "SELECT COUNT(*) FROM chunks WHERE pack_id IS NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(dirty_meta, 0);
+
+    let pending_inodes: i64 = meta_conn
+        .query_row(
+            "SELECT COUNT(*) FROM inodes WHERE has_pending = 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(pending_inodes, 0);
+
+    let local_conn = open_local_db(&data_dir.join("local.db")).unwrap();
+    let dirty_local: i64 = local_conn
+        .query_row(
+            "SELECT COUNT(*) FROM local_chunks WHERE state = 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(dirty_local, 0);
 }

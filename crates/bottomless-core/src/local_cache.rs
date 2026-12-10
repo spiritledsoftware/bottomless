@@ -28,8 +28,27 @@ pub const MAX_CHUNK_FD_CACHE: usize = 4096;
 /// Target soft `RLIMIT_NOFILE` floor requested at startup.
 const TARGET_RLIMIT_NOFILE: u64 = 16_384;
 
+/// `local_chunks.state` value for Clean (remotely packed) Chunks.
+pub const LOCAL_CHUNK_STATE_CLEAN: i64 = 0;
+
 /// `local_chunks.state` value for uncommitted `Dirty Chunks`.
 pub const LOCAL_CHUNK_STATE_DIRTY: i64 = 1;
+
+/// Row from `local.db`'s `local_chunks` table for a Dirty Chunk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocalDirtyChunk {
+    pub chunk_id: ChunkId,
+    pub disk_bytes: u64,
+    pub dirty_since_ns: i64,
+}
+
+/// Summary of mount-time `LocalCache` reconciliation against `meta.db`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ReconcileStats {
+    pub marked_clean: usize,
+    pub marked_dirty: usize,
+    pub orphans_removed: usize,
+}
 
 /// Sync durability mode for batched `Dirty Chunk` writes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -486,6 +505,306 @@ impl LocalCache {
             filled += n;
         }
         Ok(())
+    }
+
+    /// Read the full contents of a cached `Chunk` using an open read-only FD (without holding any
+    /// lock across I/O). Returns `Ok(None)` if the chunk file was already unlinked concurrently.
+    pub fn read_chunk_all(&self, chunk_id: &ChunkId) -> Result<Option<Vec<u8>>, VfsError> {
+        let path = self.chunk_path(chunk_id);
+        let file = match self.fd_cache.get_or_open(chunk_id, &path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(VfsError::Io(format!(
+                    "open chunk {} failed: {e}",
+                    chunk_id.to_hex()
+                )));
+            }
+        };
+        let len = file
+            .metadata()
+            .map_err(|e| VfsError::Io(format!("stat chunk {} failed: {e}", chunk_id.to_hex())))?
+            .len() as usize;
+        let mut buf = vec![0u8; len];
+        let mut filled = 0usize;
+        while filled < len {
+            let n = file
+                .read_at(&mut buf[filled..], filled as u64)
+                .map_err(|e| {
+                    VfsError::Io(format!("pread chunk {} failed: {e}", chunk_id.to_hex()))
+                })?;
+            if n == 0 {
+                return Err(VfsError::Io(format!(
+                    "unexpected EOF reading chunk {} at offset {filled}",
+                    chunk_id.to_hex()
+                )));
+            }
+            filled += n;
+        }
+        Ok(Some(buf))
+    }
+
+    /// Read the current `lease_epoch` from `local.db`'s `local_state`.
+    pub fn lease_epoch(&self) -> Result<u64, VfsError> {
+        let conn = self.local_db.lock();
+        let epoch: i64 = conn
+            .query_row(
+                "SELECT lease_epoch FROM local_state WHERE id = 1",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| VfsError::Io(format!("query local_state.lease_epoch failed: {e}")))?;
+        Ok(epoch.max(1) as u64)
+    }
+
+    /// List all `Dirty Chunks` (`state = 1`) in `local.db`, ordered oldest-first by `dirty_since_ns`.
+    pub fn list_dirty_chunks(&self) -> Result<Vec<LocalDirtyChunk>, VfsError> {
+        let conn = self.local_db.lock();
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT chunk_id, disk_bytes, COALESCE(dirty_since_ns, 0)
+                 FROM local_chunks
+                 WHERE state = ?1
+                 ORDER BY COALESCE(dirty_since_ns, 0) ASC",
+            )
+            .map_err(|e| VfsError::Io(format!("prepare list_dirty_chunks failed: {e}")))?;
+        let mut rows = stmt
+            .query([LOCAL_CHUNK_STATE_DIRTY])
+            .map_err(|e| VfsError::Io(format!("query list_dirty_chunks failed: {e}")))?;
+        let mut out = Vec::new();
+        while let Some(r) = rows
+            .next()
+            .map_err(|e| VfsError::Io(format!("row list_dirty_chunks failed: {e}")))?
+        {
+            let blob: Vec<u8> = r
+                .get(0)
+                .map_err(|e| VfsError::Io(format!("chunk_id col failed: {e}")))?;
+            let arr: [u8; 32] = blob.try_into().map_err(|v: Vec<u8>| {
+                VfsError::Io(format!("invalid chunk_id len {} in local_chunks", v.len()))
+            })?;
+            let disk_bytes = r
+                .get::<_, i64>(1)
+                .map_err(|e| VfsError::Io(format!("disk_bytes col failed: {e}")))?
+                .max(0) as u64;
+            let dirty_since_ns: i64 = r
+                .get(2)
+                .map_err(|e| VfsError::Io(format!("dirty_since_ns col failed: {e}")))?;
+            out.push(LocalDirtyChunk {
+                chunk_id: ChunkId::from_bytes(arr),
+                disk_bytes,
+                dirty_since_ns,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Mark packed Chunks as Clean (`state = 0, dirty_since_ns = NULL`) in `local.db` after
+    /// `meta.db`'s `CommitPack` transaction succeeds.
+    pub fn mark_chunks_clean(&self, chunk_ids: &[ChunkId]) -> Result<(), VfsError> {
+        if chunk_ids.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.local_db.lock();
+        let tx = conn
+            .transaction()
+            .map_err(|e| VfsError::Io(format!("local.db begin mark_clean failed: {e}")))?;
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "UPDATE local_chunks
+                     SET state = ?1, dirty_since_ns = NULL
+                     WHERE chunk_id = ?2",
+                )
+                .map_err(|e| VfsError::Io(format!("local.db prepare mark_clean failed: {e}")))?;
+            for cid in chunk_ids {
+                stmt.execute(params![LOCAL_CHUNK_STATE_CLEAN, cid.as_bytes().as_slice()])
+                    .map_err(|e| VfsError::Io(format!("local.db mark_clean failed: {e}")))?;
+            }
+        }
+        tx.commit()
+            .map_err(|e| VfsError::Io(format!("local.db commit mark_clean failed: {e}")))?;
+        Ok(())
+    }
+
+    /// Reconcile `local_chunks` and on-disk `chunks/<ab>/<hex>` files against `meta.db`'s `chunks`
+    /// table on mount startup (DESIGN.md §3.2):
+    /// - `pack_id IS NOT NULL` => Clean (`state = 0, dirty_since_ns = NULL`)
+    /// - `pack_id IS NULL` => Dirty (`state = 1`)
+    /// - Missing from `meta.db` => evict from FD cache, unlink file, remove `local_chunks` row.
+    pub fn reconcile_with_meta(
+        &self,
+        meta_chunks: &HashMap<ChunkId, bool>,
+        now_ns: i64,
+    ) -> Result<ReconcileStats, VfsError> {
+        let mut stats = ReconcileStats::default();
+        let mut seen_in_db: HashSet<ChunkId> = HashSet::new();
+        let mut to_mark_clean: Vec<ChunkId> = Vec::new();
+        let mut to_mark_dirty: Vec<ChunkId> = Vec::new();
+        let mut orphans_in_db: Vec<ChunkId> = Vec::new();
+
+        {
+            let conn = self.local_db.lock();
+            let mut stmt = conn
+                .prepare("SELECT chunk_id, state FROM local_chunks")
+                .map_err(|e| VfsError::Io(format!("prepare reconcile query failed: {e}")))?;
+            let mut rows = stmt
+                .query([])
+                .map_err(|e| VfsError::Io(format!("query reconcile failed: {e}")))?;
+            while let Some(r) = rows
+                .next()
+                .map_err(|e| VfsError::Io(format!("row reconcile failed: {e}")))?
+            {
+                let blob: Vec<u8> = r
+                    .get(0)
+                    .map_err(|e| VfsError::Io(format!("reconcile chunk_id failed: {e}")))?;
+                let Ok(arr) = <[u8; 32]>::try_from(blob) else {
+                    continue;
+                };
+                let cid = ChunkId::from_bytes(arr);
+                let state: i64 = r
+                    .get(1)
+                    .map_err(|e| VfsError::Io(format!("reconcile state failed: {e}")))?;
+                seen_in_db.insert(cid);
+
+                match meta_chunks.get(&cid) {
+                    Some(true) => {
+                        if state != LOCAL_CHUNK_STATE_CLEAN {
+                            to_mark_clean.push(cid);
+                        }
+                    }
+                    Some(false) => {
+                        if state != LOCAL_CHUNK_STATE_DIRTY {
+                            to_mark_dirty.push(cid);
+                        }
+                    }
+                    None => {
+                        orphans_in_db.push(cid);
+                    }
+                }
+            }
+        }
+
+        // Also scan on-disk `chunks/<ab>/<hex>` buckets to remove unindexed orphan files and
+        // backfill any live chunk files missing from `local_chunks`.
+        let mut disk_backfill: Vec<(ChunkId, u64, bool)> = Vec::new();
+        if let Ok(buckets) = fs::read_dir(&self.chunks_dir) {
+            for bucket in buckets.flatten() {
+                let bucket_path = bucket.path();
+                if !bucket_path.is_dir() {
+                    continue;
+                }
+                let Ok(files) = fs::read_dir(&bucket_path) else {
+                    continue;
+                };
+                for entry in files.flatten() {
+                    let path = entry.path();
+                    if !path.is_file() {
+                        continue;
+                    }
+                    let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                        continue;
+                    };
+                    let Ok(bytes) = hex::decode(&name) else {
+                        let _ = fs::remove_file(&path);
+                        stats.orphans_removed += 1;
+                        continue;
+                    };
+                    let Ok(arr) = <[u8; 32]>::try_from(bytes) else {
+                        let _ = fs::remove_file(&path);
+                        stats.orphans_removed += 1;
+                        continue;
+                    };
+                    let cid = ChunkId::from_bytes(arr);
+                    match meta_chunks.get(&cid) {
+                        Some(&is_packed) => {
+                            if !seen_in_db.contains(&cid) {
+                                let disk_bytes = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                                disk_backfill.push((cid, disk_bytes, is_packed));
+                            }
+                        }
+                        None => {
+                            self.fd_cache.evict(&cid);
+                            let _ = fs::remove_file(&path);
+                            stats.orphans_removed += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        if !orphans_in_db.is_empty() {
+            // Note: some orphan files may already have been unlinked in the disk scan above;
+            // `delete_chunks` ignores `NotFound` and cleans up `local_chunks` rows.
+            self.delete_chunks(&orphans_in_db)?;
+        }
+
+        if !to_mark_clean.is_empty() || !to_mark_dirty.is_empty() || !disk_backfill.is_empty() {
+            let mut conn = self.local_db.lock();
+            let tx = conn
+                .transaction()
+                .map_err(|e| VfsError::Io(format!("local.db begin reconcile failed: {e}")))?;
+            {
+                let mut clean_stmt = tx
+                    .prepare_cached(
+                        "UPDATE local_chunks
+                         SET state = ?1, dirty_since_ns = NULL
+                         WHERE chunk_id = ?2",
+                    )
+                    .map_err(|e| VfsError::Io(format!("prepare reconcile clean failed: {e}")))?;
+                for cid in &to_mark_clean {
+                    clean_stmt
+                        .execute(params![LOCAL_CHUNK_STATE_CLEAN, cid.as_bytes().as_slice()])
+                        .map_err(|e| VfsError::Io(format!("reconcile clean failed: {e}")))?;
+                    stats.marked_clean += 1;
+                }
+
+                let mut dirty_stmt = tx
+                    .prepare_cached(
+                        "UPDATE local_chunks
+                         SET state = ?1, dirty_since_ns = COALESCE(dirty_since_ns, ?2)
+                         WHERE chunk_id = ?3",
+                    )
+                    .map_err(|e| VfsError::Io(format!("prepare reconcile dirty failed: {e}")))?;
+                for cid in &to_mark_dirty {
+                    dirty_stmt
+                        .execute(params![
+                            LOCAL_CHUNK_STATE_DIRTY,
+                            now_ns,
+                            cid.as_bytes().as_slice()
+                        ])
+                        .map_err(|e| VfsError::Io(format!("reconcile dirty failed: {e}")))?;
+                    stats.marked_dirty += 1;
+                }
+
+                let mut insert_stmt = tx
+                    .prepare_cached(
+                        "INSERT OR IGNORE INTO local_chunks
+                         (chunk_id, disk_bytes, state, is_pinned, last_access_ns, dirty_since_ns)
+                         VALUES (?1, ?2, ?3, 0, ?4, ?5)",
+                    )
+                    .map_err(|e| VfsError::Io(format!("prepare reconcile insert failed: {e}")))?;
+                for (cid, disk_bytes, is_packed) in &disk_backfill {
+                    let (state, dirty_since) = if *is_packed {
+                        (LOCAL_CHUNK_STATE_CLEAN, None)
+                    } else {
+                        (LOCAL_CHUNK_STATE_DIRTY, Some(now_ns))
+                    };
+                    insert_stmt
+                        .execute(params![
+                            cid.as_bytes().as_slice(),
+                            *disk_bytes as i64,
+                            state,
+                            now_ns,
+                            dirty_since,
+                        ])
+                        .map_err(|e| VfsError::Io(format!("reconcile insert failed: {e}")))?;
+                }
+            }
+            tx.commit()
+                .map_err(|e| VfsError::Io(format!("local.db commit reconcile failed: {e}")))?;
+        }
+
+        Ok(stats)
     }
 
     /// Evict `chunk_id` from the FD cache **before** unlinking its file and removing its

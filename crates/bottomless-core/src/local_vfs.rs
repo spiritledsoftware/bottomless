@@ -261,8 +261,12 @@ impl LocalVfs {
         let staging = Arc::new(StagingTable::new());
         let keys = Arc::new(keys);
 
-        // Mount-time crash recovery: seal any surviving live working files in `work/`.
+        // Mount-time crash recovery: seal any surviving live working files in `work/`, then
+        // reconcile `local.db` + on-disk `chunks/` against `meta.db` so mid-upload/post-commit
+        // crashes self-heal cleanly.
         recover_surviving_work_files(&meta, &local_cache, &keys)?;
+        let meta_states = meta.chunk_pack_states()?;
+        let _ = local_cache.reconcile_with_meta(&meta_states, clock.now_ns())?;
 
         let sealer_shared = Arc::new(SealerShared {
             meta: meta.clone(),
@@ -307,6 +311,18 @@ impl LocalVfs {
         &self.local_cache
     }
 
+    pub fn meta_store(&self) -> &Arc<MetaStore> {
+        &self.meta
+    }
+
+    pub fn keys(&self) -> &Arc<VolumeKeys> {
+        &self.sealer_shared.keys
+    }
+
+    pub fn clock(&self) -> &Arc<dyn Clock> {
+        &self.clock
+    }
+
     pub fn commit_batches(&self) -> u64 {
         self.meta.commit_batches()
     }
@@ -328,6 +344,11 @@ impl LocalVfs {
             }
         }
         Ok(sealed)
+    }
+
+    /// Alias for [`LocalVfs::seal_all_now`] used by the coalescing Packer on explicit `flush()`.
+    pub fn flush_all_staged(&self) -> Result<usize, VfsError> {
+        self.seal_all_now()
     }
 
     fn release_open_reservation(&self, inode: InodeId) {
