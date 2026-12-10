@@ -1250,3 +1250,195 @@ fn cli_flush_and_restore_e2e() {
     let w_attr = restored_vfs.lookup(ROOT_INODE, b"wal-note.txt").unwrap();
     assert_eq!(w_attr.size, b"shipped-via-bwal".len() as u64);
 }
+
+#[test]
+fn cli_gc_and_verify_full_e2e_and_tamper_failure() {
+    use bottomless_core::clock::SystemClock;
+    use bottomless_core::crypto::VolumeKeys;
+    use bottomless_core::local_vfs::LocalVfs;
+    use bottomless_core::vfs::{OpenFlags, PrincipalId, ROOT_INODE, Vfs};
+    use std::sync::Arc;
+
+    let tmp = tempdir().unwrap();
+    let config_dir = tmp.path().join("config");
+    let data_dir = tmp.path().join("data");
+    let remote_dir = tmp.path().join("remote");
+
+    let init_out = Command::new(bottomless_bin())
+        .args([
+            "init",
+            "--name",
+            "gc-cli-vol",
+            "--remote",
+            &format!("file://{}", remote_dir.display()),
+            "--config-dir",
+            config_dir.to_str().unwrap(),
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--key-store",
+            "env",
+            "--allow-spotlight",
+        ])
+        .output()
+        .expect("failed to execute bottomless init");
+    assert!(
+        init_out.status.success(),
+        "init failed: {}",
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+    let recovery_key = extract_recovery_key(&String::from_utf8_lossy(&init_out.stdout));
+    let app_cfg = AppConfig::load(&config_dir.join("config.toml")).unwrap();
+    let vol_id = app_cfg.volumes["gc-cli-vol"].volume_id;
+    let master_key = MasterKey::from_recovery_key(&recovery_key).unwrap();
+    let keys = VolumeKeys::derive(&master_key, &vol_id);
+
+    // Write two chunked files, flush, then unlink one so Pack has live_chunks=1 (and create a second empty pack).
+    {
+        let clock = Arc::new(SystemClock::new());
+        let vfs = LocalVfs::open_with_config(&data_dir, keys.clone(), clock, 0).unwrap();
+        let owner = PrincipalId {
+            uid: 1000,
+            gid: 1000,
+        };
+        let rw = OpenFlags(OpenFlags::READ.0 | OpenFlags::WRITE.0);
+        let (_a, h1) = vfs
+            .create(ROOT_INODE, b"keep.bin", 0o644, rw, owner)
+            .unwrap();
+        vfs.write(h1.fh, 0, &vec![0x5Au8; 16 * 1024]).unwrap();
+        vfs.release(h1.fh).unwrap();
+        vfs.flush_all_staged().unwrap();
+    }
+
+    let flush1 = Command::new(bottomless_bin())
+        .args([
+            "flush",
+            "gc-cli-vol",
+            "--config-dir",
+            config_dir.to_str().unwrap(),
+        ])
+        .env("BOTTOMLESS_RECOVERY_KEY", &recovery_key)
+        .output()
+        .expect("failed to execute bottomless flush #1");
+    assert!(
+        flush1.status.success(),
+        "flush #1 failed: {}",
+        String::from_utf8_lossy(&flush1.stderr)
+    );
+
+    // Write + flush + unlink a second file so its Pack has `live_chunks == 0`.
+    {
+        let clock = Arc::new(SystemClock::new());
+        let vfs = LocalVfs::open_with_config(&data_dir, keys.clone(), clock, 0).unwrap();
+        let owner = PrincipalId {
+            uid: 1000,
+            gid: 1000,
+        };
+        let rw = OpenFlags(OpenFlags::READ.0 | OpenFlags::WRITE.0);
+        let (_a, h2) = vfs
+            .create(ROOT_INODE, b"ephemeral.bin", 0o644, rw, owner)
+            .unwrap();
+        vfs.write(h2.fh, 0, &vec![0xA5u8; 16 * 1024]).unwrap();
+        vfs.release(h2.fh).unwrap();
+        vfs.flush_all_staged().unwrap();
+    }
+
+    let flush2 = Command::new(bottomless_bin())
+        .args([
+            "flush",
+            "gc-cli-vol",
+            "--config-dir",
+            config_dir.to_str().unwrap(),
+        ])
+        .env("BOTTOMLESS_RECOVERY_KEY", &recovery_key)
+        .output()
+        .expect("failed to execute bottomless flush #2");
+    assert!(flush2.status.success());
+
+    {
+        let clock = Arc::new(SystemClock::new());
+        let vfs = LocalVfs::open_with_config(&data_dir, keys, clock, 0).unwrap();
+        vfs.unlink(ROOT_INODE, b"ephemeral.bin").unwrap();
+    }
+
+    // 1. Run `bottomless gc gc-cli-vol --json` -> drains the empty Pack cleanly.
+    let gc_out = Command::new(bottomless_bin())
+        .args([
+            "gc",
+            "gc-cli-vol",
+            "--config-dir",
+            config_dir.to_str().unwrap(),
+            "--json",
+        ])
+        .env("BOTTOMLESS_RECOVERY_KEY", &recovery_key)
+        .output()
+        .expect("failed to execute bottomless gc");
+    assert!(
+        gc_out.status.success(),
+        "bottomless gc failed: {}",
+        String::from_utf8_lossy(&gc_out.stderr)
+    );
+    let gc_json: serde_json::Value =
+        serde_json::from_slice(&gc_out.stdout).expect("gc --json output must be valid JSON");
+    assert_eq!(gc_json["packs_empty_drained"], 1);
+    assert_eq!(gc_json["packs_grace_stamped"], 1);
+
+    // 2. Run `bottomless verify gc-cli-vol --full --json` -> passes with exit 0.
+    let verify_ok = Command::new(bottomless_bin())
+        .args([
+            "verify",
+            "gc-cli-vol",
+            "--full",
+            "--config-dir",
+            config_dir.to_str().unwrap(),
+            "--json",
+        ])
+        .env("BOTTOMLESS_RECOVERY_KEY", &recovery_key)
+        .output()
+        .expect("failed to execute bottomless verify --full");
+    assert!(
+        verify_ok.status.success(),
+        "bottomless verify --full failed: {}",
+        String::from_utf8_lossy(&verify_ok.stderr)
+    );
+    let verify_json: serde_json::Value =
+        serde_json::from_slice(&verify_ok.stdout).expect("verify --json must be valid JSON");
+    assert_eq!(verify_json["ok"], true);
+    assert_eq!(verify_json["manifest_ok"], true);
+    assert_eq!(verify_json["lease_ok"], true);
+    assert_eq!(verify_json["chunks_verified"], 1);
+    assert_eq!(verify_json["bytes_verified"], 16 * 1024);
+
+    // 3. Tamper every remote `.bpack` file and verify `bottomless verify --full` exits non-zero!
+    let packs_dir = remote_dir.join("packs");
+    for entry in std::fs::read_dir(&packs_dir).unwrap() {
+        let p = entry.unwrap().path();
+        if p.extension().and_then(|e| e.to_str()) == Some("bpack") {
+            let mut bytes = std::fs::read(&p).unwrap();
+            if bytes.len() > 80 {
+                bytes[70] ^= 0xFF;
+                std::fs::write(&p, bytes).unwrap();
+            }
+        }
+    }
+
+    let verify_fail = Command::new(bottomless_bin())
+        .args([
+            "verify",
+            "gc-cli-vol",
+            "--full",
+            "--config-dir",
+            config_dir.to_str().unwrap(),
+            "--json",
+        ])
+        .env("BOTTOMLESS_RECOVERY_KEY", &recovery_key)
+        .output()
+        .expect("failed to execute bottomless verify --full (tampered)");
+    assert!(
+        !verify_fail.status.success(),
+        "bottomless verify --full must exit non-zero on tampered Pack"
+    );
+    let fail_json: serde_json::Value = serde_json::from_slice(&verify_fail.stdout)
+        .expect("tampered verify --json must still print JSON");
+    assert_eq!(fail_json["ok"], false);
+    assert_eq!(fail_json["corrupt_chunks"].as_array().unwrap().len(), 1);
+}

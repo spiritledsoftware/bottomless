@@ -84,9 +84,29 @@ const ZSTD_PROBE_HALF_BYTES: usize = 4 * 1024;
 pub struct PackId(Uuid);
 
 impl PackId {
-    /// Generate a fresh UUIDv7 [`PackId`].
+    /// Generate a fresh UUIDv7 [`PackId`] using wall-clock time.
     pub fn new_v7() -> Self {
         Self(Uuid::now_v7())
+    }
+
+    /// Generate a fresh UUIDv7 [`PackId`] whose embedded timestamp matches `now_ns` (nanoseconds
+    /// since the Unix epoch), enabling deterministic age checks under `ManualClock`.
+    pub fn new_v7_at_ns(now_ns: i64) -> Self {
+        let clamped_ns = u64::try_from(now_ns).unwrap_or(0);
+        let secs = clamped_ns / 1_000_000_000;
+        let subsec_nanos = (clamped_ns % 1_000_000_000) as u32;
+        let ts = uuid::Timestamp::from_unix(uuid::NoContext, secs, subsec_nanos);
+        Self(Uuid::new_v7(ts))
+    }
+
+    /// Extract the embedded UUIDv7 creation timestamp in nanoseconds since the Unix epoch, if
+    /// this [`PackId`] carries a valid UUIDv7 timestamp.
+    pub fn timestamp_ns(&self) -> Option<i64> {
+        let (secs, subsec_nanos) = self.0.get_timestamp()?.to_unix();
+        let total_ns = (secs as i128)
+            .checked_mul(1_000_000_000)?
+            .checked_add(i128::from(subsec_nanos))?;
+        i64::try_from(total_ns).ok()
     }
 
     pub const fn from_uuid(uuid: Uuid) -> Self {
@@ -109,6 +129,16 @@ impl PackId {
     pub fn to_hex(&self) -> String {
         hex::encode(self.0.as_bytes())
     }
+
+    /// Parse a 32-character lowercase hexadecimal [`PackId`].
+    pub fn from_hex(s: &str) -> Option<Self> {
+        if s.len() != 32 || !s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            return None;
+        }
+        let raw = hex::decode(s).ok()?;
+        let arr: [u8; 16] = raw.try_into().ok()?;
+        Some(Self::from_bytes(arr))
+    }
 }
 
 impl fmt::Display for PackId {
@@ -127,6 +157,23 @@ impl fmt::Debug for PackId {
 /// `packs/<epoch:06>_<pack_id_hex>.bpack` (DESIGN.md §7).
 pub fn pack_remote_path(epoch: u64, pack_id: PackId) -> String {
     format!("packs/{epoch:06}_{}.bpack", pack_id.to_hex())
+}
+
+/// Parse a canonical remote Pack path `packs/<epoch:06>_<pack_id_hex>.bpack`.
+///
+/// Rejects non-canonical paths (extra prefixes, uppercase hex, wrong padding, or non-`.bpack`
+/// suffixes) by verifying round-trip equality with [`pack_remote_path`].
+pub fn parse_pack_remote_path(path: &str) -> Option<(u64, PackId)> {
+    let canonical = path.trim_start_matches('/');
+    let file_name = canonical.strip_prefix("packs/")?;
+    let stem = file_name.strip_suffix(".bpack")?;
+    let (epoch_str, pack_hex) = stem.split_once('_')?;
+    let epoch = epoch_str.parse::<u64>().ok()?;
+    let pack_id = PackId::from_hex(pack_hex)?;
+    if pack_remote_path(epoch, pack_id) != canonical {
+        return None;
+    }
+    Some((epoch, pack_id))
 }
 
 /// Errors returned by `.bpack` encoding and decoding.

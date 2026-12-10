@@ -933,7 +933,8 @@ fn init_restored_local_db(
              last_shipped_frame = 0,
              last_shipped_wal_salt1 = 0,
              last_shipped_wal_salt2 = 0,
-             pin_sync_gen = 0
+             pin_sync_gen = 0,
+             last_checkpoint_ts_ns = ?3
          WHERE id = 1",
         params![new_epoch as i64, new_holder_id.to_string(), now_ns],
     )?;

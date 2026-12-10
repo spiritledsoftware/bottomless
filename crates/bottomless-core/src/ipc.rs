@@ -31,6 +31,7 @@ use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::circuit_breaker::BreakerState;
+use crate::gc::{GcError, PackGc};
 use crate::lease::{LeaseError, LeaseManager, read_local_lease_state};
 use crate::local_vfs::LocalVfs;
 use crate::packer::{Packer, PackerError};
@@ -102,6 +103,10 @@ pub enum IpcRequest {
         target_bytes: Option<u64>,
     },
     Flush,
+    Gc {
+        #[serde(default)]
+        sweep_orphans: bool,
+    },
     Unmount,
 }
 
@@ -399,6 +404,7 @@ pub struct VolumeIpcHandler {
     pin_propagator: Arc<PinPropagator>,
     packer: Option<Arc<Packer>>,
     replicator: Option<Arc<Replicator>>,
+    pack_gc: Option<Arc<PackGc>>,
     lease_manager: Option<Arc<LeaseManager>>,
     unmount_tx: Option<UnmountRequestSender>,
     auth_error: Arc<RwLock<Option<String>>>,
@@ -428,6 +434,7 @@ impl VolumeIpcHandler {
             pin_propagator,
             packer,
             replicator: None,
+            pack_gc: None,
             lease_manager,
             unmount_tx,
             auth_error,
@@ -438,6 +445,13 @@ impl VolumeIpcHandler {
     /// `Packer::flush_cancellable` completes.
     pub fn with_replicator(mut self, replicator: Arc<Replicator>) -> Self {
         self.replicator = Some(replicator);
+        self
+    }
+
+    /// Attach a [`PackGc`] coordinator so live IPC `gc` runs 6-step `Pack` GC and optional
+    /// epoch-safe orphan sweep directly against the mounted daemon.
+    pub fn with_pack_gc(mut self, pack_gc: Arc<PackGc>) -> Self {
+        self.pack_gc = Some(pack_gc);
         self
     }
 
@@ -478,6 +492,9 @@ impl IpcHandler for VolumeIpcHandler {
                     .await
             }
             IpcRequest::Flush => self.handle_flush(progress, cancel).await,
+            IpcRequest::Gc { sweep_orphans } => {
+                self.handle_gc(sweep_orphans, progress, cancel).await
+            }
             IpcRequest::Unmount => self.handle_unmount(progress).await,
         }
     }
@@ -1093,6 +1110,82 @@ impl VolumeIpcHandler {
         };
         serde_json::to_value(report)
             .map_err(|e| IpcHandlerError::new("EIO", format!("serialize flush failed: {e}")))
+    }
+
+    async fn handle_gc(
+        &self,
+        sweep_orphans: bool,
+        progress: ProgressSender,
+        cancel: CancellationToken,
+    ) -> Result<serde_json::Value, IpcHandlerError> {
+        if self.is_read_only() {
+            return Err(IpcHandlerError::new(
+                "EROFS",
+                "Volume is read-only or Lease-fenced; Pack GC unavailable",
+            ));
+        }
+        let Some(ref pack_gc) = self.pack_gc else {
+            return Err(IpcHandlerError::new(
+                "EROFS",
+                "Volume is mounted read-only; Pack GC unavailable",
+            ));
+        };
+        if cancel.is_cancelled() {
+            return Err(IpcHandlerError::new("ECANCELED", "gc cancelled"));
+        }
+        progress.send("gc", 0, 6, 0, 0, Some("starting 6-step Pack GC".into()));
+        let cancel_flag = cancel.flag();
+        let prog_clone = progress.clone();
+        // Drive cancellation through `cancel_flag` inside `run_cancellable` rather than aborting
+        // the future via `tokio::select!`, so in-flight `Compacting` Packs roll back cleanly.
+        let res = pack_gc
+            .run_cancellable(
+                sweep_orphans,
+                &cancel_flag,
+                move |stage, done, total, msg| {
+                    prog_clone.send(stage, done, total, 0, 0, Some(msg.to_string()));
+                },
+            )
+            .await;
+        let report = match res {
+            Ok(r) => {
+                self.set_auth_error(None);
+                r
+            }
+            Err(GcError::Cancelled) => {
+                return Err(IpcHandlerError::new("ECANCELED", "gc cancelled"));
+            }
+            Err(GcError::LeaseFenced) | Err(GcError::Lease(LeaseError::Fenced { .. })) => {
+                return Err(IpcHandlerError::new(
+                    "EROFS",
+                    "volume lease is fenced; Pack GC and remote deletes are halted",
+                ));
+            }
+            Err(GcError::Remote(RemoteError::InvalidGrant(msg)))
+            | Err(GcError::Lease(LeaseError::Remote(RemoteError::InvalidGrant(msg)))) => {
+                self.set_auth_error(Some(msg.clone()));
+                return Err(IpcHandlerError::new(
+                    "EIO",
+                    format!("remote authentication failed: {msg}"),
+                ));
+            }
+            Err(err) => {
+                return Err(IpcHandlerError::new("EIO", err.to_string()));
+            }
+        };
+        progress.send(
+            "gc",
+            6,
+            6,
+            report.bytes_migrated,
+            report.bytes_migrated,
+            Some(format!(
+                "compacted {} pack(s), deleted {} pack(s), swept {} orphan(s)",
+                report.packs_compacted, report.packs_deleted, report.orphans_swept
+            )),
+        );
+        serde_json::to_value(report)
+            .map_err(|e| IpcHandlerError::new("EIO", format!("serialize gc report failed: {e}")))
     }
 
     async fn handle_unmount(

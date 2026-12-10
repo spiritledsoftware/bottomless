@@ -592,7 +592,7 @@ impl Packer {
                     return Ok(None);
                 }
 
-                let pack_id = PackId::new_v7();
+                let pack_id = PackId::new_v7_at_ns(vfs.clock().now_ns());
                 let slices: Vec<(ChunkId, &[u8])> = loaded
                     .iter()
                     .map(|(cid, bytes)| (*cid, bytes.as_slice()))

@@ -68,6 +68,7 @@ pub struct LocalReplicationState {
     pub last_shipped_frame: u32,
     pub last_shipped_wal_salt1: u32,
     pub last_shipped_wal_salt2: u32,
+    pub last_checkpoint_ts_ns: i64,
 }
 
 /// Authoritative `meta.db` state for a `Chunk`, used during mount-time `LocalCache` reconciliation.
@@ -1007,12 +1008,29 @@ impl LocalCache {
         Ok(fenced != 0)
     }
 
+    /// Read the persisted monotonic checkpoint timestamp floor (`last_checkpoint_ts_ns`)
+    /// from `local.db`'s `local_state`.
+    pub fn last_checkpoint_ts_ns(&self) -> Result<i64, VfsError> {
+        let conn = self.local_db.lock();
+        conn.query_row(
+            "SELECT last_checkpoint_ts_ns FROM local_state WHERE id = 1",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| {
+            VfsError::Io(format!(
+                "query local_state.last_checkpoint_ts_ns failed: {e}"
+            ))
+        })
+    }
+
     /// Read the persisted WAL/snapshot replication cursor from `local.db`'s `local_state`.
     pub fn replication_state(&self) -> Result<LocalReplicationState, VfsError> {
         let conn = self.local_db.lock();
         conn.query_row(
             "SELECT needs_full_snapshot, active_snap_gen, last_shipped_bwal_seq,
-                    last_shipped_frame, last_shipped_wal_salt1, last_shipped_wal_salt2
+                    last_shipped_frame, last_shipped_wal_salt1, last_shipped_wal_salt2,
+                    last_checkpoint_ts_ns
              FROM local_state WHERE id = 1",
             [],
             |r| {
@@ -1022,6 +1040,7 @@ impl LocalCache {
                 let frame: i64 = r.get(3)?;
                 let salt1: i64 = r.get(4)?;
                 let salt2: i64 = r.get(5)?;
+                let last_checkpoint_ts_ns: i64 = r.get(6)?;
                 Ok(LocalReplicationState {
                     needs_full_snapshot: needs != 0,
                     active_snap_gen: snap_gen.max(0) as u64,
@@ -1029,6 +1048,7 @@ impl LocalCache {
                     last_shipped_frame: frame.max(0) as u32,
                     last_shipped_wal_salt1: salt1 as u32,
                     last_shipped_wal_salt2: salt2 as u32,
+                    last_checkpoint_ts_ns,
                 })
             },
         )
@@ -1051,17 +1071,22 @@ impl LocalCache {
     }
 
     /// Reset WAL shipping cursor after a local `wal_checkpoint(TRUNCATE)` while keeping
-    /// `needs_full_snapshot = 1` durable (`PRAGMA synchronous = FULL`).
-    pub fn reset_wal_progress_keep_needs_snapshot(&self) -> Result<(), VfsError> {
+    /// `needs_full_snapshot = 1` durable (`PRAGMA synchronous = FULL`) and advancing the
+    /// persisted `last_checkpoint_ts_ns` monotonic floor.
+    pub fn reset_wal_progress_keep_needs_snapshot(
+        &self,
+        checkpoint_ts_ns: i64,
+    ) -> Result<(), VfsError> {
         let conn = self.local_db.lock();
         conn.execute(
             "UPDATE local_state
              SET needs_full_snapshot = 1,
                  last_shipped_frame = 0,
                  last_shipped_wal_salt1 = 0,
-                 last_shipped_wal_salt2 = 0
+                 last_shipped_wal_salt2 = 0,
+                 last_checkpoint_ts_ns = MAX(last_checkpoint_ts_ns, ?1)
              WHERE id = 1",
-            [],
+            params![checkpoint_ts_ns],
         )
         .map_err(|e| VfsError::Io(format!("reset local_state WAL progress failed: {e}")))?;
         Ok(())
