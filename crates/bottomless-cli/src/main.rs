@@ -14,6 +14,10 @@ use bottomless_core::gdrive_auth::{
     store_gdrive_credentials,
 };
 use bottomless_core::init::{InitOptions, init_volume};
+use bottomless_core::ipc::{
+    EvictReport, FlushReport, HydrateReport, IpcClient, IpcRequest, IpcServer, PinReport,
+    ProgressInfo, StatusReport, UnpinReport, VolumeIpcHandler,
+};
 use bottomless_core::keystore::{
     EnvKeyStore, KeyStore, KeyfileKeyStore, OsKeychainKeyStore, RECOVERY_KEY_ENV_VAR,
 };
@@ -50,10 +54,20 @@ enum Commands {
     Auth(AuthArgs),
     /// Mount a Bottomless Volume in the foreground
     Mount(MountArgs),
-    /// Unmount a mounted Bottomless Volume
+    /// Unmount a mounted Bottomless Volume (by mountpoint path or Volume name)
     Unmount(UnmountArgs),
     /// Seal staged writes and upload all Dirty Chunks to remote Packs
     Flush(FlushArgs),
+    /// Show live status for a mounted Bottomless Volume
+    Status(StatusArgs),
+    /// Pin a file or directory subtree so its Chunks stay in Local Cache
+    Pin(PinArgs),
+    /// Remove a direct Pin from a file or directory subtree
+    Unpin(UnpinArgs),
+    /// Materialize remote Chunks for a file or directory subtree into Local Cache
+    Hydrate(HydrateArgs),
+    /// Evict clean unpinned Chunks from Local Cache (by path or target cache byte budget)
+    Evict(EvictArgs),
 }
 
 #[derive(Debug, Parser)]
@@ -228,8 +242,12 @@ struct MountArgs {
 
 #[derive(Debug, Parser)]
 struct UnmountArgs {
-    /// Mounted directory path to unmount
-    mountpoint: PathBuf,
+    /// Mounted directory path or configured Volume name to unmount
+    target: String,
+
+    /// Override configuration directory (defaults to platform config dir)
+    #[arg(long, env = "BOTTOMLESS_CONFIG_DIR")]
+    config_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Parser)]
@@ -244,6 +262,97 @@ struct FlushArgs {
     /// Environment variable holding the keyfile passphrase (used with keyfile KeyStore)
     #[arg(long, default_value = DEFAULT_PASSPHRASE_ENV)]
     passphrase_env: String,
+
+    /// Emit machine-readable JSON output
+    #[arg(long, default_value_t = false)]
+    json: bool,
+}
+
+#[derive(Debug, Parser)]
+struct StatusArgs {
+    /// Local Volume name from config.toml
+    volume: String,
+
+    /// Override configuration directory (defaults to platform config dir)
+    #[arg(long, env = "BOTTOMLESS_CONFIG_DIR")]
+    config_dir: Option<PathBuf>,
+
+    /// Emit machine-readable JSON output
+    #[arg(long, default_value_t = false)]
+    json: bool,
+}
+
+#[derive(Debug, Parser)]
+struct PinArgs {
+    /// Local Volume name from config.toml
+    volume: String,
+
+    /// Volume-relative path to pin (e.g. /src or project/file.bin)
+    path: String,
+
+    /// Override configuration directory (defaults to platform config dir)
+    #[arg(long, env = "BOTTOMLESS_CONFIG_DIR")]
+    config_dir: Option<PathBuf>,
+
+    /// Emit machine-readable JSON output
+    #[arg(long, default_value_t = false)]
+    json: bool,
+}
+
+#[derive(Debug, Parser)]
+struct UnpinArgs {
+    /// Local Volume name from config.toml
+    volume: String,
+
+    /// Volume-relative path to unpin
+    path: String,
+
+    /// Override configuration directory (defaults to platform config dir)
+    #[arg(long, env = "BOTTOMLESS_CONFIG_DIR")]
+    config_dir: Option<PathBuf>,
+
+    /// Emit machine-readable JSON output
+    #[arg(long, default_value_t = false)]
+    json: bool,
+}
+
+#[derive(Debug, Parser)]
+struct HydrateArgs {
+    /// Local Volume name from config.toml
+    volume: String,
+
+    /// Volume-relative path to hydrate
+    path: String,
+
+    /// Override configuration directory (defaults to platform config dir)
+    #[arg(long, env = "BOTTOMLESS_CONFIG_DIR")]
+    config_dir: Option<PathBuf>,
+
+    /// Emit machine-readable JSON output
+    #[arg(long, default_value_t = false)]
+    json: bool,
+}
+
+#[derive(Debug, Parser)]
+struct EvictArgs {
+    /// Local Volume name from config.toml
+    volume: String,
+
+    /// Optional Volume-relative path to evict (mutually exclusive with --target-bytes)
+    #[arg(conflicts_with = "target_bytes")]
+    path: Option<String>,
+
+    /// Optional target Local Cache size in bytes (LRU eviction down to target)
+    #[arg(long, conflicts_with = "path")]
+    target_bytes: Option<u64>,
+
+    /// Override configuration directory (defaults to platform config dir)
+    #[arg(long, env = "BOTTOMLESS_CONFIG_DIR")]
+    config_dir: Option<PathBuf>,
+
+    /// Emit machine-readable JSON output
+    #[arg(long, default_value_t = false)]
+    json: bool,
 }
 
 #[tokio::main]
@@ -265,8 +374,13 @@ async fn run(cli: Cli) -> Result<(), String> {
             AuthCommands::Gdrive(g) => run_auth_gdrive(g).await,
         },
         Commands::Mount(args) => run_mount(args).await,
-        Commands::Unmount(args) => run_unmount(args),
+        Commands::Unmount(args) => run_unmount(args).await,
         Commands::Flush(args) => run_flush(args).await,
+        Commands::Status(args) => run_status(args).await,
+        Commands::Pin(args) => run_pin(args).await,
+        Commands::Unpin(args) => run_unpin(args).await,
+        Commands::Hydrate(args) => run_hydrate(args).await,
+        Commands::Evict(args) => run_evict(args).await,
     }
 }
 
@@ -619,6 +733,7 @@ async fn run_mount(args: MountArgs) -> Result<(), String> {
     );
 
     let mut effective_readonly = args.readonly;
+    let mut initial_offline_err: Option<bottomless_core::remote::RemoteError> = None;
     if lease_manager.is_fenced() {
         eprintln!(
             "warning: Volume '{}' Lease is fenced; mounting read-only so local edits remain readable",
@@ -639,8 +754,9 @@ async fn run_mount(args: MountArgs) -> Result<(), String> {
                 );
                 effective_readonly = true;
             }
-            Err(LeaseError::Remote(ref err)) if err.is_transport_or_availability() => {
+            Err(LeaseError::Remote(err)) if err.is_transport_or_availability() => {
                 eprintln!("warning: unable to verify Lease with remote (starting offline): {err}");
+                initial_offline_err = Some(err);
             }
             Err(err) => return Err(format!("failed to verify remote Lease: {err}")),
         }
@@ -659,17 +775,61 @@ async fn run_mount(args: MountArgs) -> Result<(), String> {
     );
     let vfs: Arc<dyn Vfs> = local_vfs.clone();
 
+    let hydrator = local_vfs.hydrator();
+    let circuit_breaker = hydrator.as_ref().map(|h| h.circuit_breaker().clone());
+    let auth_error_slot = hydrator.as_ref().map(|h| h.auth_error_slot());
+
+    if let (Some(cb), Some(err)) = (&circuit_breaker, &initial_offline_err) {
+        cb.record_external_remote_error(err);
+    }
+
+    let probe_handle = circuit_breaker.as_ref().map(|cb| {
+        let lm_probe = Arc::clone(&lease_manager);
+        let auth_probe = auth_error_slot.clone();
+        cb.clone().spawn_background_probe(move || {
+            let lm = Arc::clone(&lm_probe);
+            let auth = auth_probe.clone();
+            async move {
+                match lm.verify_lease_uncached().await {
+                    Ok(_) => {
+                        if let Some(slot) = auth {
+                            *slot.write() = None;
+                        }
+                        Ok(())
+                    }
+                    Err(LeaseError::Remote(err)) => {
+                        if let bottomless_core::remote::RemoteError::InvalidGrant(ref msg) = err
+                            && let Some(slot) = auth
+                        {
+                            *slot.write() = Some(format!("invalid_grant: {msg}"));
+                        }
+                        Err(err)
+                    }
+                    Err(_) => Ok(()),
+                }
+            }
+        })
+    });
+
+    local_vfs.attach_remote_runtime(tokio::runtime::Handle::current());
     let evictor_handle = local_vfs.evictor().map(|ev| ev.spawn_background());
+    let pin_propagator = local_vfs.pin_propagator();
+    let pin_handle = pin_propagator.clone().spawn_background();
 
     let packer_and_handle = if !effective_readonly {
-        let packer = Arc::new(
-            Packer::new(
-                local_vfs.clone(),
-                remote,
-                PackerConfig::for_data_dir(&vol_cfg.data_dir),
-            )
-            .with_lease_manager(Arc::clone(&lease_manager)),
-        );
+        let mut packer = Packer::new(
+            local_vfs.clone(),
+            remote,
+            PackerConfig::for_data_dir(&vol_cfg.data_dir),
+        )
+        .with_lease_manager(Arc::clone(&lease_manager));
+        if let Some(ref cb) = circuit_breaker {
+            packer = packer.with_circuit_breaker(Arc::clone(cb));
+        }
+        if let Some(ref auth) = auth_error_slot {
+            packer = packer.with_auth_error(Arc::clone(auth));
+        }
+        let packer = Arc::new(packer);
         let handle = packer.clone().spawn_background();
         Some((packer, handle))
     } else {
@@ -684,13 +844,52 @@ async fn run_mount(args: MountArgs) -> Result<(), String> {
     let mounted = match mount_volume(vfs, clock, &args.mountpoint, mount_cfg) {
         Ok(m) => m,
         Err(err) => {
+            pin_handle.shutdown().await;
             if let Some((_, handle)) = packer_and_handle {
                 handle.shutdown().await;
             }
             if let Some(ev_handle) = evictor_handle {
                 ev_handle.shutdown().await;
             }
+            if let Some(p_handle) = probe_handle {
+                p_handle.shutdown().await;
+            }
             return Err(err.to_string());
+        }
+    };
+
+    // Bind IPC server strictly AFTER `mount_volume` succeeds so clients never connect to a
+    // half-mounted daemon.
+    let (ipc_unmount_tx, ipc_unmount_rx) = tokio::sync::mpsc::unbounded_channel();
+    let socket_path = paths.ipc_socket_path(&args.volume);
+    let ipc_handler = Arc::new(VolumeIpcHandler::new(
+        args.volume.clone(),
+        Some(args.mountpoint.clone()),
+        effective_readonly,
+        local_vfs.clone(),
+        pin_propagator,
+        packer_and_handle.as_ref().map(|(p, _)| Arc::clone(p)),
+        Some(Arc::clone(&lease_manager)),
+        Some(ipc_unmount_tx),
+    ));
+    let ipc_handle = match IpcServer::bind(&socket_path, ipc_handler) {
+        Ok(h) => h,
+        Err(err) => {
+            let _ = tokio::task::spawn_blocking(move || mounted.unmount()).await;
+            pin_handle.shutdown().await;
+            if let Some((_, handle)) = packer_and_handle {
+                handle.shutdown().await;
+            }
+            if let Some(ev_handle) = evictor_handle {
+                ev_handle.shutdown().await;
+            }
+            if let Some(p_handle) = probe_handle {
+                p_handle.shutdown().await;
+            }
+            return Err(format!(
+                "failed to bind IPC socket '{}': {err}",
+                socket_path.display()
+            ));
         }
     };
 
@@ -702,15 +901,22 @@ async fn run_mount(args: MountArgs) -> Result<(), String> {
     }
 
     println!(
-        "Mounted Bottomless Volume '{}' at {} (press Ctrl-C to unmount)",
+        "Mounted Bottomless Volume '{}' at {} (IPC: {}, press Ctrl-C to unmount)",
         args.volume,
-        args.mountpoint.display()
+        args.mountpoint.display(),
+        socket_path.display()
     );
 
+    let unmount_reply_slot: UnmountReplySlot = Arc::new(tokio::sync::Mutex::new(None));
     let wait_res = mounted
-        .wait_or_shutdown(wait_for_shutdown_signal())
+        .wait_or_shutdown(wait_for_shutdown_or_ipc(
+            ipc_unmount_rx,
+            Arc::clone(&unmount_reply_slot),
+        ))
         .await
         .map_err(|e| e.to_string());
+
+    pin_handle.shutdown().await;
 
     if let Some((packer, handle)) = packer_and_handle {
         handle.shutdown().await;
@@ -724,8 +930,36 @@ async fn run_mount(args: MountArgs) -> Result<(), String> {
     if let Some(ev_handle) = evictor_handle {
         ev_handle.shutdown().await;
     }
+    if let Some(p_handle) = probe_handle {
+        p_handle.shutdown().await;
+    }
+
+    // Deliver final unmount result (including any EBUSY error) back to `bottomless unmount <vol>`
+    // BEFORE shutting down the IPC listener so the client receives the terminal frame.
+    if let Some(reply_tx) = unmount_reply_slot.lock().await.take() {
+        let _ = reply_tx.send(wait_res.clone());
+    }
+    ipc_handle.shutdown().await;
 
     wait_res
+}
+
+type UnmountReplySlot =
+    Arc<tokio::sync::Mutex<Option<tokio::sync::oneshot::Sender<Result<(), String>>>>>;
+
+async fn wait_for_shutdown_or_ipc(
+    mut ipc_unmount_rx: bottomless_core::ipc::UnmountRequestReceiver,
+    reply_slot: UnmountReplySlot,
+) -> Result<(), String> {
+    tokio::select! {
+        res = wait_for_shutdown_signal() => res,
+        maybe_reply = ipc_unmount_rx.recv() => {
+            if let Some(reply_tx) = maybe_reply {
+                *reply_slot.lock().await = Some(reply_tx);
+            }
+            Ok(())
+        }
+    }
 }
 
 async fn wait_for_shutdown_signal() -> Result<(), String> {
@@ -749,14 +983,304 @@ async fn wait_for_shutdown_signal() -> Result<(), String> {
     }
 }
 
-fn run_unmount(args: UnmountArgs) -> Result<(), String> {
-    unmount_path(&args.mountpoint).map_err(|e| e.to_string())?;
-    println!("Unmounted {}", args.mountpoint.display());
+fn emit_progress_stderr(progress: ProgressInfo, suppress: bool) {
+    if suppress {
+        return;
+    }
+    if let Some(msg) = progress.message {
+        eprintln!("[{}] {msg}", progress.stage);
+    } else if progress.total > 0 {
+        eprintln!(
+            "[{}] {}/{} ({} / {} bytes)",
+            progress.stage,
+            progress.done,
+            progress.total,
+            progress.bytes_done,
+            progress.bytes_total
+        );
+    }
+}
+
+fn resolve_ipc_socket_path(config_dir: Option<PathBuf>, volume: &str) -> Result<PathBuf, String> {
+    let paths = PlatformPaths::resolve(config_dir, None).map_err(|e| e.to_string())?;
+    Ok(paths.ipc_socket_path(volume))
+}
+
+async fn run_unmount(args: UnmountArgs) -> Result<(), String> {
+    // Prefer live Volume IPC when `target` is a bare Volume name (no path separators) with a
+    // running daemon, even if a local directory with the same name happens to exist in CWD.
+    let looks_like_path = args.target.contains('/') || args.target.contains('\\');
+    if !looks_like_path {
+        let socket_path = resolve_ipc_socket_path(args.config_dir.clone(), &args.target)?;
+        if IpcClient::is_daemon_running(&socket_path).await {
+            let client = IpcClient::new(&socket_path);
+            client
+                .request(&IpcRequest::Unmount, |p| emit_progress_stderr(p, false))
+                .await
+                .map_err(|e| e.to_string())?;
+            println!("Unmounted Bottomless Volume '{}'", args.target);
+            return Ok(());
+        }
+    }
+
+    let target_path = PathBuf::from(&args.target);
+    let display = target_path.display().to_string();
+    tokio::task::spawn_blocking(move || unmount_path(&target_path))
+        .await
+        .map_err(|e| format!("unmount task failed: {e}"))?
+        .map_err(|e| e.to_string())?;
+    println!("Unmounted {display}");
+    Ok(())
+}
+
+async fn run_status(args: StatusArgs) -> Result<(), String> {
+    let socket_path = resolve_ipc_socket_path(args.config_dir, &args.volume)?;
+    let client = IpcClient::new(&socket_path);
+    let data = client
+        .request(&IpcRequest::Status, |_| {})
+        .await
+        .map_err(|e| {
+            format!(
+                "failed to query live daemon for Volume '{}' ({}): {e}",
+                args.volume,
+                socket_path.display()
+            )
+        })?;
+
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&data).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+
+    let report: StatusReport = serde_json::from_value(data).map_err(|e| e.to_string())?;
+    println!("Bottomless Volume '{}'", report.volume_name);
+    if let Some(mp) = &report.mountpoint {
+        println!("  Mountpoint:       {mp}");
+    }
+    println!(
+        "  Mode:             {}",
+        if report.read_only {
+            "read-only"
+        } else {
+            "read-write"
+        }
+    );
+    println!(
+        "  Local Cache:      total={} B (clean_unpinned={} B, clean_pinned={} B, dirty={} B, cap={} B)",
+        report.cache.total_cache_bytes,
+        report.cache.clean_unpinned_bytes,
+        report.cache.clean_pinned_bytes,
+        report.cache.dirty_bytes,
+        report.cache.cache_max_bytes
+    );
+    println!(
+        "  Host Free Space:  free={} B (floor={} B)",
+        report.cache.host_free_bytes, report.cache.host_free_floor_bytes
+    );
+    println!(
+        "  Circuit Breaker:  {} (consecutive_transport_failures={})",
+        report.circuit_breaker.state, report.circuit_breaker.consecutive_transport_failures
+    );
+    println!(
+        "  Lease:            epoch={}, holder={}, fenced={}, verified_at_ns={}",
+        report.lease.epoch,
+        report.lease.holder_id,
+        report.lease.fenced,
+        report.lease.verified_at_ns
+    );
+    println!(
+        "  Pins:             direct={}, pending_propagations={}, pin_sync_gen={}",
+        report.pins.direct_pins, report.pins.pending_propagations, report.pins.pin_sync_gen
+    );
+    if let Some(auth_err) = &report.auth_error {
+        println!("  Auth Error:       {auth_err}");
+    }
+    Ok(())
+}
+
+async fn run_pin(args: PinArgs) -> Result<(), String> {
+    let socket_path = resolve_ipc_socket_path(args.config_dir, &args.volume)?;
+    let client = IpcClient::new(&socket_path);
+    let suppress_progress = args.json;
+    let data = client
+        .request(&IpcRequest::Pin { path: args.path }, |p| {
+            emit_progress_stderr(p, suppress_progress);
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&data).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+
+    let report: PinReport = serde_json::from_value(data).map_err(|e| e.to_string())?;
+    if report.already_pinned {
+        println!(
+            "Path '{}' (inode {}) is already pinned",
+            report.path, report.inode
+        );
+    } else if report.pending_propagation {
+        println!(
+            "Pinned '{}' (inode {}); subtree propagation queued in background",
+            report.path, report.inode
+        );
+    } else {
+        println!(
+            "Pinned '{}' (inode {}): {} newly pinned chunks ({} queued for Hydrate)",
+            report.path, report.inode, report.chunks_newly_pinned, report.chunks_queued_hydrate
+        );
+    }
+    Ok(())
+}
+
+async fn run_unpin(args: UnpinArgs) -> Result<(), String> {
+    let socket_path = resolve_ipc_socket_path(args.config_dir, &args.volume)?;
+    let client = IpcClient::new(&socket_path);
+    let suppress_progress = args.json;
+    let data = client
+        .request(&IpcRequest::Unpin { path: args.path }, |p| {
+            emit_progress_stderr(p, suppress_progress);
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&data).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+
+    let report: UnpinReport = serde_json::from_value(data).map_err(|e| e.to_string())?;
+    if !report.was_pinned {
+        println!(
+            "Path '{}' (inode {}) was not directly pinned",
+            report.path, report.inode
+        );
+    } else if report.pending_propagation {
+        println!(
+            "Unpinned '{}' (inode {}); subtree propagation queued in background",
+            report.path, report.inode
+        );
+    } else {
+        println!(
+            "Unpinned '{}' (inode {}): {} chunks unpinned",
+            report.path, report.inode, report.chunks_unpinned
+        );
+    }
+    Ok(())
+}
+
+async fn run_hydrate(args: HydrateArgs) -> Result<(), String> {
+    let socket_path = resolve_ipc_socket_path(args.config_dir, &args.volume)?;
+    let client = IpcClient::new(&socket_path);
+    let suppress_progress = args.json;
+    let data = client
+        .request(&IpcRequest::Hydrate { path: args.path }, |p| {
+            emit_progress_stderr(p, suppress_progress);
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&data).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+
+    let report: HydrateReport = serde_json::from_value(data).map_err(|e| e.to_string())?;
+    println!(
+        "Hydrated '{}' (inode {}, {} files): {} chunks hydrated ({} bytes), {} already cached",
+        report.path,
+        report.inode,
+        report.files_scanned,
+        report.chunks_hydrated,
+        report.bytes_hydrated,
+        report.chunks_already_cached
+    );
+    Ok(())
+}
+
+async fn run_evict(args: EvictArgs) -> Result<(), String> {
+    if args.path.is_none() && args.target_bytes.is_none() {
+        return Err("evict requires either a <path> or --target-bytes <bytes>".into());
+    }
+    let socket_path = resolve_ipc_socket_path(args.config_dir, &args.volume)?;
+    let client = IpcClient::new(&socket_path);
+    let suppress_progress = args.json;
+    let data = client
+        .request(
+            &IpcRequest::Evict {
+                path: args.path,
+                target_bytes: args.target_bytes,
+            },
+            |p| emit_progress_stderr(p, suppress_progress),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&data).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+
+    let report: EvictReport = serde_json::from_value(data).map_err(|e| e.to_string())?;
+    println!(
+        "Evicted {} chunks ({} bytes freed, {} skipped)",
+        report.chunks_evicted, report.bytes_freed, report.chunks_skipped
+    );
     Ok(())
 }
 
 async fn run_flush(args: FlushArgs) -> Result<(), String> {
     let paths = PlatformPaths::resolve(args.config_dir, None).map_err(|e| e.to_string())?;
+
+    // Route over live daemon IPC when mounted; fall back to standalone offline flush otherwise.
+    let socket_path = paths.ipc_socket_path(&args.volume);
+    if IpcClient::is_daemon_running(&socket_path).await {
+        let client = IpcClient::new(&socket_path);
+        let suppress_progress = args.json;
+        let data = client
+            .request(&IpcRequest::Flush, |p| {
+                emit_progress_stderr(p, suppress_progress);
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+
+        if args.json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&data).map_err(|e| e.to_string())?
+            );
+            return Ok(());
+        }
+
+        let report: FlushReport = serde_json::from_value(data).map_err(|e| e.to_string())?;
+        println!(
+            "Flushed Bottomless Volume '{}' (via live daemon): sealed {} files, uploaded {} packs ({} chunks, {} bytes), promoted {} inodes",
+            args.volume,
+            report.sealed_inodes,
+            report.packs_uploaded,
+            report.chunks_packed,
+            report.bytes_uploaded,
+            report.promoted_inodes
+        );
+        return Ok(());
+    }
+
     let config_path = paths.config_file();
     let app_cfg = AppConfig::load(&config_path).map_err(|e| e.to_string())?;
 
@@ -800,6 +1324,21 @@ async fn run_flush(args: FlushArgs) -> Result<(), String> {
     let packer = Packer::new(vfs, remote, PackerConfig::for_data_dir(&vol_cfg.data_dir))
         .with_lease_manager(lease_manager);
     let summary = packer.flush().await.map_err(|e| e.to_string())?;
+
+    if args.json {
+        let report = FlushReport {
+            sealed_inodes: summary.sealed_inodes,
+            packs_uploaded: summary.packs_uploaded,
+            chunks_packed: summary.chunks_packed,
+            bytes_uploaded: summary.bytes_uploaded,
+            promoted_inodes: summary.promoted_inodes,
+        };
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
 
     println!(
         "Flushed Bottomless Volume '{}': sealed {} files, uploaded {} packs ({} chunks, {} bytes), promoted {} inodes",

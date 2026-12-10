@@ -14,6 +14,7 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use parking_lot::Mutex;
@@ -60,6 +61,9 @@ pub struct Evictor {
     clock: Arc<dyn Clock>,
     /// Serializes LRU reclaim passes so concurrent callers do not duplicate-scan the same head.
     reclaim_lock: Mutex<()>,
+    /// Pauses automatic LRU eviction while `delta > 0` pin propagations are draining so newly
+    /// pinned chunks are never evicted before their `local_chunks.is_pinned` flag is synced.
+    paused_for_pin_propagation: AtomicBool,
 }
 
 impl std::fmt::Debug for Evictor {
@@ -83,7 +87,26 @@ impl Evictor {
             space_manager,
             clock,
             reclaim_lock: Mutex::new(()),
+            paused_for_pin_propagation: AtomicBool::new(false),
         }
+    }
+
+    /// Pause or resume LRU eviction while `delta > 0` pin propagations drain (DESIGN.md §3.1).
+    ///
+    /// When unpausing (`paused == false`), wakes the background evictor if cache usage is
+    /// currently above the async eviction watermark.
+    pub fn set_paused_for_pin_propagation(&self, paused: bool) {
+        let prev = self
+            .paused_for_pin_propagation
+            .swap(paused, Ordering::AcqRel);
+        if prev && !paused {
+            self.space_manager.maybe_notify_evictor();
+        }
+    }
+
+    /// Returns `true` if LRU eviction is currently paused for `delta > 0` pin propagation.
+    pub fn is_paused_for_pin_propagation(&self) -> bool {
+        self.paused_for_pin_propagation.load(Ordering::Acquire)
     }
 
     pub fn space_manager(&self) -> &Arc<SpaceManager> {
@@ -92,26 +115,35 @@ impl Evictor {
 
     /// Manually evict a single Clean, unpinned `Chunk` if not actively open for read.
     ///
-    /// Returns `Ok(Some(freed_bytes))` if evicted, or `Ok(None)` if skipped (Dirty, Pinned,
-    /// actively open in `open_chunk_refs`, or absent).
+    /// Returns `Ok(Some(freed_bytes))` if evicted, or `Ok(None)` if skipped (paused for positive
+    /// pin propagation, Dirty, Pinned, actively open in `open_chunk_refs`, or absent).
     pub fn evict_chunk(&self, chunk_id: ChunkId) -> Result<Option<u64>, VfsError> {
+        if self.is_paused_for_pin_propagation() {
+            return Ok(None);
+        }
         self.local_cache.evict_clean_chunk(&chunk_id)
     }
 
     /// Manually evict all Clean, unpinned, non-open `Chunks` belonging to `inode`.
     pub fn evict_inode(&self, inode: InodeId) -> Result<EvictSummary, VfsError> {
+        if self.is_paused_for_pin_propagation() {
+            return Ok(EvictSummary::default());
+        }
         let extents = self.meta.read_extents(inode)?;
         let mut seen = HashSet::new();
         let mut summary = EvictSummary::default();
 
         for ext in extents {
+            if self.is_paused_for_pin_propagation() {
+                break;
+            }
             let Some(cid) = ext.chunk_id else {
                 continue;
             };
             if !seen.insert(cid) {
                 continue;
             }
-            match self.local_cache.evict_clean_chunk(&cid)? {
+            match self.evict_chunk(cid)? {
                 Some(bytes) => {
                     summary.chunks_evicted += 1;
                     summary.bytes_freed = summary.bytes_freed.saturating_add(bytes);
@@ -127,12 +159,26 @@ impl Evictor {
     /// Evict Clean, unpinned `Chunks` in LRU order until `space_manager.total_cache_bytes() <=
     /// target_bytes` or no evictable candidates remain.
     pub fn evict_to_target(&self, target_bytes: u64) -> Result<EvictSummary, VfsError> {
+        let never = AtomicBool::new(false);
+        self.evict_to_target_cancellable(target_bytes, &never, |_, _| {})
+    }
+
+    /// Cancellable variant of [`Self::evict_to_target`] with progress callback `(chunks_evicted, bytes_freed)`.
+    pub fn evict_to_target_cancellable<F>(
+        &self,
+        target_bytes: u64,
+        cancelled: &AtomicBool,
+        on_progress: F,
+    ) -> Result<EvictSummary, VfsError>
+    where
+        F: FnMut(u64, u64),
+    {
         let total = self.space_manager.total_cache_bytes();
         let needed = total.saturating_sub(target_bytes);
         if needed == 0 {
             return Ok(EvictSummary::default());
         }
-        self.reclaim_to_budget(needed)
+        self.reclaim_to_budget_cancellable(needed, cancelled, on_progress)
     }
 
     /// Synchronously reclaim at least `needed_bytes` of Clean, unpinned `Chunks` in LRU order.
@@ -140,7 +186,20 @@ impl Evictor {
     /// Flushes coalesced `last_access_ns` touches before scanning `local_chunks`, and skips
     /// `Dirty`, `Pinned`, and actively open `ChunkIds`.
     pub fn reclaim_to_budget(&self, needed_bytes: u64) -> Result<EvictSummary, VfsError> {
-        if needed_bytes == 0 {
+        let never = AtomicBool::new(false);
+        self.reclaim_to_budget_cancellable(needed_bytes, &never, |_, _| {})
+    }
+
+    fn reclaim_to_budget_cancellable<F>(
+        &self,
+        needed_bytes: u64,
+        cancelled: &AtomicBool,
+        mut on_progress: F,
+    ) -> Result<EvictSummary, VfsError>
+    where
+        F: FnMut(u64, u64),
+    {
+        if needed_bytes == 0 || self.is_paused_for_pin_propagation() {
             return Ok(EvictSummary::default());
         }
 
@@ -152,6 +211,12 @@ impl Evictor {
         let mut skipped_in_pass: HashSet<ChunkId> = HashSet::new();
 
         while summary.bytes_freed < needed_bytes {
+            if cancelled.load(Ordering::Acquire) {
+                return Err(VfsError::WouldBlock);
+            }
+            if self.is_paused_for_pin_propagation() {
+                break;
+            }
             // Request enough rows to look past any chunks skipped because they are open for read.
             let prev_skipped = skipped_in_pass.len();
             let limit = EVICT_BATCH_LIMIT.saturating_add(prev_skipped);
@@ -163,6 +228,12 @@ impl Evictor {
 
             let mut progressed = false;
             for (cid, _disk_bytes) in candidates {
+                if cancelled.load(Ordering::Acquire) {
+                    return Err(VfsError::WouldBlock);
+                }
+                if self.is_paused_for_pin_propagation() {
+                    break;
+                }
                 if skipped_in_pass.contains(&cid) {
                     continue;
                 }
@@ -174,6 +245,9 @@ impl Evictor {
                         summary.chunks_evicted += 1;
                         summary.bytes_freed = summary.bytes_freed.saturating_add(freed);
                         progressed = true;
+                        if summary.chunks_evicted.is_multiple_of(32) {
+                            on_progress(summary.chunks_evicted as u64, summary.bytes_freed);
+                        }
                     }
                     None => {
                         summary.chunks_skipped += 1;
@@ -190,6 +264,7 @@ impl Evictor {
         if summary.bytes_freed > 0 && self.space_manager.is_under_host_floor_pressure() {
             self.space_manager.force_refresh_host_free();
         }
+        on_progress(summary.chunks_evicted as u64, summary.bytes_freed);
 
         Ok(summary)
     }
@@ -197,7 +272,7 @@ impl Evictor {
     /// Execute one async eviction pass if the `90%` / `floor + 512 MiB` watermark is crossed,
     /// evicting down to `80%` / `floor + 1 GiB`.
     pub fn run_async_pass(&self) -> Result<EvictSummary, VfsError> {
-        if !self.space_manager.needs_async_eviction() {
+        if self.is_paused_for_pin_propagation() || !self.space_manager.needs_async_eviction() {
             return Ok(EvictSummary::default());
         }
         let needed = self.space_manager.async_evict_bytes_needed();

@@ -12,6 +12,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use parking_lot::{Condvar, Mutex, RwLock};
+use tokio::sync::Notify;
 
 use crate::circuit_breaker::CircuitBreaker;
 use crate::clock::Clock;
@@ -22,6 +23,7 @@ use crate::hydrate::{HydrateError, Hydrator};
 use crate::local_cache::{ChunkSyncMode, LocalCache};
 use crate::locks::LockManager;
 use crate::meta_store::{HandleHooks, MetaStore, WriteOp, WriteOutcome};
+use crate::pin::{PinPropagator, spawn_background_pin_hydrate};
 use crate::remote::RemoteStore;
 use crate::space_manager::{SpaceManager, SpaceManagerConfig};
 use crate::staging::{
@@ -178,8 +180,11 @@ pub struct LocalVfs {
     clock: Arc<dyn Clock>,
     handles: Arc<RwLock<HandleTable>>,
     space_manager: RwLock<Option<Arc<SpaceManager>>>,
-    evictor: RwLock<Option<Arc<Evictor>>>,
+    evictor: Arc<RwLock<Option<Arc<Evictor>>>>,
     hydrator: Arc<RwLock<Option<Arc<Hydrator>>>>,
+    pin_wake_notify: Arc<Notify>,
+    deferred_pin_hydrates: Arc<Mutex<Vec<ChunkId>>>,
+    pin_propagator: RwLock<Option<Arc<PinPropagator>>>,
     remote_runtime_handle: Mutex<Option<tokio::runtime::Handle>>,
     seal_debounce_ns: i64,
     virtual_capacity_bytes: u64,
@@ -253,7 +258,10 @@ impl LocalVfs {
         let cache = Arc::new(HotCache::new());
         let handles = Arc::new(RwLock::new(HandleTable::default()));
         let staging = Arc::new(StagingTable::new());
+        let evictor: Arc<RwLock<Option<Arc<Evictor>>>> = Arc::new(RwLock::new(None));
         let hydrator: Arc<RwLock<Option<Arc<Hydrator>>>> = Arc::new(RwLock::new(None));
+        let pin_wake_notify = Arc::new(Notify::new());
+        let deferred_pin_hydrates: Arc<Mutex<Vec<ChunkId>>> = Arc::new(Mutex::new(Vec::new()));
 
         let h_retain = handles.clone();
         let h_finish_del = handles.clone();
@@ -261,6 +269,16 @@ impl LocalVfs {
         let h_cancel = handles.clone();
         let lc_dead = local_cache.clone();
         let lc_sync = local_cache.clone();
+        let lc_pins = local_cache.clone();
+        let ev_for_pins = evictor.clone();
+        let hyd_for_pins = hydrator.clone();
+        let deferred_for_pins = deferred_pin_hydrates.clone();
+        let notify_for_pins = pin_wake_notify.clone();
+        let ev_for_state = evictor.clone();
+        let hyd_for_state = hydrator.clone();
+        let lc_for_state = local_cache.clone();
+        let deferred_for_state = deferred_pin_hydrates.clone();
+        let notify_for_state = pin_wake_notify.clone();
         let handle_hooks = HandleHooks {
             retain_if_open: Arc::new(move |inode| h_retain.write().retain_if_open(inode)),
             finish_delete: Arc::new(move |inode| h_finish_del.write().finish_delete(inode)),
@@ -273,6 +291,61 @@ impl LocalVfs {
             }),
             on_chunk_states_changed: Arc::new(move |dirty, clean, sync_now_ns| {
                 let _ = lc_sync.sync_chunk_states(&dirty, &clean, sync_now_ns);
+            }),
+            on_chunk_pins_changed: Arc::new(move |newly_pinned, newly_unpinned| {
+                let _ = lc_pins.sync_chunk_pin_states(&newly_pinned, &newly_unpinned);
+                if !newly_pinned.is_empty() {
+                    let evicted: Vec<ChunkId> = newly_pinned
+                        .into_iter()
+                        .filter(|cid| !lc_pins.is_chunk_cached(cid))
+                        .collect();
+                    if !evicted.is_empty() {
+                        let is_paused = ev_for_pins
+                            .read()
+                            .as_ref()
+                            .is_some_and(|ev| ev.is_paused_for_pin_propagation());
+                        if !is_paused
+                            && let Some(ref hyd) = *hyd_for_pins.read()
+                            && spawn_background_pin_hydrate(hyd, &lc_pins, evicted.clone()) > 0
+                        {
+                            return;
+                        }
+                        deferred_for_pins.lock().extend(evicted);
+                        notify_for_pins.notify_one();
+                    }
+                }
+            }),
+            on_pending_pin_state_changed: Arc::new(move |has_any, has_positive| {
+                if let Some(ref ev) = *ev_for_state.read() {
+                    ev.set_paused_for_pin_propagation(has_positive);
+                }
+                if !has_positive {
+                    let hyd_opt = hyd_for_state.read().clone();
+                    let can_spawn = hyd_opt.as_ref().is_some_and(|h| {
+                        h.runtime_handle().is_some()
+                            || tokio::runtime::Handle::try_current().is_ok()
+                    });
+                    if can_spawn {
+                        let queued = {
+                            let mut q = deferred_for_state.lock();
+                            if q.is_empty() {
+                                Vec::new()
+                            } else {
+                                std::mem::take(&mut *q)
+                            }
+                        };
+                        if !queued.is_empty()
+                            && let Some(ref hyd) = hyd_opt
+                        {
+                            let _ = spawn_background_pin_hydrate(hyd, &lc_for_state, queued);
+                        }
+                    } else if !deferred_for_state.lock().is_empty() {
+                        notify_for_state.notify_one();
+                    }
+                }
+                if has_any {
+                    notify_for_state.notify_one();
+                }
             }),
         };
 
@@ -312,8 +385,11 @@ impl LocalVfs {
             clock,
             handles,
             space_manager: RwLock::new(None),
-            evictor: RwLock::new(None),
+            evictor,
             hydrator,
+            pin_wake_notify,
+            deferred_pin_hydrates,
+            pin_propagator: RwLock::new(None),
             remote_runtime_handle: Mutex::new(None),
             seal_debounce_ns,
             virtual_capacity_bytes: DEFAULT_VIRTUAL_CAPACITY_BYTES,
@@ -374,10 +450,41 @@ impl LocalVfs {
     pub fn attach_space_manager(&self, space_manager: Arc<SpaceManager>) {
         self.local_cache.attach_space_manager(space_manager.clone());
         *self.space_manager.write() = Some(space_manager);
+        *self.pin_propagator.write() = None;
     }
 
     pub fn attach_evictor(&self, evictor: Arc<Evictor>) {
+        if self
+            .meta
+            .has_positive_pending_pin_propagations()
+            .unwrap_or(false)
+        {
+            evictor.set_paused_for_pin_propagation(true);
+        }
         *self.evictor.write() = Some(evictor);
+    }
+
+    /// Return the single shared [`PinPropagator`] wired to this Volume's `MetaStore`,
+    /// `LocalCache`, `SpaceManager`, `Hydrator`, and pending-propagation wake notifier.
+    pub fn pin_propagator(&self) -> Arc<PinPropagator> {
+        if let Some(existing) = self.pin_propagator.read().clone() {
+            return existing;
+        }
+        let mut slot = self.pin_propagator.write();
+        if let Some(existing) = slot.clone() {
+            return existing;
+        }
+        let created = Arc::new(PinPropagator::new(
+            self.meta.clone(),
+            self.local_cache.clone(),
+            self.space_manager(),
+            self.hydrator(),
+            self.clock.clone(),
+            self.pin_wake_notify.clone(),
+            self.deferred_pin_hydrates.clone(),
+        ));
+        *slot = Some(created.clone());
+        created
     }
 
     pub fn attach_hydrator(&self, hydrator: Arc<Hydrator>) {
@@ -385,6 +492,10 @@ impl LocalVfs {
             hydrator.set_runtime_handle(handle);
         }
         *self.hydrator.write() = Some(hydrator);
+        *self.pin_propagator.write() = None;
+        if !self.deferred_pin_hydrates.lock().is_empty() {
+            self.pin_wake_notify.notify_one();
+        }
     }
 
     pub fn space_manager(&self) -> Option<Arc<SpaceManager>> {
@@ -669,15 +780,6 @@ fn commit_seal_plan(
                 }
                 Ok(_) => {
                     drop(in_flight_guard);
-                    // Preserve `is_pinned` if this seal deduplicated against a locally-absent
-                    // packed `Pinned` chunk in `meta.db`.
-                    if let Ok(locs) = meta.get_chunk_locations_batch(&chunk_ids) {
-                        for (cid, loc) in locs {
-                            if loc.is_pinned {
-                                let _ = local_cache.set_chunk_pinned(&cid, true);
-                            }
-                        }
-                    }
                     Ok(true)
                 }
                 Err(err) => {
@@ -1216,6 +1318,9 @@ impl Vfs for LocalVfs {
         *self.remote_runtime_handle.lock() = Some(handle.clone());
         if let Some(h) = self.hydrator() {
             h.set_runtime_handle(handle);
+        }
+        if !self.deferred_pin_hydrates.lock().is_empty() {
+            self.pin_wake_notify.notify_one();
         }
     }
 

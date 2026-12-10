@@ -72,6 +72,7 @@ enum SharedOutcome {
     Offline,
     NoSpace,
     NoRemoteLocation(ChunkId),
+    InvalidGrant(String),
     Integrity(String),
     Remote(String),
     Vfs(String),
@@ -85,12 +86,20 @@ impl SharedOutcome {
         }
     }
 
+    fn from_remote_error(err: &RemoteError) -> Self {
+        match err {
+            RemoteError::InvalidGrant(msg) => Self::InvalidGrant(msg.clone()),
+            other => Self::Remote(other.to_string()),
+        }
+    }
+
     fn into_result(self) -> Result<(), HydrateError> {
         match self {
             Self::Ok => Ok(()),
             Self::Offline => Err(HydrateError::Offline),
             Self::NoSpace => Err(HydrateError::Vfs(VfsError::NoSpace)),
             Self::NoRemoteLocation(cid) => Err(HydrateError::NoRemoteLocation(cid)),
+            Self::InvalidGrant(msg) => Err(HydrateError::Remote(RemoteError::InvalidGrant(msg))),
             Self::Integrity(msg) => {
                 Err(HydrateError::Integrity(BpackError::InvalidChunkRecord(msg)))
             }
@@ -309,6 +318,9 @@ pub struct Hydrator {
     /// Persistent Tokio runtime handle (e.g. `BottomlessFs::remote_runtime().handle().clone()`)
     /// so inline OS-thread reads can still dispatch background prefetch onto `remote_rt`.
     runtime_handle: RwLock<Option<tokio::runtime::Handle>>,
+    /// Shared surfaced auth error slot (e.g. Google Drive `invalid_grant`), set on `InvalidGrant`
+    /// and cleared on successful remote operations so `bottomless status` reports it.
+    auth_error: Arc<RwLock<Option<String>>>,
 }
 
 impl std::fmt::Debug for Hydrator {
@@ -347,7 +359,14 @@ impl Hydrator {
             in_flight: Arc::new(Mutex::new(HashMap::new())),
             read_ahead: ReadAheadTracker::new(profile),
             runtime_handle: RwLock::new(None),
+            auth_error: Arc::new(RwLock::new(None)),
         }
+    }
+
+    /// Return the shared surfaced authentication error slot (set on `InvalidGrant`, cleared on
+    /// successful remote ops) so `Packer` and `VolumeIpcHandler` can share it.
+    pub fn auth_error_slot(&self) -> Arc<RwLock<Option<String>>> {
+        self.auth_error.clone()
     }
 
     /// Attach a persistent Tokio runtime handle (e.g. `remote_rt`) used to spawn detached
@@ -437,6 +456,7 @@ impl Hydrator {
                 let evictor = self.evictor.clone();
                 let circuit_breaker = self.circuit_breaker.clone();
                 let sem = self.hydrate_sem.clone();
+                let auth_error = self.auth_error.clone();
 
                 spawn_handle.spawn(async move {
                     let outcome = execute_single_hydrate(
@@ -451,6 +471,7 @@ impl Hydrator {
                         circuit_breaker,
                         sem,
                         permit,
+                        auth_error,
                     )
                     .await;
                     // Remove from `in_flight` BEFORE waking waiters so an immediate retry cannot
@@ -699,6 +720,7 @@ impl Hydrator {
             let evictor = self.evictor.clone();
             let circuit_breaker = self.circuit_breaker.clone();
             let sem = self.hydrate_sem.clone();
+            let auth_error = self.auth_error.clone();
             let pack_id = run.pack_id;
             let created_epoch = run.created_epoch;
 
@@ -721,6 +743,7 @@ impl Hydrator {
                     circuit_breaker,
                     sem,
                     permit,
+                    auth_error,
                 )
                 .await;
             });
@@ -752,6 +775,51 @@ fn admit_hydrated_bytes(
     Ok(())
 }
 
+const PIN_SYNC_GEN_MAX_RETRIES: usize = 16;
+
+/// Write a hydrated `Chunk` to `Local Cache` while closing the `meta.db` -> `local.db`
+/// `is_pinned` TOCTOU using `local_state.pin_sync_gen` without any lock inversion.
+fn write_hydrated_chunk_pin_safe(
+    meta: &MetaStore,
+    local_cache: &LocalCache,
+    space_manager: &SpaceManager,
+    evictor: &Evictor,
+    chunk_id: ChunkId,
+    plaintext: &[u8],
+    now_ns: i64,
+) -> Result<(), VfsError> {
+    admit_hydrated_bytes(space_manager, evictor, plaintext.len() as u64)?;
+    // Capture `pin_sync_gen` before querying `meta.db`, then verify it is unchanged under
+    // `local_db.lock()` on insert. Retry up to `PIN_SYNC_GEN_MAX_RETRIES` times without ever
+    // falling back to an unguarded insert; retries reuse the already-written chunk file on disk.
+    for attempt in 0..PIN_SYNC_GEN_MAX_RETRIES {
+        let gen_before = local_cache.pin_sync_gen()?;
+        let fresh_loc = match meta.get_chunk_location(&chunk_id)? {
+            Some(l) => l,
+            None => {
+                if attempt > 0 {
+                    let _ = local_cache.remove_untracked_orphan_chunk(&chunk_id);
+                }
+                return Err(VfsError::NotFound);
+            }
+        };
+        if local_cache
+            .write_clean_chunk_if_pin_gen_matches(
+                chunk_id,
+                plaintext,
+                fresh_loc.is_pinned,
+                gen_before,
+                now_ns,
+            )?
+            .is_some()
+        {
+            return Ok(());
+        }
+    }
+    let _ = local_cache.remove_untracked_orphan_chunk(&chunk_id);
+    Err(VfsError::WouldBlock)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_single_hydrate(
     chunk_id: ChunkId,
@@ -765,6 +833,7 @@ async fn execute_single_hydrate(
     circuit_breaker: Arc<CircuitBreaker>,
     sem: Arc<Semaphore>,
     permit: BreakerPermit,
+    auth_error: Arc<RwLock<Option<String>>>,
 ) -> SharedOutcome {
     let _sem_permit = match sem.acquire_owned().await {
         Ok(p) => p,
@@ -792,10 +861,16 @@ async fn execute_single_hydrate(
     let path = pack_remote_path(loc.created_epoch, loc.pack_id);
     let range = loc.pack_offset..loc.pack_offset.saturating_add(u64::from(loc.pack_enc_len));
     let record_bytes = match remote.get_range(&path, range).await {
-        Ok(bytes) => bytes,
+        Ok(bytes) => {
+            *auth_error.write() = None;
+            bytes
+        }
         Err(err) => {
+            if matches!(err, RemoteError::InvalidGrant(_)) {
+                *auth_error.write() = Some(err.to_string());
+            }
             permit.record_remote_error(&err);
-            return SharedOutcome::Remote(err.to_string());
+            return SharedOutcome::from_remote_error(&err);
         }
     };
 
@@ -827,15 +902,15 @@ async fn execute_single_hydrate(
 
     let now_ns = clock.now_ns();
     let write_res = tokio::task::spawn_blocking(move || {
-        // Re-check liveness and current `is_pinned` in `meta.db` right before writing so an
-        // unpin or unlink mid-hydrate never strands stale `clean_pinned_bytes`.
-        let fresh_loc = match meta.get_chunk_location(&chunk_id)? {
-            Some(l) => l,
-            None => return Err(VfsError::NotFound),
-        };
-        admit_hydrated_bytes(&space_manager, &evictor, plaintext.len() as u64)?;
-        local_cache.write_clean_chunk(chunk_id, &plaintext, fresh_loc.is_pinned, now_ns)?;
-        Ok(())
+        write_hydrated_chunk_pin_safe(
+            &meta,
+            &local_cache,
+            &space_manager,
+            &evictor,
+            chunk_id,
+            &plaintext,
+            now_ns,
+        )
     })
     .await
     .map_err(|e| VfsError::Io(format!("spawn_blocking write_clean_chunk failed: {e}")))
@@ -867,6 +942,7 @@ async fn execute_coalesced_run(
     circuit_breaker: Arc<CircuitBreaker>,
     sem: Arc<Semaphore>,
     permit: BreakerPermit,
+    auth_error: Arc<RwLock<Option<String>>>,
 ) {
     let _sem_permit = match sem.acquire_owned().await {
         Ok(p) => p,
@@ -889,13 +965,19 @@ async fn execute_coalesced_run(
 
     let path = pack_remote_path(created_epoch, pack_id);
     let buf = match remote.get_range(&path, run_start..run_end).await {
-        Ok(b) => b,
+        Ok(b) => {
+            *auth_error.write() = None;
+            b
+        }
         Err(err) => {
+            if matches!(err, RemoteError::InvalidGrant(_)) {
+                *auth_error.write() = Some(err.to_string());
+            }
             permit.record_remote_error(&err);
-            let msg = err.to_string();
+            let outcome = SharedOutcome::from_remote_error(&err);
             cleanup.remove_now();
             for (_, tx) in senders {
-                let _ = tx.send(Some(SharedOutcome::Remote(msg.clone())));
+                let _ = tx.send(Some(outcome.clone()));
             }
             return;
         }
@@ -906,9 +988,6 @@ async fn execute_coalesced_run(
         let mut out = Vec::with_capacity(locs.len());
         let mut any_integrity_err = false;
         let mut any_ok = false;
-
-        let ids: Vec<ChunkId> = locs.iter().map(|l| l.chunk_id).collect();
-        let fresh_locs = meta.get_chunk_locations_batch(&ids).unwrap_or_default();
 
         for loc in locs {
             let rel_start = (loc.pack_offset.saturating_sub(run_start)) as usize;
@@ -928,23 +1007,19 @@ async fn execute_coalesced_run(
             match decode_chunk_record(&keys, pack_id, loc.chunk_id, loc.pack_offset, slice) {
                 Ok(plaintext) => {
                     any_ok = true;
-                    let Some(fresh) = fresh_locs.get(&loc.chunk_id) else {
-                        out.push((loc.chunk_id, SharedOutcome::NoRemoteLocation(loc.chunk_id)));
-                        continue;
-                    };
-                    if let Err(err) =
-                        admit_hydrated_bytes(&space_manager, &evictor, plaintext.len() as u64)
-                    {
-                        out.push((loc.chunk_id, SharedOutcome::from_vfs_error(err)));
-                        continue;
-                    }
-                    match local_cache.write_clean_chunk(
+                    match write_hydrated_chunk_pin_safe(
+                        &meta,
+                        &local_cache,
+                        &space_manager,
+                        &evictor,
                         loc.chunk_id,
                         &plaintext,
-                        fresh.is_pinned,
                         now_ns,
                     ) {
-                        Ok(_) => out.push((loc.chunk_id, SharedOutcome::Ok)),
+                        Ok(()) => out.push((loc.chunk_id, SharedOutcome::Ok)),
+                        Err(VfsError::NotFound) => {
+                            out.push((loc.chunk_id, SharedOutcome::NoRemoteLocation(loc.chunk_id)))
+                        }
                         Err(e) => out.push((loc.chunk_id, SharedOutcome::from_vfs_error(e))),
                     }
                 }
