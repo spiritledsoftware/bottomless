@@ -177,6 +177,9 @@ pub async fn init_volume(
             data_dir: data_dir.clone(),
             case_policy: opts.case_policy,
             key_store: opts.key_store_config,
+            s3_endpoint: None,
+            s3_region: None,
+            gdrive_account: None,
         },
     );
     app_config.save(&config_path)?;

@@ -125,6 +125,18 @@ pub fn lease_path(epoch: u64, holder_id: Uuid) -> String {
     format!("meta/leases/{epoch:06}_{holder_id}.json.enc")
 }
 
+/// Compute the canonical remote path for an optional conditional-PUT fast-fail Lease claim:
+/// `meta/leases/<epoch:06>.claim`.
+pub fn lease_claim_path(epoch: u64) -> String {
+    format!("meta/leases/{epoch:06}.claim")
+}
+
+/// Compute the epoch-isolated metadata prefix for WAL batches and snapshots:
+/// `meta/epochs/<epoch:06>_<holder_id>/`.
+pub fn epoch_prefix(epoch: u64, holder_id: Uuid) -> String {
+    format!("meta/epochs/{epoch:06}_{holder_id}/")
+}
+
 /// Immutable AEAD-encrypted fencing Lease record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LeaseRecord {

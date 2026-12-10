@@ -14,29 +14,34 @@ license = "MIT OR Apache-2.0"
 [workspace.dependencies]
 argon2 = "0.5"
 async-trait = "0.1"
+base64 = "0.23"
 bech32 = "0.11"
 blake3 = "1.8"
 chacha20poly1305 = "0.10"
 clap = { version = "4.5", features = ["derive", "env"] }
 fastcdc = "3.2"
 fuser = { git = "https://github.com/cberner/fuser", rev = "5654258d7f9ce3883ad2cb30063de732384252b3" }
+futures = { version = "0.3", default-features = false, features = ["std"] }
 hex = "0.4"
+http = "1.4"
 icu_casemap = "2.4"
 keyring = { version = "3.6", default-features = false, features = ["apple-native", "windows-native", "async-secret-service", "async-io", "crypto-rust"] }
 libc = "0.2"
 lru = "0.14"
-opendal = { version = "0.59.5", default-features = false, features = ["services-fs", "services-memory"] }
+opendal = { version = "0.60.0", default-features = false, features = ["services-fs", "services-memory", "services-s3", "services-gdrive", "http-transport-reqwest", "executors-tokio", "reqsign-rustcrypto"] }
 parking_lot = "0.12"
 rand = "0.8"
 rusqlite = { version = "0.35", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+sha2 = "0.10"
 smallvec = "1.15"
 tempfile = "3.20"
 thiserror = "2.0"
-tokio = { version = "1.45", features = ["rt", "rt-multi-thread", "macros", "signal", "sync", "time"] }
+tokio = { version = "1.45", features = ["rt", "rt-multi-thread", "macros", "signal", "sync", "time", "net", "io-util"] }
 toml = "0.8"
 unicode-normalization = "0.1"
+url = "2.5"
 uuid = { version = "1.16", features = ["v4", "v7", "serde"] }
 zeroize = { version = "1.8", features = ["derive"] }
 zstd = "0.13"

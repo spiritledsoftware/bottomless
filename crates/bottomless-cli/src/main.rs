@@ -6,10 +6,17 @@ use std::sync::Arc;
 use bottomless_core::clock::SystemClock;
 use bottomless_core::config::{AppConfig, KeyStoreConfig, PlatformPaths, VolumeConfig};
 use bottomless_core::crypto::VolumeKeys;
+use bottomless_core::gdrive_auth::{
+    DRIVE_FILE_AFFINITY_GUIDANCE, GDRIVE_AUTH_ENDPOINT, GDRIVE_TOKEN_ENDPOINT, GdriveCredentials,
+    LoopbackRedirectListener, PkceChallenge, build_authorization_url,
+    exchange_authorization_code_default, gdrive_keystore_account, generate_oauth_state,
+    store_gdrive_credentials,
+};
 use bottomless_core::init::{InitOptions, init_volume};
 use bottomless_core::keystore::{
     EnvKeyStore, KeyStore, KeyfileKeyStore, OsKeychainKeyStore, RECOVERY_KEY_ENV_VAR,
 };
+use bottomless_core::lease::{LeaseError, LeaseManager};
 use bottomless_core::local_vfs::LocalVfs;
 use bottomless_core::manifest::{MANIFEST_REMOTE_PATH, VolumeManifest};
 use bottomless_core::packer::{Packer, PackerConfig};
@@ -36,12 +43,69 @@ struct Cli {
 enum Commands {
     /// Initialize a new encrypted Bottomless Volume
     Init(InitArgs),
+    /// Authenticate a remote storage provider (credentials stored in KeyStore, never config.toml)
+    Auth(AuthArgs),
     /// Mount a Bottomless Volume in the foreground
     Mount(MountArgs),
     /// Unmount a mounted Bottomless Volume
     Unmount(UnmountArgs),
     /// Seal staged writes and upload all Dirty Chunks to remote Packs
     Flush(FlushArgs),
+}
+
+#[derive(Debug, Parser)]
+struct AuthArgs {
+    #[command(subcommand)]
+    provider: AuthCommands,
+}
+
+#[derive(Debug, Subcommand)]
+enum AuthCommands {
+    /// Authenticate Google Drive via OAuth2 PKCE (`drive.file` scope)
+    Gdrive(AuthGdriveArgs),
+}
+
+#[derive(Debug, Parser)]
+struct AuthGdriveArgs {
+    /// OAuth2 client ID (must be reused on future `bottomless restore` for `drive.file` affinity)
+    #[arg(long, env = "BOTTOMLESS_GDRIVE_CLIENT_ID")]
+    client_id: String,
+
+    /// OAuth2 client secret
+    #[arg(long, env = "BOTTOMLESS_GDRIVE_CLIENT_SECRET")]
+    client_secret: String,
+
+    /// Volume or profile name under which to store credentials in KeyStore
+    #[arg(long, default_value = "default")]
+    volume: String,
+
+    /// KeyStore backend used to persist Google Drive OAuth credentials
+    #[arg(long, value_enum, default_value_t = KeyStoreArg::Keychain)]
+    key_store: KeyStoreArg,
+
+    /// Path to Argon2id-encrypted keyfile (used with --key-store keyfile)
+    #[arg(long)]
+    keyfile: Option<PathBuf>,
+
+    /// Environment variable holding the keyfile passphrase (used with --key-store keyfile)
+    #[arg(long, default_value = DEFAULT_PASSPHRASE_ENV)]
+    passphrase_env: String,
+
+    /// Override configuration directory (defaults to platform config dir)
+    #[arg(long, env = "BOTTOMLESS_CONFIG_DIR")]
+    config_dir: Option<PathBuf>,
+
+    /// Do not attempt to open the system browser automatically; print the authorization URL instead
+    #[arg(long, default_value_t = false)]
+    no_browser: bool,
+
+    /// Override OAuth2 authorization endpoint (for testing)
+    #[arg(long, hide = true, default_value = GDRIVE_AUTH_ENDPOINT)]
+    auth_endpoint: String,
+
+    /// Override OAuth2 token endpoint (for testing)
+    #[arg(long, hide = true, default_value = GDRIVE_TOKEN_ENDPOINT)]
+    token_endpoint: String,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -161,17 +225,21 @@ async fn main() -> ExitCode {
 async fn run(cli: Cli) -> Result<(), String> {
     match cli.command {
         Commands::Init(args) => run_init(args).await,
+        Commands::Auth(args) => match args.provider {
+            AuthCommands::Gdrive(g) => run_auth_gdrive(g).await,
+        },
         Commands::Mount(args) => run_mount(args).await,
         Commands::Unmount(args) => run_unmount(args),
         Commands::Flush(args) => run_flush(args).await,
     }
 }
 
-fn load_volume_keys(vol_cfg: &VolumeConfig, passphrase_env: &str) -> Result<VolumeKeys, String> {
-    let master_key = match &vol_cfg.key_store {
-        KeyStoreConfig::Keychain => OsKeychainKeyStore::new()
-            .load_master_key(&vol_cfg.volume_id)
-            .map_err(|e| format!("failed to load master key from OS keychain: {e}"))?,
+fn build_volume_keystore(
+    vol_cfg: &VolumeConfig,
+    passphrase_env: &str,
+) -> Result<Box<dyn KeyStore>, String> {
+    match &vol_cfg.key_store {
+        KeyStoreConfig::Keychain => Ok(Box::new(OsKeychainKeyStore::new())),
         KeyStoreConfig::Keyfile { path } => {
             let passphrase = std::env::var(passphrase_env).map_err(|_| {
                 format!("keyfile passphrase environment variable '{passphrase_env}' is not set")
@@ -181,19 +249,28 @@ fn load_volume_keys(vol_cfg: &VolumeConfig, passphrase_env: &str) -> Result<Volu
                     "keyfile passphrase environment variable '{passphrase_env}' must not be empty"
                 ));
             }
-            KeyfileKeyStore::new(path.clone(), passphrase)
-                .load_master_key(&vol_cfg.volume_id)
-                .map_err(|e| {
-                    format!(
-                        "failed to load master key from keyfile '{}': {e}",
-                        path.display()
-                    )
-                })?
+            Ok(Box::new(KeyfileKeyStore::new(path.clone(), passphrase)))
         }
-        KeyStoreConfig::Env => EnvKeyStore::from_env()
+        KeyStoreConfig::Env => Ok(Box::new(EnvKeyStore::from_env())),
+    }
+}
+
+fn load_volume_keys(vol_cfg: &VolumeConfig, keystore: &dyn KeyStore) -> Result<VolumeKeys, String> {
+    let master_key =
+        keystore
             .load_master_key(&vol_cfg.volume_id)
-            .map_err(|e| format!("failed to load master key from {RECOVERY_KEY_ENV_VAR}: {e}"))?,
-    };
+            .map_err(|e| match &vol_cfg.key_store {
+                KeyStoreConfig::Keychain => {
+                    format!("failed to load master key from OS keychain: {e}")
+                }
+                KeyStoreConfig::Keyfile { path } => format!(
+                    "failed to load master key from keyfile '{}': {e}",
+                    path.display()
+                ),
+                KeyStoreConfig::Env => {
+                    format!("failed to load master key from {RECOVERY_KEY_ENV_VAR}: {e}")
+                }
+            })?;
     Ok(VolumeKeys::derive(&master_key, &vol_cfg.volume_id))
 }
 
@@ -275,8 +352,96 @@ async fn verify_remote_manifest(
     Ok(())
 }
 
+async fn run_auth_gdrive(args: AuthGdriveArgs) -> Result<(), String> {
+    let keystore: Box<dyn KeyStore> = match args.key_store {
+        KeyStoreArg::Keychain => Box::new(OsKeychainKeyStore::new()),
+        KeyStoreArg::Keyfile => {
+            let paths =
+                PlatformPaths::resolve(args.config_dir.clone(), None).map_err(|e| e.to_string())?;
+            let keyfile_path = args
+                .keyfile
+                .unwrap_or_else(|| paths.config_dir.join(format!("{}.key.json", args.volume)));
+            let passphrase = std::env::var(&args.passphrase_env).map_err(|_| {
+                format!(
+                    "keyfile passphrase environment variable '{}' is not set",
+                    args.passphrase_env
+                )
+            })?;
+            if passphrase.is_empty() {
+                return Err(format!(
+                    "keyfile passphrase environment variable '{}' must not be empty",
+                    args.passphrase_env
+                ));
+            }
+            Box::new(KeyfileKeyStore::new(keyfile_path, passphrase))
+        }
+        KeyStoreArg::Env => {
+            return Err(
+                "--key-store env is read-only and cannot persist Google Drive OAuth credentials; use --key-store keychain or --key-store keyfile"
+                    .to_string(),
+            );
+        }
+    };
+
+    let listener = LoopbackRedirectListener::bind()
+        .await
+        .map_err(|e| format!("failed to bind OAuth2 loopback listener: {e}"))?;
+    let redirect_uri = listener.redirect_uri().to_string();
+    let pkce = PkceChallenge::generate();
+    let state = generate_oauth_state();
+    let auth_url = build_authorization_url(
+        &args.auth_endpoint,
+        &args.client_id,
+        &redirect_uri,
+        &pkce,
+        &state,
+    )
+    .map_err(|e| e.to_string())?;
+
+    println!("Authorize Bottomless for Google Drive by opening this URL in your browser:");
+    println!("  {auth_url}");
+    if !args.no_browser {
+        try_open_browser(&auth_url);
+    }
+    println!("Waiting for OAuth2 callback on {redirect_uri} ...");
+
+    let code = listener
+        .wait_for_code(&state)
+        .await
+        .map_err(|e| e.to_string())?;
+    let tokens = exchange_authorization_code_default(
+        &args.token_endpoint,
+        &args.client_id,
+        &args.client_secret,
+        &code,
+        &redirect_uri,
+        pkce.verifier(),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let account = gdrive_keystore_account(&args.volume);
+    let creds = GdriveCredentials {
+        client_id: args.client_id,
+        client_secret: args.client_secret,
+        refresh_token: tokens.refresh_token.clone(),
+    };
+    store_gdrive_credentials(keystore.as_ref(), &account, &creds).map_err(|e| e.to_string())?;
+
+    println!("Stored Google Drive OAuth2 credentials in KeyStore under account '{account}'.");
+    println!();
+    println!("{DRIVE_FILE_AFFINITY_GUIDANCE}");
+    Ok(())
+}
+
+fn try_open_browser(url: &str) {
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg(url).spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+}
+
 async fn run_init(args: InitArgs) -> Result<(), String> {
-    let remote = OpenDalRemoteStore::from_uri(&args.remote).map_err(|e| e.to_string())?;
     let clock = SystemClock::new();
 
     let (keystore, key_store_config): (Option<Box<dyn KeyStore>>, KeyStoreConfig) =
@@ -313,6 +478,15 @@ async fn run_init(args: InitArgs) -> Result<(), String> {
             }
             KeyStoreArg::Env => (None, KeyStoreConfig::Env),
         };
+
+    let remote = OpenDalRemoteStore::from_uri_with_keystore(
+        &args.remote,
+        keystore.as_deref(),
+        None,
+        None,
+        Some(&args.name),
+    )
+    .map_err(|e| e.to_string())?;
 
     let persist_key = keystore.is_some();
     let result = init_volume(
@@ -374,19 +548,59 @@ async fn run_mount(args: MountArgs) -> Result<(), String> {
     }
 
     let _volume_lock = VolumeLock::acquire(&vol_cfg.data_dir, &args.volume)?;
-    let keys = load_volume_keys(vol_cfg, &args.passphrase_env)?;
-    let remote =
-        Arc::new(OpenDalRemoteStore::from_uri(&vol_cfg.remote_uri).map_err(|e| e.to_string())?);
+    let keystore = build_volume_keystore(vol_cfg, &args.passphrase_env)?;
+    let keys = load_volume_keys(vol_cfg, keystore.as_ref())?;
+    let remote = Arc::new(
+        OpenDalRemoteStore::from_config(vol_cfg, &args.volume, Some(keystore.as_ref()))
+            .map_err(|e| e.to_string())?,
+    );
     verify_remote_manifest(remote.as_ref(), &keys, true).await?;
 
     let clock = Arc::new(SystemClock::new());
+    let lease_manager = LeaseManager::open(
+        &vol_cfg.data_dir,
+        remote.clone(),
+        vol_cfg.volume_id,
+        keys.clone(),
+        clock.clone(),
+    )
+    .map_err(|e| e.to_string())?;
+
+    let mut effective_readonly = args.readonly;
+    if lease_manager.is_fenced() {
+        eprintln!(
+            "warning: Volume '{}' Lease is fenced; mounting read-only so local edits remain readable",
+            args.volume
+        );
+        effective_readonly = true;
+    } else if !effective_readonly {
+        match lease_manager.verify_lease_uncached().await {
+            Ok(_) => {}
+            Err(LeaseError::Fenced {
+                local_epoch,
+                winner_epoch,
+                winner_holder,
+            }) => {
+                eprintln!(
+                    "warning: Volume '{}' Lease (epoch {local_epoch}) was fenced by epoch {winner_epoch} (holder {winner_holder}); mounting read-only",
+                    args.volume
+                );
+                effective_readonly = true;
+            }
+            Err(LeaseError::Remote(ref err)) if err.is_transport_or_availability() => {
+                eprintln!("warning: unable to verify Lease with remote (starting offline): {err}");
+            }
+            Err(err) => return Err(format!("failed to verify remote Lease: {err}")),
+        }
+    }
+
     let local_vfs = Arc::new(
         LocalVfs::open_with_keys(&vol_cfg.data_dir, keys, clock.clone())
             .map_err(|e| e.to_string())?,
     );
     let vfs: Arc<dyn Vfs> = local_vfs.clone();
 
-    let packer_and_handle = if !args.readonly {
+    let packer_and_handle = if !effective_readonly {
         let packer = Arc::new(Packer::new(
             local_vfs.clone(),
             remote,
@@ -400,7 +614,7 @@ async fn run_mount(args: MountArgs) -> Result<(), String> {
 
     let mut mount_cfg = MountConfig::new(args.volume.clone());
     mount_cfg.data_dir = Some(vol_cfg.data_dir.clone());
-    mount_cfg.read_only = args.readonly;
+    mount_cfg.read_only = effective_readonly;
 
     let mounted = match mount_volume(vfs, clock, &args.mountpoint, mount_cfg) {
         Ok(m) => m,
@@ -483,12 +697,28 @@ async fn run_flush(args: FlushArgs) -> Result<(), String> {
     })?;
 
     let _volume_lock = VolumeLock::acquire(&vol_cfg.data_dir, &args.volume)?;
-    let keys = load_volume_keys(vol_cfg, &args.passphrase_env)?;
-    let remote =
-        Arc::new(OpenDalRemoteStore::from_uri(&vol_cfg.remote_uri).map_err(|e| e.to_string())?);
+    let keystore = build_volume_keystore(vol_cfg, &args.passphrase_env)?;
+    let keys = load_volume_keys(vol_cfg, keystore.as_ref())?;
+    let remote = Arc::new(
+        OpenDalRemoteStore::from_config(vol_cfg, &args.volume, Some(keystore.as_ref()))
+            .map_err(|e| e.to_string())?,
+    );
     verify_remote_manifest(remote.as_ref(), &keys, false).await?;
 
     let clock = Arc::new(SystemClock::new());
+    let lease_manager = LeaseManager::open(
+        &vol_cfg.data_dir,
+        remote.clone(),
+        vol_cfg.volume_id,
+        keys.clone(),
+        clock.clone(),
+    )
+    .map_err(|e| e.to_string())?;
+    lease_manager
+        .verify_lease_uncached()
+        .await
+        .map_err(|e| e.to_string())?;
+
     let vfs = Arc::new(
         LocalVfs::open_with_keys(&vol_cfg.data_dir, keys, clock).map_err(|e| e.to_string())?,
     );
