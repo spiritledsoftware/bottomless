@@ -162,13 +162,22 @@ impl MountedVolume {
             return Ok(());
         };
         let mountpoint = self.mountpoint.clone();
-        let mut join_handle = tokio::task::spawn_blocking(move || session.join());
+        // Run `session.join()` on a detached std::thread (rather than tokio's blocking pool)
+        // so that if unmount fails (e.g. EBUSY), returning an error does not block tokio
+        // runtime shutdown indefinitely.
+        let (join_tx, mut join_rx) = tokio::sync::oneshot::channel();
+        std::thread::Builder::new()
+            .name("bottomless-fuse-join".into())
+            .spawn(move || {
+                let _ = join_tx.send(session.join());
+            })
+            .map_err(MountError::Runtime)?;
 
         tokio::select! {
-            res = &mut join_handle => {
-                res.map_err(|e| MountError::Unmount {
+            res = &mut join_rx => {
+                res.map_err(|_| MountError::Unmount {
                     mountpoint: mountpoint.display().to_string(),
-                    message: format!("mount session task failed: {e}"),
+                    message: "mount session join thread exited unexpectedly".into(),
                 })?
                 .map_err(|e| MountError::Unmount {
                     mountpoint: mountpoint.display().to_string(),
@@ -187,13 +196,15 @@ impl MountedVolume {
                         mountpoint: mountpoint.display().to_string(),
                         message: format!("unmount task failed: {e}"),
                     })?;
-                let join_res = join_handle
-                    .await
-                    .map_err(|e| MountError::Unmount {
-                        mountpoint: mountpoint.display().to_string(),
-                        message: format!("mount session task failed: {e}"),
-                    })?;
+                // Check unmount success BEFORE awaiting session exit so an EBUSY mount
+                // fails fast instead of deadlocking forever on Ctrl-C / SIGTERM.
                 unmount_res?;
+                let join_res = join_rx
+                    .await
+                    .map_err(|_| MountError::Unmount {
+                        mountpoint: mountpoint.display().to_string(),
+                        message: "mount session join thread exited unexpectedly".into(),
+                    })?;
                 join_res.map_err(|e| MountError::Unmount {
                     mountpoint: mountpoint.display().to_string(),
                     message: format!("mount session exited with error: {e}"),

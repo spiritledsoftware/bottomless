@@ -219,6 +219,9 @@ pub struct BottomlessFs {
     clock: Arc<dyn Clock>,
     remote_rt: Arc<tokio::runtime::Runtime>,
     write_gen_tracker: WriteGenTracker,
+    /// 64-shard per-inode lock serializing `FUSE_WRITE_CACHE` mtime preservation against
+    /// concurrent `FUSE_SETATTR(mtime)` under Linux `FUSE_WRITEBACK_CACHE`.
+    mtime_locks: [Mutex<()>; WRITE_GEN_SHARDS],
     parent_map: Mutex<HashMap<InodeId, InodeId>>,
     space_budget: SpaceBudget,
     mount_uid: u32,
@@ -277,6 +280,7 @@ impl BottomlessFs {
             clock,
             remote_rt: Arc::new(remote_rt),
             write_gen_tracker: WriteGenTracker::new(),
+            mtime_locks: std::array::from_fn(|_| Mutex::new(())),
             parent_map: Mutex::new(parents),
             space_budget,
             mount_uid,
@@ -327,6 +331,11 @@ impl BottomlessFs {
         is_writeback_flush: bool,
     ) -> Result<u32, VfsError> {
         let preserve_mtime = is_writeback_flush && self.is_writeback_cache_enabled();
+        let _mtime_guard = if preserve_mtime {
+            Some(self.mtime_locks[(inode.0 as usize) & (WRITE_GEN_SHARDS - 1)].lock())
+        } else {
+            None
+        };
         let prev_mtime_ns = if preserve_mtime {
             self.vfs.getattr(inode).ok().map(|a| a.mtime_ns)
         } else {
@@ -554,6 +563,12 @@ impl Filesystem for BottomlessFs {
             ctime_ns: ctime.map(system_time_to_ns),
             crtime_ns: crtime.map(system_time_to_ns),
             flags: flags.map(bsd_flags_to_inode_flags),
+        };
+
+        let _mtime_guard = if mtime.is_some() && self.is_writeback_cache_enabled() {
+            Some(self.mtime_locks[(inode.0 as usize) & (WRITE_GEN_SHARDS - 1)].lock())
+        } else {
+            None
         };
 
         match self.vfs.setattr(inode, update) {
@@ -787,8 +802,6 @@ impl Filesystem for BottomlessFs {
         let inode = InodeId(ino.0);
         if write_flags.contains(WriteFlags::FUSE_WRITE_KILL_SUIDGID) {
             let _ = self.clear_killpriv(inode);
-        } else {
-            let _ = self.clear_security_capability(inode);
         }
 
         let is_writeback_flush = write_flags.contains(WriteFlags::FUSE_WRITE_CACHE);
