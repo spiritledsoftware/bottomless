@@ -19,7 +19,7 @@ use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt}
 use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use parking_lot::RwLock;
@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::circuit_breaker::BreakerState;
@@ -1094,14 +1094,34 @@ impl VolumeIpcHandler {
     }
 }
 
+/// Grace period [`IpcServerHandle::shutdown`] waits for active connection tasks (e.g. an
+/// in-flight `Unmount` request flushing its terminal response frame) to finish.
+const IPC_SHUTDOWN_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+struct ActiveConnGuard {
+    active_conns: Arc<AtomicUsize>,
+    idle_notify: Arc<Notify>,
+}
+
+impl Drop for ActiveConnGuard {
+    fn drop(&mut self) {
+        if self.active_conns.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.idle_notify.notify_waiters();
+        }
+    }
+}
+
 /// Handle to a running Unix stream socket [`IpcServer`].
 ///
-/// Calling [`IpcServerHandle::shutdown`] or dropping cleanly stops accepting connections and
+/// Calling [`IpcServerHandle::shutdown`] stops accepting connections, waits up to
+/// [`IPC_SHUTDOWN_DRAIN_TIMEOUT`] for active connection tasks to flush their responses, and
 /// removes the socket file from disk (guarded by an [`AtomicBool`] so double-unlink cannot race).
 pub struct IpcServerHandle {
     socket_path: PathBuf,
     cleaned_up: Arc<AtomicBool>,
     shutdown_tx: watch::Sender<bool>,
+    active_conns: Arc<AtomicUsize>,
+    idle_notify: Arc<Notify>,
     join_handle: Option<JoinHandle<()>>,
 }
 
@@ -1118,12 +1138,25 @@ impl IpcServerHandle {
         &self.socket_path
     }
 
-    /// Gracefully stop the IPC server and remove the socket file.
+    /// Gracefully stop the IPC server, drain active connection tasks up to
+    /// [`IPC_SHUTDOWN_DRAIN_TIMEOUT`], and remove the socket file.
     pub async fn shutdown(mut self) {
         let _ = self.shutdown_tx.send(true);
         if let Some(handle) = self.join_handle.take() {
             let _ = handle.await;
         }
+        let active = self.active_conns.clone();
+        let notify = self.idle_notify.clone();
+        let _ = tokio::time::timeout(IPC_SHUTDOWN_DRAIN_TIMEOUT, async move {
+            loop {
+                let notified = notify.notified();
+                if active.load(Ordering::Acquire) == 0 {
+                    break;
+                }
+                notified.await;
+            }
+        })
+        .await;
         if !self.cleaned_up.swap(true, Ordering::AcqRel) {
             let path = self.socket_path.clone();
             let _ = tokio::task::spawn_blocking(move || {
@@ -1143,8 +1176,9 @@ impl Drop for IpcServerHandle {
     }
 }
 
-/// Bind an `AF_UNIX`/`SOCK_STREAM` socket, set mode `0o600` BEFORE `listen()`, and wrap it in a
-/// non-blocking [`tokio::net::UnixListener`] (eliminating any `bind()` -> `chmod` listen window).
+/// Bind an `AF_UNIX`/`SOCK_STREAM` socket with `FD_CLOEXEC`, set mode `0o600` BEFORE `listen()`,
+/// and wrap it in a non-blocking [`tokio::net::UnixListener`] (eliminating any `bind()` -> `chmod`
+/// listen window).
 fn bind_unix_listener_0600(socket_path: &Path) -> io::Result<UnixListener> {
     let path_bytes = socket_path.as_os_str().as_bytes();
     if path_bytes.len() > MAX_UNIX_SUN_PATH_BYTES || path_bytes.contains(&0) {
@@ -1158,6 +1192,15 @@ fn bind_unix_listener_0600(socket_path: &Path) -> io::Result<UnixListener> {
     let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
     if fd < 0 {
         return Err(io::Error::last_os_error());
+    }
+
+    // SAFETY: `fd` is a valid newly opened socket descriptor; prevent fd inheritance on exec.
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
+        let err = io::Error::last_os_error();
+        unsafe {
+            libc::close(fd);
+        }
+        return Err(err);
     }
 
     // SAFETY: zero-initialized `sockaddr_un` with `sun_path` bounds checked above.
@@ -1209,8 +1252,34 @@ fn bind_unix_listener_0600(socket_path: &Path) -> io::Result<UnixListener> {
 
     // SAFETY: `fd` is a valid listening Unix socket whose ownership transfers to `std_listener`.
     let std_listener = unsafe { std::os::unix::net::UnixListener::from_raw_fd(fd) };
-    std_listener.set_nonblocking(true)?;
-    UnixListener::from_std(std_listener)
+    if let Err(err) = std_listener.set_nonblocking(true) {
+        let _ = fs::remove_file(socket_path);
+        return Err(err);
+    }
+    UnixListener::from_std(std_listener).inspect_err(|_| {
+        let _ = fs::remove_file(socket_path);
+    })
+}
+
+fn validate_ipc_parent_dir(parent: &Path, current_euid: u32) -> Result<(), IpcError> {
+    let meta = fs::symlink_metadata(parent)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(IpcError::UnsafePath {
+            path: parent.to_path_buf(),
+            reason: "IPC socket parent must be a real directory (not a symlink)".into(),
+        });
+    }
+    if meta.uid() != current_euid {
+        return Err(IpcError::UnsafePath {
+            path: parent.to_path_buf(),
+            reason: format!(
+                "IPC socket parent owned by uid {} (expected {})",
+                meta.uid(),
+                current_euid
+            ),
+        });
+    }
+    Ok(())
 }
 
 /// Unix stream socket NDJSON IPC server with validated `0700` dir, pre-listen `0600` socket,
@@ -1248,30 +1317,13 @@ impl IpcServer {
             && !parent.as_os_str().is_empty()
         {
             match fs::symlink_metadata(parent) {
-                Ok(meta) => {
-                    if meta.file_type().is_symlink() || !meta.is_dir() {
-                        return Err(IpcError::UnsafePath {
-                            path: parent.to_path_buf(),
-                            reason: "IPC socket parent must be a real directory (not a symlink)"
-                                .into(),
-                        });
-                    }
-                    if meta.uid() != current_euid {
-                        return Err(IpcError::UnsafePath {
-                            path: parent.to_path_buf(),
-                            reason: format!(
-                                "IPC socket parent owned by uid {} (expected {})",
-                                meta.uid(),
-                                current_euid
-                            ),
-                        });
-                    }
-                }
+                Ok(_) => validate_ipc_parent_dir(parent, current_euid)?,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
                     fs::DirBuilder::new()
                         .recursive(true)
                         .mode(0o700)
                         .create(parent)?;
+                    validate_ipc_parent_dir(parent, current_euid)?;
                 }
                 Err(e) => return Err(IpcError::Io(e)),
             }
@@ -1312,6 +1364,10 @@ impl IpcServer {
         let cleaned_up = Arc::new(AtomicBool::new(false));
         let cleaned_for_task = cleaned_up.clone();
         let sock_for_cleanup = socket_path.clone();
+        let active_conns = Arc::new(AtomicUsize::new(0));
+        let idle_notify = Arc::new(Notify::new());
+        let active_for_loop = active_conns.clone();
+        let notify_for_loop = idle_notify.clone();
 
         let join_handle = tokio::spawn(async move {
             loop {
@@ -1325,7 +1381,13 @@ impl IpcServer {
                         match accepted {
                             Ok((stream, _addr)) => {
                                 let h = handler.clone();
+                                active_for_loop.fetch_add(1, Ordering::AcqRel);
+                                let guard = ActiveConnGuard {
+                                    active_conns: active_for_loop.clone(),
+                                    idle_notify: notify_for_loop.clone(),
+                                };
                                 tokio::spawn(async move {
+                                    let _guard = guard;
                                     handle_connection(stream, expected_uid, h).await;
                                 });
                             }
@@ -1348,6 +1410,8 @@ impl IpcServer {
             socket_path,
             cleaned_up,
             shutdown_tx,
+            active_conns,
+            idle_notify,
             join_handle: Some(join_handle),
         })
     }
@@ -1475,7 +1539,7 @@ fn is_peer_write_closed(stream: &UnixStream) -> bool {
     // SAFETY: `pfd` is a valid single-element `pollfd` for an open Unix socket descriptor.
     let rc = unsafe { libc::poll(&raw mut pfd, 1, 0) };
     if rc < 0 {
-        return true;
+        return io::Error::last_os_error().kind() != io::ErrorKind::Interrupted;
     }
     (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0
 }

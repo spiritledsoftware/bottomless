@@ -811,6 +811,7 @@ async fn run_mount(args: MountArgs) -> Result<(), String> {
         })
     });
 
+    local_vfs.attach_remote_runtime(tokio::runtime::Handle::current());
     let evictor_handle = local_vfs.evictor().map(|ev| ev.spawn_background());
     let pin_propagator = local_vfs.pin_propagator();
     let pin_handle = pin_propagator.clone().spawn_background();

@@ -1610,6 +1610,10 @@ fn apply_post_commit_side_effects(
         (handle_hooks.on_dead_dirty_chunks)(batch_dead_chunks);
     }
 
+    if let Some((has_any, true)) = pending_pin_state {
+        (handle_hooks.on_pending_pin_state_changed)(has_any, true);
+    }
+
     // Apply pin transitions BEFORE state transitions so `SealChunks` deduplicated packed chunks
     // already carry `is_pinned = 1` when transitioning Dirty -> Clean under `in_flight_guard`.
     if !batch_pin_sync.is_empty() {
@@ -1621,8 +1625,8 @@ fn apply_post_commit_side_effects(
         (handle_hooks.on_chunk_states_changed)(sync.dirty, sync.clean, sync.now_ns);
     }
 
-    if let Some((has_any, has_positive)) = pending_pin_state {
-        (handle_hooks.on_pending_pin_state_changed)(has_any, has_positive);
+    if let Some((has_any, false)) = pending_pin_state {
+        (handle_hooks.on_pending_pin_state_changed)(has_any, false);
     }
 }
 
@@ -3966,17 +3970,22 @@ fn op_seal_chunks(
         dead_chunks = release_chunk_refs(conn, &superseded_refs, is_pinned, &mut pin_sync)?;
     }
 
-    // Determine exact Clean/Dirty state of all chunks referenced by this seal so `local_chunks`
-    // is synced synchronously on the writer thread (preventing Clean/Dirty drift on re-created chunks).
+    // Determine exact Clean/Dirty + Pinned state of all chunks referenced by this seal so
+    // `local_chunks` is synced synchronously on the writer thread under `in_flight_guard`
+    // (preventing Clean/Dirty and `is_pinned` drift on re-created/deduplicated chunks).
     let mut dirty_ids = Vec::new();
     let mut clean_ids = Vec::new();
     {
         let mut stmt = conn
-            .prepare_cached("SELECT pack_id IS NULL FROM chunks WHERE chunk_id = ?1")
+            .prepare_cached(
+                "SELECT pack_id IS NULL, pinned_refcount > 0 FROM chunks WHERE chunk_id = ?1",
+            )
             .map_err(sqlite_err)?;
         for &cid in &unique_ext_chunks {
-            if let Some(is_dirty) = stmt
-                .query_row([cid.as_bytes().as_slice()], |r| r.get::<_, bool>(0))
+            if let Some((is_dirty, chunk_is_pinned)) = stmt
+                .query_row([cid.as_bytes().as_slice()], |r| {
+                    Ok((r.get::<_, bool>(0)?, r.get::<_, bool>(1)?))
+                })
                 .optional()
                 .map_err(sqlite_err)?
             {
@@ -3984,6 +3993,9 @@ fn op_seal_chunks(
                     dirty_ids.push(cid);
                 } else {
                     clean_ids.push(cid);
+                }
+                if chunk_is_pinned {
+                    pin_sync.mark_pinned(cid);
                 }
             }
         }

@@ -647,6 +647,37 @@ impl LocalCache {
         )
     }
 
+    /// Unlink an untracked orphan chunk file on disk if it is NOT currently in-flight and NOT
+    /// present in `local_chunks` (used to clean up after an aborted `pin_sync_gen` retry loop).
+    pub fn remove_untracked_orphan_chunk(&self, chunk_id: &ChunkId) -> Result<bool, VfsError> {
+        let in_flight = self.in_flight_writes.lock();
+        if in_flight.contains_key(chunk_id) {
+            return Ok(false);
+        }
+        let conn = self.local_db.lock();
+        let tracked: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM local_chunks WHERE chunk_id = ?1",
+                [chunk_id.as_bytes().as_slice()],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| VfsError::Io(format!("query local_chunks orphan check failed: {e}")))?;
+        if tracked.is_some() {
+            return Ok(false);
+        }
+        self.fd_cache.evict(chunk_id);
+        let path = self.chunk_path(chunk_id);
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(VfsError::Io(format!(
+                "remove untracked orphan chunk {} failed: {e}",
+                path.display()
+            ))),
+        }
+    }
+
     fn write_clean_chunk_inner(
         &self,
         chunk_id: ChunkId,

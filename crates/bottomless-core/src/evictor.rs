@@ -134,13 +134,16 @@ impl Evictor {
         let mut summary = EvictSummary::default();
 
         for ext in extents {
+            if self.is_paused_for_pin_propagation() {
+                break;
+            }
             let Some(cid) = ext.chunk_id else {
                 continue;
             };
             if !seen.insert(cid) {
                 continue;
             }
-            match self.local_cache.evict_clean_chunk(&cid)? {
+            match self.evict_chunk(cid)? {
                 Some(bytes) => {
                     summary.chunks_evicted += 1;
                     summary.bytes_freed = summary.bytes_freed.saturating_add(bytes);

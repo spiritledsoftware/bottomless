@@ -775,6 +775,8 @@ fn admit_hydrated_bytes(
     Ok(())
 }
 
+const PIN_SYNC_GEN_MAX_RETRIES: usize = 16;
+
 /// Write a hydrated `Chunk` to `Local Cache` while closing the `meta.db` -> `local.db`
 /// `is_pinned` TOCTOU using `local_state.pin_sync_gen` without any lock inversion.
 fn write_hydrated_chunk_pin_safe(
@@ -788,32 +790,34 @@ fn write_hydrated_chunk_pin_safe(
 ) -> Result<(), VfsError> {
     admit_hydrated_bytes(space_manager, evictor, plaintext.len() as u64)?;
     // Capture `pin_sync_gen` before querying `meta.db`, then verify it is unchanged under
-    // `local_db.lock()` on insert; retry once if a concurrent Pin/Unpin landed in between.
-    for attempt in 0..2 {
+    // `local_db.lock()` on insert. Retry up to `PIN_SYNC_GEN_MAX_RETRIES` times without ever
+    // falling back to an unguarded insert; retries reuse the already-written chunk file on disk.
+    for attempt in 0..PIN_SYNC_GEN_MAX_RETRIES {
         let gen_before = local_cache.pin_sync_gen()?;
         let fresh_loc = match meta.get_chunk_location(&chunk_id)? {
             Some(l) => l,
-            None => return Err(VfsError::NotFound),
-        };
-        if attempt == 0 {
-            if local_cache
-                .write_clean_chunk_if_pin_gen_matches(
-                    chunk_id,
-                    plaintext,
-                    fresh_loc.is_pinned,
-                    gen_before,
-                    now_ns,
-                )?
-                .is_some()
-            {
-                return Ok(());
+            None => {
+                if attempt > 0 {
+                    let _ = local_cache.remove_untracked_orphan_chunk(&chunk_id);
+                }
+                return Err(VfsError::NotFound);
             }
-        } else {
-            local_cache.write_clean_chunk(chunk_id, plaintext, fresh_loc.is_pinned, now_ns)?;
+        };
+        if local_cache
+            .write_clean_chunk_if_pin_gen_matches(
+                chunk_id,
+                plaintext,
+                fresh_loc.is_pinned,
+                gen_before,
+                now_ns,
+            )?
+            .is_some()
+        {
             return Ok(());
         }
     }
-    Ok(())
+    let _ = local_cache.remove_untracked_orphan_chunk(&chunk_id);
+    Err(VfsError::WouldBlock)
 }
 
 #[allow(clippy::too_many_arguments)]

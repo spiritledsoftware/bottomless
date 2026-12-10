@@ -351,6 +351,9 @@ impl PinPropagator {
         let Some(ref hydrator) = self.hydrator else {
             return 0;
         };
+        if hydrator.runtime_handle().is_none() && tokio::runtime::Handle::try_current().is_err() {
+            return 0;
+        }
         let queued: Vec<ChunkId> = {
             let mut q = self.deferred_hydrates.lock();
             if q.is_empty() {

@@ -458,16 +458,58 @@ impl Packer {
 
     async fn verify_lease_for_upload(&self) -> Result<(), PackerError> {
         if let Some(lm) = &self.lease_manager {
-            lm.verify_lease_for_upload()
-                .await
-                .map_err(map_lease_error)?;
+            match lm.verify_lease_for_upload().await {
+                Ok(()) => {
+                    if let Some(ref slot) = self.auth_error {
+                        *slot.write() = None;
+                    }
+                    if let Some(ref cb) = self.circuit_breaker {
+                        cb.record_external_success();
+                    }
+                }
+                Err(err) => {
+                    if let LeaseError::Remote(ref rerr) = err {
+                        if let RemoteError::InvalidGrant(msg) = rerr
+                            && let Some(ref slot) = self.auth_error
+                        {
+                            *slot.write() = Some(format!("invalid_grant: {msg}"));
+                        }
+                        if let Some(ref cb) = self.circuit_breaker {
+                            cb.record_external_remote_error(rerr);
+                        }
+                    }
+                    return Err(map_lease_error(err));
+                }
+            }
         }
         Ok(())
     }
 
     async fn verify_lease_uncached(&self) -> Result<(), PackerError> {
         if let Some(lm) = &self.lease_manager {
-            lm.verify_lease_uncached().await.map_err(map_lease_error)?;
+            match lm.verify_lease_uncached().await {
+                Ok(_) => {
+                    if let Some(ref slot) = self.auth_error {
+                        *slot.write() = None;
+                    }
+                    if let Some(ref cb) = self.circuit_breaker {
+                        cb.record_external_success();
+                    }
+                }
+                Err(err) => {
+                    if let LeaseError::Remote(ref rerr) = err {
+                        if let RemoteError::InvalidGrant(msg) = rerr
+                            && let Some(ref slot) = self.auth_error
+                        {
+                            *slot.write() = Some(format!("invalid_grant: {msg}"));
+                        }
+                        if let Some(ref cb) = self.circuit_breaker {
+                            cb.record_external_remote_error(rerr);
+                        }
+                    }
+                    return Err(map_lease_error(err));
+                }
+            }
         }
         Ok(())
     }

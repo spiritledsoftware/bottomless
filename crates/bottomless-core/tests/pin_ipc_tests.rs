@@ -6,14 +6,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use bottomless_core::circuit_breaker::{BreakerState, CircuitBreaker};
 use bottomless_core::clock::{Clock, ManualClock};
 use bottomless_core::config::{MAX_IPC_SOCKET_PATH_BYTES, PlatformPaths, volume_short_name};
 use bottomless_core::crypto::{MasterKey, VolumeId, VolumeKeys};
 use bottomless_core::db::{init_local_db, init_meta_db, open_meta_db};
 use bottomless_core::ipc::{
     CancellationToken, EvictReport, FlushReport, HydrateReport, IpcClient, IpcError, IpcHandler,
-    IpcHandlerError, IpcRequest, IpcServer, PinReport, ProgressSender, StatusReport, UnmountReport,
-    UnpinReport, VolumeIpcHandler,
+    IpcHandlerError, IpcMessage, IpcRequest, IpcServer, PinReport, ProgressSender, StatusReport,
+    UnmountReport, UnpinReport, VolumeIpcHandler,
 };
 use bottomless_core::lease::{LeaseManager, acquire_next_epoch};
 use bottomless_core::local_vfs::LocalVfs;
@@ -1122,6 +1123,210 @@ async fn live_volume_ipc_end_to_end_status_pin_unpin_evict_hydrate_flush_unmount
     let unmount: UnmountReport = serde_json::from_value(unmount_val).unwrap();
     assert!(unmount.initiated);
     assert!(unmount_called.load(Ordering::Acquire));
+
+    server.shutdown().await;
+}
+
+#[derive(Clone)]
+enum ListFaultMode {
+    None,
+    InvalidGrant(String),
+    Backend(String),
+}
+
+struct ListFaultRemoteStore {
+    inner: OpenDalRemoteStore,
+    list_error: parking_lot::Mutex<ListFaultMode>,
+}
+
+#[async_trait]
+impl RemoteStore for ListFaultRemoteStore {
+    fn profile(&self) -> bottomless_core::remote::BackendProfile {
+        self.inner.profile()
+    }
+
+    async fn create_dir(&self, path: &str) -> Result<(), RemoteError> {
+        self.inner.create_dir(path).await
+    }
+
+    async fn put(&self, path: &str, data: Vec<u8>) -> Result<(), RemoteError> {
+        self.inner.put(path, data).await
+    }
+
+    async fn put_if_not_exists(&self, path: &str, data: Vec<u8>) -> Result<bool, RemoteError> {
+        self.inner.put_if_not_exists(path, data).await
+    }
+
+    async fn get(&self, path: &str) -> Result<Vec<u8>, RemoteError> {
+        self.inner.get(path).await
+    }
+
+    async fn get_range(
+        &self,
+        path: &str,
+        range: std::ops::Range<u64>,
+    ) -> Result<Vec<u8>, RemoteError> {
+        self.inner.get_range(path, range).await
+    }
+
+    async fn exists(&self, path: &str) -> Result<bool, RemoteError> {
+        self.inner.exists(path).await
+    }
+
+    async fn list(&self, prefix: &str) -> Result<Vec<String>, RemoteError> {
+        let mode = self.list_error.lock().clone();
+        match mode {
+            ListFaultMode::None => self.inner.list(prefix).await,
+            ListFaultMode::InvalidGrant(msg) => Err(RemoteError::InvalidGrant(msg)),
+            ListFaultMode::Backend(msg) => Err(RemoteError::Backend(msg)),
+        }
+    }
+
+    async fn delete(&self, path: &str) -> Result<(), RemoteError> {
+        self.inner.delete(path).await
+    }
+}
+
+#[tokio::test]
+async fn packer_lease_verify_invalid_grant_and_transport_error_update_auth_and_breaker() {
+    let dir = tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(1_700_000_000_000_000_000));
+    let volume_id = VolumeId::new_v4();
+    let master = MasterKey::from_bytes([0x42; 32]);
+    let keys = VolumeKeys::derive(&master, &volume_id);
+
+    init_meta_db(
+        &dir.path().join("meta.db"),
+        volume_id,
+        CasePolicy::Sensitive,
+        clock.now_ns(),
+        true,
+    )
+    .unwrap();
+    let holder_id = Uuid::new_v4();
+    init_local_db(&dir.path().join("local.db"), holder_id, clock.now_ns()).unwrap();
+
+    let inner_remote = OpenDalRemoteStore::in_memory().unwrap();
+    let lease1 = LeaseRecord {
+        volume_id,
+        epoch: 1,
+        holder_id,
+        acquired_at_ns: clock.now_ns(),
+    };
+    let (l1_path, l1_enc) = lease1.encrypt(&keys).unwrap();
+    inner_remote.put(&l1_path, l1_enc).await.unwrap();
+
+    let remote = Arc::new(ListFaultRemoteStore {
+        inner: inner_remote,
+        list_error: parking_lot::Mutex::new(ListFaultMode::None),
+    });
+    let vfs = Arc::new(
+        LocalVfs::open_with_runtime(
+            dir.path(),
+            keys.clone(),
+            clock.clone(),
+            0,
+            remote.clone(),
+            SpaceManagerConfig {
+                cache_max_bytes: 10 * 1024 * 1024,
+                host_free_floor_bytes: 0,
+                ..SpaceManagerConfig::default()
+            },
+        )
+        .unwrap(),
+    );
+
+    let lease_mgr = Arc::new(
+        LeaseManager::open(dir.path(), remote.clone(), volume_id, keys, clock.clone()).unwrap(),
+    );
+    let cb = Arc::new(CircuitBreaker::new(clock.clone()));
+    let auth_error = Arc::new(parking_lot::RwLock::new(None));
+
+    let packer = Packer::new(vfs.clone(), remote.clone(), PackerConfig::default())
+        .with_lease_manager(lease_mgr)
+        .with_circuit_breaker(cb.clone())
+        .with_auth_error(auth_error.clone());
+
+    write_chunked_file(&vfs, ROOT_INODE, "lease-check.bin", 0xAB, 200 * 1024);
+
+    // 1. Inject `InvalidGrant` on lease verification `list`: surfaces in `auth_error` without
+    // tripping the transport-only `CircuitBreaker`.
+    *remote.list_error.lock() = ListFaultMode::InvalidGrant("oauth revoked".into());
+    let err = packer.flush().await.unwrap_err();
+    assert!(err.to_string().contains("oauth revoked"));
+    assert_eq!(
+        auth_error.read().as_deref(),
+        Some("invalid_grant: oauth revoked")
+    );
+    assert_eq!(cb.state(), BreakerState::Closed);
+
+    // 2. Inject transport errors on lease verification `list`: trips `CircuitBreaker` to `Open`.
+    *remote.list_error.lock() = ListFaultMode::Backend("503 unavailable".into());
+    for _ in 0..3 {
+        let _ = packer.flush().await;
+    }
+    assert!(matches!(cb.state(), BreakerState::Open { .. }));
+
+    // 3. Recovery clears `auth_error` and closes `CircuitBreaker`.
+    *remote.list_error.lock() = ListFaultMode::None;
+    let summary = packer.flush().await.unwrap();
+    assert!(summary.packs_uploaded >= 1);
+    assert!(auth_error.read().is_none());
+    assert_eq!(cb.state(), BreakerState::Closed);
+}
+
+struct SlowHalfCloseHandler {
+    saw_cancel: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl IpcHandler for SlowHalfCloseHandler {
+    async fn handle(
+        &self,
+        _req: IpcRequest,
+        _progress: ProgressSender,
+        cancel: CancellationToken,
+    ) -> Result<serde_json::Value, IpcHandlerError> {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if cancel.is_cancelled() {
+            self.saw_cancel.store(true, Ordering::Release);
+            return Err(IpcHandlerError::new("ECANCELED", "unexpected cancel"));
+        }
+        Ok(serde_json::json!({ "completed": true }))
+    }
+}
+
+#[tokio::test]
+async fn ipc_half_close_shut_wr_survives_over_50ms_without_cancelling() {
+    let sock_dir = tempfile::tempdir_in("/tmp").unwrap();
+    let sock_path = sock_dir.path().join("halfclose.sock");
+    let saw_cancel = Arc::new(AtomicBool::new(false));
+    let server = IpcServer::bind(
+        &sock_path,
+        Arc::new(SlowHalfCloseHandler {
+            saw_cancel: saw_cancel.clone(),
+        }),
+    )
+    .unwrap();
+
+    let mut stream = UnixStream::connect(&sock_path).await.unwrap();
+    stream.write_all(b"{\"op\":\"status\"}\n").await.unwrap();
+    stream.flush().await.unwrap();
+    // Half-close write side (`SHUT_WR`), like `echo '{"op":"status"}' | nc -U ...`.
+    stream.shutdown().await.unwrap();
+
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    let n = reader.read_line(&mut line).await.unwrap();
+    assert!(n > 0);
+    let msg: IpcMessage = serde_json::from_str(line.trim()).unwrap();
+    match msg {
+        IpcMessage::Ok { data } => {
+            assert_eq!(data["completed"], serde_json::json!(true));
+        }
+        other => panic!("expected Ok frame after SHUT_WR half-close, got {other:?}"),
+    }
+    assert!(!saw_cancel.load(Ordering::Acquire));
 
     server.shutdown().await;
 }

@@ -320,18 +320,27 @@ impl LocalVfs {
                     ev.set_paused_for_pin_propagation(has_positive);
                 }
                 if !has_positive {
-                    let queued = {
-                        let mut q = deferred_for_state.lock();
-                        if q.is_empty() {
-                            Vec::new()
-                        } else {
-                            std::mem::take(&mut *q)
+                    let hyd_opt = hyd_for_state.read().clone();
+                    let can_spawn = hyd_opt.as_ref().is_some_and(|h| {
+                        h.runtime_handle().is_some()
+                            || tokio::runtime::Handle::try_current().is_ok()
+                    });
+                    if can_spawn {
+                        let queued = {
+                            let mut q = deferred_for_state.lock();
+                            if q.is_empty() {
+                                Vec::new()
+                            } else {
+                                std::mem::take(&mut *q)
+                            }
+                        };
+                        if !queued.is_empty()
+                            && let Some(ref hyd) = hyd_opt
+                        {
+                            let _ = spawn_background_pin_hydrate(hyd, &lc_for_state, queued);
                         }
-                    };
-                    if !queued.is_empty()
-                        && let Some(ref hyd) = *hyd_for_state.read()
-                    {
-                        let _ = spawn_background_pin_hydrate(hyd, &lc_for_state, queued);
+                    } else if !deferred_for_state.lock().is_empty() {
+                        notify_for_state.notify_one();
                     }
                 }
                 if has_any {
@@ -484,6 +493,9 @@ impl LocalVfs {
         }
         *self.hydrator.write() = Some(hydrator);
         *self.pin_propagator.write() = None;
+        if !self.deferred_pin_hydrates.lock().is_empty() {
+            self.pin_wake_notify.notify_one();
+        }
     }
 
     pub fn space_manager(&self) -> Option<Arc<SpaceManager>> {
@@ -768,15 +780,6 @@ fn commit_seal_plan(
                 }
                 Ok(_) => {
                     drop(in_flight_guard);
-                    // Preserve `is_pinned` if this seal deduplicated against a locally-absent
-                    // packed `Pinned` chunk in `meta.db`.
-                    if let Ok(locs) = meta.get_chunk_locations_batch(&chunk_ids) {
-                        for (cid, loc) in locs {
-                            if loc.is_pinned {
-                                let _ = local_cache.set_chunk_pinned(&cid, true);
-                            }
-                        }
-                    }
                     Ok(true)
                 }
                 Err(err) => {
@@ -1315,6 +1318,9 @@ impl Vfs for LocalVfs {
         *self.remote_runtime_handle.lock() = Some(handle.clone());
         if let Some(h) = self.hydrator() {
             h.set_runtime_handle(handle);
+        }
+        if !self.deferred_pin_hydrates.lock().is_empty() {
+            self.pin_wake_notify.notify_one();
         }
     }
 
