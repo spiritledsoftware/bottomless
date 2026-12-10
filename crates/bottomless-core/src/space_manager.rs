@@ -370,7 +370,8 @@ impl SpaceManager {
         if host_free <= self.config.host_free_floor_bytes {
             return false;
         }
-        host_free.saturating_sub(additional_bytes) >= self.config.host_free_floor_bytes
+        u128::from(host_free)
+            >= u128::from(self.config.host_free_floor_bytes) + u128::from(additional_bytes)
     }
 
     /// Returns `true` if background sequential prefetch is allowed (cache `< 80%` and

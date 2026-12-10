@@ -274,6 +274,9 @@ pub enum WriteOutcome {
     Written(u32),
     /// Sealing was skipped because the inode was unlinked (`nlink == 0`) or deleted before commit.
     SkippedUnlinked,
+    /// Optional inode hard-deleted during `Unlink` / `Rename` (so callers can clean up any
+    /// closed staged working file on the caller thread after commit without deadlocking the writer).
+    DeletedInode(Option<InodeId>),
     PackCommitted(CommitPackOutcome),
     PromotedInodes(Vec<InodeId>),
 }
@@ -2337,6 +2340,7 @@ fn op_unlink(
     ];
     let mut dead_chunks = Vec::new();
 
+    let mut deleted_inode = None;
     if let Some(mut child) = query_inode(conn, child_inode)? {
         let new_nlink = child.attr.nlink.saturating_sub(1);
         child.attr.nlink = new_nlink;
@@ -2344,6 +2348,7 @@ fn op_unlink(
 
         if new_nlink == 0 && !retain_if_open(child_inode) {
             dead_chunks = delete_inode_completely(conn, child_inode)?;
+            deleted_inode = Some(child_inode);
             mutations.push(CacheMutation::InvalidateInode(child_inode));
         } else {
             conn.execute(
@@ -2355,7 +2360,11 @@ fn op_unlink(
         }
     }
 
-    Ok((WriteOutcome::Unit, mutations, dead_chunks))
+    Ok((
+        WriteOutcome::DeletedInode(deleted_inode),
+        mutations,
+        dead_chunks,
+    ))
 }
 
 fn op_rmdir(
@@ -2546,13 +2555,14 @@ fn op_rename(
         .optional()
         .map_err(sqlite_err)?;
 
+    let mut deleted_inode = None;
     if let Some((dst_id, dst_kind_raw)) = dst_existing {
         let dst_inode = InodeId(dst_id as u64);
         let dst_kind = NodeKind::try_from_db_i64(dst_kind_raw)?;
 
         // POSIX: renaming a hardlink onto another hardlink of the same inode is a no-op
         if dst_inode == src_inode {
-            return Ok((WriteOutcome::Unit, Vec::new(), Vec::new()));
+            return Ok((WriteOutcome::DeletedInode(None), Vec::new(), Vec::new()));
         }
 
         match (src_kind, dst_kind) {
@@ -2585,6 +2595,7 @@ fn op_rename(
                     .map_err(sqlite_err)?;
                 } else {
                     dead_chunks.extend(delete_inode_completely(conn, dst_inode)?);
+                    deleted_inode = Some(dst_inode);
                 }
                 mutations.push(CacheMutation::InvalidateInode(dst_inode));
             }
@@ -2602,6 +2613,7 @@ fn op_rename(
                     dst_entry.attr.ctime_ns = now_ns;
                     if new_nlink == 0 && !retain_if_open(dst_inode) {
                         dead_chunks.extend(delete_inode_completely(conn, dst_inode)?);
+                        deleted_inode = Some(dst_inode);
                         mutations.push(CacheMutation::InvalidateInode(dst_inode));
                     } else {
                         conn.execute(
@@ -2692,7 +2704,11 @@ fn op_rename(
         Some((src_inode, src_kind)),
     ));
 
-    Ok((WriteOutcome::Unit, mutations, dead_chunks))
+    Ok((
+        WriteOutcome::DeletedInode(deleted_inode),
+        mutations,
+        dead_chunks,
+    ))
 }
 
 fn op_link(

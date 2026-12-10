@@ -276,7 +276,7 @@ impl BottomlessFs {
         let mut parents = HashMap::new();
         parents.insert(ROOT_INODE, ROOT_INODE);
 
-        // Wire `remote_rt`'s persistent handle into `Vfs` so inline warm/prefetched reads on
+        // Wire `remote_rt`'s persistent handle into `Vfs` so inline cached/hydrated reads on
         // `fuser-{i}` OS threads can still spawn background sequential prefetch onto `remote_rt`.
         vfs.attach_remote_runtime(remote_rt.handle().clone());
 

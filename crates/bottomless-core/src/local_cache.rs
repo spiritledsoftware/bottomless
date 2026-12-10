@@ -720,7 +720,7 @@ impl LocalCache {
                 .or_insert(now_ns);
         }
         let count = self.access_touch_count.fetch_add(1, Ordering::Relaxed) + 1;
-        if count >= ACCESS_FLUSH_TOUCH_THRESHOLD
+        if count.is_multiple_of(ACCESS_FLUSH_TOUCH_THRESHOLD)
             && let Some(sm) = self.space_manager()
         {
             sm.notify_evictor();

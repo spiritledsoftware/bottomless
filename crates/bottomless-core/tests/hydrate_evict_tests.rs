@@ -891,3 +891,61 @@ fn non_tokio_os_thread_cold_read_does_not_wedge_in_flight() {
     assert_eq!(env.vfs.hydrator().unwrap().in_flight_count(), 0);
     env.vfs.release(open.fh).unwrap();
 }
+
+#[tokio::test]
+async fn append_to_evicted_multichunk_file_hydrates_only_tail_not_prefix() {
+    let env = setup_runtime_env(
+        15_000 * SEC_NS,
+        BackendProfile::S3,
+        default_space_config(64 * 1024 * 1024),
+    );
+
+    // Create a ~3 MiB multi-chunk file (>= 4 chunks), pack it, and evict ALL chunks.
+    let initial = deterministic_bytes(606, 3 * 1024 * 1024);
+    let inode = write_and_seal(&env.vfs, b"append_evicted.bin", &initial);
+    env.packer.flush().await.unwrap();
+
+    let extents = env.vfs.meta_store().read_extents(inode).unwrap();
+    let cids: Vec<ChunkId> = extents.iter().filter_map(|e| e.chunk_id).collect();
+    assert!(cids.len() >= 4, "expected >= 4 chunks, got {}", cids.len());
+
+    let evicted = env.vfs.evictor().unwrap().evict_inode(inode).unwrap();
+    assert_eq!(evicted.chunks_evicted, cids.len());
+
+    // Append 16 KiB to the end and seal: ONLY the touched tail chunk should be hydrated;
+    // untouched prefix chunks MUST remain evicted (0 Range-GETs for prefix chunks)!
+    env.remote.reset_counts();
+    let open = env
+        .vfs
+        .open(inode, OpenFlags(OpenFlags::WRITE.0 | OpenFlags::APPEND.0))
+        .unwrap();
+    let tail_extra = deterministic_bytes(607, 16 * 1024);
+    env.vfs.write(open.fh, 0, &tail_extra).unwrap();
+    env.vfs.release(open.fh).unwrap();
+    env.vfs.seal_all_now().unwrap();
+
+    assert!(
+        env.remote.counts().get_range <= 1,
+        "pure append should hydrate at most 1 tail chunk, got {} Range-GETs",
+        env.remote.counts().get_range
+    );
+    // All untouched prefix chunks (0..len-1) MUST still be absent from Local Cache!
+    for prefix_cid in &cids[..cids.len() - 1] {
+        assert!(
+            !env.vfs.local_cache().is_chunk_cached(prefix_cid),
+            "untouched prefix chunk {} should not have been hydrated during pure append seal",
+            prefix_cid.to_hex()
+        );
+    }
+
+    // Verify full file reads back accurately (hydrating the remaining prefix on read).
+    let open_r = env.vfs.open(inode, OpenFlags::READ).unwrap();
+    let full = env
+        .vfs
+        .read_async(open_r.fh, 0, (initial.len() + tail_extra.len()) as u32)
+        .await
+        .unwrap();
+    assert_eq!(&full[..initial.len()], &initial[..]);
+    assert_eq!(&full[initial.len()..], &tail_extra[..]);
+    env.vfs.release(open_r.fh).unwrap();
+}

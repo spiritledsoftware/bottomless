@@ -399,6 +399,14 @@ impl Hydrator {
             return Ok(());
         }
 
+        // Resolve the Tokio runtime handle BEFORE acquiring `self.in_flight.lock()` so we never
+        // hold `in_flight` across runtime handle resolution or `spawn`.
+        let spawn_handle = self.resolve_runtime_handle().ok_or_else(|| {
+            HydrateError::Vfs(VfsError::Io(
+                "no Tokio runtime handle available for Hydrate".into(),
+            ))
+        })?;
+
         // Fast-path: join an already-in-flight singleflight or register a new one atomically.
         let mut rx = {
             let mut map = self.in_flight.lock();
@@ -415,9 +423,10 @@ impl Hydrator {
                 let (tx, rx) = watch::channel(None);
                 map.insert(chunk_id, rx.clone());
 
-                // Construct cleanup guard BEFORE spawn so an unpolled/cancelled task can NEVER
-                // wedge `in_flight` permanently.
+                // Construct cleanup guard BEFORE releasing `map` and spawning so an
+                // unpolled/cancelled task can NEVER wedge `in_flight` permanently.
                 let mut cleanup = InFlightCleanup::new(self.in_flight.clone(), vec![chunk_id]);
+                drop(map);
 
                 let meta = self.meta.clone();
                 let local_cache = self.local_cache.clone();
@@ -428,10 +437,6 @@ impl Hydrator {
                 let evictor = self.evictor.clone();
                 let circuit_breaker = self.circuit_breaker.clone();
                 let sem = self.hydrate_sem.clone();
-
-                let spawn_handle = self
-                    .resolve_runtime_handle()
-                    .expect("hydrate_chunk called inside a Tokio runtime or with runtime_handle");
 
                 spawn_handle.spawn(async move {
                     let outcome = execute_single_hydrate(

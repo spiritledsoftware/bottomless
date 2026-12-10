@@ -25,7 +25,7 @@ use crate::meta_store::{HandleHooks, MetaStore, WriteOp, WriteOutcome};
 use crate::remote::RemoteStore;
 use crate::space_manager::{SpaceManager, SpaceManagerConfig};
 use crate::staging::{
-    SealPlan, StagedFile, StagingTable, compute_sealed_extents, missing_base_chunks_for_seal,
+    SealPlan, StagedFile, StagingTable, compute_sealed_extents, compute_sealed_extents_with_hydrate,
 };
 use crate::vfs::{
     ByteRangeLock, CasePolicy, DEFAULT_VIRTUAL_CAPACITY_BYTES, DirEntry, DirEntryPlus, FileAttr,
@@ -261,35 +261,9 @@ impl LocalVfs {
         let h_cancel = handles.clone();
         let lc_dead = local_cache.clone();
         let lc_sync = local_cache.clone();
-        let lc_finish_del = local_cache.clone();
-        let staging_finish_del = staging.clone();
-        let hydrator_finish_del = hydrator.clone();
         let handle_hooks = HandleHooks {
             retain_if_open: Arc::new(move |inode| h_retain.write().retain_if_open(inode)),
-            finish_delete: Arc::new(move |inode| {
-                // Discard any closed staged working file on hard delete (e.g. rapid
-                // write -> close -> unlink within the 3s seal debounce) so `dirty_bytes`
-                // frees immediately.
-                if let Some(slot) = staging_finish_del.get_existing_slot(inode) {
-                    let mut guard = slot.lock();
-                    if let Some(stage) = guard.stage.take() {
-                        let freed = staged_dirty_bytes(&stage);
-                        stage.remove_work_file();
-                        let _ = lc_finish_del.remove_active_write_file(inode);
-                        if freed > 0
-                            && let Some(sm) = lc_finish_del.space_manager()
-                        {
-                            sm.sub_dirty(freed);
-                        }
-                    }
-                    drop(guard);
-                    staging_finish_del.prune_if_idle(inode);
-                }
-                if let Some(h) = hydrator_finish_del.read().as_ref() {
-                    h.read_ahead().reset(inode);
-                }
-                h_finish_del.write().finish_delete(inode);
-            }),
+            finish_delete: Arc::new(move |inode| h_finish_del.write().finish_delete(inode)),
             reserve_on_create: Arc::new(move |inode| h_reserve.write().reserve_on_create(inode)),
             cancel_reservation: Arc::new(move |inode| {
                 let _ = h_cancel.write().release_reservation(inode);
@@ -778,17 +752,15 @@ fn seal_single_inode(
         sync_mode
     };
 
-    // Hydrate any evicted base extents required for FastCDC re-chunking or `<= 4 KiB` inline
-    // collapse BEFORE calling `compute_sealed_extents`.
-    let missing_base = missing_base_chunks_for_seal(stage, &shared.local_cache);
-    if !missing_base.is_empty() {
-        let hydrator = shared.hydrator.read().clone().ok_or_else(|| {
-            VfsError::Io("base chunk evicted before seal and no Hydrator attached".into())
+    // Hydrate evicted base chunks lazily ONLY when `compute_sealed_extents_with_hydrate`
+    // actually reads a touched extent (untouched spliced prefix/suffix chunks are never hydrated).
+    let plan =
+        compute_sealed_extents_with_hydrate(stage, &shared.local_cache, &shared.keys, &|cid| {
+            let hydrator = shared.hydrator.read().clone().ok_or_else(|| {
+                VfsError::Io("base chunk evicted before seal and no Hydrator attached".into())
+            })?;
+            hydrate_chunks_blocking(&hydrator, &[cid])
         })?;
-        hydrate_chunks_blocking(&hydrator, &missing_base)?;
-    }
-
-    let plan = compute_sealed_extents(stage, &shared.local_cache, &shared.keys)?;
     let committed = commit_seal_plan(
         &shared.meta,
         &shared.local_cache,
@@ -1443,11 +1415,17 @@ impl Vfs for LocalVfs {
     fn unlink(&self, parent: InodeId, name: &[u8]) -> Result<(), VfsError> {
         let name_str = validate_filename_bytes(name)?;
         let now_ns = self.clock.now_ns();
-        self.meta.submit(WriteOp::Unlink {
+        let outcome = self.meta.submit(WriteOp::Unlink {
             parent,
             name: name_str.to_owned(),
             now_ns,
         })?;
+        if let WriteOutcome::DeletedInode(Some(deleted)) = outcome {
+            self.discard_stage_for_unlinked(deleted);
+            if let Some(h) = self.hydrator() {
+                h.read_ahead().reset(deleted);
+            }
+        }
         Ok(())
     }
 
@@ -1472,13 +1450,19 @@ impl Vfs for LocalVfs {
         let name_str = validate_filename_bytes(name)?;
         let new_name_str = validate_filename_bytes(new_name)?;
         let now_ns = self.clock.now_ns();
-        self.meta.submit(WriteOp::Rename {
+        let outcome = self.meta.submit(WriteOp::Rename {
             parent,
             name: name_str.to_owned(),
             new_parent,
             new_name: new_name_str.to_owned(),
             now_ns,
         })?;
+        if let WriteOutcome::DeletedInode(Some(deleted)) = outcome {
+            self.discard_stage_for_unlinked(deleted);
+            if let Some(h) = self.hydrator() {
+                h.read_ahead().reset(deleted);
+            }
+        }
         Ok(())
     }
 
