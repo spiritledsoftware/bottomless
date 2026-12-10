@@ -2,8 +2,8 @@
 //!
 //! Trips `Open` after 3 consecutive **transport/availability errors only** (DNS, timeout, TLS
 //! reset, connection error, HTTP `5xx`, HTTP `429`). Never trips on `404` (`NotFound`), `403`
-//! (`PermissionDenied`), `Unsupported`, `InvalidRequest`, or AEAD/BLAKE3/`.bpack` integrity
-//! failures.
+//! (`PermissionDenied`), `Unsupported`, `InvalidGrant`, `Permanent`, or AEAD/BLAKE3/`.bpack`
+//! integrity failures.
 
 use std::future::Future;
 use std::sync::Arc;
