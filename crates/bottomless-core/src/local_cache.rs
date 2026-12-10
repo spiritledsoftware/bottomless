@@ -1150,6 +1150,125 @@ impl LocalCache {
         Ok(out)
     }
 
+    /// Read the current `pin_sync_gen` from `local.db`'s `local_state`.
+    pub fn pin_sync_gen(&self) -> Result<u64, VfsError> {
+        let conn = self.local_db.lock();
+        let gen_i64: i64 = conn
+            .query_row(
+                "SELECT pin_sync_gen FROM local_state WHERE id = 1",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| VfsError::Io(format!("query local_state.pin_sync_gen failed: {e}")))?;
+        Ok(gen_i64.max(0) as u64)
+    }
+
+    /// Increment `local_state.pin_sync_gen` and return the new generation.
+    pub fn bump_pin_sync_gen(&self) -> Result<u64, VfsError> {
+        let conn = self.local_db.lock();
+        conn.execute(
+            "UPDATE local_state SET pin_sync_gen = pin_sync_gen + 1 WHERE id = 1",
+            [],
+        )
+        .map_err(|e| VfsError::Io(format!("update local_state.pin_sync_gen failed: {e}")))?;
+        let gen_i64: i64 = conn
+            .query_row(
+                "SELECT pin_sync_gen FROM local_state WHERE id = 1",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| VfsError::Io(format!("query local_state.pin_sync_gen failed: {e}")))?;
+        Ok(gen_i64.max(0) as u64)
+    }
+
+    /// Synchronize `local_chunks.is_pinned` in a single `local.db` transaction for chunks that
+    /// transitioned `0 -> >0` (`newly_pinned`) or `>0 -> 0` (`newly_unpinned`), bump
+    /// `local_state.pin_sync_gen`, and update [`SpaceManager`] Clean pin counters.
+    pub fn sync_chunk_pin_states(
+        &self,
+        newly_pinned: &[ChunkId],
+        newly_unpinned: &[ChunkId],
+    ) -> Result<u64, VfsError> {
+        if newly_pinned.is_empty() && newly_unpinned.is_empty() {
+            return self.pin_sync_gen();
+        }
+
+        let mut transitions: Vec<(u64, bool)> = Vec::new();
+        let new_gen: u64 = {
+            let mut conn = self.local_db.lock();
+            let tx = conn
+                .transaction()
+                .map_err(|e| VfsError::Io(format!("local.db begin sync_pins failed: {e}")))?;
+            {
+                let mut select_stmt = tx
+                    .prepare_cached(
+                        "SELECT disk_bytes, state, is_pinned FROM local_chunks WHERE chunk_id = ?1",
+                    )
+                    .map_err(|e| {
+                        VfsError::Io(format!("local.db prepare select sync_pins failed: {e}"))
+                    })?;
+                let mut update_stmt = tx
+                    .prepare_cached("UPDATE local_chunks SET is_pinned = ?1 WHERE chunk_id = ?2")
+                    .map_err(|e| {
+                        VfsError::Io(format!("local.db prepare update sync_pins failed: {e}"))
+                    })?;
+
+                for (cids, target_pinned) in [(newly_pinned, true), (newly_unpinned, false)] {
+                    for cid in cids {
+                        let existing: Option<(i64, i64, i64)> = select_stmt
+                            .query_row([cid.as_bytes().as_slice()], |r| {
+                                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                            })
+                            .optional()
+                            .map_err(|e| {
+                                VfsError::Io(format!("local.db select sync_pins failed: {e}"))
+                            })?;
+                        if let Some((disk_bytes, state, prev_pinned)) = existing {
+                            let was_pinned = prev_pinned != 0;
+                            if was_pinned != target_pinned {
+                                update_stmt
+                                    .execute(params![
+                                        i64::from(target_pinned),
+                                        cid.as_bytes().as_slice()
+                                    ])
+                                    .map_err(|e| {
+                                        VfsError::Io(format!(
+                                            "local.db update sync_pins failed: {e}"
+                                        ))
+                                    })?;
+                                if state == LOCAL_CHUNK_STATE_CLEAN {
+                                    transitions.push((disk_bytes.max(0) as u64, target_pinned));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            tx.execute(
+                "UPDATE local_state SET pin_sync_gen = pin_sync_gen + 1 WHERE id = 1",
+                [],
+            )
+            .map_err(|e| VfsError::Io(format!("local.db bump pin_sync_gen failed: {e}")))?;
+            let gen_i64: i64 = tx
+                .query_row(
+                    "SELECT pin_sync_gen FROM local_state WHERE id = 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(|e| VfsError::Io(format!("local.db query pin_sync_gen failed: {e}")))?;
+            tx.commit()
+                .map_err(|e| VfsError::Io(format!("local.db commit sync_pins failed: {e}")))?;
+            gen_i64.max(0) as u64
+        };
+
+        if let Some(sm) = self.space_manager() {
+            for (bytes, now_pinned) in transitions {
+                sm.transition_clean_pin(bytes, now_pinned);
+            }
+        }
+        Ok(new_gen)
+    }
+
     /// Update `local_chunks.is_pinned` for `chunk_id` and keep [`SpaceManager`] counters in sync.
     pub fn set_chunk_pinned(&self, chunk_id: &ChunkId, is_pinned: bool) -> Result<bool, VfsError> {
         let transition: Option<(u64, bool)> = {
@@ -1461,6 +1580,15 @@ impl LocalCache {
                         .execute(params![i64::from(is_pinned), cid.as_bytes().as_slice()])
                         .map_err(|e| VfsError::Io(format!("reconcile pin failed: {e}")))?;
                     stats.pin_states_updated += 1;
+                }
+                if stats.pin_states_updated > 0 {
+                    tx.execute(
+                        "UPDATE local_state SET pin_sync_gen = pin_sync_gen + 1 WHERE id = 1",
+                        [],
+                    )
+                    .map_err(|e| {
+                        VfsError::Io(format!("reconcile bump pin_sync_gen failed: {e}"))
+                    })?;
                 }
 
                 let mut insert_stmt = tx

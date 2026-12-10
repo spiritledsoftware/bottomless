@@ -14,6 +14,7 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use parking_lot::Mutex;
@@ -60,6 +61,9 @@ pub struct Evictor {
     clock: Arc<dyn Clock>,
     /// Serializes LRU reclaim passes so concurrent callers do not duplicate-scan the same head.
     reclaim_lock: Mutex<()>,
+    /// Pauses automatic LRU eviction while `delta > 0` pin propagations are draining so newly
+    /// pinned chunks are never evicted before their `local_chunks.is_pinned` flag is synced.
+    paused_for_pin_propagation: AtomicBool,
 }
 
 impl std::fmt::Debug for Evictor {
@@ -83,7 +87,26 @@ impl Evictor {
             space_manager,
             clock,
             reclaim_lock: Mutex::new(()),
+            paused_for_pin_propagation: AtomicBool::new(false),
         }
+    }
+
+    /// Pause or resume LRU eviction while `delta > 0` pin propagations drain (DESIGN.md §3.1).
+    ///
+    /// When unpausing (`paused == false`), wakes the background evictor if cache usage is
+    /// currently above the async eviction watermark.
+    pub fn set_paused_for_pin_propagation(&self, paused: bool) {
+        let prev = self
+            .paused_for_pin_propagation
+            .swap(paused, Ordering::AcqRel);
+        if prev && !paused {
+            self.space_manager.maybe_notify_evictor();
+        }
+    }
+
+    /// Returns `true` if LRU eviction is currently paused for `delta > 0` pin propagation.
+    pub fn is_paused_for_pin_propagation(&self) -> bool {
+        self.paused_for_pin_propagation.load(Ordering::Acquire)
     }
 
     pub fn space_manager(&self) -> &Arc<SpaceManager> {
@@ -140,7 +163,7 @@ impl Evictor {
     /// Flushes coalesced `last_access_ns` touches before scanning `local_chunks`, and skips
     /// `Dirty`, `Pinned`, and actively open `ChunkIds`.
     pub fn reclaim_to_budget(&self, needed_bytes: u64) -> Result<EvictSummary, VfsError> {
-        if needed_bytes == 0 {
+        if needed_bytes == 0 || self.is_paused_for_pin_propagation() {
             return Ok(EvictSummary::default());
         }
 
@@ -197,7 +220,7 @@ impl Evictor {
     /// Execute one async eviction pass if the `90%` / `floor + 512 MiB` watermark is crossed,
     /// evicting down to `80%` / `floor + 1 GiB`.
     pub fn run_async_pass(&self) -> Result<EvictSummary, VfsError> {
-        if !self.space_manager.needs_async_eviction() {
+        if self.is_paused_for_pin_propagation() || !self.space_manager.needs_async_eviction() {
             return Ok(EvictSummary::default());
         }
         let needed = self.space_manager.async_evict_bytes_needed();

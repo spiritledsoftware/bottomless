@@ -13,6 +13,40 @@ use crate::vfs::CasePolicy;
 /// Configuration file name inside the Bottomless config directory.
 pub const CONFIG_FILE_NAME: &str = "config.toml";
 
+/// Strict byte-length ceiling for Unix domain socket paths (below macOS's `104 B` `sun_path` limit).
+pub const MAX_IPC_SOCKET_PATH_BYTES: usize = 100;
+
+/// Derive a deterministic, filesystem-safe short identifier `<vol_short>` from a Volume name
+/// for Unix domain socket filenames (guaranteed `<= 24` ASCII bytes).
+pub fn volume_short_name(name: &str) -> String {
+    let is_clean_short = !name.is_empty()
+        && name.len() <= 24
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if is_clean_short {
+        return name.to_owned();
+    }
+
+    let hash = blake3::hash(name.as_bytes()).to_hex();
+    let hash_suffix = &hash.as_str()[..8];
+    let mut prefix: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(12)
+        .collect();
+    if prefix.is_empty() {
+        prefix.push_str("vol");
+    }
+    format!("{prefix}-{hash_suffix}")
+}
+
 /// Errors loading or saving configuration and resolving platform paths.
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -110,6 +144,54 @@ impl PlatformPaths {
             Some(custom) => custom.to_path_buf(),
             None => self.data_root_dir.join("volumes").join(name),
         }
+    }
+
+    /// Resolve a Volume's Unix stream socket IPC path guaranteed `< 100` bytes (`< 104 B` macOS
+    /// `sun_path` limit, DESIGN.md §10):
+    /// - macOS: `${TMPDIR}/bottomless/<vol_short>.sock`, falling back to
+    ///   `/tmp/bottomless-<uid>/<vol_short>.sock` if `>= 100` bytes.
+    /// - Linux: `${XDG_RUNTIME_DIR}/bottomless/<vol_short>.sock`, falling back to
+    ///   `/tmp/bottomless-<uid>/<vol_short>.sock` if unset or `>= 100` bytes.
+    pub fn ipc_socket_path(&self, volume_name: &str) -> PathBuf {
+        let tmpdir = std::env::var_os("TMPDIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        let xdg_runtime = std::env::var_os("XDG_RUNTIME_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        // SAFETY: `geteuid()` is always safe to call on Unix.
+        let uid = unsafe { libc::geteuid() };
+        Self::ipc_socket_path_with_env(volume_name, tmpdir.as_deref(), xdg_runtime.as_deref(), uid)
+    }
+
+    /// Deterministic helper for [`Self::ipc_socket_path`] with explicit env/uid inputs for testing.
+    pub fn ipc_socket_path_with_env(
+        volume_name: &str,
+        tmpdir: Option<&Path>,
+        xdg_runtime_dir: Option<&Path>,
+        uid: u32,
+    ) -> PathBuf {
+        let vol_short = volume_short_name(volume_name);
+        let file_name = format!("{vol_short}.sock");
+        let fallback = PathBuf::from(format!("/tmp/bottomless-{uid}")).join(&file_name);
+
+        #[cfg(target_os = "macos")]
+        let primary_base = tmpdir;
+        #[cfg(not(target_os = "macos"))]
+        let primary_base = {
+            let _ = tmpdir;
+            xdg_runtime_dir
+        };
+        #[cfg(target_os = "macos")]
+        let _ = xdg_runtime_dir;
+
+        if let Some(base) = primary_base {
+            let candidate = base.join("bottomless").join(&file_name);
+            if candidate.as_os_str().as_encoded_bytes().len() < MAX_IPC_SOCKET_PATH_BYTES {
+                return candidate;
+            }
+        }
+        fallback
     }
 }
 

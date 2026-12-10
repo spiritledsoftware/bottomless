@@ -12,6 +12,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use parking_lot::{Condvar, Mutex, RwLock};
+use tokio::sync::Notify;
 
 use crate::circuit_breaker::CircuitBreaker;
 use crate::clock::Clock;
@@ -22,6 +23,7 @@ use crate::hydrate::{HydrateError, Hydrator};
 use crate::local_cache::{ChunkSyncMode, LocalCache};
 use crate::locks::LockManager;
 use crate::meta_store::{HandleHooks, MetaStore, WriteOp, WriteOutcome};
+use crate::pin::PinPropagator;
 use crate::remote::RemoteStore;
 use crate::space_manager::{SpaceManager, SpaceManagerConfig};
 use crate::staging::{
@@ -178,8 +180,9 @@ pub struct LocalVfs {
     clock: Arc<dyn Clock>,
     handles: Arc<RwLock<HandleTable>>,
     space_manager: RwLock<Option<Arc<SpaceManager>>>,
-    evictor: RwLock<Option<Arc<Evictor>>>,
+    evictor: Arc<RwLock<Option<Arc<Evictor>>>>,
     hydrator: Arc<RwLock<Option<Arc<Hydrator>>>>,
+    pin_wake_notify: Arc<Notify>,
     remote_runtime_handle: Mutex<Option<tokio::runtime::Handle>>,
     seal_debounce_ns: i64,
     virtual_capacity_bytes: u64,
@@ -253,7 +256,9 @@ impl LocalVfs {
         let cache = Arc::new(HotCache::new());
         let handles = Arc::new(RwLock::new(HandleTable::default()));
         let staging = Arc::new(StagingTable::new());
+        let evictor: Arc<RwLock<Option<Arc<Evictor>>>> = Arc::new(RwLock::new(None));
         let hydrator: Arc<RwLock<Option<Arc<Hydrator>>>> = Arc::new(RwLock::new(None));
+        let pin_wake_notify = Arc::new(Notify::new());
 
         let h_retain = handles.clone();
         let h_finish_del = handles.clone();
@@ -261,6 +266,9 @@ impl LocalVfs {
         let h_cancel = handles.clone();
         let lc_dead = local_cache.clone();
         let lc_sync = local_cache.clone();
+        let lc_pins = local_cache.clone();
+        let ev_for_hook = evictor.clone();
+        let notify_for_hook = pin_wake_notify.clone();
         let handle_hooks = HandleHooks {
             retain_if_open: Arc::new(move |inode| h_retain.write().retain_if_open(inode)),
             finish_delete: Arc::new(move |inode| h_finish_del.write().finish_delete(inode)),
@@ -273,6 +281,17 @@ impl LocalVfs {
             }),
             on_chunk_states_changed: Arc::new(move |dirty, clean, sync_now_ns| {
                 let _ = lc_sync.sync_chunk_states(&dirty, &clean, sync_now_ns);
+            }),
+            on_chunk_pins_changed: Arc::new(move |newly_pinned, newly_unpinned| {
+                let _ = lc_pins.sync_chunk_pin_states(&newly_pinned, &newly_unpinned);
+            }),
+            on_pending_pin_enqueued: Arc::new(move |deltas| {
+                if deltas.iter().any(|&d| d > 0)
+                    && let Some(ref ev) = *ev_for_hook.read()
+                {
+                    ev.set_paused_for_pin_propagation(true);
+                }
+                notify_for_hook.notify_one();
             }),
         };
 
@@ -312,8 +331,9 @@ impl LocalVfs {
             clock,
             handles,
             space_manager: RwLock::new(None),
-            evictor: RwLock::new(None),
+            evictor,
             hydrator,
+            pin_wake_notify,
             remote_runtime_handle: Mutex::new(None),
             seal_debounce_ns,
             virtual_capacity_bytes: DEFAULT_VIRTUAL_CAPACITY_BYTES,
@@ -377,7 +397,28 @@ impl LocalVfs {
     }
 
     pub fn attach_evictor(&self, evictor: Arc<Evictor>) {
+        if self
+            .meta
+            .has_positive_pending_pin_propagations()
+            .unwrap_or(false)
+        {
+            evictor.set_paused_for_pin_propagation(true);
+        }
         *self.evictor.write() = Some(evictor);
+    }
+
+    /// Construct a [`PinPropagator`] wired to this Volume's `MetaStore`, `LocalCache`,
+    /// `SpaceManager`, `Evictor`, `Hydrator`, and pending-propagation wake notifier.
+    pub fn pin_propagator(&self) -> Arc<PinPropagator> {
+        Arc::new(PinPropagator::new(
+            self.meta.clone(),
+            self.local_cache.clone(),
+            self.space_manager(),
+            self.evictor(),
+            self.hydrator(),
+            self.clock.clone(),
+            self.pin_wake_notify.clone(),
+        ))
     }
 
     pub fn attach_hydrator(&self, hydrator: Arc<Hydrator>) {

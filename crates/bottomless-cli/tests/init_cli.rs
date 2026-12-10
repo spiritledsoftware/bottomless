@@ -677,3 +677,198 @@ fn cli_auth_gdrive_pkce_stores_credentials_in_keyfile_and_prints_affinity_guidan
     assert_eq!(creds.client_secret, "cli-client-secret-xyz");
     assert_eq!(creds.refresh_token, "1//0g-cli-refresh");
 }
+
+#[tokio::test]
+async fn cli_live_ipc_status_pin_unpin_evict_hydrate_flush_unmount() {
+    use std::sync::Arc;
+
+    use bottomless_core::clock::{Clock, ManualClock};
+    use bottomless_core::config::PlatformPaths;
+    use bottomless_core::crypto::{VolumeId, VolumeKeys};
+    use bottomless_core::db::{init_local_db, init_meta_db};
+    use bottomless_core::ipc::{IpcServer, StatusReport, VolumeIpcHandler};
+    use bottomless_core::local_vfs::LocalVfs;
+    use bottomless_core::packer::{Packer, PackerConfig};
+    use bottomless_core::remote::OpenDalRemoteStore;
+    use bottomless_core::space_manager::SpaceManagerConfig;
+    use bottomless_core::vfs::{CasePolicy, OpenFlags, PrincipalId, ROOT_INODE, Vfs};
+
+    // Use a short directory under `/tmp` so `<dir>/bottomless/ipc-vol.sock` stays well below 100 B.
+    let runtime_dir = tempfile::Builder::new()
+        .prefix("bl-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let data_dir = tempdir().unwrap();
+    let config_dir = tempdir().unwrap();
+
+    let clock = Arc::new(ManualClock::new(1_700_000_000_000_000_000));
+    let volume_id = VolumeId::new_v4();
+    let master = MasterKey::from_bytes([0x55; 32]);
+    let keys = VolumeKeys::derive(&master, &volume_id);
+    init_meta_db(
+        &data_dir.path().join("meta.db"),
+        volume_id,
+        CasePolicy::Sensitive,
+        clock.now_ns(),
+        true,
+    )
+    .unwrap();
+    init_local_db(
+        &data_dir.path().join("local.db"),
+        *VolumeId::new_v4().as_uuid(),
+        clock.now_ns(),
+    )
+    .unwrap();
+
+    let remote = Arc::new(OpenDalRemoteStore::in_memory().unwrap());
+    let vfs = Arc::new(
+        LocalVfs::open_with_runtime(
+            data_dir.path(),
+            keys,
+            clock,
+            0,
+            remote.clone(),
+            SpaceManagerConfig::default(),
+        )
+        .unwrap(),
+    );
+    vfs.hydrator()
+        .unwrap()
+        .set_runtime_handle(tokio::runtime::Handle::current());
+
+    // Create a chunked file.
+    let owner = PrincipalId {
+        uid: 1000,
+        gid: 1000,
+    };
+    let (_attr, open) = vfs
+        .create(ROOT_INODE, b"doc.bin", 0o644, OpenFlags::WRITE, owner)
+        .unwrap();
+    let payload = vec![0xABu8; 200 * 1024];
+    vfs.write(open.fh, 0, &payload).unwrap();
+    vfs.fsync(open.fh, false).unwrap();
+    vfs.release(open.fh).unwrap();
+    vfs.seal_all_now().unwrap();
+
+    let packer = Arc::new(Packer::new(vfs.clone(), remote, PackerConfig::default()));
+    let prop = vfs.pin_propagator();
+    let (unmount_tx, unmount_rx) = tokio::sync::watch::channel(false);
+
+    let uid = unsafe { libc::geteuid() };
+    let sock_path = PlatformPaths::ipc_socket_path_with_env(
+        "ipc-vol",
+        Some(runtime_dir.path()),
+        Some(runtime_dir.path()),
+        uid,
+    );
+    let handler = Arc::new(VolumeIpcHandler::new(
+        "ipc-vol",
+        Some(data_dir.path().join("mnt")),
+        false,
+        vfs.clone(),
+        prop,
+        Some(packer),
+        None,
+        Some(unmount_tx),
+    ));
+    let server = IpcServer::bind(&sock_path, handler).unwrap();
+
+    let rt_path = runtime_dir.path().to_path_buf();
+    let cfg_path = config_dir.path().to_path_buf();
+    let run_cli_owned = move |args: Vec<&'static str>| {
+        Command::new(bottomless_bin())
+            .args(&args)
+            .env("TMPDIR", &rt_path)
+            .env("XDG_RUNTIME_DIR", &rt_path)
+            .env("BOTTOMLESS_CONFIG_DIR", &cfg_path)
+            .output()
+            .expect("failed to run bottomless CLI")
+    };
+
+    // 1. `bottomless flush ipc-vol` routes over live IPC
+    let runner = run_cli_owned.clone();
+    let out_flush = tokio::task::spawn_blocking(move || runner(vec!["flush", "ipc-vol"]))
+        .await
+        .unwrap();
+    assert!(
+        out_flush.status.success(),
+        "flush failed: {}",
+        String::from_utf8_lossy(&out_flush.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out_flush.stdout).contains("via live daemon"));
+
+    // 2. `bottomless status ipc-vol --json`
+
+    let runner = run_cli_owned.clone();
+    let out_status =
+        tokio::task::spawn_blocking(move || runner(vec!["status", "ipc-vol", "--json"]))
+            .await
+            .unwrap();
+    assert!(
+        out_status.status.success(),
+        "status failed: {}",
+        String::from_utf8_lossy(&out_status.stderr)
+    );
+    let status: StatusReport = serde_json::from_slice(&out_status.stdout).unwrap();
+    assert_eq!(status.volume_name, "ipc-vol");
+    assert_eq!(status.circuit_breaker.state, "closed");
+
+    // 3. `bottomless evict ipc-vol /doc.bin`
+    let runner = run_cli_owned.clone();
+    let out_evict =
+        tokio::task::spawn_blocking(move || runner(vec!["evict", "ipc-vol", "/doc.bin"]))
+            .await
+            .unwrap();
+    assert!(
+        out_evict.status.success(),
+        "evict failed: {}",
+        String::from_utf8_lossy(&out_evict.stderr)
+    );
+
+    // 4. `bottomless hydrate ipc-vol /doc.bin`
+    let runner = run_cli_owned.clone();
+    let out_hydrate =
+        tokio::task::spawn_blocking(move || runner(vec!["hydrate", "ipc-vol", "/doc.bin"]))
+            .await
+            .unwrap();
+    assert!(
+        out_hydrate.status.success(),
+        "hydrate failed: {}",
+        String::from_utf8_lossy(&out_hydrate.stderr)
+    );
+
+    // 5. `bottomless pin ipc-vol /doc.bin` and `bottomless unpin ipc-vol /doc.bin`
+    let runner = run_cli_owned.clone();
+    let out_pin = tokio::task::spawn_blocking(move || runner(vec!["pin", "ipc-vol", "/doc.bin"]))
+        .await
+        .unwrap();
+    assert!(
+        out_pin.status.success(),
+        "pin failed: {}",
+        String::from_utf8_lossy(&out_pin.stderr)
+    );
+    let runner = run_cli_owned.clone();
+    let out_unpin =
+        tokio::task::spawn_blocking(move || runner(vec!["unpin", "ipc-vol", "/doc.bin"]))
+            .await
+            .unwrap();
+    assert!(
+        out_unpin.status.success(),
+        "unpin failed: {}",
+        String::from_utf8_lossy(&out_unpin.stderr)
+    );
+
+    // 6. `bottomless unmount ipc-vol` triggers live daemon unmount via IPC
+    let runner = run_cli_owned.clone();
+    let out_unmount = tokio::task::spawn_blocking(move || runner(vec!["unmount", "ipc-vol"]))
+        .await
+        .unwrap();
+    assert!(
+        out_unmount.status.success(),
+        "unmount failed: {}",
+        String::from_utf8_lossy(&out_unmount.stderr)
+    );
+    assert!(*unmount_rx.borrow());
+
+    server.shutdown().await;
+}

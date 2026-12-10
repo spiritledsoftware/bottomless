@@ -1,6 +1,6 @@
 //! Dedicated SQLite writer thread (opportunistic group commit) and read-only connection pool.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -30,6 +30,14 @@ pub const MAX_GROUP_COMMIT_BATCH: usize = 64;
 /// Maximum number of read-only SQLite connections in the pool (DESIGN.md §3.3).
 pub const MAX_READ_POOL_SIZE: usize = 8;
 
+/// Maximum subtree descendant edge count propagated inline within a single SQLite transaction
+/// before spilling to `pending_pin_propagations` (DESIGN.md §3.1).
+pub const INLINE_PIN_PROPAGATION_THRESHOLD: usize = 1_024;
+
+/// Maximum number of inodes updated per background `pending_pin_propagations` drain batch
+/// (DESIGN.md §3.1).
+pub const PIN_PROPAGATION_BATCH_SIZE: usize = 2_000;
+
 /// Callback used by the writer thread to atomically check whether an inode has
 /// open handles/reservations and mark it for sweep on final close if so.
 pub type RetainIfOpen = Arc<dyn Fn(InodeId) -> bool + Send + Sync>;
@@ -37,6 +45,14 @@ pub type RetainIfOpen = Arc<dyn Fn(InodeId) -> bool + Send + Sync>;
 /// Callback synchronizing Clean/Dirty `local_chunks` state on the `MetaStore` writer thread
 /// immediately after `SealChunks` / `CommitPack` commits.
 pub type OnChunkStatesChanged = Arc<dyn Fn(Vec<ChunkId>, Vec<ChunkId>, i64) + Send + Sync>;
+
+/// Callback synchronizing `local_chunks.is_pinned` and `SpaceManager` counters on the `MetaStore`
+/// writer thread immediately after any `chunks.pinned_refcount` `0 <-> >0` transition commits.
+pub type OnChunkPinsChanged = Arc<dyn Fn(Vec<ChunkId>, Vec<ChunkId>) + Send + Sync>;
+
+/// Callback invoked after commit when one or more `pending_pin_propagations` rows were enqueued
+/// (passing each enqueued `delta` so `Evictor` can pause on `delta > 0` and `PinPropagator` wakes).
+pub type OnPendingPinEnqueued = Arc<dyn Fn(Vec<i64>) + Send + Sync>;
 
 /// Callbacks synchronizing open-inode reservations, in-flight deletions, and dead dirty
 /// chunk cleanup between the writer thread, `HandleTable`, and `LocalCache`.
@@ -48,6 +64,8 @@ pub struct HandleHooks {
     pub cancel_reservation: Arc<dyn Fn(InodeId) + Send + Sync>,
     pub on_dead_dirty_chunks: Arc<dyn Fn(Vec<ChunkId>) + Send + Sync>,
     pub on_chunk_states_changed: OnChunkStatesChanged,
+    pub on_chunk_pins_changed: OnChunkPinsChanged,
+    pub on_pending_pin_enqueued: OnPendingPinEnqueued,
 }
 
 /// Read-only connection pool over `meta.db`.
@@ -158,6 +176,39 @@ pub struct ChunkLocation {
     pub is_pinned: bool,
 }
 
+/// Summary returned by [`MetaStore::pin_inode`] and [`MetaStore::unpin_inode`].
+#[derive(Debug, Clone)]
+pub struct PinOpOutcome {
+    pub inode: InodeId,
+    pub changed: bool,
+    pub propagated_inline: bool,
+    pub pending_propagation: bool,
+    pub newly_pinned_chunks: Vec<ChunkId>,
+    pub newly_unpinned_chunks: Vec<ChunkId>,
+}
+
+/// Summary returned by [`MetaStore::drain_pin_propagation_batch`].
+#[derive(Debug, Default, Clone)]
+pub struct PinPropagationBatchOutcome {
+    pub prop_id: Option<i64>,
+    pub next_cookie: u64,
+    pub inodes_updated: usize,
+    pub row_completed: bool,
+    pub has_more_pending: bool,
+    pub has_positive_pending: bool,
+    pub newly_pinned_chunks: Vec<ChunkId>,
+    pub newly_unpinned_chunks: Vec<ChunkId>,
+}
+
+/// Subtree chunk metadata entry returned by [`MetaStore::list_subtree_inodes_and_chunks`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SubtreeChunkInfo {
+    pub chunk_id: ChunkId,
+    pub raw_len: u64,
+    pub is_packed: bool,
+    pub is_pinned: bool,
+}
+
 type ChunkLocationRow = (Vec<u8>, i64, i64, i64, i64, i64, bool);
 
 /// Write operations executed serially (with opportunistic group commit) on the dedicated writer thread.
@@ -263,6 +314,19 @@ pub enum WriteOp {
     },
     CommitPack(CommitPackRequest),
     PromoteReadyPending,
+    PinInode {
+        inode: InodeId,
+        original_path: String,
+        now_ns: i64,
+    },
+    UnpinInode {
+        inode: InodeId,
+    },
+    DrainPinPropagationBatch {
+        max_inodes: usize,
+        resume_prop_id: Option<i64>,
+        after_cookie: u64,
+    },
     FsyncWal,
 }
 
@@ -279,6 +343,8 @@ pub enum WriteOutcome {
     DeletedInode(Option<InodeId>),
     PackCommitted(CommitPackOutcome),
     PromotedInodes(Vec<InodeId>),
+    PinOp(PinOpOutcome),
+    PinPropagationBatch(PinPropagationBatchOutcome),
 }
 
 enum CacheMutation {
@@ -917,6 +983,245 @@ impl MetaStore {
             )),
         }
     }
+
+    /// Directly Pin `inode` (anchored on the inode, never its path) and propagate `pin_count`
+    /// inline (`<= 1,024` descendants) or via `pending_pin_propagations` (`> 1,024`).
+    pub fn pin_inode(
+        &self,
+        inode: InodeId,
+        original_path: String,
+        now_ns: i64,
+    ) -> Result<PinOpOutcome, VfsError> {
+        match self.submit(WriteOp::PinInode {
+            inode,
+            original_path,
+            now_ns,
+        })? {
+            WriteOutcome::PinOp(outcome) => Ok(outcome),
+            _ => Err(VfsError::Io(
+                "unexpected writer outcome for pin_inode".into(),
+            )),
+        }
+    }
+
+    /// Remove the direct Pin on `inode` and propagate `-1` inline (`<= 1,024`) or via
+    /// `pending_pin_propagations` (`> 1,024`).
+    pub fn unpin_inode(&self, inode: InodeId) -> Result<PinOpOutcome, VfsError> {
+        match self.submit(WriteOp::UnpinInode { inode })? {
+            WriteOutcome::PinOp(outcome) => Ok(outcome),
+            _ => Err(VfsError::Io(
+                "unexpected writer outcome for unpin_inode".into(),
+            )),
+        }
+    }
+
+    /// Drain up to `max_inodes` (default `2,000`) descendants from the oldest pending row in
+    /// `pending_pin_propagations` in a single atomic SQLite transaction.
+    pub fn drain_pin_propagation_batch(
+        &self,
+        max_inodes: usize,
+        resume_prop_id: Option<i64>,
+        after_cookie: u64,
+    ) -> Result<PinPropagationBatchOutcome, VfsError> {
+        match self.submit(WriteOp::DrainPinPropagationBatch {
+            max_inodes: max_inodes.max(1),
+            resume_prop_id,
+            after_cookie,
+        })? {
+            WriteOutcome::PinPropagationBatch(outcome) => Ok(outcome),
+            _ => Err(VfsError::Io(
+                "unexpected writer outcome for drain_pin_propagation_batch".into(),
+            )),
+        }
+    }
+
+    /// Read `inodes.pin_count` for `inode`.
+    pub fn get_inode_pin_count(&self, inode: InodeId) -> Result<i64, VfsError> {
+        let conn = self.read_pool.checkout();
+        conn.query_row(
+            "SELECT pin_count FROM inodes WHERE inode = ?1",
+            [inode.0 as i64],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(sqlite_err)?
+        .ok_or(VfsError::NotFound)
+    }
+
+    /// Returns `true` if `inode` has a direct row in `pins`.
+    pub fn is_directly_pinned(&self, inode: InodeId) -> Result<bool, VfsError> {
+        let conn = self.read_pool.checkout();
+        let exists: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM pins WHERE inode = ?1",
+                [inode.0 as i64],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(sqlite_err)?;
+        Ok(exists.is_some())
+    }
+
+    /// Read `chunks.pinned_refcount` for `chunk_id` (or `None` if absent).
+    pub fn get_chunk_pinned_refcount(&self, chunk_id: &ChunkId) -> Result<Option<i64>, VfsError> {
+        let conn = self.read_pool.checkout();
+        conn.query_row(
+            "SELECT pinned_refcount FROM chunks WHERE chunk_id = ?1",
+            [chunk_id.as_bytes().as_slice()],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(sqlite_err)
+    }
+
+    /// Count total direct `pins` rows in `meta.db`.
+    pub fn count_direct_pins(&self) -> Result<u64, VfsError> {
+        let conn = self.read_pool.checkout();
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM pins", [], |r| r.get(0))
+            .map_err(sqlite_err)?;
+        Ok(count.max(0) as u64)
+    }
+
+    /// Count rows currently queued in `pending_pin_propagations`.
+    pub fn count_pending_pin_propagations(&self) -> Result<u64, VfsError> {
+        let conn = self.read_pool.checkout();
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM pending_pin_propagations", [], |r| {
+                r.get(0)
+            })
+            .map_err(sqlite_err)?;
+        Ok(count.max(0) as u64)
+    }
+
+    /// Returns `true` if any `delta > 0` row is currently queued in `pending_pin_propagations`.
+    pub fn has_positive_pending_pin_propagations(&self) -> Result<bool, VfsError> {
+        let conn = self.read_pool.checkout();
+        let exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pending_pin_propagations WHERE delta > 0)",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(sqlite_err)?;
+        Ok(exists)
+    }
+
+    /// Resolve a Volume-relative or `/`-rooted path to `(InodeId, NodeKind)` using the Volume's
+    /// `CasePolicy` (rejecting `..` traversal components).
+    pub fn resolve_path(&self, path: &str) -> Result<(InodeId, NodeKind), VfsError> {
+        let trimmed = path.trim();
+        if trimmed.is_empty() || trimmed == "/" || trimmed == "." {
+            return Ok((ROOT_INODE, NodeKind::Directory));
+        }
+        let mut current = ROOT_INODE;
+        let mut current_kind = NodeKind::Directory;
+        for component in trimmed.split('/') {
+            if component.is_empty() || component == "." {
+                continue;
+            }
+            if component == ".." {
+                return Err(VfsError::InvalidArgument(
+                    "path must not contain '..' components".into(),
+                ));
+            }
+            if current_kind != NodeKind::Directory {
+                return Err(VfsError::NotDirectory);
+            }
+            let folded = fold_filename(component, self.case_policy);
+            let (child_inode, child_kind) = self
+                .lookup_dentry(current, &folded)?
+                .ok_or(VfsError::NotFound)?;
+            current = child_inode;
+            current_kind = child_kind;
+        }
+        Ok((current, current_kind))
+    }
+
+    /// Walk the subtree rooted at `root` (including `root` itself) in a single snapshot read
+    /// transaction and return `(regular_file_inodes, unique_chunks)` across both `file_extents`
+    /// and `pending_file_extents`.
+    pub fn list_subtree_inodes_and_chunks(
+        &self,
+        root: InodeId,
+    ) -> Result<(Vec<InodeId>, Vec<SubtreeChunkInfo>), VfsError> {
+        let conn = self.read_pool.checkout();
+        with_read_tx(&conn, |c| {
+            let root_entry = query_inode(c, root)?.ok_or(VfsError::NotFound)?;
+            let mut file_inodes = Vec::new();
+            let mut seen_inodes = HashSet::new();
+            let mut dir_queue = VecDeque::new();
+
+            seen_inodes.insert(root);
+            match root_entry.attr.kind {
+                NodeKind::Directory => dir_queue.push_back(root),
+                NodeKind::RegularFile => file_inodes.push(root),
+                NodeKind::Symlink => {}
+            }
+
+            let mut dentry_stmt = c
+                .prepare_cached(
+                    "SELECT child_inode, child_kind FROM dentries WHERE parent_inode = ?1",
+                )
+                .map_err(sqlite_err)?;
+
+            while let Some(dir) = dir_queue.pop_front() {
+                let mut rows = dentry_stmt.query([dir.0 as i64]).map_err(sqlite_err)?;
+                while let Some(r) = rows.next().map_err(sqlite_err)? {
+                    let child_inode = InodeId(r.get::<_, i64>(0).map_err(sqlite_err)? as u64);
+                    let child_kind =
+                        NodeKind::try_from_db_i64(r.get::<_, i64>(1).map_err(sqlite_err)?)?;
+                    if !seen_inodes.insert(child_inode) {
+                        continue;
+                    }
+                    match child_kind {
+                        NodeKind::Directory => dir_queue.push_back(child_inode),
+                        NodeKind::RegularFile => file_inodes.push(child_inode),
+                        NodeKind::Symlink => {}
+                    }
+                }
+            }
+            drop(dentry_stmt);
+
+            let mut chunk_stmt = c
+                .prepare_cached(
+                    "SELECT raw_len, pack_id IS NOT NULL, pinned_refcount > 0
+                     FROM chunks WHERE chunk_id = ?1",
+                )
+                .map_err(sqlite_err)?;
+            let mut seen_chunks = HashSet::new();
+            let mut chunks = Vec::new();
+
+            for &file_inode in &file_inodes {
+                let refs = collect_inode_chunk_refs(c, file_inode, true, true)?;
+                for cid in refs {
+                    if !seen_chunks.insert(cid) {
+                        continue;
+                    }
+                    if let Some((raw_len, is_packed, is_pinned)) = chunk_stmt
+                        .query_row([cid.as_bytes().as_slice()], |r| {
+                            Ok((
+                                r.get::<_, i64>(0)?,
+                                r.get::<_, bool>(1)?,
+                                r.get::<_, bool>(2)?,
+                            ))
+                        })
+                        .optional()
+                        .map_err(sqlite_err)?
+                    {
+                        chunks.push(SubtreeChunkInfo {
+                            chunk_id: cid,
+                            raw_len: raw_len.max(0) as u64,
+                            is_packed,
+                            is_pinned,
+                        });
+                    }
+                }
+            }
+
+            Ok((file_inodes, chunks))
+        })
+    }
 }
 
 impl Drop for MetaStore {
@@ -1056,6 +1361,8 @@ fn execute_group_commit_batch(
     let mut batch_deletes: Vec<InodeId> = Vec::new();
     let mut batch_dead_chunks: Vec<ChunkId> = Vec::new();
     let mut batch_state_syncs: Vec<ChunkStateSync> = Vec::new();
+    let mut batch_pin_syncs: Vec<ChunkPinSync> = Vec::new();
+    let mut batch_pending_pin_deltas: Vec<i64> = Vec::new();
     let mut needs_wal_sync = false;
     let mut fatal_abort: Option<String> = None;
 
@@ -1090,6 +1397,8 @@ fn execute_group_commit_batch(
             cancel_reservation: handle_hooks.cancel_reservation.clone(),
             on_dead_dirty_chunks: handle_hooks.on_dead_dirty_chunks.clone(),
             on_chunk_states_changed: handle_hooks.on_chunk_states_changed.clone(),
+            on_chunk_pins_changed: handle_hooks.on_chunk_pins_changed.clone(),
+            on_pending_pin_enqueued: handle_hooks.on_pending_pin_enqueued.clone(),
         };
 
         match execute_write_op(conn, case_policy, &tracked_hooks, task.op) {
@@ -1125,6 +1434,10 @@ fn execute_group_commit_batch(
                     if let Some(sync) = op_ok.state_sync.take() {
                         batch_state_syncs.push(sync);
                     }
+                    if !op_ok.pin_sync.is_empty() {
+                        batch_pin_syncs.push(op_ok.pin_sync);
+                    }
+                    batch_pending_pin_deltas.append(&mut op_ok.enqueued_pin_deltas);
                     mutations.append(&mut op_ok.mutations);
                     outcomes.push((task.reply, Ok(op_ok.outcome)));
                 }
@@ -1199,6 +1512,8 @@ fn execute_group_commit_batch(
         batch_deletes,
         batch_dead_chunks,
         batch_state_syncs,
+        batch_pin_syncs,
+        batch_pending_pin_deltas,
     );
 
     if let Some(err) = wal_sync_err {
@@ -1217,6 +1532,7 @@ fn execute_group_commit_batch(
 /// Apply post-commit cache mutations (each bumps its shard's seqlock epoch) BEFORE releasing
 /// in-flight deletion guards so concurrent `open()` cannot observe a stale cache entry for a
 /// hard-deleted inode, then notify `LocalCache` of any dead dirty chunks.
+#[allow(clippy::too_many_arguments)]
 fn apply_post_commit_side_effects(
     cache: &HotCache,
     handle_hooks: &HandleHooks,
@@ -1224,6 +1540,8 @@ fn apply_post_commit_side_effects(
     batch_deletes: Vec<InodeId>,
     batch_dead_chunks: Vec<ChunkId>,
     batch_state_syncs: Vec<ChunkStateSync>,
+    batch_pin_syncs: Vec<ChunkPinSync>,
+    batch_pending_pin_deltas: Vec<i64>,
 ) {
     for mutation in mutations {
         match mutation {
@@ -1246,6 +1564,16 @@ fn apply_post_commit_side_effects(
     for sync in batch_state_syncs {
         (handle_hooks.on_chunk_states_changed)(sync.dirty, sync.clean, sync.now_ns);
     }
+
+    for pin_sync in batch_pin_syncs {
+        if !pin_sync.is_empty() {
+            (handle_hooks.on_chunk_pins_changed)(pin_sync.newly_pinned, pin_sync.newly_unpinned);
+        }
+    }
+
+    if !batch_pending_pin_deltas.is_empty() {
+        (handle_hooks.on_pending_pin_enqueued)(batch_pending_pin_deltas);
+    }
 }
 
 struct ChunkStateSync {
@@ -1254,11 +1582,25 @@ struct ChunkStateSync {
     now_ns: i64,
 }
 
+#[derive(Default)]
+struct ChunkPinSync {
+    newly_pinned: Vec<ChunkId>,
+    newly_unpinned: Vec<ChunkId>,
+}
+
+impl ChunkPinSync {
+    fn is_empty(&self) -> bool {
+        self.newly_pinned.is_empty() && self.newly_unpinned.is_empty()
+    }
+}
+
 struct OpSuccess {
     outcome: WriteOutcome,
     mutations: Vec<CacheMutation>,
     dead_chunks: Vec<ChunkId>,
     state_sync: Option<ChunkStateSync>,
+    pin_sync: ChunkPinSync,
+    enqueued_pin_deltas: Vec<i64>,
 }
 
 type OpResult = Result<(WriteOutcome, Vec<CacheMutation>, Vec<ChunkId>), VfsError>;
@@ -1270,6 +1612,8 @@ fn lift_op(res: OpResult) -> ExecOpResult {
         mutations,
         dead_chunks,
         state_sync: None,
+        pin_sync: ChunkPinSync::default(),
+        enqueued_pin_deltas: Vec::new(),
     })
 }
 
@@ -1279,6 +1623,8 @@ fn no_dead(res: Result<(WriteOutcome, Vec<CacheMutation>), VfsError>) -> ExecOpR
         mutations,
         dead_chunks: Vec::new(),
         state_sync: None,
+        pin_sync: ChunkPinSync::default(),
+        enqueued_pin_deltas: Vec::new(),
     })
 }
 
@@ -1341,14 +1687,14 @@ fn execute_write_op(
             parent,
             name,
             now_ns,
-        } => lift_op(op_unlink(
+        } => op_unlink(
             conn,
             case_policy,
             &handle_hooks.retain_if_open,
             parent,
             &name,
             now_ns,
-        )),
+        ),
         WriteOp::Rmdir {
             parent,
             name,
@@ -1367,7 +1713,7 @@ fn execute_write_op(
             new_parent,
             new_name,
             now_ns,
-        } => lift_op(op_rename(
+        } => op_rename(
             conn,
             case_policy,
             &handle_hooks.retain_if_open,
@@ -1376,20 +1722,13 @@ fn execute_write_op(
             new_parent,
             &new_name,
             now_ns,
-        )),
+        ),
         WriteOp::Link {
             inode,
             new_parent,
             new_name,
             now_ns,
-        } => no_dead(op_link(
-            conn,
-            case_policy,
-            inode,
-            new_parent,
-            &new_name,
-            now_ns,
-        )),
+        } => op_link(conn, case_policy, inode, new_parent, &new_name, now_ns),
         WriteOp::Symlink {
             parent,
             name,
@@ -1462,8 +1801,21 @@ fn execute_write_op(
                 mutations,
                 dead_chunks,
                 state_sync: None,
+                pin_sync: ChunkPinSync::default(),
+                enqueued_pin_deltas: Vec::new(),
             })
         }
+        WriteOp::PinInode {
+            inode,
+            original_path,
+            now_ns,
+        } => op_pin_inode(conn, inode, &original_path, now_ns),
+        WriteOp::UnpinInode { inode } => op_unpin_inode(conn, inode),
+        WriteOp::DrainPinPropagationBatch {
+            max_inodes,
+            resume_prop_id,
+            after_cookie,
+        } => op_drain_pin_propagation_batch(conn, max_inodes, resume_prop_id, after_cookie),
         WriteOp::FsyncWal => unreachable!("fsync barriers are handled outside batch execution"),
     }
 }
@@ -1841,9 +2193,177 @@ fn delete_inode_completely(conn: &Connection, inode: InodeId) -> Result<Vec<Chun
         .map_err(sqlite_err)?;
     conn.execute("DELETE FROM xattrs WHERE inode = ?1", [id])
         .map_err(sqlite_err)?;
+    conn.execute("DELETE FROM pins WHERE inode = ?1", [id])
+        .map_err(sqlite_err)?;
+    conn.execute(
+        "DELETE FROM pending_pin_propagations WHERE root_inode = ?1",
+        [id],
+    )
+    .map_err(sqlite_err)?;
     conn.execute("DELETE FROM inodes WHERE inode = ?1", [id])
         .map_err(sqlite_err)?;
     Ok(dead_dirty)
+}
+
+fn query_pin_count(conn: &Connection, inode: InodeId) -> Result<i64, VfsError> {
+    conn.query_row(
+        "SELECT pin_count FROM inodes WHERE inode = ?1",
+        [inode.0 as i64],
+        |r| r.get(0),
+    )
+    .optional()
+    .map_err(sqlite_err)?
+    .ok_or(VfsError::NotFound)
+}
+
+/// Update `chunks.pinned_refcount` for all extent references of `inode` (across BOTH
+/// `file_extents` and `pending_file_extents`) when `inode.pin_count` crosses `0 <-> >0`.
+fn adjust_inode_chunk_pinned_refcounts(
+    conn: &Connection,
+    inode: InodeId,
+    sign: i64,
+    pin_sync: &mut ChunkPinSync,
+) -> Result<(), VfsError> {
+    if sign == 0 {
+        return Ok(());
+    }
+    let refs = collect_inode_chunk_refs(conn, inode, true, true)?;
+    if refs.is_empty() {
+        return Ok(());
+    }
+    let mut counts: HashMap<ChunkId, i64> = HashMap::new();
+    for cid in refs {
+        *counts.entry(cid).or_insert(0) += 1;
+    }
+
+    let mut select_stmt = conn
+        .prepare_cached("SELECT pinned_refcount FROM chunks WHERE chunk_id = ?1")
+        .map_err(sqlite_err)?;
+    let mut update_stmt = conn
+        .prepare_cached("UPDATE chunks SET pinned_refcount = ?1 WHERE chunk_id = ?2")
+        .map_err(sqlite_err)?;
+
+    for (cid, ref_count) in counts {
+        let blob = cid.as_bytes().as_slice();
+        let Some(old_pinned) = select_stmt
+            .query_row([blob], |r| r.get::<_, i64>(0))
+            .optional()
+            .map_err(sqlite_err)?
+        else {
+            continue;
+        };
+        let new_pinned = (old_pinned + ref_count * sign).max(0);
+        if new_pinned != old_pinned {
+            update_stmt
+                .execute(params![new_pinned, blob])
+                .map_err(sqlite_err)?;
+            if old_pinned == 0 && new_pinned > 0 {
+                pin_sync.newly_pinned.push(cid);
+            } else if old_pinned > 0 && new_pinned == 0 {
+                pin_sync.newly_unpinned.push(cid);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Apply `delta` to `inode.pin_count` and update `chunks.pinned_refcount` strictly on `0 <-> >0`
+/// transitions (DESIGN.md §3.1).
+fn adjust_inode_pin_count(
+    conn: &Connection,
+    inode: InodeId,
+    delta: i64,
+    pin_sync: &mut ChunkPinSync,
+) -> Result<(), VfsError> {
+    if delta == 0 {
+        return Ok(());
+    }
+    let old_pin = match conn
+        .query_row(
+            "SELECT pin_count FROM inodes WHERE inode = ?1",
+            [inode.0 as i64],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()
+        .map_err(sqlite_err)?
+    {
+        Some(v) => v,
+        None => return Ok(()),
+    };
+    let new_pin = (old_pin + delta).max(0);
+    if new_pin == old_pin {
+        return Ok(());
+    }
+    conn.execute(
+        "UPDATE inodes SET pin_count = ?1 WHERE inode = ?2",
+        params![new_pin, inode.0 as i64],
+    )
+    .map_err(sqlite_err)?;
+
+    if old_pin == 0 && new_pin > 0 {
+        adjust_inode_chunk_pinned_refcounts(conn, inode, 1, pin_sync)?;
+    } else if old_pin > 0 && new_pin == 0 {
+        adjust_inode_chunk_pinned_refcounts(conn, inode, -1, pin_sync)?;
+    }
+    Ok(())
+}
+
+/// Propagate `delta` to all descendants of `root_inode` (whose own `pin_count` was already
+/// updated).
+///
+/// - If descendant dentry edge count `<= INLINE_PIN_PROPAGATION_THRESHOLD` (`1,024`), applies all
+///   updates inline in the current SQLite transaction and returns `Ok(true)`.
+/// - If `> 1,024`, inserts a single `(root_inode, delta)` row into `pending_pin_propagations` in
+///   `O(1)` and returns `Ok(false)`.
+fn apply_subtree_pin_delta(
+    conn: &Connection,
+    root_inode: InodeId,
+    delta: i64,
+    pin_sync: &mut ChunkPinSync,
+) -> Result<bool, VfsError> {
+    if delta == 0 {
+        return Ok(true);
+    }
+
+    let mut dir_queue: VecDeque<InodeId> = VecDeque::new();
+    dir_queue.push_back(root_inode);
+    let mut child_deltas: HashMap<InodeId, i64> = HashMap::new();
+    let mut edge_count: usize = 0;
+
+    {
+        let mut stmt = conn
+            .prepare_cached("SELECT child_inode, child_kind FROM dentries WHERE parent_inode = ?1")
+            .map_err(sqlite_err)?;
+
+        while let Some(dir) = dir_queue.pop_front() {
+            let mut rows = stmt.query([dir.0 as i64]).map_err(sqlite_err)?;
+            while let Some(r) = rows.next().map_err(sqlite_err)? {
+                edge_count += 1;
+                if edge_count > INLINE_PIN_PROPAGATION_THRESHOLD {
+                    drop(rows);
+                    drop(stmt);
+                    conn.execute(
+                        "INSERT INTO pending_pin_propagations (root_inode, delta) VALUES (?1, ?2)",
+                        params![root_inode.0 as i64, delta],
+                    )
+                    .map_err(sqlite_err)?;
+                    return Ok(false);
+                }
+                let child_inode = InodeId(r.get::<_, i64>(0).map_err(sqlite_err)? as u64);
+                let child_kind =
+                    NodeKind::try_from_db_i64(r.get::<_, i64>(1).map_err(sqlite_err)?)?;
+                *child_deltas.entry(child_inode).or_insert(0) += delta;
+                if child_kind == NodeKind::Directory {
+                    dir_queue.push_back(child_inode);
+                }
+            }
+        }
+    }
+
+    for (child_inode, total_delta) in child_deltas {
+        adjust_inode_pin_count(conn, child_inode, total_delta, pin_sync)?;
+    }
+    Ok(true)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1889,6 +2409,7 @@ fn op_create(
     }
 
     let (inode, cookie) = alloc_inode_and_cookie(conn)?;
+    let parent_pin_count = query_pin_count(conn, parent)?;
     let clean_mode = mode & 0o7777;
     conn.execute(
         "INSERT INTO inodes (
@@ -1900,7 +2421,7 @@ fn op_create(
             ?1, ?2, ?3, ?4, ?5, 1, 0,
             0, ?6, ?7, 1,
             0, 0, 0, 0, 0,
-            ?6, ?6, ?6, ?6, 0, 0, 1
+            ?6, ?6, ?6, ?6, 0, ?8, 1
         )",
         params![
             inode.0 as i64,
@@ -1910,6 +2431,7 @@ fn op_create(
             i64::from(owner.gid),
             now_ns,
             STORAGE_KIND_INLINE,
+            parent_pin_count,
         ],
     )
     .map_err(sqlite_err)?;
@@ -1995,6 +2517,7 @@ fn op_mkdir(
     }
 
     let (inode, cookie) = alloc_inode_and_cookie(conn)?;
+    let parent_pin_count = query_pin_count(conn, parent)?;
     let clean_mode = mode & 0o7777;
     conn.execute(
         "INSERT INTO inodes (
@@ -2006,7 +2529,7 @@ fn op_mkdir(
             ?1, ?2, ?3, ?4, ?5, 2, 0,
             0, ?6, ?7, 1,
             0, 0, 0, 0, 0,
-            ?6, ?6, ?6, ?6, 0, 0, 1
+            ?6, ?6, ?6, ?6, 0, ?8, 1
         )",
         params![
             inode.0 as i64,
@@ -2016,6 +2539,7 @@ fn op_mkdir(
             i64::from(owner.gid),
             now_ns,
             STORAGE_KIND_INLINE,
+            parent_pin_count,
         ],
     )
     .map_err(sqlite_err)?;
@@ -2301,8 +2825,9 @@ fn op_unlink(
     parent: InodeId,
     name: &str,
     now_ns: i64,
-) -> OpResult {
+) -> ExecOpResult {
     let mut parent_entry = require_dir(conn, parent)?;
+    let parent_pin_count = query_pin_count(conn, parent)?;
     let folded = fold_filename(name, case_policy);
 
     let (child_id, child_kind): (i64, i64) = conn
@@ -2339,6 +2864,7 @@ fn op_unlink(
         CacheMutation::UpdateDentry(parent, folded, None),
     ];
     let mut dead_chunks = Vec::new();
+    let mut pin_sync = ChunkPinSync::default();
 
     let mut deleted_inode = None;
     if let Some(mut child) = query_inode(conn, child_inode)? {
@@ -2356,15 +2882,21 @@ fn op_unlink(
                 params![i64::from(new_nlink), now_ns, child_inode.0 as i64],
             )
             .map_err(sqlite_err)?;
+            if parent_pin_count > 0 {
+                adjust_inode_pin_count(conn, child_inode, -parent_pin_count, &mut pin_sync)?;
+            }
             mutations.push(CacheMutation::UpdateInode(child));
         }
     }
 
-    Ok((
-        WriteOutcome::DeletedInode(deleted_inode),
+    Ok(OpSuccess {
+        outcome: WriteOutcome::DeletedInode(deleted_inode),
         mutations,
         dead_chunks,
-    ))
+        state_sync: None,
+        pin_sync,
+        enqueued_pin_deltas: Vec::new(),
+    })
 }
 
 fn op_rmdir(
@@ -2427,9 +2959,10 @@ fn op_rmdir(
     let mut dead_chunks = Vec::new();
 
     if retain_if_open(child_inode) {
+        let parent_pin_count = query_pin_count(conn, parent)?;
         conn.execute(
-            "UPDATE inodes SET nlink = 0, ctime_ns = ?1 WHERE inode = ?2",
-            params![now_ns, child_inode.0 as i64],
+            "UPDATE inodes SET nlink = 0, pin_count = MAX(0, pin_count - ?1), ctime_ns = ?2 WHERE inode = ?3",
+            params![parent_pin_count, now_ns, child_inode.0 as i64],
         )
         .map_err(sqlite_err)?;
         mutations.push(CacheMutation::InvalidateInode(child_inode));
@@ -2478,12 +3011,18 @@ fn op_rename(
     new_parent: InodeId,
     new_name: &str,
     now_ns: i64,
-) -> OpResult {
+) -> ExecOpResult {
     let mut src_parent_entry = require_dir(conn, parent)?;
     let mut dst_parent_entry = if new_parent == parent {
         src_parent_entry.clone()
     } else {
         require_dir(conn, new_parent)?
+    };
+    let old_parent_pin = query_pin_count(conn, parent)?;
+    let new_parent_pin = if new_parent == parent {
+        old_parent_pin
+    } else {
+        query_pin_count(conn, new_parent)?
     };
 
     let src_folded = fold_filename(name, case_policy);
@@ -2506,7 +3045,14 @@ fn op_rename(
     // Same-entry or case-only / spelling-only rename within the same directory
     if parent == new_parent && src_folded == dst_folded {
         if src_stored_name == new_name {
-            return Ok((WriteOutcome::Unit, Vec::new(), Vec::new()));
+            return Ok(OpSuccess {
+                outcome: WriteOutcome::Unit,
+                mutations: Vec::new(),
+                dead_chunks: Vec::new(),
+                state_sync: None,
+                pin_sync: ChunkPinSync::default(),
+                enqueued_pin_deltas: Vec::new(),
+            });
         }
         conn.execute(
             "UPDATE dentries SET name = ?1 WHERE cookie = ?2",
@@ -2525,14 +3071,17 @@ fn op_rename(
         .map_err(sqlite_err)?;
         src_parent_entry.attr.mtime_ns = now_ns;
         src_parent_entry.attr.ctime_ns = now_ns;
-        return Ok((
-            WriteOutcome::Unit,
-            vec![
+        return Ok(OpSuccess {
+            outcome: WriteOutcome::Unit,
+            mutations: vec![
                 CacheMutation::UpdateInode(src_parent_entry),
                 CacheMutation::InvalidateInode(src_inode),
             ],
-            Vec::new(),
-        ));
+            dead_chunks: Vec::new(),
+            state_sync: None,
+            pin_sync: ChunkPinSync::default(),
+            enqueued_pin_deltas: Vec::new(),
+        });
     }
 
     // Reject moving a directory into itself or any descendant
@@ -2544,6 +3093,8 @@ fn op_rename(
 
     let mut mutations = Vec::new();
     let mut dead_chunks = Vec::new();
+    let mut pin_sync = ChunkPinSync::default();
+    let mut enqueued_pin_deltas = Vec::new();
 
     // Check destination conflict
     let dst_existing: Option<(i64, i64)> = conn
@@ -2562,7 +3113,14 @@ fn op_rename(
 
         // POSIX: renaming a hardlink onto another hardlink of the same inode is a no-op
         if dst_inode == src_inode {
-            return Ok((WriteOutcome::DeletedInode(None), Vec::new(), Vec::new()));
+            return Ok(OpSuccess {
+                outcome: WriteOutcome::DeletedInode(None),
+                mutations: Vec::new(),
+                dead_chunks: Vec::new(),
+                state_sync: None,
+                pin_sync: ChunkPinSync::default(),
+                enqueued_pin_deltas: Vec::new(),
+            });
         }
 
         match (src_kind, dst_kind) {
@@ -2589,8 +3147,8 @@ fn op_rename(
                 }
                 if retain_if_open(dst_inode) {
                     conn.execute(
-                        "UPDATE inodes SET nlink = 0, ctime_ns = ?1 WHERE inode = ?2",
-                        params![now_ns, dst_inode.0 as i64],
+                        "UPDATE inodes SET nlink = 0, pin_count = MAX(0, pin_count - ?1), ctime_ns = ?2 WHERE inode = ?3",
+                        params![new_parent_pin, now_ns, dst_inode.0 as i64],
                     )
                     .map_err(sqlite_err)?;
                 } else {
@@ -2621,6 +3179,14 @@ fn op_rename(
                             params![i64::from(new_nlink), now_ns, dst_inode.0 as i64],
                         )
                         .map_err(sqlite_err)?;
+                        if new_parent_pin > 0 {
+                            adjust_inode_pin_count(
+                                conn,
+                                dst_inode,
+                                -new_parent_pin,
+                                &mut pin_sync,
+                            )?;
+                        }
                         mutations.push(CacheMutation::UpdateInode(dst_entry));
                     }
                 }
@@ -2696,6 +3262,21 @@ fn op_rename(
         params![now_ns, src_inode.0 as i64],
     )
     .map_err(sqlite_err)?;
+
+    // Propagate Pin refcount delta across parents with different `pin_count` (DESIGN.md §3.1).
+    if parent != new_parent {
+        let delta = new_parent_pin - old_parent_pin;
+        if delta != 0 {
+            adjust_inode_pin_count(conn, src_inode, delta, &mut pin_sync)?;
+            if src_kind == NodeKind::Directory {
+                let inline = apply_subtree_pin_delta(conn, src_inode, delta, &mut pin_sync)?;
+                if !inline {
+                    enqueued_pin_deltas.push(delta);
+                }
+            }
+        }
+    }
+
     mutations.push(CacheMutation::InvalidateInode(src_inode));
     mutations.push(CacheMutation::UpdateDentry(parent, src_folded, None));
     mutations.push(CacheMutation::UpdateDentry(
@@ -2704,11 +3285,14 @@ fn op_rename(
         Some((src_inode, src_kind)),
     ));
 
-    Ok((
-        WriteOutcome::DeletedInode(deleted_inode),
+    Ok(OpSuccess {
+        outcome: WriteOutcome::DeletedInode(deleted_inode),
         mutations,
         dead_chunks,
-    ))
+        state_sync: None,
+        pin_sync,
+        enqueued_pin_deltas,
+    })
 }
 
 fn op_link(
@@ -2718,7 +3302,7 @@ fn op_link(
     new_parent: InodeId,
     new_name: &str,
     now_ns: i64,
-) -> Result<(WriteOutcome, Vec<CacheMutation>), VfsError> {
+) -> ExecOpResult {
     let mut target = query_inode(conn, inode)?.ok_or(VfsError::NotFound)?;
     if target.attr.kind == NodeKind::Directory {
         return Err(VfsError::PermissionDenied);
@@ -2728,6 +3312,7 @@ fn op_link(
     }
 
     let mut parent_entry = require_dir(conn, new_parent)?;
+    let parent_pin_count = query_pin_count(conn, new_parent)?;
     let folded = fold_filename(new_name, case_policy);
 
     let exists: Option<i64> = conn
@@ -2765,6 +3350,11 @@ fn op_link(
     )
     .map_err(sqlite_err)?;
 
+    let mut pin_sync = ChunkPinSync::default();
+    if parent_pin_count > 0 {
+        adjust_inode_pin_count(conn, inode, parent_pin_count, &mut pin_sync)?;
+    }
+
     parent_entry.attr.mtime_ns = now_ns;
     parent_entry.attr.ctime_ns = now_ns;
     conn.execute(
@@ -2778,7 +3368,14 @@ fn op_link(
         CacheMutation::UpdateInode(parent_entry),
         CacheMutation::UpdateDentry(new_parent, folded, Some((inode, target.attr.kind))),
     ];
-    Ok((WriteOutcome::Attr(target), mutations))
+    Ok(OpSuccess {
+        outcome: WriteOutcome::Attr(target),
+        mutations,
+        dead_chunks: Vec::new(),
+        state_sync: None,
+        pin_sync,
+        enqueued_pin_deltas: Vec::new(),
+    })
 }
 
 fn op_symlink(
@@ -2806,6 +3403,7 @@ fn op_symlink(
     }
 
     let (inode, cookie) = alloc_inode_and_cookie(conn)?;
+    let parent_pin_count = query_pin_count(conn, parent)?;
     let size = target.len() as u64;
     conn.execute(
         "INSERT INTO inodes (
@@ -2817,7 +3415,7 @@ fn op_symlink(
             ?1, ?2, ?3, ?4, ?5, 1, ?6,
             ?6, ?7, ?8, 1,
             0, 0, 0, 0, 0,
-            ?7, ?7, ?7, ?7, 0, 0, 1
+            ?7, ?7, ?7, ?7, 0, ?9, 1
         )",
         params![
             inode.0 as i64,
@@ -2828,6 +3426,7 @@ fn op_symlink(
             size as i64,
             now_ns,
             STORAGE_KIND_INLINE,
+            parent_pin_count,
         ],
     )
     .map_err(sqlite_err)?;
@@ -3036,6 +3635,8 @@ fn op_seal_chunks(
             mutations: Vec::new(),
             dead_chunks: Vec::new(),
             state_sync: None,
+            pin_sync: ChunkPinSync::default(),
+            enqueued_pin_deltas: Vec::new(),
         });
     };
     // DESIGN.md §5: NEVER seal nlink == 0 open-unlinked inodes!
@@ -3045,6 +3646,8 @@ fn op_seal_chunks(
             mutations: Vec::new(),
             dead_chunks: Vec::new(),
             state_sync: None,
+            pin_sync: ChunkPinSync::default(),
+            enqueued_pin_deltas: Vec::new(),
         });
     }
 
@@ -3143,7 +3746,7 @@ fn op_seal_chunks(
         let mut stmt = conn
             .prepare_cached("SELECT pack_id IS NULL FROM chunks WHERE chunk_id = ?1")
             .map_err(sqlite_err)?;
-        for cid in unique_ext_chunks {
+        for &cid in &unique_ext_chunks {
             if let Some(is_dirty) = stmt
                 .query_row([cid.as_bytes().as_slice()], |r| r.get::<_, bool>(0))
                 .optional()
@@ -3176,6 +3779,15 @@ fn op_seal_chunks(
     )
     .map_err(sqlite_err)?;
 
+    let pin_sync = if is_pinned {
+        ChunkPinSync {
+            newly_pinned: unique_ext_chunks.clone(),
+            newly_unpinned: Vec::new(),
+        }
+    } else {
+        ChunkPinSync::default()
+    };
+
     let updated = query_inode(conn, inode)?.ok_or(VfsError::NotFound)?;
     Ok(OpSuccess {
         outcome: WriteOutcome::Attr(updated.clone()),
@@ -3186,6 +3798,8 @@ fn op_seal_chunks(
             clean: clean_ids,
             now_ns,
         }),
+        pin_sync,
+        enqueued_pin_deltas: Vec::new(),
     })
 }
 
@@ -3359,6 +3973,276 @@ fn op_commit_pack(conn: &Connection, req: CommitPackRequest) -> ExecOpResult {
             clean: still_live_packed,
             now_ns: req.created_at_ns,
         }),
+        pin_sync: ChunkPinSync::default(),
+        enqueued_pin_deltas: Vec::new(),
+    })
+}
+
+fn op_pin_inode(
+    conn: &Connection,
+    inode: InodeId,
+    original_path: &str,
+    now_ns: i64,
+) -> ExecOpResult {
+    let entry = query_inode(conn, inode)?.ok_or(VfsError::NotFound)?;
+    if entry.attr.nlink == 0 {
+        return Err(VfsError::NotFound);
+    }
+
+    let already_pinned: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM pins WHERE inode = ?1",
+            [inode.0 as i64],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(sqlite_err)?;
+
+    if already_pinned.is_some() {
+        return Ok(OpSuccess {
+            outcome: WriteOutcome::PinOp(PinOpOutcome {
+                inode,
+                changed: false,
+                propagated_inline: true,
+                pending_propagation: false,
+                newly_pinned_chunks: Vec::new(),
+                newly_unpinned_chunks: Vec::new(),
+            }),
+            mutations: Vec::new(),
+            dead_chunks: Vec::new(),
+            state_sync: None,
+            pin_sync: ChunkPinSync::default(),
+            enqueued_pin_deltas: Vec::new(),
+        });
+    }
+
+    conn.execute(
+        "INSERT INTO pins (inode, created_at_ns, original_path) VALUES (?1, ?2, ?3)",
+        params![inode.0 as i64, now_ns, original_path],
+    )
+    .map_err(sqlite_err)?;
+
+    let mut pin_sync = ChunkPinSync::default();
+    let mut enqueued_pin_deltas = Vec::new();
+    adjust_inode_pin_count(conn, inode, 1, &mut pin_sync)?;
+
+    let propagated_inline = if entry.attr.kind == NodeKind::Directory {
+        let inline = apply_subtree_pin_delta(conn, inode, 1, &mut pin_sync)?;
+        if !inline {
+            enqueued_pin_deltas.push(1);
+        }
+        inline
+    } else {
+        true
+    };
+
+    let outcome = PinOpOutcome {
+        inode,
+        changed: true,
+        propagated_inline,
+        pending_propagation: !propagated_inline,
+        newly_pinned_chunks: pin_sync.newly_pinned.clone(),
+        newly_unpinned_chunks: pin_sync.newly_unpinned.clone(),
+    };
+
+    Ok(OpSuccess {
+        outcome: WriteOutcome::PinOp(outcome),
+        mutations: Vec::new(),
+        dead_chunks: Vec::new(),
+        state_sync: None,
+        pin_sync,
+        enqueued_pin_deltas,
+    })
+}
+
+fn op_unpin_inode(conn: &Connection, inode: InodeId) -> ExecOpResult {
+    let entry = query_inode(conn, inode)?.ok_or(VfsError::NotFound)?;
+    let deleted = conn
+        .execute("DELETE FROM pins WHERE inode = ?1", [inode.0 as i64])
+        .map_err(sqlite_err)?;
+
+    if deleted == 0 {
+        return Ok(OpSuccess {
+            outcome: WriteOutcome::PinOp(PinOpOutcome {
+                inode,
+                changed: false,
+                propagated_inline: true,
+                pending_propagation: false,
+                newly_pinned_chunks: Vec::new(),
+                newly_unpinned_chunks: Vec::new(),
+            }),
+            mutations: Vec::new(),
+            dead_chunks: Vec::new(),
+            state_sync: None,
+            pin_sync: ChunkPinSync::default(),
+            enqueued_pin_deltas: Vec::new(),
+        });
+    }
+
+    let mut pin_sync = ChunkPinSync::default();
+    let mut enqueued_pin_deltas = Vec::new();
+    adjust_inode_pin_count(conn, inode, -1, &mut pin_sync)?;
+
+    let propagated_inline = if entry.attr.kind == NodeKind::Directory {
+        let inline = apply_subtree_pin_delta(conn, inode, -1, &mut pin_sync)?;
+        if !inline {
+            enqueued_pin_deltas.push(-1);
+        }
+        inline
+    } else {
+        true
+    };
+
+    let outcome = PinOpOutcome {
+        inode,
+        changed: true,
+        propagated_inline,
+        pending_propagation: !propagated_inline,
+        newly_pinned_chunks: pin_sync.newly_pinned.clone(),
+        newly_unpinned_chunks: pin_sync.newly_unpinned.clone(),
+    };
+
+    Ok(OpSuccess {
+        outcome: WriteOutcome::PinOp(outcome),
+        mutations: Vec::new(),
+        dead_chunks: Vec::new(),
+        state_sync: None,
+        pin_sync,
+        enqueued_pin_deltas,
+    })
+}
+
+fn op_drain_pin_propagation_batch(
+    conn: &Connection,
+    max_inodes: usize,
+    resume_prop_id: Option<i64>,
+    after_cookie: u64,
+) -> ExecOpResult {
+    let next_row: Option<(i64, i64, i64)> = conn
+        .query_row(
+            "SELECT id, root_inode, delta FROM pending_pin_propagations ORDER BY id ASC LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(sqlite_err)?;
+
+    let Some((prop_id, root_inode_raw, delta)) = next_row else {
+        return Ok(OpSuccess {
+            outcome: WriteOutcome::PinPropagationBatch(PinPropagationBatchOutcome::default()),
+            mutations: Vec::new(),
+            dead_chunks: Vec::new(),
+            state_sync: None,
+            pin_sync: ChunkPinSync::default(),
+            enqueued_pin_deltas: Vec::new(),
+        });
+    };
+
+    let effective_after = if resume_prop_id == Some(prop_id) {
+        after_cookie
+    } else {
+        0
+    };
+    let fetch_limit = (max_inodes.max(1) as i64).saturating_add(1);
+
+    let mut edges: Vec<(u64, InodeId, NodeKind)> = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT cookie, child_inode, child_kind
+                 FROM dentries
+                 WHERE parent_inode = ?1 AND cookie > ?2
+                 ORDER BY cookie ASC
+                 LIMIT ?3",
+            )
+            .map_err(sqlite_err)?;
+        let mut rows = stmt
+            .query(params![root_inode_raw, effective_after as i64, fetch_limit])
+            .map_err(sqlite_err)?;
+        while let Some(r) = rows.next().map_err(sqlite_err)? {
+            let cookie = r.get::<_, i64>(0).map_err(sqlite_err)? as u64;
+            let child_inode = InodeId(r.get::<_, i64>(1).map_err(sqlite_err)? as u64);
+            let child_kind = NodeKind::try_from_db_i64(r.get::<_, i64>(2).map_err(sqlite_err)?)?;
+            edges.push((cookie, child_inode, child_kind));
+        }
+    }
+
+    let has_more_in_dir = edges.len() > max_inodes;
+    if has_more_in_dir {
+        edges.truncate(max_inodes);
+    }
+
+    let mut child_deltas: HashMap<InodeId, i64> = HashMap::new();
+    let mut child_dirs: Vec<InodeId> = Vec::new();
+    let mut last_cookie = effective_after;
+    for (cookie, child_inode, child_kind) in edges {
+        last_cookie = cookie;
+        *child_deltas.entry(child_inode).or_insert(0) += delta;
+        if child_kind == NodeKind::Directory {
+            child_dirs.push(child_inode);
+        }
+    }
+
+    let inodes_updated = child_deltas.len();
+    let mut pin_sync = ChunkPinSync::default();
+    for (child_inode, total_delta) in child_deltas {
+        adjust_inode_pin_count(conn, child_inode, total_delta, &mut pin_sync)?;
+    }
+
+    if !child_dirs.is_empty() {
+        let mut ins = conn
+            .prepare_cached(
+                "INSERT INTO pending_pin_propagations (root_inode, delta) VALUES (?1, ?2)",
+            )
+            .map_err(sqlite_err)?;
+        for dir_inode in child_dirs {
+            ins.execute(params![dir_inode.0 as i64, delta])
+                .map_err(sqlite_err)?;
+        }
+    }
+
+    let row_completed = !has_more_in_dir;
+    if row_completed {
+        conn.execute(
+            "DELETE FROM pending_pin_propagations WHERE id = ?1",
+            [prop_id],
+        )
+        .map_err(sqlite_err)?;
+    }
+
+    let has_more_pending: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pending_pin_propagations)",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(sqlite_err)?;
+    let has_positive_pending: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pending_pin_propagations WHERE delta > 0)",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(sqlite_err)?;
+
+    let outcome = PinPropagationBatchOutcome {
+        prop_id: if row_completed { None } else { Some(prop_id) },
+        next_cookie: if row_completed { 0 } else { last_cookie },
+        inodes_updated,
+        row_completed,
+        has_more_pending,
+        has_positive_pending,
+        newly_pinned_chunks: pin_sync.newly_pinned.clone(),
+        newly_unpinned_chunks: pin_sync.newly_unpinned.clone(),
+    };
+
+    Ok(OpSuccess {
+        outcome: WriteOutcome::PinPropagationBatch(outcome),
+        mutations: Vec::new(),
+        dead_chunks: Vec::new(),
+        state_sync: None,
+        pin_sync,
+        enqueued_pin_deltas: Vec::new(),
     })
 }
 
