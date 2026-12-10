@@ -381,7 +381,7 @@ pub fn encode_pack(
 }
 
 /// Decode, authenticate, decompress (bounded to `<= 2 MiB`), and digest-verify a single `.bpack`
-/// Chunk record fetched via a single Range-GET `[pack_offset .. pack_offset + pack_enc_len]`.
+/// Chunk record hydrated via a single Range-GET `[pack_offset .. pack_offset + pack_enc_len]`.
 pub fn decode_chunk_record(
     keys: &VolumeKeys,
     pack_id: PackId,
@@ -403,19 +403,8 @@ pub fn decode_chunk_record(
     let reserved = &record[29..32];
     let ciphertext = &record[BPACK_CHUNK_RECORD_HEADER_LEN..];
 
-    if reserved != [0u8; 3] {
-        return Err(BpackError::InvalidChunkRecord(
-            "non-zero reserved bytes in chunk record header".into(),
-        ));
-    }
-    if compression != COMPRESSION_NONE && compression != COMPRESSION_ZSTD {
-        return Err(BpackError::UnsupportedCompression(compression));
-    }
-    // Enforce raw_len <= 2 MiB BEFORE decryption/decompression.
-    if raw_len > CHUNK_MAX_BYTES {
-        return Err(BpackError::ChunkTooLarge(u64::from(raw_len)));
-    }
-
+    // Authenticate AEAD (including AAD binding pack_id, chunk_id, pack_offset, raw_len, compression)
+    // BEFORE branching on any unauthenticated header fields.
     let aad = chunk_record_aad(pack_id, chunk_id, pack_offset, raw_len, compression);
     let cipher = XChaCha20Poly1305::new(keys.pack_enc_key().into());
     let decrypted = cipher
@@ -428,6 +417,19 @@ pub fn decode_chunk_record(
         )
         .map_err(|_| BpackError::AuthFailed)?;
 
+    if reserved != [0u8; 3] {
+        return Err(BpackError::InvalidChunkRecord(
+            "non-zero reserved bytes in chunk record header".into(),
+        ));
+    }
+    if compression != COMPRESSION_NONE && compression != COMPRESSION_ZSTD {
+        return Err(BpackError::UnsupportedCompression(compression));
+    }
+    // Enforce raw_len <= 2 MiB strictly BEFORE decompression.
+    if raw_len > CHUNK_MAX_BYTES {
+        return Err(BpackError::ChunkTooLarge(u64::from(raw_len)));
+    }
+
     let plaintext = match compression {
         COMPRESSION_NONE => {
             if decrypted.len() != raw_len as usize {
@@ -439,7 +441,11 @@ pub fn decode_chunk_record(
             decrypted
         }
         COMPRESSION_ZSTD => {
-            let decoder = zstd::stream::read::Decoder::new(Cursor::new(&decrypted))
+            let mut decoder = zstd::stream::read::Decoder::new(Cursor::new(&decrypted))
+                .map_err(|e| BpackError::DecompressFailed(e.to_string()))?;
+            // Cap Zstd decompression window to 2 MiB (2^21 bytes) to bound memory allocation.
+            decoder
+                .window_log_max(21)
                 .map_err(|e| BpackError::DecompressFailed(e.to_string()))?;
             let max_limit = u64::from(raw_len).min(u64::from(CHUNK_MAX_BYTES));
             let mut bounded = decoder.take(max_limit + 1);
@@ -538,14 +544,23 @@ pub fn decode_pack_footer(keys: &VolumeKeys, pack_bytes: &[u8]) -> Result<PackIn
         )));
     }
 
+    if chunk_count == 0 {
+        return Err(BpackError::InvalidFooter(
+            "pack footer must contain at least one chunk".into(),
+        ));
+    }
+
     // 3. Decrypt & authenticate Footer
     let footer_slice = &pack_bytes[footer_offset as usize..footer_end as usize];
     let f_aad = footer_aad(pack_id, footer_offset, footer_enc_len, chunk_count);
     let footer_plain = decrypt_aead(keys.pack_enc_key(), &f_aad, footer_slice)
         .map_err(|_| BpackError::AuthFailed)?;
 
+    let entries_bytes = (chunk_count as usize)
+        .checked_mul(BPACK_FOOTER_ENTRY_LEN)
+        .ok_or_else(|| BpackError::InvalidFooter("footer length overflow".into()))?;
     let expected_plain_len = 4usize
-        .checked_add((chunk_count as usize).saturating_mul(BPACK_FOOTER_ENTRY_LEN))
+        .checked_add(entries_bytes)
         .ok_or_else(|| BpackError::InvalidFooter("footer length overflow".into()))?;
     if footer_plain.len() != expected_plain_len {
         return Err(BpackError::InvalidFooter(format!(

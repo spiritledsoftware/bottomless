@@ -1,6 +1,6 @@
 //! Dedicated SQLite writer thread (opportunistic group commit) and read-only connection pool.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -16,6 +16,7 @@ use crate::bpack::{PackChunkEntry, PackId};
 use crate::crypto::{ChunkId, VolumeId};
 use crate::db::{STORAGE_KIND_CHUNKS, STORAGE_KIND_INLINE, open_meta_db};
 use crate::hot_cache::{CachedDentry, CachedInode, HotCache};
+use crate::local_cache::MetaChunkState;
 use crate::vfs::{
     CasePolicy, DirEntry, DirEntryPlus, FileAttr, FileExtent, INLINE_MAX_BYTES, InodeFlags,
     InodeId, NodeKind, OpenFlags, PrincipalId, ROOT_INODE, SetAttr, VfsError, XattrFlags,
@@ -33,6 +34,10 @@ pub const MAX_READ_POOL_SIZE: usize = 8;
 /// open handles/reservations and mark it for sweep on final close if so.
 pub type RetainIfOpen = Arc<dyn Fn(InodeId) -> bool + Send + Sync>;
 
+/// Callback synchronizing Clean/Dirty `local_chunks` state on the `MetaStore` writer thread
+/// immediately after `SealChunks` / `CommitPack` commits.
+pub type OnChunkStatesChanged = Arc<dyn Fn(Vec<ChunkId>, Vec<ChunkId>, i64) + Send + Sync>;
+
 /// Callbacks synchronizing open-inode reservations, in-flight deletions, and dead dirty
 /// chunk cleanup between the writer thread, `HandleTable`, and `LocalCache`.
 #[derive(Clone)]
@@ -42,6 +47,7 @@ pub struct HandleHooks {
     pub reserve_on_create: Arc<dyn Fn(InodeId) + Send + Sync>,
     pub cancel_reservation: Arc<dyn Fn(InodeId) + Send + Sync>,
     pub on_dead_dirty_chunks: Arc<dyn Fn(Vec<ChunkId>) + Send + Sync>,
+    pub on_chunk_states_changed: OnChunkStatesChanged,
 }
 
 /// Read-only connection pool over `meta.db`.
@@ -228,6 +234,7 @@ pub enum WriteOp {
         size: u64,
         mtime_ns: i64,
         ctime_ns: i64,
+        now_ns: i64,
         extents: Vec<FileExtent>,
         chunk_raw_lens: Vec<(ChunkId, u64)>,
         fdatasync_wal: bool,
@@ -712,12 +719,12 @@ impl MetaStore {
         Ok(out)
     }
 
-    /// Snapshot all `chunks` rows as `chunk_id -> is_packed (pack_id IS NOT NULL)` for mount-time
-    /// `LocalCache` state reconciliation.
-    pub fn chunk_pack_states(&self) -> Result<HashMap<ChunkId, bool>, VfsError> {
+    /// Snapshot all `chunks` rows as `chunk_id -> MetaChunkState` (`is_packed`, `is_pinned`)
+    /// for mount-time `LocalCache` state reconciliation.
+    pub fn chunk_pack_states(&self) -> Result<HashMap<ChunkId, MetaChunkState>, VfsError> {
         let conn = self.read_pool.checkout();
         let mut stmt = conn
-            .prepare_cached("SELECT chunk_id, pack_id IS NOT NULL FROM chunks")
+            .prepare_cached("SELECT chunk_id, pack_id IS NOT NULL, pinned_refcount > 0 FROM chunks")
             .map_err(sqlite_err)?;
         let mut rows = stmt.query([]).map_err(sqlite_err)?;
         let mut out = HashMap::new();
@@ -726,10 +733,23 @@ impl MetaStore {
                 decode_chunk_id_blob(r.get::<_, Option<Vec<u8>>>(0).map_err(sqlite_err)?)?
             {
                 let is_packed: bool = r.get(1).map_err(sqlite_err)?;
-                out.insert(cid, is_packed);
+                let is_pinned: bool = r.get(2).map_err(sqlite_err)?;
+                out.insert(
+                    cid,
+                    MetaChunkState {
+                        is_packed,
+                        is_pinned,
+                    },
+                );
             }
         }
         Ok(out)
+    }
+
+    /// Force `fdatasync(meta.db-wal)` via the dedicated writer thread.
+    pub fn fsync_wal(&self) -> Result<(), VfsError> {
+        let _ = self.submit(WriteOp::FsyncWal)?;
+        Ok(())
     }
 
     /// Atomically commit an uploaded `.bpack` to `meta.db` (`packs` + `chunks` + `pending_generation`
@@ -891,6 +911,7 @@ fn execute_group_commit_batch(
     let mut create_reservations: Vec<InodeId> = Vec::new();
     let mut batch_deletes: Vec<InodeId> = Vec::new();
     let mut batch_dead_chunks: Vec<ChunkId> = Vec::new();
+    let mut batch_state_syncs: Vec<ChunkStateSync> = Vec::new();
     let mut needs_wal_sync = false;
     let mut fatal_abort: Option<String> = None;
 
@@ -924,16 +945,17 @@ fn execute_group_commit_batch(
             reserve_on_create: handle_hooks.reserve_on_create.clone(),
             cancel_reservation: handle_hooks.cancel_reservation.clone(),
             on_dead_dirty_chunks: handle_hooks.on_dead_dirty_chunks.clone(),
+            on_chunk_states_changed: handle_hooks.on_chunk_states_changed.clone(),
         };
 
         match execute_write_op(conn, case_policy, &tracked_hooks, task.op) {
-            Ok((outcome, mut op_mutations, mut op_dead_chunks)) => {
+            Ok(mut op_ok) => {
                 if let Err(e) = conn.execute_batch(&format!("RELEASE {sp}")) {
                     let msg = e.to_string();
                     let rb_err = conn
                         .execute_batch(&format!("ROLLBACK TO {sp}; RELEASE {sp}"))
                         .err();
-                    if is_create && let WriteOutcome::Attr(ref created) = outcome {
+                    if is_create && let WriteOutcome::Attr(ref created) = op_ok.outcome {
                         (handle_hooks.cancel_reservation)(created.attr.inode);
                     }
                     for inode in op_deletes.lock().drain(..) {
@@ -948,16 +970,19 @@ fn execute_group_commit_batch(
                         break;
                     }
                 } else {
-                    if is_create && let WriteOutcome::Attr(ref created) = outcome {
+                    if is_create && let WriteOutcome::Attr(ref created) = op_ok.outcome {
                         create_reservations.push(created.attr.inode);
                     }
                     if task_needs_wal_sync {
                         needs_wal_sync = true;
                     }
                     batch_deletes.extend(op_deletes.lock().drain(..));
-                    batch_dead_chunks.append(&mut op_dead_chunks);
-                    mutations.append(&mut op_mutations);
-                    outcomes.push((task.reply, Ok(outcome)));
+                    batch_dead_chunks.append(&mut op_ok.dead_chunks);
+                    if let Some(sync) = op_ok.state_sync.take() {
+                        batch_state_syncs.push(sync);
+                    }
+                    mutations.append(&mut op_ok.mutations);
+                    outcomes.push((task.reply, Ok(op_ok.outcome)));
                 }
             }
             Err(err) => {
@@ -1029,6 +1054,7 @@ fn execute_group_commit_batch(
         mutations,
         batch_deletes,
         batch_dead_chunks,
+        batch_state_syncs,
     );
 
     if let Some(err) = wal_sync_err {
@@ -1053,6 +1079,7 @@ fn apply_post_commit_side_effects(
     mutations: Vec<CacheMutation>,
     batch_deletes: Vec<InodeId>,
     batch_dead_chunks: Vec<ChunkId>,
+    batch_state_syncs: Vec<ChunkStateSync>,
 ) {
     for mutation in mutations {
         match mutation {
@@ -1071,12 +1098,44 @@ fn apply_post_commit_side_effects(
     if !batch_dead_chunks.is_empty() {
         (handle_hooks.on_dead_dirty_chunks)(batch_dead_chunks);
     }
+
+    for sync in batch_state_syncs {
+        (handle_hooks.on_chunk_states_changed)(sync.dirty, sync.clean, sync.now_ns);
+    }
+}
+
+struct ChunkStateSync {
+    dirty: Vec<ChunkId>,
+    clean: Vec<ChunkId>,
+    now_ns: i64,
+}
+
+struct OpSuccess {
+    outcome: WriteOutcome,
+    mutations: Vec<CacheMutation>,
+    dead_chunks: Vec<ChunkId>,
+    state_sync: Option<ChunkStateSync>,
 }
 
 type OpResult = Result<(WriteOutcome, Vec<CacheMutation>, Vec<ChunkId>), VfsError>;
+type ExecOpResult = Result<OpSuccess, VfsError>;
 
-fn no_dead(res: Result<(WriteOutcome, Vec<CacheMutation>), VfsError>) -> OpResult {
-    res.map(|(o, m)| (o, m, Vec::new()))
+fn lift_op(res: OpResult) -> ExecOpResult {
+    res.map(|(outcome, mutations, dead_chunks)| OpSuccess {
+        outcome,
+        mutations,
+        dead_chunks,
+        state_sync: None,
+    })
+}
+
+fn no_dead(res: Result<(WriteOutcome, Vec<CacheMutation>), VfsError>) -> ExecOpResult {
+    res.map(|(outcome, mutations)| OpSuccess {
+        outcome,
+        mutations,
+        dead_chunks: Vec::new(),
+        state_sync: None,
+    })
 }
 
 fn execute_write_op(
@@ -1084,7 +1143,7 @@ fn execute_write_op(
     case_policy: CasePolicy,
     handle_hooks: &HandleHooks,
     op: WriteOp,
-) -> OpResult {
+) -> ExecOpResult {
     match op {
         WriteOp::Create {
             parent,
@@ -1138,33 +1197,33 @@ fn execute_write_op(
             parent,
             name,
             now_ns,
-        } => op_unlink(
+        } => lift_op(op_unlink(
             conn,
             case_policy,
             &handle_hooks.retain_if_open,
             parent,
             &name,
             now_ns,
-        ),
+        )),
         WriteOp::Rmdir {
             parent,
             name,
             now_ns,
-        } => op_rmdir(
+        } => lift_op(op_rmdir(
             conn,
             case_policy,
             &handle_hooks.retain_if_open,
             parent,
             &name,
             now_ns,
-        ),
+        )),
         WriteOp::Rename {
             parent,
             name,
             new_parent,
             new_name,
             now_ns,
-        } => op_rename(
+        } => lift_op(op_rename(
             conn,
             case_policy,
             &handle_hooks.retain_if_open,
@@ -1173,7 +1232,7 @@ fn execute_write_op(
             new_parent,
             &new_name,
             now_ns,
-        ),
+        )),
         WriteOp::Link {
             inode,
             new_parent,
@@ -1214,9 +1273,11 @@ fn execute_write_op(
             name,
             now_ns,
         } => no_dead(op_removexattr(conn, inode, &name, now_ns)),
-        WriteOp::SweepIfUnlinked { inode } => {
-            op_sweep_if_unlinked(conn, &handle_hooks.retain_if_open, inode)
-        }
+        WriteOp::SweepIfUnlinked { inode } => lift_op(op_sweep_if_unlinked(
+            conn,
+            &handle_hooks.retain_if_open,
+            inode,
+        )),
         WriteOp::SyncStagedAttr {
             inode,
             size,
@@ -1228,6 +1289,7 @@ fn execute_write_op(
             size,
             mtime_ns,
             ctime_ns,
+            now_ns,
             extents,
             chunk_raw_lens,
             fdatasync_wal: _,
@@ -1237,6 +1299,7 @@ fn execute_write_op(
             size,
             mtime_ns,
             ctime_ns,
+            now_ns,
             &extents,
             &chunk_raw_lens,
         ),
@@ -1246,15 +1309,16 @@ fn execute_write_op(
             mtime_ns,
             ctime_ns,
             fdatasync_wal: _,
-        } => op_seal_inline(conn, inode, &data, mtime_ns, ctime_ns),
+        } => lift_op(op_seal_inline(conn, inode, &data, mtime_ns, ctime_ns)),
         WriteOp::CommitPack(req) => op_commit_pack(conn, req),
         WriteOp::PromoteReadyPending => {
-            let (promoted, mutations, dead_chunks) = promote_ready_pending_inodes(conn)?;
-            Ok((
-                WriteOutcome::PromotedInodes(promoted),
+            let (promoted, mutations, dead_chunks) = promote_ready_pending_inodes(conn, None)?;
+            Ok(OpSuccess {
+                outcome: WriteOutcome::PromotedInodes(promoted),
                 mutations,
                 dead_chunks,
-            ))
+                state_sync: None,
+            })
         }
         WriteOp::FsyncWal => unreachable!("fsync barriers are handled outside batch execution"),
     }
@@ -2777,32 +2841,54 @@ fn op_sync_staged_attr(
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn op_seal_chunks(
     conn: &Connection,
     inode: InodeId,
     size: u64,
     mtime_ns: i64,
     ctime_ns: i64,
+    now_ns: i64,
     extents: &[FileExtent],
     chunk_raw_lens: &[(ChunkId, u64)],
-) -> OpResult {
+) -> ExecOpResult {
     let id = inode.0 as i64;
-    let row: Option<(i64, i64, i64, i64)> = conn
+    let row: Option<(i64, i64, i64, i64, i64, i64)> = conn
         .query_row(
-            "SELECT nlink, pending_generation, pin_count, write_generation
+            "SELECT nlink, pending_generation, pin_count, write_generation, has_pending, pending_size
              FROM inodes WHERE inode = ?1",
             [id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
         )
         .optional()
         .map_err(sqlite_err)?;
 
-    let Some((nlink, prev_pending_gen, pin_count, write_gen)) = row else {
-        return Ok((WriteOutcome::SkippedUnlinked, Vec::new(), Vec::new()));
+    let Some((nlink, prev_pending_gen, pin_count, write_gen, has_pending, prev_pending_size)) = row
+    else {
+        return Ok(OpSuccess {
+            outcome: WriteOutcome::SkippedUnlinked,
+            mutations: Vec::new(),
+            dead_chunks: Vec::new(),
+            state_sync: None,
+        });
     };
     // DESIGN.md §5: NEVER seal nlink == 0 open-unlinked inodes!
     if nlink == 0 {
-        return Ok((WriteOutcome::SkippedUnlinked, Vec::new(), Vec::new()));
+        return Ok(OpSuccess {
+            outcome: WriteOutcome::SkippedUnlinked,
+            mutations: Vec::new(),
+            dead_chunks: Vec::new(),
+            state_sync: None,
+        });
     }
 
     let is_pinned = pin_count > 0;
@@ -2811,13 +2897,12 @@ fn op_seal_chunks(
     let new_write_gen = write_gen + 1;
 
     // Build lookup map for newly produced chunk raw lengths.
-    let raw_len_map: std::collections::HashMap<ChunkId, u64> =
-        chunk_raw_lens.iter().copied().collect();
+    let raw_len_map: HashMap<ChunkId, u64> = chunk_raw_lens.iter().copied().collect();
 
-    // Increment/insert chunk refcounts for the new pending generation.
-    // Per DESIGN.md §3.1 & §5, prior `pending_generation` rows (<= prev_pending_gen) are
-    // preserved intact so the coalescing Packer can promote earlier generations even under
-    // continuous appends.
+    // Increment/insert chunk refcounts for the new pending generation BEFORE reclaiming any
+    // shrunk prior generations so shared chunks keep refcount >= 1.
+    let mut unique_ext_chunks: Vec<ChunkId> = Vec::new();
+    let mut seen_ext_chunks: HashSet<ChunkId> = HashSet::new();
     for ext in extents {
         if let Some(chunk_id) = ext.chunk_id {
             let raw_len = raw_len_map.get(&chunk_id).copied().unwrap_or(ext.length);
@@ -2831,10 +2916,13 @@ fn op_seal_chunks(
                 params![chunk_id.as_bytes().as_slice(), raw_len as i64, pin_delta],
             )
             .map_err(sqlite_err)?;
+            if seen_ext_chunks.insert(chunk_id) {
+                unique_ext_chunks.push(chunk_id);
+            }
         }
     }
 
-    // Insert the new pending generation without deleting earlier generations.
+    // Insert the new pending generation.
     {
         let mut stmt = conn
             .prepare_cached(
@@ -2857,6 +2945,62 @@ fn op_seal_chunks(
         }
     }
 
+    // When a pending file shrinks (truncate), immediately drop superseded prior pending
+    // generations and reclaim any truncated-away Dirty Chunks. Pure appends (`size >= prev_pending_size`)
+    // preserve prior `pending_generation` rows for anti-livelock promotion.
+    let mut dead_chunks = Vec::new();
+    if has_pending != 0 && size < prev_pending_size.max(0) as u64 {
+        let mut superseded_refs = Vec::new();
+        {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT chunk_id
+                     FROM pending_file_extents
+                     WHERE inode = ?1 AND pending_generation <= ?2 AND chunk_id IS NOT NULL",
+                )
+                .map_err(sqlite_err)?;
+            let mut rows = stmt
+                .query(params![id, prev_pending_gen])
+                .map_err(sqlite_err)?;
+            while let Some(r) = rows.next().map_err(sqlite_err)? {
+                if let Some(cid) =
+                    decode_chunk_id_blob(r.get::<_, Option<Vec<u8>>>(0).map_err(sqlite_err)?)?
+                {
+                    superseded_refs.push(cid);
+                }
+            }
+        }
+        conn.execute(
+            "DELETE FROM pending_file_extents WHERE inode = ?1 AND pending_generation <= ?2",
+            params![id, prev_pending_gen],
+        )
+        .map_err(sqlite_err)?;
+        dead_chunks = release_chunk_refs(conn, &superseded_refs, is_pinned)?;
+    }
+
+    // Determine exact Clean/Dirty state of all chunks referenced by this seal so `local_chunks`
+    // is synced synchronously on the writer thread (preventing Clean/Dirty drift on re-created chunks).
+    let mut dirty_ids = Vec::new();
+    let mut clean_ids = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare_cached("SELECT pack_id IS NULL FROM chunks WHERE chunk_id = ?1")
+            .map_err(sqlite_err)?;
+        for cid in unique_ext_chunks {
+            if let Some(is_dirty) = stmt
+                .query_row([cid.as_bytes().as_slice()], |r| r.get::<_, bool>(0))
+                .optional()
+                .map_err(sqlite_err)?
+            {
+                if is_dirty {
+                    dirty_ids.push(cid);
+                } else {
+                    clean_ids.push(cid);
+                }
+            }
+        }
+    }
+
     // Update inode pending metadata; leave committed_*, file_extents, inline_payloads UNTOUCHED.
     conn.execute(
         "UPDATE inodes
@@ -2876,11 +3020,16 @@ fn op_seal_chunks(
     .map_err(sqlite_err)?;
 
     let updated = query_inode(conn, inode)?.ok_or(VfsError::NotFound)?;
-    Ok((
-        WriteOutcome::Attr(updated.clone()),
-        vec![CacheMutation::UpdateInode(updated)],
-        Vec::new(),
-    ))
+    Ok(OpSuccess {
+        outcome: WriteOutcome::Attr(updated.clone()),
+        mutations: vec![CacheMutation::UpdateInode(updated)],
+        dead_chunks,
+        state_sync: Some(ChunkStateSync {
+            dirty: dirty_ids,
+            clean: clean_ids,
+            now_ns,
+        }),
+    })
 }
 
 fn op_seal_inline(
@@ -2951,7 +3100,7 @@ fn op_seal_inline(
     ))
 }
 
-fn op_commit_pack(conn: &Connection, req: CommitPackRequest) -> OpResult {
+fn op_commit_pack(conn: &Connection, req: CommitPackRequest) -> ExecOpResult {
     let pack_id_blob = req.pack_id.as_bytes().as_slice();
     let mut initial_live_chunks: u64 = 0;
     let mut initial_live_raw_bytes: u64 = 0;
@@ -3005,8 +3154,27 @@ fn op_commit_pack(conn: &Connection, req: CommitPackRequest) -> OpResult {
     )
     .map_err(sqlite_err)?;
 
-    // 3. Per-`pending_generation` promotion (anti-livelock).
-    let (promoted_inodes, mutations, dead_chunks) = promote_ready_pending_inodes(conn)?;
+    // 3. Per-`pending_generation` promotion (anti-livelock), scoped via `idx_pending_extents_chunk`.
+    let (promoted_inodes, mutations, dead_chunks) =
+        promote_ready_pending_inodes(conn, Some(&packed_chunk_ids))?;
+
+    // 4. Filter `packed_chunk_ids` down to those STILL live and packed (excluding any chunks
+    //    superseded and deleted during promotion in step 3) for synchronous `local_chunks` Clean sync.
+    let mut still_live_packed = Vec::with_capacity(packed_chunk_ids.len());
+    {
+        let mut stmt = conn
+            .prepare_cached("SELECT 1 FROM chunks WHERE chunk_id = ?1 AND pack_id IS NOT NULL")
+            .map_err(sqlite_err)?;
+        for &cid in &packed_chunk_ids {
+            let exists: Option<i64> = stmt
+                .query_row([cid.as_bytes().as_slice()], |r| r.get(0))
+                .optional()
+                .map_err(sqlite_err)?;
+            if exists.is_some() {
+                still_live_packed.push(cid);
+            }
+        }
+    }
 
     let (final_live_chunks, final_live_raw_bytes): (i64, i64) = conn
         .query_row(
@@ -3016,47 +3184,99 @@ fn op_commit_pack(conn: &Connection, req: CommitPackRequest) -> OpResult {
         )
         .map_err(sqlite_err)?;
 
-    Ok((
-        WriteOutcome::PackCommitted(CommitPackOutcome {
+    Ok(OpSuccess {
+        outcome: WriteOutcome::PackCommitted(CommitPackOutcome {
             pack_id: req.pack_id,
             live_chunks: final_live_chunks.max(0) as u64,
             live_raw_bytes: final_live_raw_bytes.max(0) as u64,
-            packed_chunk_ids,
+            packed_chunk_ids: still_live_packed.clone(),
             promoted_inodes,
         }),
         mutations,
         dead_chunks,
-    ))
+        state_sync: Some(ChunkStateSync {
+            dirty: Vec::new(),
+            clean: still_live_packed,
+            now_ns: req.created_at_ns,
+        }),
+    })
 }
 
 type PromoteResult = Result<(Vec<InodeId>, Vec<CacheMutation>, Vec<ChunkId>), VfsError>;
 
-fn promote_ready_pending_inodes(conn: &Connection) -> PromoteResult {
-    let pending_inodes: Vec<(InodeId, i64, i64, i64, i64)> = {
+fn promote_ready_pending_inodes(
+    conn: &Connection,
+    candidate_chunks: Option<&[ChunkId]>,
+) -> PromoteResult {
+    // Use `idx_pending_extents_chunk` when called from `op_commit_pack`, or `pending_file_extents`
+    // directly on `PromoteReadyPending`, avoiding full scans of the `inodes` table.
+    let mut candidate_inode_ids: Vec<i64> = Vec::new();
+    let mut seen_inodes: HashSet<i64> = HashSet::new();
+    match candidate_chunks {
+        Some(chunks) => {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT DISTINCT inode FROM pending_file_extents WHERE chunk_id = ?1",
+                )
+                .map_err(sqlite_err)?;
+            for cid in chunks {
+                let mut rows = stmt
+                    .query([cid.as_bytes().as_slice()])
+                    .map_err(sqlite_err)?;
+                while let Some(r) = rows.next().map_err(sqlite_err)? {
+                    let id: i64 = r.get(0).map_err(sqlite_err)?;
+                    if seen_inodes.insert(id) {
+                        candidate_inode_ids.push(id);
+                    }
+                }
+            }
+        }
+        None => {
+            let mut stmt = conn
+                .prepare_cached("SELECT DISTINCT inode FROM pending_file_extents")
+                .map_err(sqlite_err)?;
+            let mut rows = stmt.query([]).map_err(sqlite_err)?;
+            while let Some(r) = rows.next().map_err(sqlite_err)? {
+                let id: i64 = r.get(0).map_err(sqlite_err)?;
+                if seen_inodes.insert(id) {
+                    candidate_inode_ids.push(id);
+                }
+            }
+        }
+    }
+
+    let mut pending_inodes: Vec<(InodeId, i64, i64, i64, i64)> = Vec::new();
+    {
         let mut stmt = conn
             .prepare_cached(
-                "SELECT inode, pending_generation, pending_size, pending_mtime_ns, pin_count
+                "SELECT pending_generation, pending_size, pending_mtime_ns, pin_count
                  FROM inodes
-                 WHERE has_pending = 1",
+                 WHERE inode = ?1 AND has_pending = 1",
             )
             .map_err(sqlite_err)?;
-        let rows = stmt
-            .query_map([], |r| {
-                Ok((
-                    InodeId(r.get::<_, i64>(0)? as u64),
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, i64>(2)?,
-                    r.get::<_, i64>(3)?,
-                    r.get::<_, i64>(4)?,
-                ))
-            })
-            .map_err(sqlite_err)?;
-        let mut list = Vec::new();
-        for r in rows {
-            list.push(r.map_err(sqlite_err)?);
+        for id in candidate_inode_ids {
+            if let Some((pending_gen, pending_size, pending_mtime_ns, pin_count)) = stmt
+                .query_row([id], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, i64>(3)?,
+                    ))
+                })
+                .optional()
+                .map_err(sqlite_err)?
+            {
+                pending_inodes.push((
+                    InodeId(id as u64),
+                    pending_gen,
+                    pending_size,
+                    pending_mtime_ns,
+                    pin_count,
+                ));
+            }
         }
-        list
-    };
+    }
 
     let mut mutations: Vec<CacheMutation> = Vec::new();
     let mut dead_chunks: Vec<ChunkId> = Vec::new();

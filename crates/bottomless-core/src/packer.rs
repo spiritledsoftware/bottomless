@@ -24,10 +24,10 @@ pub const DEFAULT_QUIET_WINDOW_NS: i64 = 10_000_000_000;
 /// Default maximum age of the oldest `Dirty Chunk` before forcing a Pack upload (`60s`).
 pub const DEFAULT_MAX_DIRTY_AGE_NS: i64 = 60_000_000_000;
 
-/// Default Local Cache byte budget (`50 GiB`, DESIGN.md §6).
+/// Default Local Cache byte budget cap (`50 GiB`, DESIGN.md §6).
 pub const DEFAULT_CACHE_MAX_BYTES: u64 = 50 * 1024 * 1024 * 1024;
 
-/// Default host free-space floor (`5 GiB`, DESIGN.md §6).
+/// Default host free-space floor minimum (`5 GiB`, DESIGN.md §6).
 pub const DEFAULT_HOST_FREE_FLOOR_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 
 /// Default maximum retry attempts after an initial upload failure.
@@ -38,6 +38,12 @@ pub const DEFAULT_RETRY_BASE_BACKOFF: Duration = Duration::from_millis(100);
 
 /// Default poll interval for the background packer task.
 pub const DEFAULT_PACKER_POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Initial exponential backoff on consecutive background `tick()` failures (`500ms`).
+const BG_ERROR_BACKOFF_MIN: Duration = Duration::from_millis(500);
+
+/// Maximum exponential backoff on consecutive background `tick()` failures (`30s`).
+const BG_ERROR_BACKOFF_MAX: Duration = Duration::from_secs(30);
 
 /// Callback overriding host free-space detection for deterministic tests.
 pub type HostFreeSpaceFn = Arc<dyn Fn() -> u64 + Send + Sync>;
@@ -51,6 +57,12 @@ pub enum PackerError {
     Bpack(#[from] BpackError),
     #[error("remote store error: {0}")]
     Remote(#[from] RemoteError),
+    #[error("volume lease is fenced; remote uploads are halted")]
+    LeaseFenced,
+    #[error("local cache chunk {0} failed keyed BLAKE3 digest verification")]
+    ChunkDigestMismatch(ChunkId),
+    #[error("{0} dirty chunks remain in meta.db but their local cache files are missing")]
+    MissingLocalChunks(usize),
 }
 
 /// Configuration for [`Packer`] coalescing thresholds, backpressure guards, and retry behavior.
@@ -92,6 +104,22 @@ impl Default for PackerConfig {
             poll_interval: DEFAULT_PACKER_POLL_INTERVAL,
             host_free_bytes_override: None,
         }
+    }
+}
+
+impl PackerConfig {
+    /// Compute the DESIGN.md §6 dual-guard defaults for the filesystem hosting `data_dir`:
+    /// - `cache_max_bytes = min(50 GiB, 25% of host fs)`
+    /// - `host_free_floor_bytes = max(5 GiB, 5% of host fs)`
+    pub fn for_data_dir(data_dir: &Path) -> Self {
+        let mut cfg = Self::default();
+        if let Some((total_bytes, _avail)) = query_fs_space_bytes(data_dir)
+            && total_bytes > 0
+        {
+            cfg.cache_max_bytes = DEFAULT_CACHE_MAX_BYTES.min(total_bytes / 4).max(1);
+            cfg.host_free_floor_bytes = DEFAULT_HOST_FREE_FLOOR_BYTES.max(total_bytes / 20);
+        }
+        cfg
     }
 }
 
@@ -163,19 +191,22 @@ impl Packer {
     ///
     /// Triggers Pack build & upload when:
     /// 1. Quiet `Dirty Chunks` (`dirty_since_ns + quiet_window_ns <= now_ns`) reach
-    ///    `remote.profile().pack_target_bytes`, OR
+    ///    `remote.profile().pack_target_bytes` (uploading only full batches `>= pack_target` and
+    ///    leaving smaller remainders for future coalescing), OR
     /// 2. Oldest `Dirty Chunk` reaches `max_dirty_age_ns` (`60s`), OR
     /// 3. Backpressure bypass (`dirty_bytes >= 50%` of `cache_max_bytes` OR host free space
-    ///    `< 2 * host_free_floor_bytes`).
+    ///    `< 2 * host_free_floor_bytes`, including staged working-file bytes and sealing closed
+    ///    staged files immediately).
     pub async fn tick(&self) -> Result<PackerRunSummary, PackerError> {
         let _guard = self.run_lock.lock().await;
-        let now_ns = self.vfs.clock().now_ns();
-        let candidates = self.collect_dirty_candidates(now_ns)?;
-        if candidates.is_empty() {
-            return Ok(PackerRunSummary::default());
-        }
+        self.ensure_not_fenced().await?;
 
-        let total_dirty_bytes: u64 = candidates.iter().map(|c| c.raw_len).sum();
+        let now_ns = self.vfs.clock().now_ns();
+        let (mut candidates, staged_bytes) = self.snapshot_dirty_state().await?;
+
+        let mut summary = PackerRunSummary::default();
+        let dirty_chunk_bytes: u64 = candidates.iter().map(|c| c.raw_len).sum();
+        let total_dirty_bytes = dirty_chunk_bytes.saturating_add(staged_bytes);
         let pack_target = self.remote.profile().pack_target_bytes.max(1);
         let host_free = self.host_free_bytes();
 
@@ -184,86 +215,128 @@ impl Packer {
         let backpressure_host = host_free < self.config.host_free_floor_bytes.saturating_mul(2);
         let backpressure = backpressure_cache || backpressure_host;
 
-        let oldest_dirty_ns = candidates
-            .iter()
-            .map(|c| c.dirty_since_ns)
-            .min()
-            .unwrap_or(now_ns);
-        let max_age_hit = now_ns.saturating_sub(oldest_dirty_ns) >= self.config.max_dirty_age_ns;
-
-        let quiet_candidates: Vec<DirtyCandidate> = candidates
-            .iter()
-            .copied()
-            .filter(|c| c.dirty_since_ns.saturating_add(self.config.quiet_window_ns) <= now_ns)
-            .collect();
-        let quiet_bytes: u64 = quiet_candidates.iter().map(|c| c.raw_len).sum();
-        let quiet_target_hit = quiet_bytes >= pack_target;
-
-        if !backpressure && !max_age_hit && !quiet_target_hit {
-            return Ok(PackerRunSummary::default());
+        // Under backpressure, bypass the `2–5s` seal debounce and seal closed staged files now.
+        if backpressure && staged_bytes > 0 {
+            let vfs = self.vfs.clone();
+            let sealed = spawn_blocking_vfs(move || vfs.seal_closed_staged_now()).await?;
+            summary.sealed_inodes += sealed;
+            if sealed > 0 {
+                candidates = self.collect_dirty_candidates_async().await?;
+            }
         }
 
-        let selected: Vec<DirtyCandidate> = if backpressure {
-            candidates
-        } else if !quiet_candidates.is_empty() {
-            quiet_candidates
-        } else {
-            // Defensive fallback when `quiet_window_ns > max_dirty_age_ns`: pack aged chunks.
-            candidates
-                .into_iter()
-                .filter(|c| now_ns.saturating_sub(c.dirty_since_ns) >= self.config.max_dirty_age_ns)
-                .collect()
-        };
+        if !candidates.is_empty() {
+            let oldest_dirty_ns = candidates
+                .iter()
+                .map(|c| c.dirty_since_ns)
+                .min()
+                .unwrap_or(0);
+            let max_age_hit =
+                now_ns.saturating_sub(oldest_dirty_ns) >= self.config.max_dirty_age_ns;
 
-        let mut summary = PackerRunSummary::default();
-        self.pack_and_upload_batches(&selected, pack_target, &mut summary)
-            .await?;
+            let quiet_candidates: Vec<DirtyCandidate> = candidates
+                .iter()
+                .copied()
+                .filter(|c| c.dirty_since_ns.saturating_add(self.config.quiet_window_ns) <= now_ns)
+                .collect();
+            let quiet_bytes: u64 = quiet_candidates.iter().map(|c| c.raw_len).sum();
+            let quiet_target_hit = quiet_bytes >= pack_target;
+
+            if backpressure || max_age_hit || quiet_target_hit {
+                let selected: Vec<DirtyCandidate> = if backpressure {
+                    candidates
+                } else if !quiet_candidates.is_empty() {
+                    quiet_candidates
+                } else {
+                    // Defensive fallback when `quiet_window_ns > max_dirty_age_ns`: pack aged chunks.
+                    candidates
+                        .into_iter()
+                        .filter(|c| {
+                            now_ns.saturating_sub(c.dirty_since_ns) >= self.config.max_dirty_age_ns
+                        })
+                        .collect()
+                };
+
+                // When triggered ONLY on `quiet_target_hit`, only upload full batches
+                // (`>= pack_target`) and leave any smaller tail for future coalescing.
+                let allow_partial_tail = backpressure || max_age_hit;
+                self.pack_and_upload_batches(
+                    &selected,
+                    pack_target,
+                    allow_partial_tail,
+                    &mut summary,
+                )
+                .await?;
+            }
+        }
+
+        // Always promote any pure-sparse or 100%-deduplicated `has_pending = 1` inodes.
+        let vfs = self.vfs.clone();
+        let extra_promoted =
+            spawn_blocking_vfs(move || vfs.meta_store().promote_ready_pending()).await?;
+        summary.promoted_inodes += extra_promoted.len();
+
         Ok(summary)
     }
 
-    /// Explicitly seal all active working files, bypass the quiet window, and pack/upload all
-    /// `Dirty Chunks` until none remain and all promotable `pending_file_extents` are promoted.
+    /// Explicitly seal all active working files, bypass the quiet window, pack/upload all
+    /// `Dirty Chunks` until none remain, promote all eligible `pending_file_extents`, and
+    /// `fdatasync(meta.db-wal)`.
     pub async fn flush(&self) -> Result<PackerRunSummary, PackerError> {
         let _guard = self.run_lock.lock().await;
+        self.ensure_not_fenced().await?;
+
+        let vfs = self.vfs.clone();
+        let sealed_inodes = spawn_blocking_vfs(move || vfs.flush_all_staged()).await?;
         let mut summary = PackerRunSummary {
-            sealed_inodes: self.vfs.flush_all_staged()?,
+            sealed_inodes,
             ..PackerRunSummary::default()
         };
 
         let pack_target = self.remote.profile().pack_target_bytes.max(1);
 
         loop {
-            let now_ns = self.vfs.clock().now_ns();
-            let candidates = self.collect_dirty_candidates(now_ns)?;
+            let candidates = self.collect_dirty_candidates_async().await?;
             if candidates.is_empty() {
                 break;
             }
             let packs_before = summary.packs_uploaded;
-            self.pack_and_upload_batches(&candidates, pack_target, &mut summary)
+            self.pack_and_upload_batches(&candidates, pack_target, true, &mut summary)
                 .await?;
             if summary.packs_uploaded == packs_before {
-                // Every candidate was concurrently unlinked before encoding; re-check once.
-                let remaining = self.vfs.meta_store().list_dirty_chunks()?;
+                let vfs = self.vfs.clone();
+                let remaining =
+                    spawn_blocking_vfs(move || vfs.meta_store().list_dirty_chunks()).await?;
                 if remaining.is_empty() {
                     break;
                 }
-                break;
+                return Err(PackerError::MissingLocalChunks(remaining.len()));
             }
         }
 
         // Promote any remaining `has_pending = 1` inodes whose chunks are all already packed
         // (e.g., pure-sparse-hole files or deduplicated chunks packed earlier).
-        let extra_promoted = self.vfs.meta_store().promote_ready_pending()?;
+        let vfs = self.vfs.clone();
+        let extra_promoted =
+            spawn_blocking_vfs(move || vfs.meta_store().promote_ready_pending()).await?;
         summary.promoted_inodes += extra_promoted.len();
+
+        // Ensure CommitPack + promotion are durable in `meta.db-wal` (DESIGN.md §6).
+        let vfs = self.vfs.clone();
+        spawn_blocking_vfs(move || vfs.meta_store().fsync_wal()).await?;
 
         Ok(summary)
     }
 
-    /// Spawn a background Tokio task that periodically runs [`Packer::tick`] until shutdown.
+    /// Spawn a background Tokio task that periodically runs [`Packer::tick`] until shutdown,
+    /// applying exponential backoff (`500ms..30s`) on consecutive failures.
     pub fn spawn_background(self: Arc<Self>) -> PackerHandle {
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let poll_interval = self.config.poll_interval;
         let join_handle = tokio::spawn(async move {
+            let mut next_delay = poll_interval;
+            let mut consecutive_errors: u32 = 0;
+
             loop {
                 tokio::select! {
                     _ = shutdown_rx.changed() => {
@@ -271,8 +344,21 @@ impl Packer {
                             break;
                         }
                     }
-                    _ = tokio::time::sleep(poll_interval) => {
-                        let _ = self.tick().await;
+                    _ = tokio::time::sleep(next_delay) => {
+                        match self.tick().await {
+                            Ok(_) => {
+                                consecutive_errors = 0;
+                                next_delay = poll_interval;
+                            }
+                            Err(_) => {
+                                let shift = consecutive_errors.min(10);
+                                let backoff = BG_ERROR_BACKOFF_MIN
+                                    .saturating_mul(1u32 << shift)
+                                    .min(BG_ERROR_BACKOFF_MAX);
+                                consecutive_errors = consecutive_errors.saturating_add(1);
+                                next_delay = backoff;
+                            }
+                        }
                     }
                 }
             }
@@ -283,40 +369,44 @@ impl Packer {
         }
     }
 
+    async fn ensure_not_fenced(&self) -> Result<(), PackerError> {
+        let vfs = self.vfs.clone();
+        let fenced = spawn_blocking_vfs(move || vfs.local_cache().is_lease_fenced()).await?;
+        if fenced {
+            return Err(PackerError::LeaseFenced);
+        }
+        Ok(())
+    }
+
     fn host_free_bytes(&self) -> u64 {
         if let Some(ref override_fn) = self.config.host_free_bytes_override {
             return override_fn();
         }
-        query_fs_available_bytes(self.vfs.local_cache().data_dir()).unwrap_or(u64::MAX)
+        query_fs_space_bytes(self.vfs.local_cache().data_dir())
+            .map(|(_, avail)| avail)
+            .unwrap_or(u64::MAX)
     }
 
-    fn collect_dirty_candidates(&self, now_ns: i64) -> Result<Vec<DirtyCandidate>, PackerError> {
-        let meta_dirty = self.vfs.meta_store().list_dirty_chunks()?;
-        if meta_dirty.is_empty() {
-            return Ok(Vec::new());
-        }
-        let local_dirty = self.vfs.local_cache().list_dirty_chunks()?;
-        let dirty_since_map: HashMap<ChunkId, i64> = local_dirty
-            .into_iter()
-            .map(|row| (row.chunk_id, row.dirty_since_ns))
-            .collect();
+    async fn snapshot_dirty_state(&self) -> Result<(Vec<DirtyCandidate>, u64), PackerError> {
+        let vfs = self.vfs.clone();
+        spawn_blocking_packer(move || {
+            let candidates = collect_dirty_candidates_sync(&vfs)?;
+            let staged_bytes = vfs.total_staged_bytes();
+            Ok((candidates, staged_bytes))
+        })
+        .await
+    }
 
-        let mut candidates: Vec<DirtyCandidate> = meta_dirty
-            .into_iter()
-            .map(|(chunk_id, raw_len)| DirtyCandidate {
-                chunk_id,
-                raw_len,
-                dirty_since_ns: dirty_since_map.get(&chunk_id).copied().unwrap_or(now_ns),
-            })
-            .collect();
-        candidates.sort_by_key(|c| c.dirty_since_ns);
-        Ok(candidates)
+    async fn collect_dirty_candidates_async(&self) -> Result<Vec<DirtyCandidate>, PackerError> {
+        let vfs = self.vfs.clone();
+        spawn_blocking_packer(move || collect_dirty_candidates_sync(&vfs)).await
     }
 
     async fn pack_and_upload_batches(
         &self,
         candidates: &[DirtyCandidate],
         pack_target: u64,
+        allow_partial_tail: bool,
         summary: &mut PackerRunSummary,
     ) -> Result<(), PackerError> {
         let mut idx = 0usize;
@@ -334,52 +424,72 @@ impl Packer {
                 idx += 1;
             }
 
-            // Read chunk bytes via open read-only FDs (no lock held across remote PUTs).
-            // Any chunk concurrently unlinked before read returns `Ok(None)` and is skipped.
-            let mut loaded: Vec<(ChunkId, Vec<u8>)> = Vec::with_capacity(batch.len());
-            for c in &batch {
-                if let Some(bytes) = self.vfs.local_cache().read_chunk_all(&c.chunk_id)? {
-                    loaded.push((c.chunk_id, bytes));
+            if !allow_partial_tail && batch_raw_bytes < pack_target {
+                break;
+            }
+
+            // Read chunk bytes via direct read-only FDs, verify keyed BLAKE3 digest, and encode
+            // the immutable `.bpack` buffer ONCE on a blocking thread (no lock held across PUT).
+            let vfs = self.vfs.clone();
+            let batch_for_encode = batch;
+            let prepared = spawn_blocking_packer(move || {
+                let mut loaded: Vec<(ChunkId, Vec<u8>)> =
+                    Vec::with_capacity(batch_for_encode.len());
+                for c in &batch_for_encode {
+                    if let Some(bytes) = vfs.local_cache().read_chunk_all(&c.chunk_id)? {
+                        if vfs.keys().chunk_id(&bytes) != c.chunk_id {
+                            return Err(PackerError::ChunkDigestMismatch(c.chunk_id));
+                        }
+                        loaded.push((c.chunk_id, bytes));
+                    }
                 }
-            }
-            if loaded.is_empty() {
+                if loaded.is_empty() {
+                    return Ok(None);
+                }
+
+                let pack_id = PackId::new_v7();
+                let slices: Vec<(ChunkId, &[u8])> = loaded
+                    .iter()
+                    .map(|(cid, bytes)| (*cid, bytes.as_slice()))
+                    .collect();
+                let encoded = encode_pack(vfs.keys(), pack_id, &slices)?;
+                let epoch = vfs.local_cache().lease_epoch()?;
+                Ok(Some((epoch, encoded)))
+            })
+            .await?;
+
+            let Some((epoch, encoded)) = prepared else {
                 continue;
-            }
+            };
 
-            let pack_id = PackId::new_v7();
-            let slices: Vec<(ChunkId, &[u8])> = loaded
-                .iter()
-                .map(|(cid, bytes)| (*cid, bytes.as_slice()))
-                .collect();
+            self.ensure_not_fenced().await?;
 
-            // Build `.bpack` buffer ONCE (single set of nonces); retries reuse exact bytes.
-            let encoded = encode_pack(self.vfs.keys(), pack_id, &slices)?;
-            let epoch = self.vfs.local_cache().lease_epoch()?;
+            let pack_id = encoded.pack_id;
+            let total_bytes = encoded.bytes.len() as u64;
+            let payload_raw_bytes = encoded.payload_raw_bytes;
+            let entries = encoded.entries;
             let remote_path = pack_remote_path(epoch, pack_id);
 
-            self.upload_with_retries(&remote_path, &encoded.bytes)
+            self.upload_with_retries(&remote_path, encoded.bytes)
                 .await?;
 
-            let now_ns = self.vfs.clock().now_ns();
-            let commit_outcome = self.vfs.meta_store().commit_pack(CommitPackRequest {
-                pack_id,
-                created_epoch: epoch,
-                total_bytes: encoded.bytes.len() as u64,
-                payload_raw_bytes: encoded.payload_raw_bytes,
-                created_at_ns: now_ns,
-                entries: encoded.entries,
-            })?;
-
-            // After `meta.db` commit succeeds, mark packed chunks Clean in `local.db`.
-            self.vfs
-                .local_cache()
-                .mark_chunks_clean(&commit_outcome.packed_chunk_ids)?;
+            let vfs = self.vfs.clone();
+            let commit_outcome = spawn_blocking_vfs(move || {
+                let now_ns = vfs.clock().now_ns();
+                vfs.meta_store().commit_pack(CommitPackRequest {
+                    pack_id,
+                    created_epoch: epoch,
+                    total_bytes,
+                    payload_raw_bytes,
+                    created_at_ns: now_ns,
+                    entries,
+                })
+            })
+            .await?;
 
             summary.packs_uploaded += 1;
             summary.chunks_packed += commit_outcome.packed_chunk_ids.len();
-            summary.bytes_uploaded = summary
-                .bytes_uploaded
-                .saturating_add(encoded.bytes.len() as u64);
+            summary.bytes_uploaded = summary.bytes_uploaded.saturating_add(total_bytes);
             summary.promoted_inodes += commit_outcome.promoted_inodes.len();
             summary.pack_ids.push(pack_id);
         }
@@ -390,18 +500,26 @@ impl Packer {
     async fn upload_with_retries(
         &self,
         remote_path: &str,
-        immutable_pack_bytes: &[u8],
+        immutable_pack_bytes: Vec<u8>,
     ) -> Result<(), PackerError> {
         let mut attempt = 0usize;
+        let max_retries = self.config.max_upload_retries;
+        let mut buf = Some(immutable_pack_bytes);
+
         loop {
-            match self
-                .remote
-                .put(remote_path, immutable_pack_bytes.to_vec())
-                .await
-            {
+            let payload = if attempt < max_retries {
+                buf.as_ref().expect("buffer present").clone()
+            } else {
+                buf.take().expect("buffer present on final attempt")
+            };
+
+            match self.remote.put(remote_path, payload).await {
                 Ok(()) => return Ok(()),
+                Err(RemoteError::Unsupported(msg)) => {
+                    return Err(PackerError::Remote(RemoteError::Unsupported(msg)));
+                }
                 Err(err) => {
-                    if attempt >= self.config.max_upload_retries {
+                    if attempt >= max_retries {
                         return Err(PackerError::Remote(err));
                     }
                     let shift = attempt.min(10) as u32;
@@ -416,7 +534,53 @@ impl Packer {
     }
 }
 
-fn query_fs_available_bytes(path: &Path) -> Option<u64> {
+fn collect_dirty_candidates_sync(vfs: &LocalVfs) -> Result<Vec<DirtyCandidate>, PackerError> {
+    let meta_dirty = vfs.meta_store().list_dirty_chunks()?;
+    if meta_dirty.is_empty() {
+        return Ok(Vec::new());
+    }
+    let local_dirty = vfs.local_cache().list_dirty_chunks()?;
+    let dirty_since_map: HashMap<ChunkId, i64> = local_dirty
+        .into_iter()
+        .map(|row| (row.chunk_id, row.dirty_since_ns))
+        .collect();
+
+    // Never default a missing `dirty_since_ns` to `now_ns` (use `0` so it cannot starve).
+    let mut candidates: Vec<DirtyCandidate> = meta_dirty
+        .into_iter()
+        .map(|(chunk_id, raw_len)| DirtyCandidate {
+            chunk_id,
+            raw_len,
+            dirty_since_ns: dirty_since_map.get(&chunk_id).copied().unwrap_or(0),
+        })
+        .collect();
+    candidates.sort_by_key(|c| c.dirty_since_ns);
+    Ok(candidates)
+}
+
+async fn spawn_blocking_vfs<T, F>(f: F) -> Result<T, PackerError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, VfsError> + Send + 'static,
+{
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| PackerError::Vfs(VfsError::Io(format!("blocking task failed: {e}"))))?
+        .map_err(PackerError::Vfs)
+}
+
+async fn spawn_blocking_packer<T, F>(f: F) -> Result<T, PackerError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, PackerError> + Send + 'static,
+{
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| PackerError::Vfs(VfsError::Io(format!("blocking task failed: {e}"))))?
+}
+
+/// Query `(total_bytes, available_bytes)` for the filesystem containing `path`.
+fn query_fs_space_bytes(path: &Path) -> Option<(u64, u64)> {
     let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
     let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
     // SAFETY: `c_path` is a valid NUL-terminated path and `stat` is a valid writable `statvfs`.
@@ -425,6 +589,14 @@ fn query_fs_available_bytes(path: &Path) -> Option<u64> {
         return None;
     }
     #[allow(clippy::unnecessary_cast)]
-    let avail = (stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64);
-    Some(avail)
+    let block_size = if stat.f_frsize > 0 {
+        stat.f_frsize as u64
+    } else {
+        stat.f_bsize as u64
+    };
+    #[allow(clippy::unnecessary_cast)]
+    let total = (stat.f_blocks as u64).saturating_mul(block_size);
+    #[allow(clippy::unnecessary_cast)]
+    let avail = (stat.f_bavail as u64).saturating_mul(block_size);
+    Some((total, avail))
 }

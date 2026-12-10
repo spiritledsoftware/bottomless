@@ -1,4 +1,5 @@
-use std::path::PathBuf;
+use std::fs::{File, OpenOptions};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -10,8 +11,9 @@ use bottomless_core::keystore::{
     EnvKeyStore, KeyStore, KeyfileKeyStore, OsKeychainKeyStore, RECOVERY_KEY_ENV_VAR,
 };
 use bottomless_core::local_vfs::LocalVfs;
+use bottomless_core::manifest::{MANIFEST_REMOTE_PATH, VolumeManifest};
 use bottomless_core::packer::{Packer, PackerConfig};
-use bottomless_core::remote::OpenDalRemoteStore;
+use bottomless_core::remote::{OpenDalRemoteStore, RemoteStore};
 use bottomless_core::vfs::{CasePolicy, Vfs};
 use bottomless_fuse::platform::unmount_path;
 use bottomless_fuse::{MountConfig, mount_volume};
@@ -195,6 +197,84 @@ fn load_volume_keys(vol_cfg: &VolumeConfig, passphrase_env: &str) -> Result<Volu
     Ok(VolumeKeys::derive(&master_key, &vol_cfg.volume_id))
 }
 
+/// Exclusive non-blocking advisory lock over `<data_dir>/volume.lock` preventing concurrent
+/// `bottomless mount` and standalone `bottomless flush` from racing on local databases and
+/// working files before IPC lands.
+struct VolumeLock {
+    _file: File,
+}
+
+impl VolumeLock {
+    fn acquire(data_dir: &Path, volume_name: &str) -> Result<Self, String> {
+        std::fs::create_dir_all(data_dir).map_err(|e| {
+            format!(
+                "failed to create volume data dir '{}': {e}",
+                data_dir.display()
+            )
+        })?;
+        let lock_path = data_dir.join("volume.lock");
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|e| format!("failed to open lockfile '{}': {e}", lock_path.display()))?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            // SAFETY: `file.as_raw_fd()` is a valid open file descriptor.
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if rc != 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EWOULDBLOCK)
+                    || err.raw_os_error() == Some(libc::EAGAIN)
+                {
+                    return Err(format!(
+                        "volume '{volume_name}' is currently locked by an active mount or flush (lockfile {})",
+                        lock_path.display()
+                    ));
+                }
+                return Err(format!("failed to lock '{}': {err}", lock_path.display()));
+            }
+        }
+
+        Ok(Self { _file: file })
+    }
+}
+
+/// Verify the remote `meta/volume.json` manifest's `key_check_tag` MAC against `keys`.
+///
+/// Always fails loud on MAC mismatch or manifest format/parse error. On `mount` (`allow_offline = true`),
+/// transport/offline errors emit a warning and allow local-first offline operation.
+async fn verify_remote_manifest(
+    remote: &dyn RemoteStore,
+    keys: &VolumeKeys,
+    allow_offline: bool,
+) -> Result<(), String> {
+    let raw = match remote.get(MANIFEST_REMOTE_PATH).await {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            if allow_offline {
+                eprintln!(
+                    "warning: unable to reach remote manifest '{MANIFEST_REMOTE_PATH}' (starting offline): {err}"
+                );
+                return Ok(());
+            }
+            return Err(format!(
+                "failed to read remote manifest '{MANIFEST_REMOTE_PATH}': {err}"
+            ));
+        }
+    };
+    let manifest: VolumeManifest = serde_json::from_slice(&raw)
+        .map_err(|e| format!("failed to parse remote manifest '{MANIFEST_REMOTE_PATH}': {e}"))?;
+    manifest
+        .verify(keys)
+        .map_err(|e| format!("remote manifest verification failed: {e}"))?;
+    Ok(())
+}
+
 async fn run_init(args: InitArgs) -> Result<(), String> {
     let remote = OpenDalRemoteStore::from_uri(&args.remote).map_err(|e| e.to_string())?;
     let clock = SystemClock::new();
@@ -293,19 +373,44 @@ async fn run_mount(args: MountArgs) -> Result<(), String> {
         })?;
     }
 
+    let _volume_lock = VolumeLock::acquire(&vol_cfg.data_dir, &args.volume)?;
     let keys = load_volume_keys(vol_cfg, &args.passphrase_env)?;
+    let remote =
+        Arc::new(OpenDalRemoteStore::from_uri(&vol_cfg.remote_uri).map_err(|e| e.to_string())?);
+    verify_remote_manifest(remote.as_ref(), &keys, true).await?;
+
     let clock = Arc::new(SystemClock::new());
-    let vfs: Arc<dyn Vfs> = Arc::new(
+    let local_vfs = Arc::new(
         LocalVfs::open_with_keys(&vol_cfg.data_dir, keys, clock.clone())
             .map_err(|e| e.to_string())?,
     );
+    let vfs: Arc<dyn Vfs> = local_vfs.clone();
+
+    let packer_and_handle = if !args.readonly {
+        let packer = Arc::new(Packer::new(
+            local_vfs.clone(),
+            remote,
+            PackerConfig::for_data_dir(&vol_cfg.data_dir),
+        ));
+        let handle = packer.clone().spawn_background();
+        Some((packer, handle))
+    } else {
+        None
+    };
 
     let mut mount_cfg = MountConfig::new(args.volume.clone());
     mount_cfg.data_dir = Some(vol_cfg.data_dir.clone());
     mount_cfg.read_only = args.readonly;
 
-    let mounted =
-        mount_volume(vfs, clock, &args.mountpoint, mount_cfg).map_err(|e| e.to_string())?;
+    let mounted = match mount_volume(vfs, clock, &args.mountpoint, mount_cfg) {
+        Ok(m) => m,
+        Err(err) => {
+            if let Some((_, handle)) = packer_and_handle {
+                handle.shutdown().await;
+            }
+            return Err(err.to_string());
+        }
+    };
 
     for warning in mounted.time_machine_warnings() {
         eprintln!("warning: {warning}");
@@ -320,12 +425,21 @@ async fn run_mount(args: MountArgs) -> Result<(), String> {
         args.mountpoint.display()
     );
 
-    mounted
+    let wait_res = mounted
         .wait_or_shutdown(wait_for_shutdown_signal())
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.to_string());
 
-    Ok(())
+    if let Some((packer, handle)) = packer_and_handle {
+        handle.shutdown().await;
+        if let Err(err) = packer.flush().await {
+            eprintln!(
+                "warning: best-effort unmount flush failed (dirty data remains safely queued locally): {err}"
+            );
+        }
+    }
+
+    wait_res
 }
 
 async fn wait_for_shutdown_signal() -> Result<(), String> {
@@ -368,15 +482,18 @@ async fn run_flush(args: FlushArgs) -> Result<(), String> {
         )
     })?;
 
+    let _volume_lock = VolumeLock::acquire(&vol_cfg.data_dir, &args.volume)?;
     let keys = load_volume_keys(vol_cfg, &args.passphrase_env)?;
     let remote =
         Arc::new(OpenDalRemoteStore::from_uri(&vol_cfg.remote_uri).map_err(|e| e.to_string())?);
+    verify_remote_manifest(remote.as_ref(), &keys, false).await?;
+
     let clock = Arc::new(SystemClock::new());
     let vfs = Arc::new(
         LocalVfs::open_with_keys(&vol_cfg.data_dir, keys, clock).map_err(|e| e.to_string())?,
     );
 
-    let packer = Packer::new(vfs, remote, PackerConfig::default());
+    let packer = Packer::new(vfs, remote, PackerConfig::for_data_dir(&vol_cfg.data_dir));
     let summary = packer.flush().await.map_err(|e| e.to_string())?;
 
     println!(

@@ -18,7 +18,7 @@ use bottomless_core::packer::{Packer, PackerConfig};
 use bottomless_core::remote::{
     BackendProfile, FaultInjectingRemoteStore, OpenDalRemoteStore, RemoteStore,
 };
-use bottomless_core::vfs::{CasePolicy, InodeId, OpenFlags, PrincipalId, ROOT_INODE, Vfs};
+use bottomless_core::vfs::{CasePolicy, InodeId, OpenFlags, PrincipalId, ROOT_INODE, SetAttr, Vfs};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use rand::rngs::StdRng;
@@ -27,6 +27,14 @@ use tempfile::tempdir;
 use uuid::Uuid;
 
 const SEC_NS: i64 = 1_000_000_000;
+const PLENTY_HOST_FREE_BYTES: u64 = 100 * 1024 * 1024 * 1024;
+
+fn stable_packer_config() -> PackerConfig {
+    PackerConfig {
+        host_free_bytes_override: Some(Arc::new(|| PLENTY_HOST_FREE_BYTES)),
+        ..PackerConfig::default()
+    }
+}
 
 fn test_keys(seed: u8) -> VolumeKeys {
     let master = MasterKey::from_bytes([seed; 32]);
@@ -197,6 +205,13 @@ fn bpack_compressibility_probe_and_95_percent_threshold() {
     let small_random = deterministic_random_bytes(203, 16 * 1024);
     // 3. >= 32 KiB compressible data -> Zstd compressed
     let big_zero_pattern = vec![b'A'; 48 * 1024];
+    // 4. >= 32 KiB chunk with incompressible first 4 KiB + middle 4 KiB and compressible remainder:
+    //    8 KiB probe-compress MUST skip full compression even though overall chunk is compressible!
+    let mut probe_incompressible = vec![b'Z'; 64 * 1024];
+    let rand_head = deterministic_random_bytes(204, 4 * 1024);
+    let rand_mid = deterministic_random_bytes(205, 4 * 1024);
+    probe_incompressible[..4 * 1024].copy_from_slice(&rand_head);
+    probe_incompressible[32 * 1024..36 * 1024].copy_from_slice(&rand_mid);
 
     let encoded = encode_pack(
         &keys,
@@ -205,6 +220,7 @@ fn bpack_compressibility_probe_and_95_percent_threshold() {
             (keys.chunk_id(&big_random), &big_random),
             (keys.chunk_id(&small_random), &small_random),
             (keys.chunk_id(&big_zero_pattern), &big_zero_pattern),
+            (keys.chunk_id(&probe_incompressible), &probe_incompressible),
         ],
     )
     .unwrap();
@@ -213,6 +229,18 @@ fn bpack_compressibility_probe_and_95_percent_threshold() {
     assert_eq!(encoded.entries[1].compression, COMPRESSION_NONE);
     assert_eq!(encoded.entries[2].compression, COMPRESSION_ZSTD);
     assert!(encoded.entries[2].pack_enc_len < 1024);
+    assert_eq!(
+        encoded.entries[3].compression, COMPRESSION_NONE,
+        "8 KiB probe (first 4 KiB + middle 4 KiB) must skip full compression"
+    );
+
+    // Verify canonical BackendProfile pack targets per DESIGN.md §7
+    assert_eq!(BackendProfile::S3.pack_target_bytes, 16 * 1024 * 1024);
+    assert_eq!(BackendProfile::GDRIVE.pack_target_bytes, 24 * 1024 * 1024);
+    assert_eq!(
+        BackendProfile::LOCAL_OR_MEMORY.pack_target_bytes,
+        8 * 1024 * 1024
+    );
 }
 
 #[tokio::test]
@@ -281,6 +309,22 @@ async fn bpack_rejects_tamper_aad_mismatch_and_wrong_key() {
     assert!(matches!(
         decode_pack_footer(&keys, &bad_trailer),
         Err(BpackError::InvalidTrailer(_))
+    ));
+
+    // Tamper with header pack_id -> footer AAD authentication fails!
+    let mut bad_header_pack_id = encoded.bytes.clone();
+    bad_header_pack_id[8] ^= 0x01;
+    assert!(matches!(
+        decode_pack_footer(&keys, &bad_header_pack_id),
+        Err(BpackError::AuthFailed)
+    ));
+
+    // Tamper with chunk record header raw_len -> chunk AAD authentication fails BEFORE branching!
+    let mut bad_rec_raw_len = record.to_vec();
+    bad_rec_raw_len[24] ^= 0x01;
+    assert!(matches!(
+        decode_chunk_record(&keys, pack_id, cid, entry.pack_offset, &bad_rec_raw_len),
+        Err(BpackError::AuthFailed)
     ));
 
     // Tamper hook on FaultInjectingRemoteStore::get_range
@@ -429,7 +473,7 @@ async fn packer_transient_write_and_delete_within_10s_does_zero_remote_puts() {
 
     let mem = Arc::new(OpenDalRemoteStore::in_memory().unwrap());
     let fault_remote = Arc::new(FaultInjectingRemoteStore::new(mem));
-    let packer = Packer::new(vfs.clone(), fault_remote.clone(), PackerConfig::default());
+    let packer = Packer::new(vfs.clone(), fault_remote.clone(), stable_packer_config());
 
     // At t + 5s (< 10s quiet window): 0 PUTs
     clock.advance_ns(5 * SEC_NS);
@@ -462,7 +506,7 @@ async fn packer_coalescing_triggers_10s_60s_pack_target_and_backpressure() {
 
         let mem = Arc::new(OpenDalRemoteStore::in_memory().unwrap());
         let fault_remote = Arc::new(FaultInjectingRemoteStore::new(mem));
-        let packer = Packer::new(vfs.clone(), fault_remote.clone(), PackerConfig::default());
+        let packer = Packer::new(vfs.clone(), fault_remote.clone(), stable_packer_config());
 
         clock.advance_ns(15 * SEC_NS); // quiet (>10s), but < pack_target (8 MiB) and < 60s
         assert_eq!(packer.tick().await.unwrap().packs_uploaded, 0);
@@ -488,7 +532,7 @@ async fn packer_coalescing_triggers_10s_60s_pack_target_and_backpressure() {
                 ..BackendProfile::LOCAL_OR_MEMORY
             },
         ));
-        let packer = Packer::new(vfs.clone(), fault_remote.clone(), PackerConfig::default());
+        let packer = Packer::new(vfs.clone(), fault_remote.clone(), stable_packer_config());
 
         clock.advance_ns(5 * SEC_NS); // < 10s quiet window -> 0 PUTs
         assert_eq!(packer.tick().await.unwrap().packs_uploaded, 0);
@@ -514,6 +558,7 @@ async fn packer_coalescing_triggers_10s_60s_pack_target_and_backpressure() {
             fault_remote.clone(),
             PackerConfig {
                 cache_max_bytes: 400 * 1024, // 250 KiB >= 50% (200 KiB)
+                host_free_bytes_override: Some(Arc::new(|| PLENTY_HOST_FREE_BYTES)),
                 ..PackerConfig::default()
             },
         );
@@ -771,11 +816,36 @@ async fn packer_mid_upload_crash_invariance_and_mount_reconciliation() {
     assert!(!vfs2.local_cache().list_dirty_chunks().unwrap().is_empty());
 
     // Subsequent flush succeeds cleanly
-    let packer2 = Packer::new(vfs2.clone(), fault_remote.clone(), PackerConfig::default());
+    let packer2 = Packer::new(vfs2.clone(), fault_remote.clone(), stable_packer_config());
     let summary = packer2.flush().await.unwrap();
     assert_eq!(summary.packs_uploaded, 1);
     assert!(vfs2.meta_store().list_dirty_chunks().unwrap().is_empty());
     assert!(vfs2.local_cache().list_dirty_chunks().unwrap().is_empty());
+
+    // Verify exact chunks.refcount, pinned_refcount, and packs.live_* after recovery + flush
+    {
+        let meta_conn = open_meta_db(&tmp.path().join("meta.db")).unwrap();
+        let (chunk_count, total_refcount, total_pinned): (i64, i64, i64) = meta_conn
+            .query_row(
+                "SELECT COUNT(*), COALESCE(SUM(refcount), 0), COALESCE(SUM(pinned_refcount), 0) FROM chunks",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert!(chunk_count >= 1);
+        assert_eq!(total_refcount, chunk_count);
+        assert_eq!(total_pinned, 0);
+
+        let (live_chunks, live_raw_bytes): (i64, i64) = meta_conn
+            .query_row(
+                "SELECT live_chunks, live_raw_bytes FROM packs WHERE pack_id = ?1",
+                [summary.pack_ids[0].as_bytes().as_slice()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(live_chunks, chunk_count);
+        assert_eq!(live_raw_bytes as usize, data.len());
+    }
 
     // Now simulate a post-commit crash where `local.db` missed `mark_chunks_clean` and an orphan
     // chunk file was left on disk; reopening `LocalVfs` must reconcile `state = 0` and unlink orphan.
@@ -807,4 +877,231 @@ async fn packer_mid_upload_crash_invariance_and_mount_reconciliation() {
         !orphan_path.exists(),
         "mount reconciliation must unlink orphan chunk files absent from meta.db"
     );
+}
+
+#[tokio::test]
+async fn packer_recreating_previously_packed_and_unlinked_chunk_marks_dirty_and_packs() {
+    let (_tmp, clock, _keys, vfs) = setup_volume(10_000 * SEC_NS);
+    let data = deterministic_random_bytes(901, 200 * 1024);
+    write_and_seal_file(&vfs, b"v1.bin", &data);
+
+    let mem = Arc::new(OpenDalRemoteStore::in_memory().unwrap());
+    let fault_remote = Arc::new(FaultInjectingRemoteStore::new(mem));
+    let packer = Packer::new(vfs.clone(), fault_remote.clone(), stable_packer_config());
+
+    // Pack v1 -> chunk is now Clean in local_chunks (state = 0) and on disk
+    assert_eq!(packer.flush().await.unwrap().packs_uploaded, 1);
+    assert!(vfs.local_cache().list_dirty_chunks().unwrap().is_empty());
+
+    // Unlink v1 -> chunk row is deleted from meta.db (local file remains clean on disk)
+    vfs.unlink(ROOT_INODE, b"v1.bin").unwrap();
+
+    // Write identical bytes as v2 -> `dst_path.exists()` hits local dedup, and writer-thread
+    // sync MUST flip `local_chunks.state = 1, dirty_since_ns = now_ns`!
+    clock.advance_ns(5 * SEC_NS);
+    write_and_seal_file(&vfs, b"v2.bin", &data);
+    let local_dirty = vfs.local_cache().list_dirty_chunks().unwrap();
+    assert!(
+        !local_dirty.is_empty(),
+        "re-created chunk must be marked Dirty in local_chunks"
+    );
+
+    // Advance 60s -> background Packer::tick() must pack it cleanly without starving!
+    clock.advance_ns(60 * SEC_NS);
+    let tick_summary = packer.tick().await.unwrap();
+    assert_eq!(tick_summary.packs_uploaded, 1);
+    assert!(vfs.meta_store().list_dirty_chunks().unwrap().is_empty());
+    assert!(vfs.local_cache().list_dirty_chunks().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn packer_concurrent_unlink_during_in_flight_upload_reconciles_dead_bytes() {
+    use async_trait::async_trait;
+    use bottomless_core::remote::RemoteError;
+    use std::ops::Range;
+    use tokio::sync::Notify;
+
+    struct PausingPutRemote {
+        inner: Arc<dyn RemoteStore>,
+        put_started: Arc<Notify>,
+        allow_finish: Arc<Notify>,
+    }
+
+    #[async_trait]
+    impl RemoteStore for PausingPutRemote {
+        fn profile(&self) -> BackendProfile {
+            self.inner.profile()
+        }
+        async fn create_dir(&self, path: &str) -> Result<(), RemoteError> {
+            self.inner.create_dir(path).await
+        }
+        async fn put(&self, path: &str, data: Vec<u8>) -> Result<(), RemoteError> {
+            self.put_started.notify_one();
+            self.allow_finish.notified().await;
+            self.inner.put(path, data).await
+        }
+        async fn put_if_not_exists(&self, path: &str, data: Vec<u8>) -> Result<bool, RemoteError> {
+            self.inner.put_if_not_exists(path, data).await
+        }
+        async fn get(&self, path: &str) -> Result<Vec<u8>, RemoteError> {
+            self.inner.get(path).await
+        }
+        async fn get_range(&self, path: &str, range: Range<u64>) -> Result<Vec<u8>, RemoteError> {
+            self.inner.get_range(path, range).await
+        }
+        async fn exists(&self, path: &str) -> Result<bool, RemoteError> {
+            self.inner.exists(path).await
+        }
+        async fn list(&self, prefix: &str) -> Result<Vec<String>, RemoteError> {
+            self.inner.list(prefix).await
+        }
+        async fn delete(&self, path: &str) -> Result<(), RemoteError> {
+            self.inner.delete(path).await
+        }
+    }
+
+    let (tmp, _clock, _keys, vfs) = setup_volume(11_000 * SEC_NS);
+    let d1 = deterministic_random_bytes(911, 180 * 1024);
+    let d2 = deterministic_random_bytes(912, 220 * 1024);
+    write_and_seal_file(&vfs, b"ephemeral.bin", &d1);
+    write_and_seal_file(&vfs, b"keeper.bin", &d2);
+
+    let put_started = Arc::new(Notify::new());
+    let allow_finish = Arc::new(Notify::new());
+    let remote = Arc::new(PausingPutRemote {
+        inner: Arc::new(OpenDalRemoteStore::in_memory().unwrap()),
+        put_started: put_started.clone(),
+        allow_finish: allow_finish.clone(),
+    });
+    let packer = Arc::new(Packer::new(vfs.clone(), remote, stable_packer_config()));
+
+    let packer_task = {
+        let p = packer.clone();
+        tokio::spawn(async move { p.flush().await })
+    };
+
+    // Wait until the remote PUT is genuinely in flight
+    put_started.notified().await;
+
+    // Unlink `ephemeral.bin` concurrently while PUT is paused!
+    vfs.unlink(ROOT_INODE, b"ephemeral.bin").unwrap();
+
+    // Let PUT complete and commit_pack run
+    allow_finish.notify_one();
+    let summary = packer_task.await.unwrap().unwrap();
+    assert_eq!(summary.packs_uploaded, 1);
+
+    let conn = open_meta_db(&tmp.path().join("meta.db")).unwrap();
+    let (payload_raw, live_raw): (i64, i64) = conn
+        .query_row(
+            "SELECT payload_raw_bytes, live_raw_bytes FROM packs WHERE pack_id = ?1",
+            [summary.pack_ids[0].as_bytes().as_slice()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(payload_raw as usize, d1.len() + d2.len());
+    assert_eq!(live_raw as usize, d2.len());
+}
+
+#[tokio::test]
+async fn truncate_shrinking_dirty_chunked_file_reclaims_truncated_chunks_immediately() {
+    let (_tmp, _clock, _keys, vfs) = setup_volume(12_000 * SEC_NS);
+    // Write a 2 MiB random file (multiple FastCDC chunks) and seal it
+    let big = deterministic_random_bytes(921, 2 * 1024 * 1024);
+    let inode = write_and_seal_file(&vfs, b"shrink.bin", &big);
+    let dirty_before = vfs.meta_store().list_dirty_chunks().unwrap();
+    let bytes_before: u64 = dirty_before.iter().map(|(_, len)| *len).sum();
+    assert!(dirty_before.len() >= 2);
+    assert_eq!(bytes_before, big.len() as u64);
+
+    // Shrink via `setattr(size = 64 KiB)` (still > 4 KiB chunked!) and seal
+    vfs.setattr(
+        inode,
+        SetAttr {
+            size: Some(64 * 1024),
+            ..SetAttr::default()
+        },
+    )
+    .unwrap();
+    vfs.seal_all_now().unwrap();
+
+    let dirty_after = vfs.meta_store().list_dirty_chunks().unwrap();
+    let bytes_after: u64 = dirty_after.iter().map(|(_, len)| *len).sum();
+    assert_eq!(
+        bytes_after,
+        64 * 1024,
+        "truncated-away Dirty Chunks must be reclaimed immediately"
+    );
+}
+
+#[tokio::test]
+async fn packer_flush_seals_active_unsealed_working_file_directly() {
+    let (_tmp, _clock, _keys, vfs) = setup_volume(13_000 * SEC_NS);
+    let data = deterministic_random_bytes(931, 160 * 1024);
+    let (_attr, open) = vfs
+        .create(
+            ROOT_INODE,
+            b"unsealed.bin",
+            0o644,
+            OpenFlags(OpenFlags::READ.0 | OpenFlags::WRITE.0),
+            PrincipalId { uid: 0, gid: 0 },
+        )
+        .unwrap();
+    vfs.write(open.fh, 0, &data).unwrap();
+    vfs.release(open.fh).unwrap();
+    // Do NOT call `seal_all_now()` — let `Packer::flush()` seal & upload directly!
+
+    let mem = Arc::new(OpenDalRemoteStore::in_memory().unwrap());
+    let packer = Packer::new(vfs.clone(), mem, stable_packer_config());
+    let summary = packer.flush().await.unwrap();
+    assert_eq!(summary.sealed_inodes, 1);
+    assert_eq!(summary.packs_uploaded, 1);
+    assert!(vfs.meta_store().list_dirty_chunks().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn packer_tick_promotes_pure_sparse_pending_inode_with_zero_dirty_chunks() {
+    let (tmp, _clock, _keys, vfs) = setup_volume(14_000 * SEC_NS);
+    let (attr, open) = vfs
+        .create(
+            ROOT_INODE,
+            b"sparse.bin",
+            0o644,
+            OpenFlags(OpenFlags::READ.0 | OpenFlags::WRITE.0),
+            PrincipalId { uid: 0, gid: 0 },
+        )
+        .unwrap();
+    vfs.release(open.fh).unwrap();
+
+    // Extend to 1 MiB sparse hole only (> 4 KiB, 0 Dirty Chunks) and seal
+    vfs.setattr(
+        attr.inode,
+        SetAttr {
+            size: Some(1024 * 1024),
+            ..SetAttr::default()
+        },
+    )
+    .unwrap();
+    vfs.seal_all_now().unwrap();
+    assert!(vfs.meta_store().list_dirty_chunks().unwrap().is_empty());
+
+    let mem = Arc::new(OpenDalRemoteStore::in_memory().unwrap());
+    let fault_remote = Arc::new(FaultInjectingRemoteStore::new(mem));
+    let packer = Packer::new(vfs.clone(), fault_remote.clone(), stable_packer_config());
+
+    let summary = packer.tick().await.unwrap();
+    assert_eq!(summary.packs_uploaded, 0);
+    assert_eq!(summary.promoted_inodes, 1);
+    assert_eq!(fault_remote.counts().put, 0);
+
+    let conn = open_meta_db(&tmp.path().join("meta.db")).unwrap();
+    let (has_pending, committed_size): (i64, i64) = conn
+        .query_row(
+            "SELECT has_pending, committed_size FROM inodes WHERE inode = ?1",
+            [attr.inode.0 as i64],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(has_pending, 0);
+    assert_eq!(committed_size, 1024 * 1024);
 }

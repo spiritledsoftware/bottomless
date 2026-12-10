@@ -245,6 +245,7 @@ impl LocalVfs {
         let h_reserve = handles.clone();
         let h_cancel = handles.clone();
         let lc_dead = local_cache.clone();
+        let lc_sync = local_cache.clone();
         let handle_hooks = HandleHooks {
             retain_if_open: Arc::new(move |inode| h_retain.write().retain_if_open(inode)),
             finish_delete: Arc::new(move |inode| h_finish_del.write().finish_delete(inode)),
@@ -254,6 +255,9 @@ impl LocalVfs {
             }),
             on_dead_dirty_chunks: Arc::new(move |dead| {
                 let _ = lc_dead.delete_chunks(&dead);
+            }),
+            on_chunk_states_changed: Arc::new(move |dirty, clean, sync_now_ns| {
+                let _ = lc_sync.sync_chunk_states(&dirty, &clean, sync_now_ns);
             }),
         };
 
@@ -327,10 +331,32 @@ impl LocalVfs {
         self.meta.commit_batches()
     }
 
+    /// Total dirty bytes currently staged in active `work/<inode>.dat` working files.
+    pub fn total_staged_bytes(&self) -> u64 {
+        self.staging.total_staged_bytes()
+    }
+
     /// Seal all staged inodes whose debounce deadline has elapsed (and have no open writable
     /// handles). Returns the number of inodes sealed.
     pub fn seal_due_inodes(&self) -> Result<usize, VfsError> {
         seal_due_inodes_impl(&self.sealer_shared)
+    }
+
+    /// Bypass the `2–5s` seal debounce timer and seal all live (`nlink > 0`) closed staged
+    /// inodes (no open writable handles) immediately. Used under cache/host-disk backpressure
+    /// per DESIGN.md §5.
+    pub fn seal_closed_staged_now(&self) -> Result<usize, VfsError> {
+        let inodes = self.staging.active_inodes();
+        let mut sealed = 0usize;
+        for inode in inodes {
+            if self.handles.read().has_writable_handles(inode) {
+                continue;
+            }
+            if seal_single_inode(&self.sealer_shared, inode, true, ChunkSyncMode::Barrier)? {
+                sealed += 1;
+            }
+        }
+        Ok(sealed)
     }
 
     /// Bypass the debounce timer and seal all live (`nlink > 0`) staged inodes immediately
@@ -492,6 +518,7 @@ fn commit_seal_plan(
                 size: stage.staged_size,
                 mtime_ns,
                 ctime_ns,
+                now_ns,
                 extents,
                 chunk_raw_lens,
                 fdatasync_wal,

@@ -123,6 +123,24 @@ impl StagingTable {
             .as_ref()
             .map(|s| (s.staged_size, s.mtime_ns, s.ctime_ns))
     }
+
+    /// Total dirty bytes currently staged across all active working files (`work/<inode>.dat`).
+    pub fn total_staged_bytes(&self) -> u64 {
+        let slots: Vec<Arc<Mutex<InodeStageSlot>>> = self.slots.lock().values().cloned().collect();
+        let mut total = 0u64;
+        for slot in slots {
+            let guard = slot.lock();
+            if let Some(stage) = guard.stage.as_ref() {
+                let dirty: u64 = stage
+                    .dirty_ranges
+                    .iter()
+                    .map(|(start, end)| end.saturating_sub(*start))
+                    .sum();
+                total = total.saturating_add(dirty);
+            }
+        }
+        total
+    }
 }
 
 impl StagedFile {
