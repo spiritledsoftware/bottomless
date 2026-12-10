@@ -20,7 +20,7 @@ chacha20poly1305 = "0.10"
 clap = { version = "4.5", features = ["derive", "env"] }
 hex = "0.4"
 icu_casemap = "2.4"
-keyring = { version = "3.6", default-features = false, features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
+keyring = { version = "3.6", default-features = false, features = ["apple-native", "windows-native", "async-secret-service", "async-io", "crypto-rust"] }
 opendal = { version = "0.59.5", default-features = false, features = ["services-fs", "services-memory"] }
 rand = "0.8"
 rusqlite = { version = "0.35", features = ["bundled"] }
