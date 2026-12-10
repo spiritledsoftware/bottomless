@@ -3,27 +3,35 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::future::Future;
+use std::os::unix::fs::FileExt;
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use parking_lot::{Condvar, Mutex, RwLock};
 
+use crate::circuit_breaker::CircuitBreaker;
 use crate::clock::Clock;
-use crate::crypto::{MasterKey, VolumeKeys};
+use crate::crypto::{ChunkId, MasterKey, VolumeKeys};
+use crate::evictor::Evictor;
 use crate::hot_cache::HotCache;
+use crate::hydrate::{HydrateError, Hydrator};
 use crate::local_cache::{ChunkSyncMode, LocalCache};
 use crate::locks::LockManager;
 use crate::meta_store::{HandleHooks, MetaStore, WriteOp, WriteOutcome};
+use crate::remote::RemoteStore;
+use crate::space_manager::{SpaceManager, SpaceManagerConfig};
 use crate::staging::{
-    SealPlan, StagedFile, StagingTable, compute_sealed_extents, read_from_extents,
+    SealPlan, StagedFile, StagingTable, compute_sealed_extents, compute_sealed_extents_with_hydrate,
 };
 use crate::vfs::{
     ByteRangeLock, CasePolicy, DEFAULT_VIRTUAL_CAPACITY_BYTES, DirEntry, DirEntryPlus, FileAttr,
-    FileHandle, FlockOp, INLINE_MAX_BYTES, InodeId, LockOwner, NodeKind, OpenFlags, OpenResult,
-    PrincipalId, SetAttr, StatFs, VFS_BLOCK_SIZE, VFS_MAX_NAME_LEN, Vfs, VfsError, XattrFlags,
-    fold_filename, validate_filename_bytes, validate_xattr_name,
+    FileExtent, FileHandle, FlockOp, INLINE_MAX_BYTES, InodeId, LockOwner, NodeKind, OpenFlags,
+    OpenResult, PrincipalId, ReadOutcome, SetAttr, StatFs, VFS_BLOCK_SIZE, VFS_MAX_NAME_LEN, Vfs,
+    VfsError, XattrFlags, fold_filename, validate_filename_bytes, validate_xattr_name,
 };
 
 /// Default sealing debounce after the last writable handle closes (`3s`, within DESIGN.md §5 `2–5s`).
@@ -154,6 +162,7 @@ struct SealerShared {
     local_cache: Arc<LocalCache>,
     staging: Arc<StagingTable>,
     handles: Arc<RwLock<HandleTable>>,
+    hydrator: Arc<RwLock<Option<Arc<Hydrator>>>>,
     keys: Arc<VolumeKeys>,
     clock: Arc<dyn Clock>,
     shutdown: Mutex<bool>,
@@ -168,6 +177,10 @@ pub struct LocalVfs {
     locks: LockManager,
     clock: Arc<dyn Clock>,
     handles: Arc<RwLock<HandleTable>>,
+    space_manager: RwLock<Option<Arc<SpaceManager>>>,
+    evictor: RwLock<Option<Arc<Evictor>>>,
+    hydrator: Arc<RwLock<Option<Arc<Hydrator>>>>,
+    remote_runtime_handle: Mutex<Option<tokio::runtime::Handle>>,
     seal_debounce_ns: i64,
     virtual_capacity_bytes: u64,
     sealer_shared: Arc<SealerShared>,
@@ -239,6 +252,8 @@ impl LocalVfs {
         let local_cache = Arc::new(LocalCache::open(data_dir, now_ns)?);
         let cache = Arc::new(HotCache::new());
         let handles = Arc::new(RwLock::new(HandleTable::default()));
+        let staging = Arc::new(StagingTable::new());
+        let hydrator: Arc<RwLock<Option<Arc<Hydrator>>>> = Arc::new(RwLock::new(None));
 
         let h_retain = handles.clone();
         let h_finish_del = handles.clone();
@@ -262,7 +277,6 @@ impl LocalVfs {
         };
 
         let meta = Arc::new(MetaStore::open(data_dir, cache, handle_hooks)?);
-        let staging = Arc::new(StagingTable::new());
         let keys = Arc::new(keys);
 
         // Mount-time crash recovery: seal any surviving live working files in `work/`, then
@@ -277,6 +291,7 @@ impl LocalVfs {
             local_cache: local_cache.clone(),
             staging: staging.clone(),
             handles: handles.clone(),
+            hydrator: hydrator.clone(),
             keys: keys.clone(),
             clock: clock.clone(),
             shutdown: Mutex::new(false),
@@ -296,11 +311,121 @@ impl LocalVfs {
             locks: LockManager::new(),
             clock,
             handles,
+            space_manager: RwLock::new(None),
+            evictor: RwLock::new(None),
+            hydrator,
+            remote_runtime_handle: Mutex::new(None),
             seal_debounce_ns,
             virtual_capacity_bytes: DEFAULT_VIRTUAL_CAPACITY_BYTES,
             sealer_shared,
             sealer_thread: Some(sealer_thread),
         })
+    }
+
+    /// Open a Volume and wire a complete [`SpaceManager`], [`Evictor`], [`CircuitBreaker`],
+    /// and [`Hydrator`] backed by `remote`.
+    pub fn open_with_runtime(
+        data_dir: &Path,
+        keys: VolumeKeys,
+        clock: Arc<dyn Clock>,
+        seal_debounce_ns: i64,
+        remote: Arc<dyn RemoteStore>,
+        space_config: SpaceManagerConfig,
+    ) -> Result<Self, VfsError> {
+        let vfs = Self::open_with_config(data_dir, keys, clock.clone(), seal_debounce_ns)?;
+        let space_manager = Arc::new(SpaceManager::from_local_cache(
+            &vfs.local_cache,
+            clock.clone(),
+            space_config,
+        )?);
+        let evictor = Arc::new(Evictor::new(
+            vfs.local_cache.clone(),
+            vfs.meta.clone(),
+            space_manager.clone(),
+            clock.clone(),
+        ));
+        let circuit_breaker = Arc::new(CircuitBreaker::new(clock.clone()));
+        let hydrator = Arc::new(Hydrator::new(
+            vfs.meta.clone(),
+            vfs.local_cache.clone(),
+            remote,
+            vfs.keys().clone(),
+            clock,
+            space_manager.clone(),
+            evictor.clone(),
+            circuit_breaker,
+        ));
+        vfs.attach_runtime(space_manager, evictor, hydrator);
+        Ok(vfs)
+    }
+
+    /// Attach [`SpaceManager`], [`Evictor`], and [`Hydrator`] to an already-opened [`LocalVfs`].
+    pub fn attach_runtime(
+        &self,
+        space_manager: Arc<SpaceManager>,
+        evictor: Arc<Evictor>,
+        hydrator: Arc<Hydrator>,
+    ) {
+        self.attach_space_manager(space_manager);
+        self.attach_evictor(evictor);
+        self.attach_hydrator(hydrator);
+    }
+
+    pub fn attach_space_manager(&self, space_manager: Arc<SpaceManager>) {
+        self.local_cache.attach_space_manager(space_manager.clone());
+        *self.space_manager.write() = Some(space_manager);
+    }
+
+    pub fn attach_evictor(&self, evictor: Arc<Evictor>) {
+        *self.evictor.write() = Some(evictor);
+    }
+
+    pub fn attach_hydrator(&self, hydrator: Arc<Hydrator>) {
+        if let Some(handle) = self.remote_runtime_handle.lock().clone() {
+            hydrator.set_runtime_handle(handle);
+        }
+        *self.hydrator.write() = Some(hydrator);
+    }
+
+    pub fn space_manager(&self) -> Option<Arc<SpaceManager>> {
+        self.space_manager.read().clone()
+    }
+
+    pub fn evictor(&self) -> Option<Arc<Evictor>> {
+        self.evictor.read().clone()
+    }
+
+    pub fn hydrator(&self) -> Option<Arc<Hydrator>> {
+        self.hydrator.read().clone()
+    }
+
+    /// Enforce dual-guard write admission against [`SpaceManager`] + synchronous [`Evictor`],
+    /// failing cleanly with [`VfsError::NoSpace`] (`ENOSPC`) when only `Dirty Chunks` or `Pinned`
+    /// data remain.
+    fn admit_write_bytes(&self, additional_bytes: u64) -> Result<(), VfsError> {
+        if additional_bytes == 0 {
+            return Ok(());
+        }
+        let Some(sm) = self.space_manager() else {
+            return Ok(());
+        };
+
+        sm.refresh_host_free_if_due(0);
+        if sm.needs_sync_reclaim(additional_bytes) {
+            let needed = sm.sync_reclaim_bytes_needed(additional_bytes);
+            if needed > 0
+                && let Some(evictor) = self.evictor()
+            {
+                let _ = evictor.reclaim_to_budget(needed)?;
+            }
+            sm.force_refresh_host_free();
+            if !sm.can_admit(additional_bytes) {
+                return Err(VfsError::NoSpace);
+            }
+        } else if sm.needs_async_eviction_with(additional_bytes) {
+            sm.notify_evictor();
+        }
+        Ok(())
     }
 
     pub fn case_policy(&self) -> CasePolicy {
@@ -389,8 +514,14 @@ impl LocalVfs {
         if let Some(slot) = self.staging.get_existing_slot(inode) {
             let mut guard = slot.lock();
             if let Some(stage) = guard.stage.take() {
+                let freed = staged_dirty_bytes(&stage);
                 stage.remove_work_file();
                 let _ = self.local_cache.remove_active_write_file(inode);
+                if freed > 0
+                    && let Some(sm) = self.space_manager()
+                {
+                    sm.sub_dirty(freed);
+                }
             }
             drop(guard);
             self.staging.prune_if_idle(inode);
@@ -538,6 +669,15 @@ fn commit_seal_plan(
                 }
                 Ok(_) => {
                     drop(in_flight_guard);
+                    // Preserve `is_pinned` if this seal deduplicated against a locally-absent
+                    // packed `Pinned` chunk in `meta.db`.
+                    if let Ok(locs) = meta.get_chunk_locations_batch(&chunk_ids) {
+                        for (cid, loc) in locs {
+                            if loc.is_pinned {
+                                let _ = local_cache.set_chunk_pinned(&cid, true);
+                            }
+                        }
+                    }
                     Ok(true)
                 }
                 Err(err) => {
@@ -586,8 +726,14 @@ fn seal_single_inode(
         Ok(e) => e,
         Err(VfsError::NotFound) => {
             if let Some(s) = guard.stage.take() {
+                let freed = staged_dirty_bytes(&s);
                 s.remove_work_file();
                 let _ = shared.local_cache.remove_active_write_file(inode);
+                if freed > 0
+                    && let Some(sm) = shared.local_cache.space_manager()
+                {
+                    sm.sub_dirty(freed);
+                }
             }
             drop(guard);
             shared.staging.prune_if_idle(inode);
@@ -606,7 +752,15 @@ fn seal_single_inode(
         sync_mode
     };
 
-    let plan = compute_sealed_extents(stage, &shared.local_cache, &shared.keys)?;
+    // Hydrate evicted base chunks lazily ONLY when `compute_sealed_extents_with_hydrate`
+    // actually reads a touched extent (untouched spliced prefix/suffix chunks are never hydrated).
+    let plan =
+        compute_sealed_extents_with_hydrate(stage, &shared.local_cache, &shared.keys, &|cid| {
+            let hydrator = shared.hydrator.read().clone().ok_or_else(|| {
+                VfsError::Io("base chunk evicted before seal and no Hydrator attached".into())
+            })?;
+            hydrate_chunks_blocking(&hydrator, &[cid])
+        })?;
     let committed = commit_seal_plan(
         &shared.meta,
         &shared.local_cache,
@@ -624,8 +778,14 @@ fn seal_single_inode(
 
     // DESIGN.md §5: unlink work/<inode>.dat ONLY AFTER the sealing commit lands in meta.db-wal!
     if let Some(done_stage) = guard.stage.take() {
+        let freed = staged_dirty_bytes(&done_stage);
         done_stage.remove_work_file();
         shared.local_cache.remove_active_write_file(inode)?;
+        if freed > 0
+            && let Some(sm) = shared.local_cache.space_manager()
+        {
+            sm.sub_dirty(freed);
+        }
     }
     drop(guard);
     shared.staging.prune_if_idle(inode);
@@ -770,6 +930,9 @@ impl Vfs for LocalVfs {
         let mut guard = slot.lock();
 
         if let Some(new_size) = attr.size {
+            if let Some(h) = self.hydrator() {
+                h.read_ahead().reset(inode);
+            }
             let entry = self.meta.get_inode(inode)?;
             match entry.attr.kind {
                 NodeKind::RegularFile => {}
@@ -791,10 +954,27 @@ impl Vfs for LocalVfs {
                 guard.stage.is_some() || entry.is_chunked() || new_size > INLINE_MAX_BYTES as u64;
 
             if needs_staging {
+                let before_dirty = guard.stage.as_ref().map_or(0, staged_dirty_bytes);
+                if new_size > entry.attr.size {
+                    let seed_bytes = if guard.stage.is_none() && !entry.is_chunked() {
+                        entry.attr.size
+                    } else {
+                        0
+                    };
+                    self.admit_write_bytes(seed_bytes)?;
+                }
                 let stage = self.ensure_stage(&mut guard, inode, now_ns)?;
                 let mtime_ns = attr.mtime_ns.unwrap_or(now_ns);
                 let ctime_ns = attr.ctime_ns.unwrap_or(now_ns);
                 stage.truncate(new_size, mtime_ns, ctime_ns)?;
+                let after_dirty = staged_dirty_bytes(stage);
+                if let Some(sm) = self.space_manager() {
+                    if after_dirty > before_dirty {
+                        sm.add_dirty(after_dirty - before_dirty);
+                    } else if before_dirty > after_dirty {
+                        sm.sub_dirty(before_dirty - after_dirty);
+                    }
+                }
                 stage.persist_stage_meta(&self.local_cache)?;
                 if !self.handles.read().has_writable_handles(inode) {
                     stage.seal_after_ns = Some(now_ns.saturating_add(self.seal_debounce_ns));
@@ -917,14 +1097,23 @@ impl Vfs for LocalVfs {
                     let is_writable =
                         flags.contains(OpenFlags::WRITE) || flags.contains(OpenFlags::APPEND);
                     if flags.contains(OpenFlags::TRUNCATE) {
+                        if let Some(h) = self.hydrator() {
+                            h.read_ahead().reset(inode);
+                        }
                         let now_ns = self.clock.now_ns();
                         let slot = self.staging.slot(inode);
                         let mut guard = slot.lock();
                         if guard.stage.is_some() || entry.is_chunked() {
                             // DESIGN.md §5: O_TRUNC stages inside work/<inode>.dat without
                             // dropping committed file_extents until seal confirms size <= 4 KiB!
+                            let before_dirty = guard.stage.as_ref().map_or(0, staged_dirty_bytes);
                             let stage = self.ensure_stage(&mut guard, inode, now_ns)?;
                             stage.truncate(0, now_ns, now_ns)?;
+                            if before_dirty > 0
+                                && let Some(sm) = self.space_manager()
+                            {
+                                sm.sub_dirty(before_dirty);
+                            }
                             stage.persist_stage_meta(&self.local_cache)?;
                             if is_writable {
                                 stage.seal_after_ns = None;
@@ -975,57 +1164,59 @@ impl Vfs for LocalVfs {
     }
 
     fn read(&self, fh: FileHandle, offset: u64, size: u32) -> Result<Vec<u8>, VfsError> {
-        let state = self.handles.read().get(fh).ok_or(VfsError::BadFileHandle)?;
-        let inode = state.inode;
-
-        // Serialize with any active staging/sealing on this inode.
-        if let Some(slot) = self.staging.get_existing_slot(inode) {
-            let guard = slot.lock();
-            if let Some(stage) = guard.stage.as_ref() {
-                return stage.read_at(offset, size as usize, &self.local_cache);
+        let (outcome, inode, extents) = self.try_read_inline_detailed(fh, offset, size)?;
+        match outcome {
+            InlineReadResult::Ready(data) => {
+                if let Some(exts) = extents
+                    && let Some(hydrator) = self.hydrator()
+                {
+                    let _ =
+                        hydrator.maybe_prefetch_after_read(inode, &exts, offset, data.len() as u64);
+                }
+                Ok(data)
+            }
+            InlineReadResult::MissingChunks(missing) => {
+                self.read_cold_blocking(fh, offset, size, missing)
             }
         }
+    }
 
-        let entry = self.meta.get_inode(inode)?;
-        match entry.attr.kind {
-            NodeKind::RegularFile => {}
-            NodeKind::Directory => return Err(VfsError::IsDirectory),
-            NodeKind::Symlink => {
-                return Err(VfsError::InvalidArgument("cannot read a symlink".into()));
+    fn try_read_inline(
+        &self,
+        fh: FileHandle,
+        offset: u64,
+        size: u32,
+    ) -> Result<ReadOutcome, VfsError> {
+        let (outcome, inode, extents) = self.try_read_inline_detailed(fh, offset, size)?;
+        match outcome {
+            InlineReadResult::Ready(data) => {
+                if let Some(exts) = extents
+                    && let Some(hydrator) = self.hydrator()
+                {
+                    let _ =
+                        hydrator.maybe_prefetch_after_read(inode, &exts, offset, data.len() as u64);
+                }
+                Ok(ReadOutcome::Ready(data))
             }
+            InlineReadResult::MissingChunks(missing) => Ok(ReadOutcome::NeedsHydrate(missing)),
         }
+    }
 
-        if entry.is_chunked() {
-            // Fast path (DESIGN.md §3.3): serve 1–2 Chunk files directly from HotCache inline_extents
-            // without querying SQLite!
-            if let Some(ref inline_extents) = entry.inline_extents {
-                return read_from_extents(
-                    inline_extents,
-                    entry.attr.size,
-                    offset,
-                    size as usize,
-                    &self.local_cache,
-                );
-            }
-            let extents = self.meta.read_extents(inode)?;
-            return read_from_extents(
-                &extents,
-                entry.attr.size,
-                offset,
-                size as usize,
-                &self.local_cache,
-            );
-        }
+    fn read_cold_async(
+        &self,
+        fh: FileHandle,
+        offset: u64,
+        size: u32,
+        missing_chunks: Vec<ChunkId>,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, VfsError>> + Send + '_>> {
+        Box::pin(self.read_async_with_missing(fh, offset, size, missing_chunks, true))
+    }
 
-        // DESIGN.md §9: allow reads on any valid open regular-file handle (including O_WRONLY)
-        // to support Linux FUSE_WRITEBACK_CACHE read-modify-write page fills.
-        let payload = self.meta.read_inline_payload(inode)?;
-        let start = usize::try_from(offset).unwrap_or(usize::MAX);
-        if start >= payload.len() || size == 0 {
-            return Ok(Vec::new());
+    fn attach_remote_runtime(&self, handle: tokio::runtime::Handle) {
+        *self.remote_runtime_handle.lock() = Some(handle.clone());
+        if let Some(h) = self.hydrator() {
+            h.set_runtime_handle(handle);
         }
-        let end = start.saturating_add(size as usize).min(payload.len());
-        Ok(payload[start..end].to_vec())
     }
 
     fn write(&self, fh: FileHandle, offset: u64, data: &[u8]) -> Result<u32, VfsError> {
@@ -1048,14 +1239,25 @@ impl Vfs for LocalVfs {
 
         let append = state.flags.contains(OpenFlags::APPEND);
         let now_ns = self.clock.now_ns();
+        if let Some(h) = self.hydrator() {
+            h.read_ahead().reset(inode);
+        }
 
         // Serialize per-inode write against read, setattr, fsync, and sealing.
         let slot = self.staging.slot(inode);
         let mut guard = slot.lock();
 
         if let Some(stage) = guard.stage.as_mut() {
+            let before_dirty = staged_dirty_bytes(stage);
+            self.admit_write_bytes(data.len() as u64)?;
             let effective_offset = if append { stage.staged_size } else { offset };
             stage.write_at(effective_offset, data, now_ns)?;
+            let after_dirty = staged_dirty_bytes(stage);
+            if after_dirty > before_dirty
+                && let Some(sm) = self.space_manager()
+            {
+                sm.add_dirty(after_dirty - before_dirty);
+            }
             return Ok(data.len() as u32);
         }
 
@@ -1082,6 +1284,7 @@ impl Vfs for LocalVfs {
             .ok_or(VfsError::FileTooLarge)?;
 
         if !entry.is_chunked() && end <= INLINE_MAX_BYTES as u64 {
+            self.admit_write_bytes(data.len() as u64)?;
             let res = match self.meta.submit(WriteOp::WriteInline {
                 inode,
                 offset,
@@ -1089,7 +1292,12 @@ impl Vfs for LocalVfs {
                 data: data.to_vec(),
                 now_ns,
             })? {
-                WriteOutcome::Written(n) => Ok(n),
+                WriteOutcome::Written(n) => {
+                    if let Some(sm) = self.space_manager() {
+                        sm.record_inline_write_bytes(u64::from(n));
+                    }
+                    Ok(n)
+                }
                 _ => Err(VfsError::Io("unexpected writer outcome for write".into())),
             };
             drop(guard);
@@ -1100,9 +1308,21 @@ impl Vfs for LocalVfs {
         // Transition to staged working file (`work/<inode>.dat`).
         // Do NOT call `persist_stage_meta` per buffered `write()` (avoids `PRAGMA synchronous = FULL`
         // `F_FULLFSYNC` storms per DESIGN.md §5; `fsync()`, `O_TRUNC`, and `setattr(size)` persist it).
+        let seed_bytes = if !entry.is_chunked() {
+            entry.attr.size
+        } else {
+            0
+        };
+        self.admit_write_bytes(seed_bytes.saturating_add(data.len() as u64))?;
         let stage = self.ensure_stage(&mut guard, inode, now_ns)?;
         let staged_off = if append { stage.staged_size } else { offset };
         stage.write_at(staged_off, data, now_ns)?;
+        let after_dirty = staged_dirty_bytes(stage);
+        if after_dirty > 0
+            && let Some(sm) = self.space_manager()
+        {
+            sm.add_dirty(after_dirty);
+        }
         Ok(data.len() as u32)
     }
 
@@ -1132,11 +1352,20 @@ impl Vfs for LocalVfs {
 
         let mut attr = created.attr.clone();
         if flags.contains(OpenFlags::TRUNCATE) {
+            if let Some(h) = self.hydrator() {
+                h.read_ahead().reset(attr.inode);
+            }
             let slot = self.staging.slot(attr.inode);
             let mut guard = slot.lock();
             if guard.stage.is_some() || created.is_chunked() {
+                let before_dirty = guard.stage.as_ref().map_or(0, staged_dirty_bytes);
                 let stage = self.ensure_stage(&mut guard, attr.inode, now_ns)?;
                 stage.truncate(0, now_ns, now_ns)?;
+                if before_dirty > 0
+                    && let Some(sm) = self.space_manager()
+                {
+                    sm.sub_dirty(before_dirty);
+                }
                 stage.persist_stage_meta(&self.local_cache)?;
                 stage.seal_after_ns = None;
                 attr.size = 0;
@@ -1186,11 +1415,17 @@ impl Vfs for LocalVfs {
     fn unlink(&self, parent: InodeId, name: &[u8]) -> Result<(), VfsError> {
         let name_str = validate_filename_bytes(name)?;
         let now_ns = self.clock.now_ns();
-        self.meta.submit(WriteOp::Unlink {
+        let outcome = self.meta.submit(WriteOp::Unlink {
             parent,
             name: name_str.to_owned(),
             now_ns,
         })?;
+        if let WriteOutcome::DeletedInode(Some(deleted)) = outcome {
+            self.discard_stage_for_unlinked(deleted);
+            if let Some(h) = self.hydrator() {
+                h.read_ahead().reset(deleted);
+            }
+        }
         Ok(())
     }
 
@@ -1215,13 +1450,19 @@ impl Vfs for LocalVfs {
         let name_str = validate_filename_bytes(name)?;
         let new_name_str = validate_filename_bytes(new_name)?;
         let now_ns = self.clock.now_ns();
-        self.meta.submit(WriteOp::Rename {
+        let outcome = self.meta.submit(WriteOp::Rename {
             parent,
             name: name_str.to_owned(),
             new_parent,
             new_name: new_name_str.to_owned(),
             now_ns,
         })?;
+        if let WriteOutcome::DeletedInode(Some(deleted)) = outcome {
+            self.discard_stage_for_unlinked(deleted);
+            if let Some(h) = self.hydrator() {
+                h.read_ahead().reset(deleted);
+            }
+        }
         Ok(())
     }
 
@@ -1407,5 +1648,465 @@ impl Vfs for LocalVfs {
         }
 
         Ok(())
+    }
+}
+
+enum InlineReadResult {
+    Ready(Vec<u8>),
+    MissingChunks(Vec<ChunkId>),
+}
+
+impl LocalVfs {
+    /// Asynchronously read `(fh, offset, size)`, hydrating any evicted remote `Chunks` via the
+    /// attached [`Hydrator`] (using detached `singleflight`) and triggering sequential prefetch.
+    pub async fn read_async(
+        &self,
+        fh: FileHandle,
+        offset: u64,
+        size: u32,
+    ) -> Result<Vec<u8>, VfsError> {
+        self.read_async_with_missing(fh, offset, size, Vec::new(), true)
+            .await
+    }
+
+    async fn read_async_with_missing(
+        &self,
+        fh: FileHandle,
+        offset: u64,
+        size: u32,
+        mut pending_missing: Vec<ChunkId>,
+        allow_prefetch: bool,
+    ) -> Result<Vec<u8>, VfsError> {
+        const MAX_HYDRATE_ATTEMPTS: usize = 3;
+        for _ in 0..MAX_HYDRATE_ATTEMPTS {
+            if !pending_missing.is_empty() {
+                let hydrator = self.hydrator().ok_or_else(|| {
+                    VfsError::Io("chunk missing from Local Cache and no Hydrator attached".into())
+                })?;
+                hydrator
+                    .hydrate_chunks(&pending_missing)
+                    .await
+                    .map_err(HydrateError::into_vfs_error)?;
+                pending_missing.clear();
+            }
+
+            // Offload SQLite / `pread` local read off Tokio `remote_rt` worker threads.
+            let handles = self.handles.clone();
+            let staging = self.staging.clone();
+            let meta = self.meta.clone();
+            let local_cache = self.local_cache.clone();
+            let clock = self.clock.clone();
+            let has_hydrator = self.hydrator.read().is_some();
+
+            let (outcome, inode, extents) = tokio::task::spawn_blocking(move || {
+                try_read_inline_detailed_parts(
+                    &handles,
+                    &staging,
+                    &meta,
+                    &local_cache,
+                    &clock,
+                    has_hydrator,
+                    fh,
+                    offset,
+                    size,
+                )
+            })
+            .await
+            .map_err(|e| VfsError::Io(format!("spawn_blocking inline read failed: {e}")))??;
+
+            match outcome {
+                InlineReadResult::Ready(data) => {
+                    if allow_prefetch
+                        && let Some(exts) = extents
+                        && let Some(hydrator) = self.hydrator()
+                    {
+                        let _ = hydrator.maybe_prefetch_after_read(
+                            inode,
+                            &exts,
+                            offset,
+                            data.len() as u64,
+                        );
+                    }
+                    return Ok(data);
+                }
+                InlineReadResult::MissingChunks(missing) => {
+                    pending_missing = missing;
+                }
+            }
+        }
+        Err(VfsError::Io(
+            "chunk repeatedly evicted during read hydration".into(),
+        ))
+    }
+
+    fn read_cold_blocking(
+        &self,
+        fh: FileHandle,
+        offset: u64,
+        size: u32,
+        missing_chunks: Vec<ChunkId>,
+    ) -> Result<Vec<u8>, VfsError> {
+        // 1. Prefer an explicit persistent runtime handle (e.g. `remote_rt`) if configured.
+        if let Some(handle) = self.hydrator().and_then(|h| h.runtime_handle()) {
+            let fut = self.read_async_with_missing(fh, offset, size, missing_chunks, true);
+            if let Ok(cur) = tokio::runtime::Handle::try_current() {
+                if cur.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+                    return tokio::task::block_in_place(|| handle.block_on(fut));
+                }
+                // Current thread is a `current_thread` runtime: run `handle.block_on` on a scoped
+                // OS thread so we don't panic calling `block_on` from inside a runtime.
+                return thread::scope(|s| {
+                    s.spawn(|| handle.block_on(fut))
+                        .join()
+                        .unwrap_or_else(|_| Err(VfsError::Io("cold-read thread panicked".into())))
+                });
+            }
+            return handle.block_on(fut);
+        }
+
+        // 2. If already on a multi-threaded Tokio runtime, use `block_in_place`.
+        if let Ok(handle) = tokio::runtime::Handle::try_current()
+            && handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+        {
+            return tokio::task::block_in_place(|| {
+                handle.block_on(self.read_async_with_missing(
+                    fh,
+                    offset,
+                    size,
+                    missing_chunks,
+                    true,
+                ))
+            });
+        }
+
+        // 3. Fallback when invoked from a non-Tokio thread or a `current_thread` Tokio runtime
+        //    with no persistent handle: run on a scoped OS thread with a temporary runtime, and
+        //    disable background prefetch (`allow_prefetch = false`) so no doomed prefetch task is
+        //    spawned onto the throwaway runtime right before it drops.
+        thread::scope(|s| {
+            s.spawn(|| {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| VfsError::Io(format!("build cold-read runtime failed: {e}")))?;
+                rt.block_on(self.read_async_with_missing(fh, offset, size, missing_chunks, false))
+            })
+            .join()
+            .unwrap_or_else(|_| Err(VfsError::Io("cold-read thread panicked".into())))
+        })
+    }
+
+    fn try_read_inline_detailed(
+        &self,
+        fh: FileHandle,
+        offset: u64,
+        size: u32,
+    ) -> Result<(InlineReadResult, InodeId, Option<Vec<FileExtent>>), VfsError> {
+        try_read_inline_detailed_parts(
+            &self.handles,
+            &self.staging,
+            &self.meta,
+            &self.local_cache,
+            &self.clock,
+            self.hydrator.read().is_some(),
+            fh,
+            offset,
+            size,
+        )
+    }
+}
+
+fn hydrate_chunks_blocking(
+    hydrator: &Arc<Hydrator>,
+    chunk_ids: &[ChunkId],
+) -> Result<(), VfsError> {
+    if chunk_ids.is_empty() {
+        return Ok(());
+    }
+    if let Some(handle) = hydrator.runtime_handle() {
+        if let Ok(cur) = tokio::runtime::Handle::try_current() {
+            if cur.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+                return tokio::task::block_in_place(|| {
+                    handle.block_on(hydrator.hydrate_chunks(chunk_ids))
+                })
+                .map_err(HydrateError::into_vfs_error);
+            }
+            return thread::scope(|s| {
+                s.spawn(|| {
+                    handle
+                        .block_on(hydrator.hydrate_chunks(chunk_ids))
+                        .map_err(HydrateError::into_vfs_error)
+                })
+                .join()
+                .unwrap_or_else(|_| Err(VfsError::Io("seal hydrate thread panicked".into())))
+            });
+        }
+        return handle
+            .block_on(hydrator.hydrate_chunks(chunk_ids))
+            .map_err(HydrateError::into_vfs_error);
+    }
+
+    if let Ok(handle) = tokio::runtime::Handle::try_current()
+        && handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+    {
+        return tokio::task::block_in_place(|| handle.block_on(hydrator.hydrate_chunks(chunk_ids)))
+            .map_err(HydrateError::into_vfs_error);
+    }
+
+    thread::scope(|s| {
+        s.spawn(|| {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| VfsError::Io(format!("build seal-hydrate runtime failed: {e}")))?;
+            rt.block_on(hydrator.hydrate_chunks(chunk_ids))
+                .map_err(HydrateError::into_vfs_error)
+        })
+        .join()
+        .unwrap_or_else(|_| Err(VfsError::Io("seal hydrate thread panicked".into())))
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_read_inline_detailed_parts(
+    handles: &RwLock<HandleTable>,
+    staging: &StagingTable,
+    meta: &MetaStore,
+    local_cache: &LocalCache,
+    clock: &Arc<dyn Clock>,
+    has_hydrator: bool,
+    fh: FileHandle,
+    offset: u64,
+    size: u32,
+) -> Result<(InlineReadResult, InodeId, Option<Vec<FileExtent>>), VfsError> {
+    let state = handles.read().get(fh).ok_or(VfsError::BadFileHandle)?;
+    let inode = state.inode;
+    let now_ns = clock.now_ns();
+
+    // Serialize with any active staging/sealing on this inode.
+    if let Some(slot) = staging.get_existing_slot(inode) {
+        let guard = slot.lock();
+        if let Some(stage) = guard.stage.as_ref() {
+            let res = try_read_staged_inline(stage, offset, size as usize, local_cache, now_ns)?;
+            return Ok((res, inode, None));
+        }
+    }
+
+    let entry = meta.get_inode(inode)?;
+    match entry.attr.kind {
+        NodeKind::RegularFile => {}
+        NodeKind::Directory => return Err(VfsError::IsDirectory),
+        NodeKind::Symlink => {
+            return Err(VfsError::InvalidArgument("cannot read a symlink".into()));
+        }
+    }
+
+    if entry.is_chunked() {
+        // Fast path (DESIGN.md §3.3): serve 1–2 Chunk files directly from HotCache inline_extents
+        // without querying SQLite!
+        if let Some(ref inline_extents) = entry.inline_extents {
+            let res = try_read_from_extents_inline(
+                inline_extents,
+                entry.attr.size,
+                offset,
+                size as usize,
+                local_cache,
+                now_ns,
+            )?;
+            let prefetch_exts = if matches!(res, InlineReadResult::Ready(_)) && has_hydrator {
+                Some(inline_extents.to_vec())
+            } else {
+                None
+            };
+            return Ok((res, inode, prefetch_exts));
+        }
+        let extents = meta.read_extents(inode)?;
+        let res = try_read_from_extents_inline(
+            &extents,
+            entry.attr.size,
+            offset,
+            size as usize,
+            local_cache,
+            now_ns,
+        )?;
+        let prefetch_exts = if matches!(res, InlineReadResult::Ready(_)) && has_hydrator {
+            Some(extents)
+        } else {
+            None
+        };
+        return Ok((res, inode, prefetch_exts));
+    }
+
+    // DESIGN.md §9: allow reads on any valid open regular-file handle (including O_WRONLY)
+    // to support Linux FUSE_WRITEBACK_CACHE read-modify-write page fills.
+    let payload = meta.read_inline_payload(inode)?;
+    let start = usize::try_from(offset).unwrap_or(usize::MAX);
+    if start >= payload.len() || size == 0 {
+        return Ok((InlineReadResult::Ready(Vec::new()), inode, None));
+    }
+    let end = start.saturating_add(size as usize).min(payload.len());
+    Ok((
+        InlineReadResult::Ready(payload[start..end].to_vec()),
+        inode,
+        None,
+    ))
+}
+
+fn staged_dirty_bytes(stage: &StagedFile) -> u64 {
+    stage
+        .dirty_ranges
+        .iter()
+        .map(|(s, e)| e.saturating_sub(*s))
+        .sum()
+}
+
+fn find_extent_containing(extents: &[FileExtent], pos: u64) -> Option<&FileExtent> {
+    let idx = extents.partition_point(|e| e.end() <= pos);
+    let ext = extents.get(idx)?;
+    if ext.logical_offset <= pos && pos < ext.end() {
+        Some(ext)
+    } else {
+        None
+    }
+}
+
+fn find_dirty_containing(ranges: &[(u64, u64)], pos: u64) -> Option<(u64, u64)> {
+    let idx = ranges.partition_point(|&(_, end)| end <= pos);
+    let &(start, end) = ranges.get(idx)?;
+    if start <= pos && pos < end {
+        Some((start, end))
+    } else {
+        None
+    }
+}
+
+fn next_dirty_after(ranges: &[(u64, u64)], pos: u64) -> Option<u64> {
+    let idx = ranges.partition_point(|&(start, _)| start <= pos);
+    ranges.get(idx).map(|&(start, _)| start)
+}
+
+fn try_read_from_extents_inline(
+    extents: &[FileExtent],
+    file_size: u64,
+    offset: u64,
+    size: usize,
+    local_cache: &LocalCache,
+    now_ns: i64,
+) -> Result<InlineReadResult, VfsError> {
+    if offset >= file_size || size == 0 {
+        return Ok(InlineReadResult::Ready(Vec::new()));
+    }
+    let to_read = (file_size - offset).min(size as u64) as usize;
+    let mut out = vec![0u8; to_read];
+    let mut missing: Vec<ChunkId> = Vec::new();
+    let mut missing_seen: HashSet<ChunkId> = HashSet::new();
+
+    let mut pos = offset;
+    let end = offset + to_read as u64;
+    while pos < end {
+        let out_idx = (pos - offset) as usize;
+        let remaining = end - pos;
+        if let Some(ext) = find_extent_containing(extents, pos) {
+            let take = (ext.end() - pos).min(remaining) as usize;
+            if let Some(chunk_id) = ext.chunk_id {
+                let chunk_off = ext.chunk_offset as u64 + (pos - ext.logical_offset);
+                let hit = local_cache.pread_chunk_with_ref_guard(
+                    &chunk_id,
+                    chunk_off,
+                    &mut out[out_idx..out_idx + take],
+                    now_ns,
+                )?;
+                if !hit && missing_seen.insert(chunk_id) {
+                    missing.push(chunk_id);
+                }
+            }
+            pos += take as u64;
+        } else {
+            let next_start = extents
+                .iter()
+                .find(|e| e.logical_offset > pos)
+                .map_or(end, |e| e.logical_offset.min(end));
+            pos = next_start.max(pos + 1);
+        }
+    }
+
+    if missing.is_empty() {
+        Ok(InlineReadResult::Ready(out))
+    } else {
+        Ok(InlineReadResult::MissingChunks(missing))
+    }
+}
+
+fn try_read_staged_inline(
+    stage: &StagedFile,
+    offset: u64,
+    size: usize,
+    local_cache: &LocalCache,
+    now_ns: i64,
+) -> Result<InlineReadResult, VfsError> {
+    if offset >= stage.staged_size || size == 0 {
+        return Ok(InlineReadResult::Ready(Vec::new()));
+    }
+    let to_read = (stage.staged_size - offset).min(size as u64) as usize;
+    let mut out = vec![0u8; to_read];
+    let mut missing: Vec<ChunkId> = Vec::new();
+    let mut missing_seen: HashSet<ChunkId> = HashSet::new();
+
+    let mut pos = offset;
+    let end = offset + to_read as u64;
+    while pos < end {
+        let out_idx = (pos - offset) as usize;
+        let remaining = (end - pos) as usize;
+
+        if let Some((_, d_end)) = find_dirty_containing(&stage.dirty_ranges, pos) {
+            let take = (d_end - pos).min(remaining as u64) as usize;
+            stage
+                .file
+                .read_exact_at(&mut out[out_idx..out_idx + take], pos)
+                .map_err(|e| VfsError::Io(format!("pread work file failed: {e}")))?;
+            pos += take as u64;
+            continue;
+        }
+
+        let next_dirty_start = next_dirty_after(&stage.dirty_ranges, pos).unwrap_or(end);
+        let seg_end = end.min(next_dirty_start);
+
+        if pos < stage.valid_base_len {
+            let base_limit = seg_end.min(stage.valid_base_len);
+            if let Some(ext) = find_extent_containing(&stage.base_extents, pos) {
+                let ext_take = (ext.end().min(base_limit) - pos) as usize;
+                if let Some(chunk_id) = ext.chunk_id {
+                    let chunk_off = ext.chunk_offset as u64 + (pos - ext.logical_offset);
+                    let hit = local_cache.pread_chunk_with_ref_guard(
+                        &chunk_id,
+                        chunk_off,
+                        &mut out[out_idx..out_idx + ext_take],
+                        now_ns,
+                    )?;
+                    if !hit && missing_seen.insert(chunk_id) {
+                        missing.push(chunk_id);
+                    }
+                }
+                pos += ext_take as u64;
+                continue;
+            }
+            // Sparse gap before the next base extent: advance only to the next base extent's
+            // logical_offset (clamped to `base_limit`), NOT all the way to `seg_end`!
+            let next_base = stage
+                .base_extents
+                .iter()
+                .find(|e| e.logical_offset > pos)
+                .map_or(base_limit, |e| e.logical_offset.min(base_limit));
+            pos = next_base.max(pos + 1);
+            continue;
+        }
+
+        pos = seg_end;
+    }
+
+    if missing.is_empty() {
+        Ok(InlineReadResult::Ready(out))
+    } else {
+        Ok(InlineReadResult::MissingChunks(missing))
     }
 }

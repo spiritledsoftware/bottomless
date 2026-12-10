@@ -15,7 +15,7 @@ use bottomless_core::vfs::{
     ByteRangeLock, ByteRangeLockKind, DEFAULT_VIRTUAL_CAPACITY_BYTES, FileAttr as VfsFileAttr,
     FileHandle as VfsFileHandle, FlockKind, FlockOp, InodeFlags, InodeId,
     LockOwner as VfsLockOwner, NodeKind, OpenFlags as VfsOpenFlags, OwnerUpdate, PrincipalId,
-    ROOT_INODE, SetAttr, StatFs, VFS_BLOCK_SIZE, Vfs, VfsError, XattrFlags,
+    ROOT_INODE, ReadOutcome, SetAttr, StatFs, VFS_BLOCK_SIZE, Vfs, VfsError, XattrFlags,
 };
 use fuser::{
     AccessFlags, BsdFileFlags, Errno, FileAttr as FuseFileAttr, FileHandle as FuseFileHandle,
@@ -275,6 +275,10 @@ impl BottomlessFs {
 
         let mut parents = HashMap::new();
         parents.insert(ROOT_INODE, ROOT_INODE);
+
+        // Wire `remote_rt`'s persistent handle into `Vfs` so inline cached/hydrated reads on
+        // `fuser-{i}` OS threads can still spawn background sequential prefetch onto `remote_rt`.
+        vfs.attach_remote_runtime(remote_rt.handle().clone());
 
         Ok(Self {
             vfs,
@@ -785,10 +789,24 @@ impl Filesystem for BottomlessFs {
         _lock_owner: Option<FuseLockOwner>,
         reply: ReplyData,
     ) {
-        // Inline local read; Vfs::read allows reading on any valid open regular-file handle
-        // (including O_WRONLY) so Linux FUSE_WRITEBACK_CACHE RMW page fills succeed.
-        match self.vfs.read(VfsFileHandle(fh.0), offset, size) {
-            Ok(data) => reply.data(&data),
+        // Inline local read on the FUSE worker thread; Vfs::try_read_inline allows reading on any
+        // valid open regular-file handle (including O_WRONLY) so Linux FUSE_WRITEBACK_CACHE RMW
+        // page fills succeed. Only cold Hydrate misses move `ReplyData` to `remote_rt` (DESIGN.md §9).
+        let vfs_fh = VfsFileHandle(fh.0);
+        match self.vfs.try_read_inline(vfs_fh, offset, size) {
+            Ok(ReadOutcome::Ready(data)) => reply.data(&data),
+            Ok(ReadOutcome::NeedsHydrate(missing_chunks)) => {
+                let vfs = self.vfs.clone();
+                self.spawn_remote(async move {
+                    match vfs
+                        .read_cold_async(vfs_fh, offset, size, missing_chunks)
+                        .await
+                    {
+                        Ok(data) => reply.data(&data),
+                        Err(err) => reply.error(vfs_error_to_errno(&err)),
+                    }
+                });
+            }
             Err(err) => reply.error(vfs_error_to_errno(&err)),
         }
     }

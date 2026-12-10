@@ -18,10 +18,11 @@ use bottomless_core::keystore::{
     EnvKeyStore, KeyStore, KeyfileKeyStore, OsKeychainKeyStore, RECOVERY_KEY_ENV_VAR,
 };
 use bottomless_core::lease::{LeaseError, LeaseManager};
-use bottomless_core::local_vfs::LocalVfs;
+use bottomless_core::local_vfs::{DEFAULT_SEAL_DEBOUNCE_NS, LocalVfs};
 use bottomless_core::manifest::{MANIFEST_REMOTE_PATH, VolumeManifest};
 use bottomless_core::packer::{Packer, PackerConfig};
 use bottomless_core::remote::{OpenDalRemoteStore, RemoteStore};
+use bottomless_core::space_manager::SpaceManagerConfig;
 use bottomless_core::vfs::{CasePolicy, Vfs};
 use bottomless_fuse::platform::unmount_path;
 use bottomless_fuse::{MountConfig, mount_volume};
@@ -646,10 +647,19 @@ async fn run_mount(args: MountArgs) -> Result<(), String> {
     }
 
     let local_vfs = Arc::new(
-        LocalVfs::open_with_keys(&vol_cfg.data_dir, keys, clock.clone())
-            .map_err(|e| e.to_string())?,
+        LocalVfs::open_with_runtime(
+            &vol_cfg.data_dir,
+            keys,
+            clock.clone(),
+            DEFAULT_SEAL_DEBOUNCE_NS,
+            remote.clone(),
+            SpaceManagerConfig::for_data_dir(&vol_cfg.data_dir),
+        )
+        .map_err(|e| e.to_string())?,
     );
     let vfs: Arc<dyn Vfs> = local_vfs.clone();
+
+    let evictor_handle = local_vfs.evictor().map(|ev| ev.spawn_background());
 
     let packer_and_handle = if !effective_readonly {
         let packer = Arc::new(
@@ -676,6 +686,9 @@ async fn run_mount(args: MountArgs) -> Result<(), String> {
         Err(err) => {
             if let Some((_, handle)) = packer_and_handle {
                 handle.shutdown().await;
+            }
+            if let Some(ev_handle) = evictor_handle {
+                ev_handle.shutdown().await;
             }
             return Err(err.to_string());
         }
@@ -706,6 +719,10 @@ async fn run_mount(args: MountArgs) -> Result<(), String> {
                 "warning: best-effort unmount flush failed (dirty data remains safely queued locally): {err}"
             );
         }
+    }
+
+    if let Some(ev_handle) = evictor_handle {
+        ev_handle.shutdown().await;
     }
 
     wait_res

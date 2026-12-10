@@ -1,5 +1,8 @@
 //! Platform-neutral VFS seam, identity types, and filename normalization.
 
+use std::future::Future;
+use std::pin::Pin;
+
 use icu_casemap::CaseMapper;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -458,6 +461,15 @@ pub fn fold_filename(name: &str, policy: CasePolicy) -> String {
     }
 }
 
+/// Outcome of an inline `Local Cache` read attempt on [`Vfs::try_read_inline`].
+#[derive(Debug, PartialEq, Eq)]
+pub enum ReadOutcome {
+    /// All requested bytes were served inline from `Local Cache` / `Inline Payload` / staging.
+    Ready(Vec<u8>),
+    /// One or more `Chunks` are evicted from `Local Cache` and must be hydrated asynchronously.
+    NeedsHydrate(Vec<ChunkId>),
+}
+
 /// Explicit platform-neutral VFS seam implemented by `bottomless-core` and
 /// consumed by mount adapters (`bottomless-fuse`, future FSKit / WinFsp).
 pub trait Vfs: Send + Sync {
@@ -469,6 +481,36 @@ pub trait Vfs: Send + Sync {
     fn readdirplus(&self, inode: InodeId, offset: u64) -> Result<Vec<DirEntryPlus>, VfsError>;
     fn open(&self, inode: InodeId, flags: OpenFlags) -> Result<OpenResult, VfsError>;
     fn read(&self, fh: FileHandle, offset: u64, size: u32) -> Result<Vec<u8>, VfsError>;
+
+    /// Attempt an inline read from `Local Cache` without blocking on remote `Hydrate`.
+    ///
+    /// Mount adapters call this directly on FUSE worker threads and only dispatch
+    /// [`Vfs::read_cold_async`] onto `remote_rt` when [`ReadOutcome::NeedsHydrate`] is returned.
+    fn try_read_inline(
+        &self,
+        fh: FileHandle,
+        offset: u64,
+        size: u32,
+    ) -> Result<ReadOutcome, VfsError> {
+        self.read(fh, offset, size).map(ReadOutcome::Ready)
+    }
+
+    /// Asynchronously `Hydrate` any missing `Chunks` for `(fh, offset, size)` and read the bytes.
+    fn read_cold_async(
+        &self,
+        fh: FileHandle,
+        offset: u64,
+        size: u32,
+        missing_chunks: Vec<ChunkId>,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, VfsError>> + Send + '_>> {
+        let _ = missing_chunks;
+        let res = self.read(fh, offset, size);
+        Box::pin(async move { res })
+    }
+
+    /// Attach the mount adapter's persistent `remote_rt` Tokio handle so inline reads on OS
+    /// worker threads can dispatch background sequential prefetch onto `remote_rt`.
+    fn attach_remote_runtime(&self, _handle: tokio::runtime::Handle) {}
     fn write(&self, fh: FileHandle, offset: u64, data: &[u8]) -> Result<u32, VfsError>;
     fn create(
         &self,

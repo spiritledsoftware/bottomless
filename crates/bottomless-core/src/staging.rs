@@ -474,7 +474,40 @@ pub fn compute_sealed_extents(
     local_cache: &LocalCache,
     keys: &VolumeKeys,
 ) -> Result<SealPlan, VfsError> {
+    compute_sealed_extents_with_hydrate(stage, local_cache, keys, &|_| Ok(()))
+}
+
+/// Like [`compute_sealed_extents`], but invokes `ensure_chunk(chunk_id)` lazily ONLY when a
+/// touched base `Chunk` must actually be read (never hydrating untouched spliced prefix/suffix
+/// extents).
+pub fn compute_sealed_extents_with_hydrate<F>(
+    stage: &StagedFile,
+    local_cache: &LocalCache,
+    keys: &VolumeKeys,
+    ensure_chunk: &F,
+) -> Result<SealPlan, VfsError>
+where
+    F: Fn(ChunkId) -> Result<(), VfsError>,
+{
     if stage.staged_size <= INLINE_MAX_BYTES as u64 {
+        let clip_len = stage.valid_base_len.min(stage.staged_size);
+        let mut hydrated = HashSet::new();
+        for ext in &stage.base_extents {
+            if ext.logical_offset >= clip_len {
+                break;
+            }
+            let overlap_end = ext.end().min(clip_len);
+            // Skip if this base extent slice is completely overwritten by `dirty_ranges`.
+            let fully_dirty = find_dirty_containing(&stage.dirty_ranges, ext.logical_offset)
+                .is_some_and(|(_, d_end)| d_end >= overlap_end);
+            if !fully_dirty
+                && let Some(cid) = ext.chunk_id
+                && hydrated.insert(cid)
+                && !local_cache.is_chunk_cached(&cid)
+            {
+                ensure_chunk(cid)?;
+            }
+        }
         let data = stage.read_at(0, stage.staged_size as usize, local_cache)?;
         return Ok(SealPlan::Inline(data));
     }
@@ -736,6 +769,7 @@ pub fn compute_sealed_extents(
                     dirty_ranges: &dirty_ranges,
                     staged_size,
                     pos: window_start,
+                    ensure_chunk,
                 };
 
                 let mut cdc = chunk_stream(reader);
@@ -796,16 +830,20 @@ pub fn compute_sealed_extents(
 
 /// Reader adapter feeding contiguous non-hole bytes from a staged file into `StreamCDC`,
 /// stopping cleanly (EOF) at any sparse hole so zero pages are never read or hashed.
-struct StagedWindowReader<'a> {
+struct StagedWindowReader<'a, F> {
     file: &'a File,
     local_cache: &'a LocalCache,
     base_extents: &'a [FileExtent],
     dirty_ranges: &'a [(u64, u64)],
     staged_size: u64,
     pos: u64,
+    ensure_chunk: &'a F,
 }
 
-impl Read for StagedWindowReader<'_> {
+impl<F> Read for StagedWindowReader<'_, F>
+where
+    F: Fn(ChunkId) -> Result<(), VfsError>,
+{
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if self.pos >= self.staged_size || buf.is_empty() {
             return Ok(0);
@@ -827,6 +865,9 @@ impl Read for StagedWindowReader<'_> {
         {
             let take = (ext.end().min(limit) - self.pos) as usize;
             let chunk_off = ext.chunk_offset as u64 + (self.pos - ext.logical_offset);
+            if !self.local_cache.is_chunk_cached(&chunk_id) {
+                (self.ensure_chunk)(chunk_id).map_err(io::Error::other)?;
+            }
             self.local_cache
                 .read_chunk_exact(&chunk_id, chunk_off, &mut buf[..take])
                 .map_err(io::Error::other)?;

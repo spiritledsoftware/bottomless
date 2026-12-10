@@ -43,6 +43,8 @@ pub struct BackendProfile {
     pub max_hydrates: usize,
     pub max_uploads: usize,
     pub if_not_exists: bool,
+    pub max_prefetch_window: usize,
+    pub max_coalesce_gap_bytes: u64,
 }
 
 impl BackendProfile {
@@ -52,6 +54,8 @@ impl BackendProfile {
         max_hydrates: 32,
         max_uploads: 8,
         if_not_exists: true,
+        max_prefetch_window: 4,
+        max_coalesce_gap_bytes: 128 * 1024,
     };
 
     /// Profile for S3-compatible remotes (AWS S3, Cloudflare R2, MinIO; `pack_target = 16 MiB`).
@@ -60,6 +64,8 @@ impl BackendProfile {
         max_hydrates: 16,
         max_uploads: 4,
         if_not_exists: true,
+        max_prefetch_window: 4,
+        max_coalesce_gap_bytes: 128 * 1024,
     };
 
     /// Profile for Backblaze B2 S3-compatible remotes (`pack_target = 16 MiB`, `if_not_exists = false`).
@@ -68,6 +74,8 @@ impl BackendProfile {
         max_hydrates: 16,
         max_uploads: 4,
         if_not_exists: false,
+        max_prefetch_window: 4,
+        max_coalesce_gap_bytes: 128 * 1024,
     };
 
     /// Profile for Google Drive remotes (`pack_target = 24 MiB`, `if_not_exists = false`).
@@ -76,6 +84,8 @@ impl BackendProfile {
         max_hydrates: 4,
         max_uploads: 2,
         if_not_exists: false,
+        max_prefetch_window: 8,
+        max_coalesce_gap_bytes: 256 * 1024,
     };
 }
 
@@ -115,7 +125,7 @@ impl RemoteError {
     /// HTTP 429 rate-limits) that should trip an offline circuit breaker, and `false` for semantic
     /// or permanent errors (`NotFound`, `AlreadyExists`, `InvalidGrant`, `PermissionDenied`,
     /// `Unsupported`, `Permanent`).
-    pub fn is_transport_or_availability(&self) -> bool {
+    pub const fn is_transport_or_availability(&self) -> bool {
         matches!(self, Self::RateLimited { .. } | Self::Backend(_))
     }
 }
@@ -180,6 +190,7 @@ impl From<opendal::Error> for RemoteError {
             | ErrorKind::ChecksumMismatch
             | ErrorKind::IsADirectory
             | ErrorKind::NotADirectory
+            | ErrorKind::IsSameFile
             | ErrorKind::Conflict => Self::Permanent(msg),
             _ if !err.is_temporary() => Self::Permanent(msg),
             _ => Self::Backend(msg),
@@ -1158,6 +1169,9 @@ impl RemoteStore for OpenDalRemoteStore {
 /// Optional tamper callback invoked on `get_range` responses in [`FaultInjectingRemoteStore`].
 pub type RangeTamperHook = Arc<dyn Fn(&str, Range<u64>, &mut Vec<u8>) + Send + Sync>;
 
+/// Optional fault-injection callback invoked before `get_range` in [`FaultInjectingRemoteStore`].
+pub type RangeFaultHook = Arc<dyn Fn(&str, Range<u64>) -> Option<RemoteError> + Send + Sync>;
+
 /// Snapshot of operation counts recorded by [`FaultInjectingRemoteStore`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct RemoteCallCounts {
@@ -1188,6 +1202,9 @@ pub struct FaultInjectingRemoteStore {
     fail_puts_remaining: AtomicUsize,
     fail_after_puts_remaining: AtomicUsize,
     range_tamper: Mutex<Option<RangeTamperHook>>,
+    range_fault_hook: Mutex<Option<RangeFaultHook>>,
+    range_fault_queue: Mutex<VecDeque<RemoteError>>,
+    range_get_delay: Mutex<Option<Duration>>,
 }
 
 impl fmt::Debug for FaultInjectingRemoteStore {
@@ -1215,6 +1232,9 @@ impl FaultInjectingRemoteStore {
             fail_puts_remaining: AtomicUsize::new(0),
             fail_after_puts_remaining: AtomicUsize::new(0),
             range_tamper: Mutex::new(None),
+            range_fault_hook: Mutex::new(None),
+            range_fault_queue: Mutex::new(VecDeque::new()),
+            range_get_delay: Mutex::new(None),
         }
     }
 
@@ -1267,6 +1287,38 @@ impl FaultInjectingRemoteStore {
     /// Install or clear a tamper hook invoked on every `get_range` response.
     pub fn set_range_get_tamper(&self, hook: Option<RangeTamperHook>) {
         *self.range_tamper.lock() = hook;
+    }
+
+    /// Install or clear a programmable fault hook invoked before `get_range`.
+    pub fn set_get_range_fault(&self, hook: Option<RangeFaultHook>) {
+        *self.range_fault_hook.lock() = hook;
+    }
+
+    /// Enqueue a sequence of [`RemoteError`]s to return on subsequent `get_range` calls.
+    pub fn queue_get_range_errors(&self, errors: impl IntoIterator<Item = RemoteError>) {
+        self.range_fault_queue.lock().extend(errors);
+    }
+
+    /// Clear any queued `get_range` errors.
+    pub fn clear_get_range_errors(&self) {
+        self.range_fault_queue.lock().clear();
+    }
+
+    /// Inject an optional artificial delay on `get_range` calls (useful for singleflight tests).
+    pub fn set_get_range_delay(&self, delay: Option<Duration>) {
+        *self.range_get_delay.lock() = delay;
+    }
+
+    /// Reset all recorded operation counters to zero.
+    pub fn reset_counts(&self) {
+        self.create_dir_calls.store(0, Ordering::SeqCst);
+        self.put_calls.store(0, Ordering::SeqCst);
+        self.put_if_not_exists_calls.store(0, Ordering::SeqCst);
+        self.get_calls.store(0, Ordering::SeqCst);
+        self.get_range_calls.store(0, Ordering::SeqCst);
+        self.exists_calls.store(0, Ordering::SeqCst);
+        self.list_calls.store(0, Ordering::SeqCst);
+        self.delete_calls.store(0, Ordering::SeqCst);
     }
 
     fn take_fault(counter: &AtomicUsize) -> bool {
@@ -1329,6 +1381,21 @@ impl RemoteStore for FaultInjectingRemoteStore {
 
     async fn get_range(&self, path: &str, range: Range<u64>) -> Result<Vec<u8>, RemoteError> {
         self.get_range_calls.fetch_add(1, Ordering::SeqCst);
+        let delay = *self.range_get_delay.lock();
+        if let Some(d) = delay
+            && !d.is_zero()
+        {
+            tokio::time::sleep(d).await;
+        }
+        if let Some(err) = self.range_fault_queue.lock().pop_front() {
+            return Err(err);
+        }
+        let fault_hook = self.range_fault_hook.lock().clone();
+        if let Some(hook) = fault_hook
+            && let Some(err) = hook(path, range.clone())
+        {
+            return Err(err);
+        }
         let mut bytes = self.inner.get_range(path, range.clone()).await?;
         let hook = self.range_tamper.lock().clone();
         if let Some(tamper) = hook {
