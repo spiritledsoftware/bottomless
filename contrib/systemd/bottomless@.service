@@ -1,0 +1,30 @@
+# Bottomless systemd --user template unit
+#
+# Mounts the configured Bottomless Volume `%i` at `%h/bottomless/%i`.
+# To customize paths or flags, either edit a copy or generate a Volume-specific unit with:
+#   bottomless service template --platform linux --volume <name> --mountpoint <path> \
+#     --output ~/.config/systemd/user/bottomless-<name>.service
+#
+# Zero secrets are stored in this file; Volume master keys and provider credentials
+# are read at runtime from the configured KeyStore (Secret Service by default).
+#
+# Install:
+#   mkdir -p ~/.config/systemd/user
+#   cp contrib/systemd/bottomless@.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now bottomless@default.service
+
+[Unit]
+Description=Bottomless Volume (%i)
+
+[Service]
+Type=simple
+UMask=0077
+ExecStart=/usr/local/bin/bottomless mount %i %h/bottomless/%i
+ExecStop=-/usr/local/bin/bottomless unmount %i
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+
+[Install]
+WantedBy=default.target

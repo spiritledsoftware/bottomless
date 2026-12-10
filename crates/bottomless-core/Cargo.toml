@@ -37,4 +37,9 @@ zeroize.workspace = true
 zstd.workspace = true
 
 [dev-dependencies]
+criterion.workspace = true
 tempfile.workspace = true
+
+[[bench]]
+name = "core_benchmarks"
+harness = false
