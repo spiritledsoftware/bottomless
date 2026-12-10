@@ -1,6 +1,6 @@
 //! Coalescing background Packer and encrypted `.bpack` uploader (DESIGN.md §5).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
@@ -310,7 +310,14 @@ impl Packer {
                 if remaining.is_empty() {
                     break;
                 }
-                return Err(PackerError::MissingLocalChunks(remaining.len()));
+                let attempted: HashSet<ChunkId> = candidates.iter().map(|c| c.chunk_id).collect();
+                let missing_attempted = remaining
+                    .iter()
+                    .filter(|(cid, _)| attempted.contains(cid))
+                    .count();
+                if missing_attempted > 0 {
+                    return Err(PackerError::MissingLocalChunks(missing_attempted));
+                }
             }
         }
 
@@ -424,7 +431,7 @@ impl Packer {
                 idx += 1;
             }
 
-            if !allow_partial_tail && batch_raw_bytes < pack_target {
+            if !allow_partial_tail && idx == candidates.len() && batch_raw_bytes < pack_target {
                 break;
             }
 

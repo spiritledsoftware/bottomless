@@ -3155,11 +3155,12 @@ fn op_commit_pack(conn: &Connection, req: CommitPackRequest) -> ExecOpResult {
     .map_err(sqlite_err)?;
 
     // 3. Per-`pending_generation` promotion (anti-livelock), scoped via `idx_pending_extents_chunk`.
-    let (promoted_inodes, mutations, dead_chunks) =
+    let (promoted_inodes, mutations, mut dead_chunks) =
         promote_ready_pending_inodes(conn, Some(&packed_chunk_ids))?;
 
     // 4. Filter `packed_chunk_ids` down to those STILL live and packed (excluding any chunks
-    //    superseded and deleted during promotion in step 3) for synchronous `local_chunks` Clean sync.
+    //    superseded and deleted during promotion in step 3) for synchronous `local_chunks` Clean
+    //    sync, and forward superseded chunks to `dead_chunks` so `LocalCache` unlinks them.
     let mut still_live_packed = Vec::with_capacity(packed_chunk_ids.len());
     {
         let mut stmt = conn
@@ -3172,6 +3173,8 @@ fn op_commit_pack(conn: &Connection, req: CommitPackRequest) -> ExecOpResult {
                 .map_err(sqlite_err)?;
             if exists.is_some() {
                 still_live_packed.push(cid);
+            } else {
+                dead_chunks.push(cid);
             }
         }
     }

@@ -1105,3 +1105,93 @@ async fn packer_tick_promotes_pure_sparse_pending_inode_with_zero_dirty_chunks()
     assert_eq!(has_pending, 0);
     assert_eq!(committed_size, 1024 * 1024);
 }
+
+#[tokio::test]
+async fn packer_quiet_target_multi_chunk_uploads_full_pack_and_leaves_tail_dirty() {
+    let (_tmp, clock, _keys, vfs) = setup_volume(15_000 * SEC_NS);
+    // Write three separate 200 KiB files (each < 500 KiB pack_target, total 600 KiB > 500 KiB)
+    write_and_seal_file(
+        &vfs,
+        b"c1.bin",
+        &deterministic_random_bytes(951, 200 * 1024),
+    );
+    write_and_seal_file(
+        &vfs,
+        b"c2.bin",
+        &deterministic_random_bytes(952, 200 * 1024),
+    );
+    write_and_seal_file(
+        &vfs,
+        b"c3.bin",
+        &deterministic_random_bytes(953, 200 * 1024),
+    );
+    assert_eq!(vfs.meta_store().list_dirty_chunks().unwrap().len(), 3);
+
+    let mem = Arc::new(OpenDalRemoteStore::in_memory().unwrap());
+    let fault_remote = Arc::new(
+        FaultInjectingRemoteStore::new(mem).with_profile(BackendProfile {
+            pack_target_bytes: 500 * 1024,
+            ..BackendProfile::LOCAL_OR_MEMORY
+        }),
+    );
+    let packer = Packer::new(vfs.clone(), fault_remote.clone(), stable_packer_config());
+
+    // Advance exactly to 10s quiet window (< 60s max age):
+    // First batch (400 KiB, 2 chunks) MUST upload even though 400 KiB < 500 KiB, and the
+    // final 200 KiB tail MUST remain dirty for future coalescing!
+    clock.advance_ns(10 * SEC_NS);
+    let summary = packer.tick().await.unwrap();
+    assert_eq!(summary.packs_uploaded, 1);
+    assert_eq!(summary.chunks_packed, 2);
+    assert_eq!(fault_remote.counts().put, 1);
+
+    let remaining = vfs.meta_store().list_dirty_chunks().unwrap();
+    assert_eq!(
+        remaining.len(),
+        1,
+        "200 KiB tail chunk must stay dirty for coalescing"
+    );
+    assert_eq!(remaining[0].1, 200 * 1024);
+}
+
+#[tokio::test]
+async fn packer_same_pack_two_pending_generations_cleans_up_superseded_chunk() {
+    let (_tmp, _clock, _keys, vfs) = setup_volume(16_000 * SEC_NS);
+    // Generation 1: 150 KiB random file (1 chunk C1)
+    let g1_data = deterministic_random_bytes(961, 150 * 1024);
+    let inode = write_and_seal_file(&vfs, b"evolve.bin", &g1_data);
+    let g1_chunks = vfs.meta_store().list_dirty_chunks().unwrap();
+    assert_eq!(g1_chunks.len(), 1);
+    let c1_id = g1_chunks[0].0;
+    let c1_path = vfs.local_cache().chunk_path(&c1_id);
+    assert!(c1_path.exists());
+
+    // Generation 2: overwrite + extend to 160 KiB (`size_2 >= size_1`, so G1 is preserved
+    // alongside G2 in `pending_file_extents` and BOTH C1 and C2 are dirty in `meta.db`!).
+    let g2_data = deterministic_random_bytes(962, 160 * 1024);
+    let open = vfs
+        .open(inode, OpenFlags(OpenFlags::READ.0 | OpenFlags::WRITE.0))
+        .unwrap();
+    vfs.write(open.fh, 0, &g2_data).unwrap();
+    vfs.release(open.fh).unwrap();
+    vfs.seal_all_now().unwrap();
+    assert_eq!(vfs.meta_store().list_dirty_chunks().unwrap().len(), 2);
+
+    // Pack BOTH C1 and C2 in a single `.bpack` via `Packer::flush()`:
+    // Promotion to G2 deletes C1 from `chunks`, and C1 must ALSO be removed from `local_chunks`
+    // and unlinked from disk so nothing stays stuck as `state = 1`!
+    let mem = Arc::new(OpenDalRemoteStore::in_memory().unwrap());
+    let packer = Packer::new(vfs.clone(), mem, stable_packer_config());
+    let summary = packer.flush().await.unwrap();
+    assert_eq!(summary.packs_uploaded, 1);
+
+    assert!(vfs.meta_store().list_dirty_chunks().unwrap().is_empty());
+    assert!(
+        vfs.local_cache().list_dirty_chunks().unwrap().is_empty(),
+        "superseded chunk C1 must not remain stuck in local_chunks with state = 1"
+    );
+    assert!(
+        !c1_path.exists(),
+        "superseded chunk C1 file must be unlinked from LocalCache"
+    );
+}
