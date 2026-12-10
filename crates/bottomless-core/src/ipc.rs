@@ -31,10 +31,12 @@ use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::circuit_breaker::BreakerState;
-use crate::lease::{LeaseManager, read_local_lease_state};
+use crate::lease::{LeaseError, LeaseManager, read_local_lease_state};
 use crate::local_vfs::LocalVfs;
 use crate::packer::{Packer, PackerError};
 use crate::pin::PinPropagator;
+use crate::remote::RemoteError;
+use crate::replicator::{Replicator, ReplicatorError};
 use crate::vfs::VfsError;
 
 /// Maximum `sun_path` length accepted by [`IpcServer::bind`] (`< 104 B` macOS limit).
@@ -387,7 +389,8 @@ pub trait IpcHandler: Send + Sync + 'static {
     ) -> Result<serde_json::Value, IpcHandlerError>;
 }
 
-/// Live Volume IPC handler wired to [`LocalVfs`], [`PinPropagator`], [`Packer`], and [`LeaseManager`].
+/// Live Volume IPC handler wired to [`LocalVfs`], [`PinPropagator`], [`Packer`], [`Replicator`],
+/// and [`LeaseManager`].
 pub struct VolumeIpcHandler {
     volume_name: String,
     mountpoint: Option<PathBuf>,
@@ -395,6 +398,7 @@ pub struct VolumeIpcHandler {
     vfs: Arc<LocalVfs>,
     pin_propagator: Arc<PinPropagator>,
     packer: Option<Arc<Packer>>,
+    replicator: Option<Arc<Replicator>>,
     lease_manager: Option<Arc<LeaseManager>>,
     unmount_tx: Option<UnmountRequestSender>,
     auth_error: Arc<RwLock<Option<String>>>,
@@ -423,10 +427,18 @@ impl VolumeIpcHandler {
             vfs,
             pin_propagator,
             packer,
+            replicator: None,
             lease_manager,
             unmount_tx,
             auth_error,
         }
+    }
+
+    /// Attach a [`Replicator`] so live IPC `flush` also ships metadata `.bwal`/snapshots after
+    /// `Packer::flush_cancellable` completes.
+    pub fn with_replicator(mut self, replicator: Arc<Replicator>) -> Self {
+        self.replicator = Some(replicator);
+        self
     }
 
     fn is_read_only(&self) -> bool {
@@ -1017,6 +1029,50 @@ impl VolumeIpcHandler {
                 return Err(IpcHandlerError::new("EIO", err.to_string()));
             }
         };
+        if let Some(ref replicator) = self.replicator {
+            if cancel.is_cancelled() {
+                return Err(IpcHandlerError::new("ECANCELED", "flush cancelled"));
+            }
+            progress.send(
+                "flush",
+                1,
+                2,
+                summary.bytes_uploaded,
+                summary.bytes_uploaded,
+                Some("flushing metadata WAL/snapshot to remote storage".into()),
+            );
+            let rep_res = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    return Err(IpcHandlerError::new("ECANCELED", "flush cancelled"));
+                }
+                r = replicator.flush() => r,
+            };
+            match rep_res {
+                Ok(_) => {
+                    self.set_auth_error(None);
+                }
+                Err(ReplicatorError::LeaseFenced)
+                | Err(ReplicatorError::Lease(LeaseError::Fenced { .. })) => {
+                    return Err(IpcHandlerError::new(
+                        "EROFS",
+                        "volume lease is fenced; metadata replication halted",
+                    ));
+                }
+                Err(ReplicatorError::Remote(RemoteError::InvalidGrant(msg)))
+                | Err(ReplicatorError::Lease(LeaseError::Remote(RemoteError::InvalidGrant(msg)))) =>
+                {
+                    self.set_auth_error(Some(msg.clone()));
+                    return Err(IpcHandlerError::new(
+                        "EIO",
+                        format!("remote authentication failed: {msg}"),
+                    ));
+                }
+                Err(err) => {
+                    return Err(IpcHandlerError::new("EIO", err.to_string()));
+                }
+            }
+        }
         progress.send(
             "flush",
             1,

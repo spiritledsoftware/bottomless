@@ -59,6 +59,17 @@ pub struct ReconcileStats {
     pub pin_states_updated: usize,
 }
 
+/// Snapshot of the replication fields persisted in `local.db`'s `local_state` table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocalReplicationState {
+    pub needs_full_snapshot: bool,
+    pub active_snap_gen: u64,
+    pub last_shipped_bwal_seq: u64,
+    pub last_shipped_frame: u32,
+    pub last_shipped_wal_salt1: u32,
+    pub last_shipped_wal_salt2: u32,
+}
+
 /// Authoritative `meta.db` state for a `Chunk`, used during mount-time `LocalCache` reconciliation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MetaChunkState {
@@ -994,6 +1005,113 @@ impl LocalCache {
             )
             .map_err(|e| VfsError::Io(format!("query local_state.lease_fenced failed: {e}")))?;
         Ok(fenced != 0)
+    }
+
+    /// Read the persisted WAL/snapshot replication cursor from `local.db`'s `local_state`.
+    pub fn replication_state(&self) -> Result<LocalReplicationState, VfsError> {
+        let conn = self.local_db.lock();
+        conn.query_row(
+            "SELECT needs_full_snapshot, active_snap_gen, last_shipped_bwal_seq,
+                    last_shipped_frame, last_shipped_wal_salt1, last_shipped_wal_salt2
+             FROM local_state WHERE id = 1",
+            [],
+            |r| {
+                let needs: i64 = r.get(0)?;
+                let snap_gen: i64 = r.get(1)?;
+                let bwal_seq: i64 = r.get(2)?;
+                let frame: i64 = r.get(3)?;
+                let salt1: i64 = r.get(4)?;
+                let salt2: i64 = r.get(5)?;
+                Ok(LocalReplicationState {
+                    needs_full_snapshot: needs != 0,
+                    active_snap_gen: snap_gen.max(0) as u64,
+                    last_shipped_bwal_seq: bwal_seq.max(0) as u64,
+                    last_shipped_frame: frame.max(0) as u32,
+                    last_shipped_wal_salt1: salt1 as u32,
+                    last_shipped_wal_salt2: salt2 as u32,
+                })
+            },
+        )
+        .map_err(|e| VfsError::Io(format!("query local_state replication fields failed: {e}")))
+    }
+
+    /// Durably persist `needs_full_snapshot` in `local.db` (`PRAGMA synchronous = FULL`).
+    pub fn set_needs_full_snapshot(&self, needs: bool) -> Result<(), VfsError> {
+        let conn = self.local_db.lock();
+        conn.execute(
+            "UPDATE local_state SET needs_full_snapshot = ?1 WHERE id = 1",
+            params![if needs { 1i64 } else { 0i64 }],
+        )
+        .map_err(|e| {
+            VfsError::Io(format!(
+                "update local_state.needs_full_snapshot failed: {e}"
+            ))
+        })?;
+        Ok(())
+    }
+
+    /// Reset WAL shipping cursor after a local `wal_checkpoint(TRUNCATE)` while keeping
+    /// `needs_full_snapshot = 1` durable (`PRAGMA synchronous = FULL`).
+    pub fn reset_wal_progress_keep_needs_snapshot(&self) -> Result<(), VfsError> {
+        let conn = self.local_db.lock();
+        conn.execute(
+            "UPDATE local_state
+             SET needs_full_snapshot = 1,
+                 last_shipped_frame = 0,
+                 last_shipped_wal_salt1 = 0,
+                 last_shipped_wal_salt2 = 0
+             WHERE id = 1",
+            [],
+        )
+        .map_err(|e| VfsError::Io(format!("reset local_state WAL progress failed: {e}")))?;
+        Ok(())
+    }
+
+    /// Durably advance the `.bwal` shipping cursor in `local.db` (`PRAGMA synchronous = FULL`)
+    /// after a remote `.bwal` PUT succeeds.
+    pub fn advance_bwal_progress(
+        &self,
+        bwal_seq: u64,
+        last_frame: u32,
+        salt1: u32,
+        salt2: u32,
+    ) -> Result<(), VfsError> {
+        let conn = self.local_db.lock();
+        conn.execute(
+            "UPDATE local_state
+             SET last_shipped_bwal_seq = ?1,
+                 last_shipped_frame = ?2,
+                 last_shipped_wal_salt1 = ?3,
+                 last_shipped_wal_salt2 = ?4
+             WHERE id = 1",
+            params![
+                bwal_seq as i64,
+                i64::from(last_frame),
+                i64::from(salt1),
+                i64::from(salt2),
+            ],
+        )
+        .map_err(|e| VfsError::Io(format!("advance local_state bwal progress failed: {e}")))?;
+        Ok(())
+    }
+
+    /// Durably clear `needs_full_snapshot = 0` and advance `active_snap_gen` in `local.db`
+    /// (`PRAGMA synchronous = FULL`) ONLY AFTER `.manifest.json.enc` is durable remotely.
+    pub fn complete_snapshot(&self, snap_gen: u64) -> Result<(), VfsError> {
+        let conn = self.local_db.lock();
+        conn.execute(
+            "UPDATE local_state
+             SET needs_full_snapshot = 0,
+                 active_snap_gen = ?1,
+                 last_shipped_bwal_seq = 0,
+                 last_shipped_frame = 0,
+                 last_shipped_wal_salt1 = 0,
+                 last_shipped_wal_salt2 = 0
+             WHERE id = 1",
+            params![snap_gen as i64],
+        )
+        .map_err(|e| VfsError::Io(format!("complete_snapshot local_state update failed: {e}")))?;
+        Ok(())
     }
 
     /// Synchronize `local_chunks` Clean/Dirty states in a single `local.db` transaction.

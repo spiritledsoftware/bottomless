@@ -23,6 +23,8 @@ pub mod meta_store;
 pub mod packer;
 pub mod pin;
 pub mod remote;
+pub mod replicator;
+pub mod restore;
 pub mod space_manager;
 pub mod staging;
 pub mod vfs;

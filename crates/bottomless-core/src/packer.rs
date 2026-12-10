@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use parking_lot::RwLock;
 use thiserror::Error;
-use tokio::sync::{Mutex as AsyncMutex, watch};
+use tokio::sync::{Mutex as AsyncMutex, Notify, watch};
 use tokio::task::JoinHandle;
 
 use crate::bpack::{BpackError, PackId, encode_pack, pack_remote_path};
@@ -169,6 +169,7 @@ pub struct Packer {
     lease_manager: Option<Arc<LeaseManager>>,
     circuit_breaker: Option<Arc<CircuitBreaker>>,
     auth_error: Option<Arc<RwLock<Option<String>>>>,
+    pack_commit_notify: Option<Arc<Notify>>,
     /// Serializes `tick()` / `flush()` passes so concurrent callers do not duplicate-pack
     /// the same Dirty Chunks. Never blocks `LocalVfs` reads, writes, or unlinks.
     run_lock: AsyncMutex<()>,
@@ -192,6 +193,7 @@ impl Packer {
             lease_manager: None,
             circuit_breaker: None,
             auth_error: None,
+            pack_commit_notify: None,
             run_lock: AsyncMutex::new(()),
         }
     }
@@ -214,6 +216,13 @@ impl Packer {
     /// successful remote operations).
     pub fn with_auth_error(mut self, auth_error: Arc<RwLock<Option<String>>>) -> Self {
         self.auth_error = Some(auth_error);
+        self
+    }
+
+    /// Attach a [`Notify`] signaled immediately after each committed Pack so the metadata
+    /// [`crate::replicator::Replicator`] ships an incremental `.bwal` batch right away.
+    pub fn with_pack_commit_notify(mut self, notify: Arc<Notify>) -> Self {
+        self.pack_commit_notify = Some(notify);
         self
     }
 
@@ -629,6 +638,9 @@ impl Packer {
             summary.bytes_uploaded = summary.bytes_uploaded.saturating_add(total_bytes);
             summary.promoted_inodes += commit_outcome.promoted_inodes.len();
             summary.pack_ids.push(pack_id);
+            if let Some(notify) = &self.pack_commit_notify {
+                notify.notify_one();
+            }
         }
 
         Ok(())

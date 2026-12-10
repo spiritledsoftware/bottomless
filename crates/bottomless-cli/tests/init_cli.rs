@@ -1078,3 +1078,175 @@ fn cli_live_mounted_volume_ipc_e2e() {
     let exit = guard.child.take().unwrap().wait().unwrap();
     assert!(exit.success(), "mount daemon exited with {exit}");
 }
+
+#[test]
+fn cli_flush_and_restore_e2e() {
+    use std::sync::Arc;
+
+    use bottomless_core::clock::SystemClock;
+    use bottomless_core::crypto::VolumeKeys;
+    use bottomless_core::local_vfs::LocalVfs;
+    use bottomless_core::vfs::{OpenFlags, PrincipalId, ROOT_INODE, Vfs};
+
+    let tmp = tempdir().unwrap();
+    let remote_dir = tmp.path().join("remote");
+    let config1_dir = tmp.path().join("config1");
+    let data1_dir = tmp.path().join("data1");
+
+    // 1. Initialize Volume via CLI
+    let init_out = Command::new(bottomless_bin())
+        .args([
+            "init",
+            "--name",
+            "src-vol",
+            "--remote",
+            &format!("file://{}", remote_dir.display()),
+            "--config-dir",
+            config1_dir.to_str().unwrap(),
+            "--data-dir",
+            data1_dir.to_str().unwrap(),
+            "--key-store",
+            "env",
+        ])
+        .output()
+        .expect("failed to execute bottomless init");
+    assert!(
+        init_out.status.success(),
+        "bottomless init failed: {}",
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+    let recovery_key = extract_recovery_key(&String::from_utf8_lossy(&init_out.stdout));
+    let master = MasterKey::from_recovery_key(&recovery_key).unwrap();
+    let app_cfg1 = AppConfig::load(&config1_dir.join("config.toml")).unwrap();
+    let vol_id = app_cfg1.volumes["src-vol"].volume_id;
+    let keys = VolumeKeys::derive(&master, &vol_id);
+
+    // 2. Write an inline file and a > 4 KiB chunked file, then flush (Pack + baseline snapshot)
+    {
+        let clock = Arc::new(SystemClock::new());
+        let vfs = LocalVfs::open_with_config(&data1_dir, keys.clone(), clock, 0).unwrap();
+        let owner = PrincipalId {
+            uid: 1000,
+            gid: 1000,
+        };
+        let rw = OpenFlags(OpenFlags::READ.0 | OpenFlags::WRITE.0);
+
+        let (_a1, h1) = vfs
+            .create(ROOT_INODE, b"hello.txt", 0o644, rw, owner)
+            .unwrap();
+        vfs.write(h1.fh, 0, b"hello-cli-restore").unwrap();
+        vfs.release(h1.fh).unwrap();
+
+        let (_a2, h2) = vfs
+            .create(ROOT_INODE, b"big.bin", 0o644, rw, owner)
+            .unwrap();
+        vfs.write(h2.fh, 0, &vec![0xABu8; 16 * 1024]).unwrap();
+        vfs.release(h2.fh).unwrap();
+        vfs.flush_all_staged().unwrap();
+    }
+
+    let flush1 = Command::new(bottomless_bin())
+        .args([
+            "flush",
+            "src-vol",
+            "--config-dir",
+            config1_dir.to_str().unwrap(),
+        ])
+        .env("BOTTOMLESS_RECOVERY_KEY", &recovery_key)
+        .output()
+        .expect("failed to execute bottomless flush #1");
+    assert!(
+        flush1.status.success(),
+        "bottomless flush #1 failed: {}",
+        String::from_utf8_lossy(&flush1.stderr)
+    );
+
+    // 3. Write another file so flush #2 ships an incremental `.bwal`
+    {
+        let clock = Arc::new(SystemClock::new());
+        let vfs = LocalVfs::open_with_config(&data1_dir, keys.clone(), clock, 0).unwrap();
+        let owner = PrincipalId {
+            uid: 1000,
+            gid: 1000,
+        };
+        let rw = OpenFlags(OpenFlags::READ.0 | OpenFlags::WRITE.0);
+        let (_a3, h3) = vfs
+            .create(ROOT_INODE, b"wal-note.txt", 0o644, rw, owner)
+            .unwrap();
+        vfs.write(h3.fh, 0, b"shipped-via-bwal").unwrap();
+        vfs.release(h3.fh).unwrap();
+    }
+
+    let flush2 = Command::new(bottomless_bin())
+        .args([
+            "flush",
+            "src-vol",
+            "--config-dir",
+            config1_dir.to_str().unwrap(),
+        ])
+        .env("BOTTOMLESS_RECOVERY_KEY", &recovery_key)
+        .output()
+        .expect("failed to execute bottomless flush #2");
+    assert!(
+        flush2.status.success(),
+        "bottomless flush #2 failed: {}",
+        String::from_utf8_lossy(&flush2.stderr)
+    );
+
+    // 4. Wipe local state and restore onto a brand-new host dir via `bottomless restore`
+    std::fs::remove_dir_all(&data1_dir).unwrap();
+    let config2_dir = tmp.path().join("config2");
+    let data2_dir = tmp.path().join("data2");
+
+    let restore_out = Command::new(bottomless_bin())
+        .args([
+            "restore",
+            "--name",
+            "restored-vol",
+            "--remote",
+            &format!("file://{}", remote_dir.display()),
+            "--config-dir",
+            config2_dir.to_str().unwrap(),
+            "--data-dir",
+            data2_dir.to_str().unwrap(),
+            "--key-store",
+            "env",
+        ])
+        .env("BOTTOMLESS_RECOVERY_KEY", &recovery_key)
+        .output()
+        .expect("failed to execute bottomless restore");
+    assert!(
+        restore_out.status.success(),
+        "bottomless restore failed: stdout={}, stderr={}",
+        String::from_utf8_lossy(&restore_out.stdout),
+        String::from_utf8_lossy(&restore_out.stderr)
+    );
+
+    let stdout = String::from_utf8_lossy(&restore_out.stdout);
+    assert!(stdout.contains("Restored Bottomless Volume 'restored-vol'"));
+    assert!(stdout.contains("Lease Epoch:      2"));
+    assert!(stdout.contains("1 .bwal replayed"));
+
+    // Verify restored config.toml, local.db epoch 2, and all 3 files in restored meta.db
+    let app_cfg2 = AppConfig::load(&config2_dir.join("config.toml")).unwrap();
+    assert_eq!(app_cfg2.volumes["restored-vol"].volume_id, vol_id);
+
+    let local_conn = open_local_db(&data2_dir.join("local.db")).unwrap();
+    let epoch: i64 = local_conn
+        .query_row(
+            "SELECT lease_epoch FROM local_state WHERE id = 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(epoch, 2);
+
+    let restored_vfs =
+        LocalVfs::open_with_keys(&data2_dir, keys, Arc::new(SystemClock::new())).unwrap();
+    let h_attr = restored_vfs.lookup(ROOT_INODE, b"hello.txt").unwrap();
+    assert_eq!(h_attr.size, b"hello-cli-restore".len() as u64);
+    let b_attr = restored_vfs.lookup(ROOT_INODE, b"big.bin").unwrap();
+    assert_eq!(b_attr.size, 16 * 1024);
+    let w_attr = restored_vfs.lookup(ROOT_INODE, b"wal-note.txt").unwrap();
+    assert_eq!(w_attr.size, b"shipped-via-bwal".len() as u64);
+}

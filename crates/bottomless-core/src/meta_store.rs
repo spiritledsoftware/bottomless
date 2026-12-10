@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::thread::{self, JoinHandle};
 
-use parking_lot::{Condvar, Mutex};
+use parking_lot::{Condvar, Mutex, RwLock, RwLockReadGuard};
 use rusqlite::{Connection, OpenFlags as SqliteOpenFlags, OptionalExtension, params};
 use smallvec::SmallVec;
 
@@ -69,14 +69,23 @@ pub struct HandleHooks {
     pub on_pending_pin_state_changed: OnPendingPinStateChanged,
 }
 
+/// Result of a quiesced `PRAGMA wal_checkpoint(TRUNCATE)` barrier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CheckpointResult {
+    pub busy: i64,
+    pub log: i64,
+    pub checkpointed: i64,
+}
+
 /// Read-only connection pool over `meta.db`.
 pub struct ReadPool {
     conns: Mutex<Vec<Connection>>,
     cvar: Condvar,
+    checkpoint_guard: Arc<RwLock<()>>,
 }
 
 impl ReadPool {
-    pub fn open(meta_db_path: &Path) -> Result<Self, VfsError> {
+    pub fn open(meta_db_path: &Path, checkpoint_guard: Arc<RwLock<()>>) -> Result<Self, VfsError> {
         let pool_size = thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(2)
@@ -103,16 +112,19 @@ impl ReadPool {
         Ok(Self {
             conns: Mutex::new(conns),
             cvar: Condvar::new(),
+            checkpoint_guard,
         })
     }
 
     pub fn checkout(&self) -> ReadConnGuard<'_> {
+        let checkpoint_read = self.checkpoint_guard.read();
         let mut guard = self.conns.lock();
         loop {
             if let Some(conn) = guard.pop() {
                 return ReadConnGuard {
                     pool: self,
                     conn: Some(conn),
+                    _checkpoint_read: checkpoint_read,
                 };
             }
             self.cvar.wait(&mut guard);
@@ -123,6 +135,8 @@ impl ReadPool {
 pub struct ReadConnGuard<'a> {
     pool: &'a ReadPool,
     conn: Option<Connection>,
+    // Declared after `conn` so `Drop` returns `conn` to the pool before releasing the read guard.
+    _checkpoint_read: RwLockReadGuard<'a, ()>,
 }
 
 impl std::ops::Deref for ReadConnGuard<'_> {
@@ -293,6 +307,7 @@ pub enum WriteOp {
         size: u64,
         mtime_ns: i64,
         ctime_ns: i64,
+        mark_uncommitted: bool,
     },
     SealChunks {
         inode: InodeId,
@@ -303,6 +318,7 @@ pub enum WriteOp {
         extents: Vec<FileExtent>,
         chunk_raw_lens: Vec<(ChunkId, u64)>,
         fdatasync_wal: bool,
+        mark_uncommitted: bool,
     },
     SealInline {
         inode: InodeId,
@@ -325,6 +341,7 @@ pub enum WriteOp {
         max_inodes: usize,
     },
     FsyncWal,
+    CheckpointTruncate,
 }
 
 /// Result payload returned by the writer thread.
@@ -332,6 +349,10 @@ pub enum WriteOp {
 pub enum WriteOutcome {
     Unit,
     Attr(CachedInode),
+    Created {
+        entry: CachedInode,
+        is_new: bool,
+    },
     Written(u32),
     /// Sealing was skipped because the inode was unlinked (`nlink == 0`) or deleted before commit.
     SkippedUnlinked,
@@ -342,6 +363,8 @@ pub enum WriteOutcome {
     PromotedInodes(Vec<InodeId>),
     PinOp(PinOpOutcome),
     PinPropagationBatch(PinPropagationBatchOutcome),
+    CheckpointTruncated(CheckpointResult),
+    FsyncWalLen(u64),
 }
 
 enum CacheMutation {
@@ -359,8 +382,8 @@ struct WriteTask {
 }
 
 impl WriteTask {
-    fn is_fsync_barrier(&self) -> bool {
-        matches!(self.op, WriteOp::FsyncWal)
+    fn is_barrier(&self) -> bool {
+        matches!(self.op, WriteOp::FsyncWal | WriteOp::CheckpointTruncate)
     }
 
     fn needs_post_commit_wal_sync(&self) -> bool {
@@ -380,6 +403,7 @@ impl WriteTask {
 /// Metadata store combining the dedicated SQLite writer thread, read-only connection pool,
 /// and 64-way sharded [`HotCache`].
 pub struct MetaStore {
+    meta_db_path: PathBuf,
     volume_id: VolumeId,
     case_policy: CasePolicy,
     read_pool: ReadPool,
@@ -427,7 +451,8 @@ impl MetaStore {
             (handle_hooks.on_dead_dirty_chunks)(dead_dirty);
         }
 
-        let read_pool = ReadPool::open(&meta_db_path)?;
+        let checkpoint_guard = Arc::new(RwLock::new(()));
+        let read_pool = ReadPool::open(&meta_db_path, checkpoint_guard.clone())?;
         let wal_path = wal_path_for(&meta_db_path);
         let (tx, rx) = mpsc::channel::<WriteTask>();
         let commit_batches = Arc::new(AtomicU64::new(0));
@@ -444,12 +469,14 @@ impl MetaStore {
                     writer_cache,
                     handle_hooks,
                     writer_batches,
+                    checkpoint_guard,
                     rx,
                 );
             })
             .map_err(|e| VfsError::Io(format!("failed to spawn meta writer thread: {e}")))?;
 
         Ok(Self {
+            meta_db_path,
             volume_id,
             case_policy,
             read_pool,
@@ -458,6 +485,14 @@ impl MetaStore {
             writer_handle: Some(writer_handle),
             commit_batches,
         })
+    }
+
+    pub fn meta_db_path(&self) -> &Path {
+        &self.meta_db_path
+    }
+
+    pub fn wal_path(&self) -> PathBuf {
+        wal_path_for(&self.meta_db_path)
     }
 
     pub const fn volume_id(&self) -> VolumeId {
@@ -953,10 +988,28 @@ impl MetaStore {
         Ok(out)
     }
 
-    /// Force `fdatasync(meta.db-wal)` via the dedicated writer thread.
-    pub fn fsync_wal(&self) -> Result<(), VfsError> {
-        let _ = self.submit(WriteOp::FsyncWal)?;
-        Ok(())
+    /// Force `fdatasync(meta.db-wal)` via the dedicated writer thread and return the exact
+    /// synced WAL byte length captured on the writer thread immediately after `sync_data()`.
+    pub fn fsync_wal(&self) -> Result<u64, VfsError> {
+        match self.submit(WriteOp::FsyncWal)? {
+            WriteOutcome::FsyncWalLen(len) => Ok(len),
+            _ => Err(VfsError::Io(
+                "unexpected writer outcome for fsync_wal".into(),
+            )),
+        }
+    }
+
+    /// Execute the DESIGN.md §8 quiesced `PRAGMA wal_checkpoint(TRUNCATE)` barrier:
+    /// acquires the exclusive `checkpoint_guard` across all `ReadPool` connections on the
+    /// dedicated writer thread, runs `PRAGMA wal_checkpoint(TRUNCATE)`, and strictly asserts
+    /// `busy == 0 && log == checkpointed`.
+    pub fn checkpoint_truncate_quiesced(&self) -> Result<CheckpointResult, VfsError> {
+        match self.submit(WriteOp::CheckpointTruncate)? {
+            WriteOutcome::CheckpointTruncated(res) => Ok(res),
+            _ => Err(VfsError::Io(
+                "unexpected writer outcome for checkpoint_truncate_quiesced".into(),
+            )),
+        }
     }
 
     /// Atomically commit an uploaded `.bpack` to `meta.db` (`packs` + `chunks` + `pending_generation`
@@ -1276,12 +1329,18 @@ fn wal_path_for(meta_db_path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
-fn fdatasync_wal(wal_path: &Path) -> Result<(), VfsError> {
+fn fdatasync_wal(wal_path: &Path) -> Result<u64, VfsError> {
     match OpenOptions::new().read(true).write(true).open(wal_path) {
-        Ok(file) => file
-            .sync_data()
-            .map_err(|e| VfsError::Io(format!("fdatasync(meta.db-wal) failed: {e}"))),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Ok(file) => {
+            file.sync_data()
+                .map_err(|e| VfsError::Io(format!("fdatasync(meta.db-wal) failed: {e}")))?;
+            let len = file
+                .metadata()
+                .map_err(|e| VfsError::Io(format!("stat(meta.db-wal) failed: {e}")))?
+                .len();
+            Ok(len)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
         Err(e) => Err(VfsError::Io(format!("open(meta.db-wal) failed: {e}"))),
     }
 }
@@ -1309,6 +1368,7 @@ fn sweep_orphaned_unlinked_inodes(conn: &mut Connection) -> Result<Vec<ChunkId>,
     Ok(dead_chunks)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn writer_loop(
     conn: Connection,
     wal_path: PathBuf,
@@ -1316,14 +1376,14 @@ fn writer_loop(
     cache: Arc<HotCache>,
     handle_hooks: HandleHooks,
     commit_batches: Arc<AtomicU64>,
+    checkpoint_guard: Arc<RwLock<()>>,
     rx: Receiver<WriteTask>,
 ) {
     let mut batch: Vec<WriteTask> = Vec::with_capacity(MAX_GROUP_COMMIT_BATCH);
 
     while let Ok(first) = rx.recv() {
-        if first.is_fsync_barrier() {
-            let res = fdatasync_wal(&wal_path).map(|()| WriteOutcome::Unit);
-            let _ = first.reply.send(res);
+        if first.is_barrier() {
+            execute_barrier_task(&conn, &wal_path, &checkpoint_guard, first);
             continue;
         }
 
@@ -1333,7 +1393,7 @@ fn writer_loop(
 
         while batch.len() < MAX_GROUP_COMMIT_BATCH {
             match rx.try_recv() {
-                Ok(task) if task.is_fsync_barrier() => {
+                Ok(task) if task.is_barrier() => {
                     pending_barrier = Some(task);
                     break;
                 }
@@ -1353,10 +1413,45 @@ fn writer_loop(
         );
 
         if let Some(barrier) = pending_barrier {
-            let res = fdatasync_wal(&wal_path).map(|()| WriteOutcome::Unit);
-            let _ = barrier.reply.send(res);
+            execute_barrier_task(&conn, &wal_path, &checkpoint_guard, barrier);
         }
     }
+}
+
+fn execute_barrier_task(
+    conn: &Connection,
+    wal_path: &Path,
+    checkpoint_guard: &RwLock<()>,
+    task: WriteTask,
+) {
+    let res = match task.op {
+        WriteOp::FsyncWal => fdatasync_wal(wal_path).map(WriteOutcome::FsyncWalLen),
+        WriteOp::CheckpointTruncate => {
+            let _guard = checkpoint_guard.write();
+            conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                Ok(CheckpointResult {
+                    busy: r.get(0)?,
+                    log: r.get(1)?,
+                    checkpointed: r.get(2)?,
+                })
+            })
+            .map_err(sqlite_err)
+            .and_then(|cp| {
+                if cp.busy != 0 || cp.log != cp.checkpointed {
+                    Err(VfsError::Io(format!(
+                        "quiesced PRAGMA wal_checkpoint(TRUNCATE) incomplete: busy={}, log={}, checkpointed={}",
+                        cp.busy, cp.log, cp.checkpointed
+                    )))
+                } else {
+                    Ok(WriteOutcome::CheckpointTruncated(cp))
+                }
+            })
+        }
+        _ => Err(VfsError::Io(
+            "unexpected non-barrier op in barrier handler".into(),
+        )),
+    };
+    let _ = task.reply.send(res);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1430,7 +1525,11 @@ fn execute_group_commit_batch(
                     let rb_err = conn
                         .execute_batch(&format!("ROLLBACK TO {sp}; RELEASE {sp}"))
                         .err();
-                    if is_create && let WriteOutcome::Attr(ref created) = op_ok.outcome {
+                    if is_create
+                        && let WriteOutcome::Created {
+                            entry: ref created, ..
+                        } = op_ok.outcome
+                    {
                         (handle_hooks.cancel_reservation)(created.attr.inode);
                     }
                     for inode in op_deletes.lock().drain(..) {
@@ -1445,7 +1544,11 @@ fn execute_group_commit_batch(
                         break;
                     }
                 } else {
-                    if is_create && let WriteOutcome::Attr(ref created) = op_ok.outcome {
+                    if is_create
+                        && let WriteOutcome::Created {
+                            entry: ref created, ..
+                        } = op_ok.outcome
+                    {
                         create_reservations.push(created.attr.inode);
                     }
                     if task_needs_wal_sync {
@@ -1848,7 +1951,15 @@ fn execute_write_op(
             size,
             mtime_ns,
             ctime_ns,
-        } => no_dead(op_sync_staged_attr(conn, inode, size, mtime_ns, ctime_ns)),
+            mark_uncommitted,
+        } => no_dead(op_sync_staged_attr(
+            conn,
+            inode,
+            size,
+            mtime_ns,
+            ctime_ns,
+            mark_uncommitted,
+        )),
         WriteOp::SealChunks {
             inode,
             size,
@@ -1858,6 +1969,7 @@ fn execute_write_op(
             extents,
             chunk_raw_lens,
             fdatasync_wal: _,
+            mark_uncommitted,
         } => op_seal_chunks(
             conn,
             inode,
@@ -1867,6 +1979,7 @@ fn execute_write_op(
             now_ns,
             &extents,
             &chunk_raw_lens,
+            mark_uncommitted,
         ),
         WriteOp::SealInline {
             inode,
@@ -1898,7 +2011,9 @@ fn execute_write_op(
         WriteOp::DrainPinPropagationBatch { max_inodes } => {
             op_drain_pin_propagation_batch(conn, max_inodes)
         }
-        WriteOp::FsyncWal => unreachable!("fsync barriers are handled outside batch execution"),
+        WriteOp::FsyncWal | WriteOp::CheckpointTruncate => {
+            unreachable!("barrier ops are handled outside batch execution")
+        }
     }
 }
 
@@ -2563,9 +2678,26 @@ fn op_create(
         let existing_entry = query_inode(conn, child_inode)?.ok_or(VfsError::NotFound)?;
         let (outcome, mutations) =
             if flags.contains(OpenFlags::TRUNCATE) && !existing_entry.is_chunked() {
-                op_truncate_on_open(conn, child_inode, now_ns)?
+                let (trunc_out, muts) = op_truncate_on_open(conn, child_inode, now_ns)?;
+                let entry = match trunc_out {
+                    WriteOutcome::Attr(e) => e,
+                    _ => existing_entry,
+                };
+                (
+                    WriteOutcome::Created {
+                        entry,
+                        is_new: false,
+                    },
+                    muts,
+                )
             } else {
-                (WriteOutcome::Attr(existing_entry), Vec::new())
+                (
+                    WriteOutcome::Created {
+                        entry: existing_entry,
+                        is_new: false,
+                    },
+                    Vec::new(),
+                )
             };
         (handle_hooks.reserve_on_create)(child_inode);
         return Ok((outcome, mutations));
@@ -2652,7 +2784,13 @@ fn op_create(
         CacheMutation::UpdateInode(parent_entry),
         CacheMutation::UpdateDentry(parent, folded, Some((inode, NodeKind::RegularFile))),
     ];
-    Ok((WriteOutcome::Attr(created), mutations))
+    Ok((
+        WriteOutcome::Created {
+            entry: created,
+            is_new: true,
+        },
+        mutations,
+    ))
 }
 
 fn op_mkdir(
@@ -3795,14 +3933,23 @@ fn op_sync_staged_attr(
     size: u64,
     mtime_ns: i64,
     ctime_ns: i64,
+    mark_uncommitted: bool,
 ) -> Result<(WriteOutcome, Vec<CacheMutation>), VfsError> {
     let mut entry = query_inode(conn, inode)?.ok_or(VfsError::NotFound)?;
     // DESIGN.md §5: fsync() updates inodes (size, mtime_ns, ctime_ns) WITHOUT mutating committed_*.
-    conn.execute(
-        "UPDATE inodes SET size = ?1, mtime_ns = ?2, ctime_ns = ?3 WHERE inode = ?4",
-        params![size as i64, mtime_ns, ctime_ns, inode.0 as i64],
-    )
-    .map_err(sqlite_err)?;
+    if mark_uncommitted {
+        conn.execute(
+            "UPDATE inodes SET size = ?1, mtime_ns = ?2, ctime_ns = ?3, ever_committed = 0 WHERE inode = ?4",
+            params![size as i64, mtime_ns, ctime_ns, inode.0 as i64],
+        )
+        .map_err(sqlite_err)?;
+    } else {
+        conn.execute(
+            "UPDATE inodes SET size = ?1, mtime_ns = ?2, ctime_ns = ?3 WHERE inode = ?4",
+            params![size as i64, mtime_ns, ctime_ns, inode.0 as i64],
+        )
+        .map_err(sqlite_err)?;
+    }
     entry.attr.size = size;
     entry.attr.mtime_ns = mtime_ns;
     entry.attr.ctime_ns = ctime_ns;
@@ -3822,28 +3969,49 @@ fn op_seal_chunks(
     now_ns: i64,
     extents: &[FileExtent],
     chunk_raw_lens: &[(ChunkId, u64)],
+    mark_uncommitted: bool,
 ) -> ExecOpResult {
+    struct SealInodeRow {
+        nlink: i64,
+        prev_pending_gen: i64,
+        pin_count: i64,
+        write_gen: i64,
+        has_pending: i64,
+        prev_pending_size: i64,
+        ever_committed: i64,
+    }
+
     let id = inode.0 as i64;
-    let row: Option<(i64, i64, i64, i64, i64, i64)> = conn
+    let row: Option<SealInodeRow> = conn
         .query_row(
-            "SELECT nlink, pending_generation, pin_count, write_generation, has_pending, pending_size
+            "SELECT nlink, pending_generation, pin_count, write_generation, has_pending, pending_size,
+                    ever_committed
              FROM inodes WHERE inode = ?1",
             [id],
             |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                ))
+                Ok(SealInodeRow {
+                    nlink: r.get(0)?,
+                    prev_pending_gen: r.get(1)?,
+                    pin_count: r.get(2)?,
+                    write_gen: r.get(3)?,
+                    has_pending: r.get(4)?,
+                    prev_pending_size: r.get(5)?,
+                    ever_committed: r.get(6)?,
+                })
             },
         )
         .optional()
         .map_err(sqlite_err)?;
 
-    let Some((nlink, prev_pending_gen, pin_count, write_gen, has_pending, prev_pending_size)) = row
+    let Some(SealInodeRow {
+        nlink,
+        prev_pending_gen,
+        pin_count,
+        write_gen,
+        has_pending,
+        prev_pending_size,
+        ever_committed,
+    }) = row
     else {
         return Ok(OpSuccess {
             outcome: WriteOutcome::SkippedUnlinked,
@@ -4001,19 +4169,22 @@ fn op_seal_chunks(
         }
     }
 
+    let new_ever_committed: i64 = if mark_uncommitted { 0 } else { ever_committed };
+
     // Update inode pending metadata; leave committed_*, file_extents, inline_payloads UNTOUCHED.
     conn.execute(
         "UPDATE inodes
          SET size = ?1, mtime_ns = ?2, ctime_ns = ?3,
              has_pending = 1, pending_size = ?1, pending_mtime_ns = ?2,
-             pending_generation = ?4, write_generation = ?5
-         WHERE inode = ?6",
+             pending_generation = ?4, write_generation = ?5, ever_committed = ?6
+         WHERE inode = ?7",
         params![
             size as i64,
             mtime_ns,
             ctime_ns,
             new_pending_gen,
             new_write_gen,
+            new_ever_committed,
             id,
         ],
     )

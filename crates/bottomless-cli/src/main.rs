@@ -21,11 +21,13 @@ use bottomless_core::ipc::{
 use bottomless_core::keystore::{
     EnvKeyStore, KeyStore, KeyfileKeyStore, OsKeychainKeyStore, RECOVERY_KEY_ENV_VAR,
 };
-use bottomless_core::lease::{LeaseError, LeaseManager};
+use bottomless_core::lease::{DEFAULT_LEASE_SETTLE_WINDOW, LeaseError, LeaseManager};
 use bottomless_core::local_vfs::{DEFAULT_SEAL_DEBOUNCE_NS, LocalVfs};
 use bottomless_core::manifest::{MANIFEST_REMOTE_PATH, VolumeManifest};
 use bottomless_core::packer::{Packer, PackerConfig};
 use bottomless_core::remote::{OpenDalRemoteStore, RemoteStore};
+use bottomless_core::replicator::{Replicator, ReplicatorConfig};
+use bottomless_core::restore::{RestoreOptions, restore_volume};
 use bottomless_core::space_manager::SpaceManagerConfig;
 use bottomless_core::vfs::{CasePolicy, Vfs};
 use bottomless_fuse::platform::unmount_path;
@@ -56,7 +58,7 @@ enum Commands {
     Mount(MountArgs),
     /// Unmount a mounted Bottomless Volume (by mountpoint path or Volume name)
     Unmount(UnmountArgs),
-    /// Seal staged writes and upload all Dirty Chunks to remote Packs
+    /// Seal staged writes and upload all Dirty Chunks and metadata WAL/snapshots to remote storage
     Flush(FlushArgs),
     /// Show live status for a mounted Bottomless Volume
     Status(StatusArgs),
@@ -68,6 +70,8 @@ enum Commands {
     Hydrate(HydrateArgs),
     /// Evict clean unpinned Chunks from Local Cache (by path or target cache byte budget)
     Evict(EvictArgs),
+    /// Restore a Bottomless Volume onto this host from remote object storage
+    Restore(RestoreArgs),
 }
 
 #[derive(Debug, Parser)]
@@ -355,6 +359,53 @@ struct EvictArgs {
     json: bool,
 }
 
+#[derive(Debug, Parser)]
+struct RestoreArgs {
+    /// Local Volume name to register in config.toml
+    #[arg(long, default_value = "default")]
+    name: String,
+
+    /// Remote storage URI (e.g. s3://bucket/prefix, b2://bucket/prefix, gdrive://folder, file:///path)
+    #[arg(long)]
+    remote: String,
+
+    /// Optional S3-compatible endpoint URL override (non-secret; stored in config.toml)
+    #[arg(long)]
+    s3_endpoint: Option<String>,
+
+    /// Optional S3-compatible region override (non-secret; stored in config.toml)
+    #[arg(long)]
+    s3_region: Option<String>,
+
+    /// Optional KeyStore account name for Google Drive OAuth credentials (non-secret)
+    #[arg(long)]
+    gdrive_account: Option<String>,
+
+    /// Override per-Volume local data directory
+    #[arg(long)]
+    data_dir: Option<PathBuf>,
+
+    /// Override configuration directory (defaults to platform config dir)
+    #[arg(long, env = "BOTTOMLESS_CONFIG_DIR")]
+    config_dir: Option<PathBuf>,
+
+    /// KeyStore backend used to store/load the Volume master key
+    #[arg(long, value_enum, default_value_t = KeyStoreArg::Keychain)]
+    key_store: KeyStoreArg,
+
+    /// Path to Argon2id-encrypted keyfile (used with --key-store keyfile)
+    #[arg(long)]
+    keyfile: Option<PathBuf>,
+
+    /// Environment variable holding the keyfile passphrase (used with --key-store keyfile)
+    #[arg(long, default_value = DEFAULT_PASSPHRASE_ENV)]
+    passphrase_env: String,
+
+    /// Allow stopping WAL replay at a `.bwal` sequence gap instead of failing
+    #[arg(long, default_value_t = false)]
+    allow_partial_wal: bool,
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -381,6 +432,7 @@ async fn run(cli: Cli) -> Result<(), String> {
         Commands::Unpin(args) => run_unpin(args).await,
         Commands::Hydrate(args) => run_hydrate(args).await,
         Commands::Evict(args) => run_evict(args).await,
+        Commands::Restore(args) => run_restore(args).await,
     }
 }
 
@@ -816,13 +868,20 @@ async fn run_mount(args: MountArgs) -> Result<(), String> {
     let pin_propagator = local_vfs.pin_propagator();
     let pin_handle = pin_propagator.clone().spawn_background();
 
-    let packer_and_handle = if !effective_readonly {
+    let bg_services = if !effective_readonly {
+        let replicator = Arc::new(Replicator::new(
+            local_vfs.clone(),
+            remote.clone(),
+            Arc::clone(&lease_manager),
+            ReplicatorConfig::default(),
+        ));
         let mut packer = Packer::new(
             local_vfs.clone(),
             remote,
             PackerConfig::for_data_dir(&vol_cfg.data_dir),
         )
-        .with_lease_manager(Arc::clone(&lease_manager));
+        .with_lease_manager(Arc::clone(&lease_manager))
+        .with_pack_commit_notify(replicator.pack_commit_notifier());
         if let Some(ref cb) = circuit_breaker {
             packer = packer.with_circuit_breaker(Arc::clone(cb));
         }
@@ -830,8 +889,9 @@ async fn run_mount(args: MountArgs) -> Result<(), String> {
             packer = packer.with_auth_error(Arc::clone(auth));
         }
         let packer = Arc::new(packer);
-        let handle = packer.clone().spawn_background();
-        Some((packer, handle))
+        let packer_handle = packer.clone().spawn_background();
+        let replicator_handle = replicator.clone().spawn_background();
+        Some((packer, packer_handle, replicator, replicator_handle))
     } else {
         None
     };
@@ -845,8 +905,9 @@ async fn run_mount(args: MountArgs) -> Result<(), String> {
         Ok(m) => m,
         Err(err) => {
             pin_handle.shutdown().await;
-            if let Some((_, handle)) = packer_and_handle {
-                handle.shutdown().await;
+            if let Some((_, packer_handle, _, replicator_handle)) = bg_services {
+                packer_handle.shutdown().await;
+                replicator_handle.shutdown().await;
             }
             if let Some(ev_handle) = evictor_handle {
                 ev_handle.shutdown().await;
@@ -862,23 +923,28 @@ async fn run_mount(args: MountArgs) -> Result<(), String> {
     // half-mounted daemon.
     let (ipc_unmount_tx, ipc_unmount_rx) = tokio::sync::mpsc::unbounded_channel();
     let socket_path = paths.ipc_socket_path(&args.volume);
-    let ipc_handler = Arc::new(VolumeIpcHandler::new(
+    let mut ipc_handler = VolumeIpcHandler::new(
         args.volume.clone(),
         Some(args.mountpoint.clone()),
         effective_readonly,
         local_vfs.clone(),
         pin_propagator,
-        packer_and_handle.as_ref().map(|(p, _)| Arc::clone(p)),
+        bg_services.as_ref().map(|(p, _, _, _)| Arc::clone(p)),
         Some(Arc::clone(&lease_manager)),
         Some(ipc_unmount_tx),
-    ));
+    );
+    if let Some((_, _, ref replicator, _)) = bg_services {
+        ipc_handler = ipc_handler.with_replicator(Arc::clone(replicator));
+    }
+    let ipc_handler = Arc::new(ipc_handler);
     let ipc_handle = match IpcServer::bind(&socket_path, ipc_handler) {
         Ok(h) => h,
         Err(err) => {
             let _ = tokio::task::spawn_blocking(move || mounted.unmount()).await;
             pin_handle.shutdown().await;
-            if let Some((_, handle)) = packer_and_handle {
-                handle.shutdown().await;
+            if let Some((_, packer_handle, _, replicator_handle)) = bg_services {
+                packer_handle.shutdown().await;
+                replicator_handle.shutdown().await;
             }
             if let Some(ev_handle) = evictor_handle {
                 ev_handle.shutdown().await;
@@ -918,11 +984,17 @@ async fn run_mount(args: MountArgs) -> Result<(), String> {
 
     pin_handle.shutdown().await;
 
-    if let Some((packer, handle)) = packer_and_handle {
-        handle.shutdown().await;
+    if let Some((packer, packer_handle, replicator, replicator_handle)) = bg_services {
+        packer_handle.shutdown().await;
         if let Err(err) = packer.flush().await {
             eprintln!(
-                "warning: best-effort unmount flush failed (dirty data remains safely queued locally): {err}"
+                "warning: best-effort unmount Pack flush failed (dirty data remains safely queued locally): {err}"
+            );
+        }
+        replicator_handle.shutdown().await;
+        if let Err(err) = replicator.flush().await {
+            eprintln!(
+                "warning: best-effort unmount metadata WAL replication failed (metadata remains safely in local WAL): {err}"
             );
         }
     }
@@ -1321,9 +1393,16 @@ async fn run_flush(args: FlushArgs) -> Result<(), String> {
         LocalVfs::open_with_keys(&vol_cfg.data_dir, keys, clock).map_err(|e| e.to_string())?,
     );
 
-    let packer = Packer::new(vfs, remote, PackerConfig::for_data_dir(&vol_cfg.data_dir))
-        .with_lease_manager(lease_manager);
+    let packer = Packer::new(
+        vfs.clone(),
+        remote.clone(),
+        PackerConfig::for_data_dir(&vol_cfg.data_dir),
+    )
+    .with_lease_manager(Arc::clone(&lease_manager));
     let summary = packer.flush().await.map_err(|e| e.to_string())?;
+
+    let replicator = Replicator::new(vfs, remote, lease_manager, ReplicatorConfig::default());
+    let rep_summary = replicator.flush().await.map_err(|e| e.to_string())?;
 
     if args.json {
         let report = FlushReport {
@@ -1341,13 +1420,121 @@ async fn run_flush(args: FlushArgs) -> Result<(), String> {
     }
 
     println!(
-        "Flushed Bottomless Volume '{}': sealed {} files, uploaded {} packs ({} chunks, {} bytes), promoted {} inodes",
+        "Flushed Bottomless Volume '{}': sealed {} files, uploaded {} packs ({} chunks, {} bytes), promoted {} inodes, snapshot={:?}, bwal={:?} ({} frames)",
         args.volume,
         summary.sealed_inodes,
         summary.packs_uploaded,
         summary.chunks_packed,
         summary.bytes_uploaded,
-        summary.promoted_inodes
+        summary.promoted_inodes,
+        rep_summary.snapshot_uploaded,
+        rep_summary.bwal_uploaded,
+        rep_summary.bwal_frames_shipped,
     );
+    Ok(())
+}
+
+async fn run_restore(args: RestoreArgs) -> Result<(), String> {
+    let clock = SystemClock::new();
+
+    let (keystore, key_store_config): (Option<Box<dyn KeyStore>>, KeyStoreConfig) =
+        match args.key_store {
+            KeyStoreArg::Keychain => (
+                Some(Box::new(OsKeychainKeyStore::new())),
+                KeyStoreConfig::Keychain,
+            ),
+            KeyStoreArg::Keyfile => {
+                let paths = PlatformPaths::resolve(args.config_dir.clone(), None)
+                    .map_err(|e| e.to_string())?;
+                let keyfile_path = args
+                    .keyfile
+                    .unwrap_or_else(|| paths.config_dir.join(format!("{}.key.json", args.name)));
+                let passphrase = std::env::var(&args.passphrase_env).map_err(|_| {
+                    format!(
+                        "keyfile passphrase environment variable '{}' is not set",
+                        args.passphrase_env
+                    )
+                })?;
+                if passphrase.is_empty() {
+                    return Err(format!(
+                        "keyfile passphrase environment variable '{}' must not be empty",
+                        args.passphrase_env
+                    ));
+                }
+                (
+                    Some(Box::new(KeyfileKeyStore::new(
+                        keyfile_path.clone(),
+                        passphrase,
+                    ))),
+                    KeyStoreConfig::Keyfile { path: keyfile_path },
+                )
+            }
+            KeyStoreArg::Env => (None, KeyStoreConfig::Env),
+        };
+
+    let env_keystore_fallback = EnvKeyStore::from_env();
+    let remote_keystore: Option<&dyn KeyStore> = match keystore.as_deref() {
+        Some(ks) => Some(ks),
+        None => Some(&env_keystore_fallback),
+    };
+    let remote = OpenDalRemoteStore::from_uri_with_keystore(
+        &args.remote,
+        remote_keystore,
+        args.s3_endpoint.as_deref(),
+        args.s3_region.as_deref(),
+        args.gdrive_account.as_deref(),
+        Some(&args.name),
+    )
+    .map_err(|e| e.to_string())?;
+
+    let mut opts = RestoreOptions::new(args.name, args.remote);
+    opts.config_dir = args.config_dir;
+    opts.data_dir = args.data_dir;
+    opts.key_store_config = key_store_config;
+    opts.s3_endpoint = args.s3_endpoint;
+    opts.s3_region = args.s3_region;
+    opts.gdrive_account = args.gdrive_account;
+    opts.allow_partial_wal = args.allow_partial_wal;
+    opts.settle_window = DEFAULT_LEASE_SETTLE_WINDOW;
+
+    let report = restore_volume(opts, &remote, keystore.as_deref(), &clock)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    println!("Restored Bottomless Volume '{}'", report.name);
+    println!("  Volume ID:        {}", report.volume_id);
+    println!(
+        "  Lease Epoch:      {} (holder {})",
+        report.new_epoch, report.new_holder_id
+    );
+    println!(
+        "  Source Snapshot:  epoch {} gen {} ({} .bwal replayed)",
+        report.source_epoch, report.source_snap_gen, report.replayed_bwals
+    );
+    if let Some(gap) = report.wal_gap_stopped_at {
+        eprintln!(
+            "warning: WAL replay stopped at missing sequence {gap:010}.bwal (--allow-partial-wal)"
+        );
+    }
+    println!(
+        "  Reconcile:        rolled_back={}, dropped_pending_extents={}, deleted_unpacked_chunks={}, swept_unlinked={}",
+        report.reconcile.rolled_back_inodes,
+        report.reconcile.dropped_pending_extents,
+        report.reconcile.deleted_unpacked_chunks,
+        report.reconcile.swept_unlinked_inodes,
+    );
+    println!("  Data Dir:         {}", report.data_dir.display());
+    println!("  Config File:      {}", report.config_path.display());
+
+    if !report.reconcile.unlinked_uncommitted_paths.is_empty() {
+        eprintln!(
+            "warning: unlinked {} never-committed file(s) whose Dirty Chunks were never uploaded:",
+            report.reconcile.unlinked_uncommitted_paths.len()
+        );
+        for p in &report.reconcile.unlinked_uncommitted_paths {
+            eprintln!("  - {p}");
+        }
+    }
+
     Ok(())
 }
