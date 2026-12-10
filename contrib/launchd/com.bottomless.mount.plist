@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Bottomless macOS LaunchAgent template
+
+  Replace the placeholder values (__VOLUME__, __MOUNTPOINT__, __LOG_FILE__, and binary path)
+  or generate a ready-to-install plist automatically with:
+    bottomless service template --platform macos --volume <name> --mountpoint <path> \
+      --output ~/Library/LaunchAgents/com.bottomless.mount.<name>.plist
+
+  Zero secrets are stored in this file; Volume master keys and provider credentials
+  are read at runtime from the configured KeyStore (macOS Keychain by default).
+
+  Load with:
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.bottomless.mount.<name>.plist
+  Unload with:
+    launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/com.bottomless.mount.<name>.plist
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.bottomless.mount.__VOLUME__</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/bin/bottomless</string>
+        <string>mount</string>
+        <string>__VOLUME__</string>
+        <string>__MOUNTPOINT__</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
+    <key>StandardOutPath</key>
+    <string>__LOG_FILE__</string>
+    <key>StandardErrorPath</key>
+    <string>__LOG_FILE__</string>
+    <key>ProcessType</key>
+    <string>Interactive</string>
+</dict>
+</plist>

@@ -19,6 +19,7 @@ bech32 = "0.11"
 blake3 = "1.8"
 chacha20poly1305 = "0.10"
 clap = { version = "4.5", features = ["derive", "env"] }
+criterion = { version = "0.5", default-features = false }
 fastcdc = "3.2"
 fuser = { git = "https://github.com/cberner/fuser", rev = "5654258d7f9ce3883ad2cb30063de732384252b3" }
 futures = { version = "0.3", default-features = false, features = ["std"] }
