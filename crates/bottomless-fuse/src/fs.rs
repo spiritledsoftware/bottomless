@@ -245,7 +245,7 @@ impl Drop for RemoteRuntime {
 pub struct BottomlessFs {
     vfs: Arc<dyn Vfs>,
     clock: Arc<dyn Clock>,
-    remote_rt: Arc<RemoteRuntime>,
+    remote_rt: RemoteRuntime,
     write_gen_tracker: WriteGenTracker,
     /// 64-shard per-inode lock serializing `FUSE_WRITE_CACHE` mtime preservation against
     /// concurrent `FUSE_SETATTR(mtime)` under Linux `FUSE_WRITEBACK_CACHE`.
@@ -311,7 +311,7 @@ impl BottomlessFs {
         Ok(Self {
             vfs,
             clock,
-            remote_rt: Arc::new(RemoteRuntime::new(remote_rt)),
+            remote_rt: RemoteRuntime::new(remote_rt),
             write_gen_tracker: WriteGenTracker::new(),
             mtime_locks: std::array::from_fn(|_| Mutex::new(())),
             parent_map: Mutex::new(parents),
@@ -999,19 +999,13 @@ impl Filesystem for BottomlessFs {
             reply.error(errno);
             return;
         }
-        #[cfg(target_os = "macos")]
-        let allowed_noreplace = RenameFlags::RENAME_EXCL;
-        #[cfg(target_os = "linux")]
-        let allowed_noreplace = RenameFlags::RENAME_NOREPLACE;
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        let allowed_noreplace = RenameFlags::empty();
-
-        let unsupported_flags = flags.difference(allowed_noreplace);
-        if !unsupported_flags.is_empty() {
-            reply.error(Errno::EINVAL);
-            return;
-        }
-        let no_replace = !allowed_noreplace.is_empty() && flags.contains(allowed_noreplace);
+        let no_replace = match parse_rename_flags(flags) {
+            Ok(no_replace) => no_replace,
+            Err(errno) => {
+                reply.error(errno);
+                return;
+            }
+        };
 
         let old_parent = InodeId(parent.0);
         let new_parent = InodeId(newparent.0);
@@ -1498,6 +1492,26 @@ pub fn translate_open_flags(raw: i32, strip_append: bool) -> VfsOpenFlags {
         out = out.union(VfsOpenFlags::EXCLUSIVE);
     }
     out
+}
+
+/// Validate FUSE rename flags and return whether no-replace semantics were requested.
+///
+/// Accepts `RENAME_EXCL` on macOS and `RENAME_NOREPLACE` on Linux; rejects all other flags
+/// (including `RENAME_SWAP`, `RENAME_EXCHANGE`, `RENAME_WHITEOUT`, and unknown bits) with
+/// `EINVAL`.
+pub fn parse_rename_flags(flags: RenameFlags) -> Result<bool, Errno> {
+    #[cfg(target_os = "macos")]
+    let allowed_noreplace = RenameFlags::RENAME_EXCL;
+    #[cfg(target_os = "linux")]
+    let allowed_noreplace = RenameFlags::RENAME_NOREPLACE;
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let allowed_noreplace = RenameFlags::empty();
+
+    let unsupported_flags = flags.difference(allowed_noreplace);
+    if !unsupported_flags.is_empty() {
+        return Err(Errno::EINVAL);
+    }
+    Ok(!allowed_noreplace.is_empty() && flags.contains(allowed_noreplace))
 }
 
 fn parse_xattr_flags(flags: i32) -> Result<XattrFlags, Errno> {

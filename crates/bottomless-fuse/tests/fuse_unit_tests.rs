@@ -532,27 +532,28 @@ fn plist_parser_rejects_non_string_value_without_stealing_later_key() {
     assert_eq!(parse_info_plist_version(malformed), None);
 }
 
-#[test]
-fn bottomless_fs_drop_inside_tokio_runtime_does_not_panic() {
+fn init_memory_volume_sync(
+    name: &str,
+    case_policy: CasePolicy,
+) -> (tempfile::TempDir, std::path::PathBuf, Arc<SystemClock>) {
     let tmp = tempdir().unwrap();
     let config_dir = tmp.path().join("cfg");
     let data_dir = tmp.path().join("data");
     let remote = OpenDalRemoteStore::from_uri("memory://").unwrap();
     let clock = Arc::new(SystemClock::new());
 
-    let outer_rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
+    let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
-    outer_rt.block_on(async {
+    rt.block_on(async {
         init_volume(
             InitOptions {
-                name: "drop-in-async".into(),
+                name: name.into(),
                 remote_uri: "memory://".into(),
                 config_dir: Some(config_dir),
                 data_dir: Some(data_dir.clone()),
-                case_policy: CasePolicy::Sensitive,
+                case_policy,
                 allow_spotlight: true,
                 key_store_config: bottomless_core::config::KeyStoreConfig::Env,
                 s3_endpoint: None,
@@ -565,7 +566,20 @@ fn bottomless_fs_drop_inside_tokio_runtime_does_not_panic() {
         )
         .await
         .unwrap();
+    });
+    (tmp, data_dir, clock)
+}
 
+#[test]
+fn bottomless_fs_drop_inside_tokio_runtime_does_not_panic() {
+    let (_tmp, data_dir, clock) = init_memory_volume_sync("drop-in-async", CasePolicy::Sensitive);
+
+    let outer_rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    outer_rt.block_on(async {
         let vfs: Arc<dyn Vfs> = Arc::new(LocalVfs::open(&data_dir, clock.clone()).unwrap());
         let fs = BottomlessFs::new(vfs, clock.clone(), MountConfig::new("drop-in-async")).unwrap();
         // Dropping `BottomlessFs` inside an active Tokio runtime must shut down `remote_rt`
@@ -589,13 +603,22 @@ fn apply_time_machine_exclusion_is_fast_and_sets_xattr_on_macos() {
         use std::ffi::CString;
         use std::os::unix::ffi::OsStrExt;
 
+        const EXPECTED_BPLIST: &[u8] = &[
+            0x62, 0x70, 0x6c, 0x69, 0x73, 0x74, 0x30, 0x30, 0x5f, 0x10, 0x11, 0x63, 0x6f, 0x6d,
+            0x2e, 0x61, 0x70, 0x70, 0x6c, 0x65, 0x2e, 0x62, 0x61, 0x63, 0x6b, 0x75, 0x70, 0x64,
+            0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x1c,
+        ];
+
         let c_path = CString::new(tmp.path().as_os_str().as_bytes()).unwrap();
-        let c_name = CString::new("com.apple.metadata:com_apple_backup_excludeItem").unwrap();
         let mut buf = [0u8; 128];
+        // SAFETY: `c_path` and the static C string are valid NUL-terminated pointers and `buf`
+        // is writable for `buf.len()` bytes.
         let n = unsafe {
             libc::getxattr(
                 c_path.as_ptr(),
-                c_name.as_ptr(),
+                c"com.apple.metadata:com_apple_backup_excludeItem".as_ptr(),
                 buf.as_mut_ptr().cast(),
                 buf.len(),
                 0,
@@ -603,10 +626,11 @@ fn apply_time_machine_exclusion_is_fast_and_sets_xattr_on_macos() {
             )
         };
         assert_eq!(
-            n, 61,
+            n,
+            EXPECTED_BPLIST.len() as isize,
             "expected 61-byte com.apple.backupd binary plist xattr"
         );
-        assert!(buf[..61].starts_with(b"bplist00"));
+        assert_eq!(&buf[..EXPECTED_BPLIST.len()], EXPECTED_BPLIST);
 
         let missing = tmp.path().join("does-not-exist");
         assert!(bottomless_fuse::platform::apply_time_machine_exclusion(&missing).is_err());
@@ -614,41 +638,60 @@ fn apply_time_machine_exclusion_is_fast_and_sets_xattr_on_macos() {
 }
 
 #[test]
-fn rename_noreplace_handles_new_existing_self_and_hardlink_targets() {
-    let tmp = tempdir().unwrap();
-    let config_dir = tmp.path().join("cfg");
-    let data_dir = tmp.path().join("data");
-    let remote = OpenDalRemoteStore::from_uri("memory://").unwrap();
-    let clock = Arc::new(SystemClock::new());
+fn parse_rename_flags_accepts_noreplace_and_rejects_unsupported_flags() {
+    use bottomless_fuse::fs::parse_rename_flags;
+    use fuser::{Errno, RenameFlags};
 
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    rt.block_on(async {
-        init_volume(
-            InitOptions {
-                name: "rename-excl".into(),
-                remote_uri: "memory://".into(),
-                config_dir: Some(config_dir),
-                data_dir: Some(data_dir.clone()),
-                case_policy: CasePolicy::Sensitive,
-                allow_spotlight: true,
-                key_store_config: bottomless_core::config::KeyStoreConfig::Env,
-                s3_endpoint: None,
-                s3_region: None,
-                gdrive_account: None,
-            },
-            &remote,
-            None,
-            clock.as_ref(),
-        )
-        .await
-        .unwrap();
-    });
+    assert_eq!(parse_rename_flags(RenameFlags::empty()), Ok(false));
+
+    let unknown = RenameFlags::from_bits_retain(0x80);
+    assert_eq!(parse_rename_flags(unknown), Err(Errno::EINVAL));
+
+    #[cfg(target_os = "macos")]
+    {
+        assert_eq!(parse_rename_flags(RenameFlags::RENAME_EXCL), Ok(true));
+        assert_eq!(
+            parse_rename_flags(RenameFlags::RENAME_SWAP),
+            Err(Errno::EINVAL)
+        );
+        assert_eq!(
+            parse_rename_flags(RenameFlags::RENAME_SWAP | RenameFlags::RENAME_EXCL),
+            Err(Errno::EINVAL)
+        );
+        assert_eq!(
+            parse_rename_flags(RenameFlags::RENAME_EXCL | unknown),
+            Err(Errno::EINVAL)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        assert_eq!(parse_rename_flags(RenameFlags::RENAME_NOREPLACE), Ok(true));
+        assert_eq!(
+            parse_rename_flags(RenameFlags::RENAME_EXCHANGE),
+            Err(Errno::EINVAL)
+        );
+        assert_eq!(
+            parse_rename_flags(RenameFlags::RENAME_WHITEOUT),
+            Err(Errno::EINVAL)
+        );
+        assert_eq!(
+            parse_rename_flags(RenameFlags::RENAME_NOREPLACE | RenameFlags::RENAME_EXCHANGE),
+            Err(Errno::EINVAL)
+        );
+        assert_eq!(
+            parse_rename_flags(RenameFlags::RENAME_NOREPLACE | unknown),
+            Err(Errno::EINVAL)
+        );
+    }
+}
+
+#[test]
+fn rename_noreplace_handles_new_existing_self_and_hardlink_targets() {
+    let (_tmp, data_dir, clock) = init_memory_volume_sync("rename-excl", CasePolicy::Sensitive);
 
     let vfs = LocalVfs::open(&data_dir, clock).unwrap();
-    let owner = bottomless_core::vfs::PrincipalId { uid: 0, gid: 0 };
+    let owner = PrincipalId { uid: 0, gid: 0 };
     let (a_attr, a_open) = vfs
         .create(
             ROOT_INODE,
@@ -708,4 +751,66 @@ fn rename_noreplace_handles_new_existing_self_and_hardlink_targets() {
         vfs.rename_noreplace(ROOT_INODE, b"b.txt", ROOT_INODE, b"b-link.txt"),
         Err(VfsError::AlreadyExists)
     ));
+}
+
+#[test]
+fn rename_noreplace_rejects_case_folded_collisions_on_case_insensitive_volume() {
+    let (_tmp, data_dir, clock) =
+        init_memory_volume_sync("rename-excl-ci", CasePolicy::Insensitive);
+
+    let vfs = LocalVfs::open(&data_dir, clock).unwrap();
+    let owner = PrincipalId { uid: 0, gid: 0 };
+    let (foo_attr, foo_open) = vfs
+        .create(
+            ROOT_INODE,
+            b"foo.txt",
+            0o644,
+            OpenFlags::WRITE.union(OpenFlags::CREATE),
+            owner,
+        )
+        .unwrap();
+    vfs.release(foo_open.fh).unwrap();
+
+    let (bar_attr, bar_open) = vfs
+        .create(
+            ROOT_INODE,
+            b"bar.txt",
+            0o644,
+            OpenFlags::WRITE.union(OpenFlags::CREATE),
+            owner,
+        )
+        .unwrap();
+    vfs.release(bar_open.fh).unwrap();
+
+    // Case-only self-rename (`foo.txt` -> `FOO.txt`) must fail with AlreadyExists under noreplace.
+    assert!(matches!(
+        vfs.rename_noreplace(ROOT_INODE, b"foo.txt", ROOT_INODE, b"FOO.txt"),
+        Err(VfsError::AlreadyExists)
+    ));
+    // Verify original stored spelling was not mutated.
+    let entries = vfs.readdir(ROOT_INODE, 0).unwrap();
+    assert!(entries.iter().any(|e| e.name == "foo.txt"));
+    assert!(!entries.iter().any(|e| e.name == "FOO.txt"));
+
+    // Cross-entry case-folded collision (`foo.txt` -> `BAR.txt` when `bar.txt` exists) must fail.
+    assert!(matches!(
+        vfs.rename_noreplace(ROOT_INODE, b"foo.txt", ROOT_INODE, b"BAR.txt"),
+        Err(VfsError::AlreadyExists)
+    ));
+    assert_eq!(
+        vfs.lookup(ROOT_INODE, b"foo.txt").unwrap().inode,
+        foo_attr.inode
+    );
+    assert_eq!(
+        vfs.lookup(ROOT_INODE, b"bar.txt").unwrap().inode,
+        bar_attr.inode
+    );
+
+    // Non-colliding target still succeeds.
+    vfs.rename_noreplace(ROOT_INODE, b"foo.txt", ROOT_INODE, b"baz.txt")
+        .unwrap();
+    assert_eq!(
+        vfs.lookup(ROOT_INODE, b"baz.txt").unwrap().inode,
+        foo_attr.inode
+    );
 }

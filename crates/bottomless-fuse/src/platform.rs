@@ -313,7 +313,8 @@ pub fn check_spotlight_status(mountpoint: &Path) -> Option<String> {
 
 /// Canonical macOS Time Machine exclusion extended attribute name.
 #[cfg(target_os = "macos")]
-const TIME_MACHINE_EXCLUDE_XATTR: &str = "com.apple.metadata:com_apple_backup_excludeItem";
+const TIME_MACHINE_EXCLUDE_XATTR: &std::ffi::CStr =
+    c"com.apple.metadata:com_apple_backup_excludeItem";
 
 /// Canonical binary plist (`bplist00`) value encoding `"com.apple.backupd"`,
 /// matching what `CSBackupSetItemExcluded` and `tmutil addexclusion` write.
@@ -340,12 +341,12 @@ pub fn apply_time_machine_exclusion(path: &Path) -> Result<(), String> {
 
         let c_path = CString::new(path.as_os_str().as_bytes())
             .map_err(|_| format!("path '{}' contains interior NUL byte", path.display()))?;
-        let c_name = CString::new(TIME_MACHINE_EXCLUDE_XATTR)
-            .expect("static Time Machine xattr name contains no NUL bytes");
+        // SAFETY: `c_path` and `TIME_MACHINE_EXCLUDE_XATTR` are valid NUL-terminated C strings
+        // and `TIME_MACHINE_EXCLUDE_BPLIST` is a valid static byte slice for the call duration.
         let rc = unsafe {
             libc::setxattr(
                 c_path.as_ptr(),
-                c_name.as_ptr(),
+                TIME_MACHINE_EXCLUDE_XATTR.as_ptr(),
                 TIME_MACHINE_EXCLUDE_BPLIST.as_ptr().cast(),
                 TIME_MACHINE_EXCLUDE_BPLIST.len(),
                 0,
