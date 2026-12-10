@@ -14,6 +14,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
+use std::time::Duration;
 
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
@@ -21,8 +22,9 @@ use thiserror::Error;
 
 use crate::bpack::{PackId, decode_chunk_record, decode_pack_footer, pack_remote_path};
 use crate::crypto::{ChunkId, VolumeId, VolumeKeys};
-use crate::lease::{list_verified_leases, read_local_lease_state, select_lease_winner};
+use crate::lease::{list_verified_leases, read_local_lease_state_readonly, select_lease_winner};
 use crate::manifest::{MANIFEST_REMOTE_PATH, VolumeManifest};
+use crate::meta_store::PACK_STATE_DRAINING_GRACE;
 use crate::remote::{RemoteLane, RemoteStore, with_remote_lane};
 
 /// Errors returned when `verify_volume` cannot open local metadata or encounters a fatal setup failure.
@@ -96,7 +98,10 @@ pub async fn verify_volume(
     full: bool,
 ) -> Result<VerifyReport, VerifyError> {
     let local_db_path = data_dir.join("local.db");
-    let local_lease = read_local_lease_state(&local_db_path)?;
+    let local_lease =
+        tokio::task::spawn_blocking(move || read_local_lease_state_readonly(&local_db_path))
+            .await
+            .map_err(|e| VerifyError::Join(e.to_string()))??;
 
     let mut report = VerifyReport {
         ok: false,
@@ -147,7 +152,7 @@ pub async fn verify_volume(
             }
         },
         Err(err) => {
-            let msg = format!("failed to fetch {MANIFEST_REMOTE_PATH}: {err}");
+            let msg = format!("failed to download {MANIFEST_REMOTE_PATH}: {err}");
             report.manifest_error = Some(msg.clone());
             report.errors.push(format!("manifest: {msg}"));
         }
@@ -157,12 +162,26 @@ pub async fn verify_volume(
     match list_verified_leases(remote, volume_id, keys).await {
         Ok(records) => match select_lease_winner(&records) {
             Some(winner) => {
-                report.lease_ok = true;
                 report.lease_winner_epoch = Some(winner.epoch);
                 report.lease_winner_holder = Some(winner.holder_id.to_string());
                 let remote_fenced = winner.epoch != local_lease.lease_epoch
                     || winner.holder_id != local_lease.lease_holder_id;
                 report.lease_fenced = local_lease.lease_fenced || remote_fenced;
+                if report.lease_fenced {
+                    report.lease_ok = false;
+                    let msg = format!(
+                        "local Lease (epoch={}, holder={}, local_fenced={}) is fenced by remote winner (epoch={}, holder={})",
+                        local_lease.lease_epoch,
+                        local_lease.lease_holder_id,
+                        local_lease.lease_fenced,
+                        winner.epoch,
+                        winner.holder_id
+                    );
+                    report.lease_error = Some(msg.clone());
+                    report.errors.push(format!("lease: {msg}"));
+                } else {
+                    report.lease_ok = true;
+                }
             }
             None => {
                 let msg = "no valid AEAD-authenticated Lease records found under meta/leases/"
@@ -259,6 +278,7 @@ pub async fn verify_volume(
 
     report.ok = report.manifest_ok
         && report.lease_ok
+        && !report.lease_fenced
         && report.dangling_extents == 0
         && report.missing_packs.is_empty()
         && report.corrupt_packs.is_empty()
@@ -306,7 +326,37 @@ fn verify_pack_bytes(
         return out;
     }
 
+    // Index authenticated footer entries before verifying individual chunks so any chunk whose
+    // metadata disagrees with the footer is counted ONLY in `corrupt_chunks` (never `chunks_verified`).
+    let footer_map: HashMap<ChunkId, (u64, u32, u32, u8)> = index
+        .entries
+        .iter()
+        .map(|e| {
+            (
+                e.chunk_id,
+                (e.pack_offset, e.pack_enc_len, e.raw_len, e.compression),
+            )
+        })
+        .collect();
+
     for chunk in live_chunks {
+        let footer_matches = matches!(
+            footer_map.get(&chunk.chunk_id),
+            Some(&(off, enc_len, raw_len, comp))
+                if off == chunk.pack_offset
+                    && enc_len == chunk.pack_enc_len
+                    && raw_len == chunk.raw_len
+                    && comp == chunk.compression
+        );
+        if !footer_matches {
+            let hex_id = chunk.chunk_id.to_hex();
+            out.corrupt_chunks.push(hex_id.clone());
+            out.errors.push(format!(
+                "chunk {hex_id} metadata in meta.db disagrees with authenticated footer in '{path}'"
+            ));
+            continue;
+        }
+
         let start = chunk.pack_offset as usize;
         let end = match start.checked_add(chunk.pack_enc_len as usize) {
             Some(e) if e <= pack_bytes.len() => e,
@@ -355,36 +405,6 @@ fn verify_pack_bytes(
         }
     }
 
-    // Verify footer entry metadata agrees with `meta.db` for every live chunk.
-    let footer_map: HashMap<ChunkId, (u64, u32, u32, u8)> = index
-        .entries
-        .iter()
-        .map(|e| {
-            (
-                e.chunk_id,
-                (e.pack_offset, e.pack_enc_len, e.raw_len, e.compression),
-            )
-        })
-        .collect();
-    for chunk in live_chunks {
-        match footer_map.get(&chunk.chunk_id) {
-            Some(&(off, enc_len, raw_len, comp))
-                if off == chunk.pack_offset
-                    && enc_len == chunk.pack_enc_len
-                    && raw_len == chunk.raw_len
-                    && comp == chunk.compression => {}
-            _ => {
-                let hex_id = chunk.chunk_id.to_hex();
-                if !out.corrupt_chunks.contains(&hex_id) {
-                    out.corrupt_chunks.push(hex_id.clone());
-                }
-                out.errors.push(format!(
-                    "chunk {hex_id} metadata in meta.db disagrees with authenticated footer in '{path}'"
-                ));
-            }
-        }
-    }
-
     out
 }
 
@@ -393,30 +413,50 @@ fn audit_meta_db(meta_db_path: &Path) -> Result<MetaAuditSnapshot, VerifyError> 
         meta_db_path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
+    conn.busy_timeout(Duration::from_millis(5_000))?;
 
-    let extents_checked: i64 = conn.query_row(
+    // Run all audit queries inside a single read transaction for snapshot consistency against live mounts.
+    let tx = conn.unchecked_transaction()?;
+
+    let extents_checked: i64 = tx.query_row(
         "SELECT COUNT(*) FROM file_extents WHERE chunk_id IS NOT NULL",
         [],
         |r| r.get(0),
     )?;
 
-    let dangling_extents: i64 = conn.query_row(
+    let dangling_extents: i64 = tx.query_row(
         "SELECT COUNT(*)
          FROM file_extents fe
          LEFT JOIN chunks c ON c.chunk_id = fe.chunk_id
          WHERE fe.chunk_id IS NOT NULL
-           AND (c.chunk_id IS NULL OR c.pack_id IS NULL)",
+           AND (c.chunk_id IS NULL OR c.pack_id IS NULL OR c.refcount <= 0)",
+        [],
+        |r| r.get(0),
+    )?;
+
+    let dangling_pending_extents: i64 = tx.query_row(
+        "SELECT COUNT(*)
+         FROM pending_file_extents pfe
+         LEFT JOIN chunks c ON c.chunk_id = pfe.chunk_id
+         WHERE pfe.chunk_id IS NOT NULL
+           AND (c.chunk_id IS NULL OR c.refcount <= 0)",
         [],
         |r| r.get(0),
     )?;
 
     let mut meta_errors = Vec::new();
+    if dangling_pending_extents > 0 {
+        meta_errors.push(format!(
+            "found {dangling_pending_extents} dangling pending_file_extents rows missing live chunks"
+        ));
+    }
     let mut referenced_packs: BTreeMap<PackId, u64> = BTreeMap::new();
     let mut chunks_by_pack: HashMap<PackId, Vec<LiveChunkMeta>> = HashMap::new();
 
-    // Check every live packed chunk (`refcount > 0 AND pack_id IS NOT NULL`) has a matching `packs` row.
-    let mut stmt = conn.prepare(
-        "SELECT c.chunk_id, c.pack_id, p.created_epoch, c.pack_offset, c.pack_enc_len,
+    // Check every live packed chunk (`refcount > 0 AND pack_id IS NOT NULL`) has a matching `packs`
+    // row and is not pointing into a `DrainingGrace` (`state = 2`) Pack.
+    let mut stmt = tx.prepare(
+        "SELECT c.chunk_id, c.pack_id, p.created_epoch, p.state, c.pack_offset, c.pack_enc_len,
                 c.raw_len, c.compression
          FROM chunks c
          LEFT JOIN packs p ON p.pack_id = c.pack_id
@@ -429,13 +469,14 @@ fn audit_meta_db(meta_db_path: &Path) -> Result<MetaAuditSnapshot, VerifyError> 
             r.get::<_, Option<i64>>(2)?,
             r.get::<_, Option<i64>>(3)?,
             r.get::<_, Option<i64>>(4)?,
-            r.get::<_, i64>(5)?,
+            r.get::<_, Option<i64>>(5)?,
             r.get::<_, i64>(6)?,
+            r.get::<_, i64>(7)?,
         ))
     })?;
 
     for row in rows {
-        let (cid_blob, pid_blob, epoch_opt, off_opt, enc_opt, raw_len, comp) = row?;
+        let (cid_blob, pid_blob, epoch_opt, state_opt, off_opt, enc_opt, raw_len, comp) = row?;
         let Ok(cid_arr): Result<[u8; 32], _> = cid_blob.try_into() else {
             meta_errors.push("invalid chunk_id byte length in chunks table".into());
             continue;
@@ -458,6 +499,13 @@ fn audit_meta_db(meta_db_path: &Path) -> Result<MetaAuditSnapshot, VerifyError> 
             ));
             continue;
         };
+        if state_opt == Some(PACK_STATE_DRAINING_GRACE) {
+            meta_errors.push(format!(
+                "live chunk {} references DrainingGrace Pack {} in packs table",
+                chunk_id.to_hex(),
+                pack_id.to_hex()
+            ));
+        }
         let (Some(pack_offset), Some(pack_enc_len)) = (off_opt, enc_opt) else {
             meta_errors.push(format!(
                 "live packed chunk {} is missing pack_offset/pack_enc_len",
@@ -479,6 +527,8 @@ fn audit_meta_db(meta_db_path: &Path) -> Result<MetaAuditSnapshot, VerifyError> 
                 compression: comp.max(0) as u8,
             });
     }
+    drop(stmt);
+    tx.finish()?;
 
     Ok(MetaAuditSnapshot {
         extents_checked: extents_checked.max(0) as u64,

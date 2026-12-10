@@ -7,22 +7,26 @@ use bottomless_core::circuit_breaker::CircuitBreaker;
 use bottomless_core::clock::{Clock, ManualClock};
 use bottomless_core::config::KeyStoreConfig;
 use bottomless_core::crypto::{VolumeId, VolumeKeys};
-use bottomless_core::db::open_local_db;
+use bottomless_core::db::{open_local_db, open_meta_db};
 use bottomless_core::gc::{
     DEFAULT_GC_GRACE_NS, DEFAULT_GC_MIN_PACK_AGE_NS, GcConfig, GcError, GcStepPoint, PackGc,
 };
 use bottomless_core::init::{InitOptions, init_volume};
 use bottomless_core::ipc::{IpcClient, IpcRequest, IpcServer, VolumeIpcHandler};
 use bottomless_core::keystore::{InMemoryKeyStore, KeyStore};
-use bottomless_core::lease::{LeaseManager, acquire_next_epoch};
+use bottomless_core::lease::{LEASE_REMOTE_PREFIX, LeaseManager, acquire_next_epoch};
 use bottomless_core::local_vfs::LocalVfs;
 use bottomless_core::manifest::{MANIFEST_REMOTE_PATH, VolumeManifest};
-use bottomless_core::meta_store::{PACK_STATE_ACTIVE, PACK_STATE_DRAINING_GRACE};
+use bottomless_core::meta_store::{
+    PACK_STATE_ACTIVE, PACK_STATE_COMPACTING, PACK_STATE_DRAINING_GRACE,
+};
 use bottomless_core::packer::{Packer, PackerConfig};
 use bottomless_core::remote::{
     BackendProfile, FaultInjectingRemoteStore, OpenDalRemoteStore, RemoteError, RemoteStore,
 };
-use bottomless_core::replicator::{Replicator, ReplicatorConfig};
+use bottomless_core::replicator::{
+    Replicator, ReplicatorConfig, snapshot_manifest_path, snapshots_prefix,
+};
 use bottomless_core::restore::{RestoreOptions, restore_volume};
 use bottomless_core::space_manager::SpaceManagerConfig;
 use bottomless_core::verify::verify_volume;
@@ -235,7 +239,7 @@ async fn repack_zero_local_cache_lru_pollution() {
     let env = setup_env("gc-zero-lru").await;
     let (vfs, _lm, packer, _rep, pack_gc) = open_services(&env);
 
-    // Create 4 files in one Pack: keep A (evicted) and B (cached), drop C and D (< 50% live).
+    // Create 4 files in one Pack: keep A (evicted) and B (cached), unlink C and D (< 50% live).
     let data_a = write_chunked_file(&vfs, "evicted_a.bin", 21, 64 * 1024);
     let data_b = write_chunked_file(&vfs, "cached_b.bin", 22, 64 * 1024);
     write_chunked_file(&vfs, "drop_c.bin", 23, 128 * 1024);
@@ -254,7 +258,7 @@ async fn repack_zero_local_cache_lru_pollution() {
         .chunk_id
         .unwrap();
 
-    // Evict chunk A from Local Cache so Step 2 must fetch it from remote P_old.
+    // Evict chunk A from Local Cache so Step 2 must download it from remote P_old.
     let evicted = vfs.local_cache().evict_clean_chunk(&cid_a).unwrap();
     assert!(evicted.is_some());
     assert!(!vfs.local_cache().is_chunk_cached(&cid_a));
@@ -610,12 +614,12 @@ async fn concurrent_unlink_during_step2_repack() {
 #[tokio::test]
 async fn concurrent_restore_from_older_retained_snapshot_barrier() {
     let env = setup_env("gc-snap-barrier").await;
-    let (vfs, _lm, packer, rep, pack_gc) = open_services(&env);
+    let (vfs, lm, packer, rep, pack_gc) = open_services(&env);
 
     // 1. Write 3 files -> Pack P_old, take retained Snapshot S1.
     let keep_data = write_chunked_file(&vfs, "keep.bin", 51, 64 * 1024);
-    write_chunked_file(&vfs, "drop1.bin", 52, 128 * 1024);
-    write_chunked_file(&vfs, "drop2.bin", 53, 128 * 1024);
+    let drop1_data = write_chunked_file(&vfs, "drop1.bin", 52, 128 * 1024);
+    let drop2_data = write_chunked_file(&vfs, "drop2.bin", 53, 128 * 1024);
     packer.flush().await.unwrap();
     rep.force_snapshot().await.unwrap(); // Snapshot S1 (pre-cutover)
 
@@ -631,10 +635,10 @@ async fn concurrent_restore_from_older_retained_snapshot_barrier() {
     assert_eq!(r1.packs_grace_stamped, 1);
     assert_eq!(r1.packs_deleted, 0);
 
-    // 3. Advance past 24h grace and take only 1 new snapshot S2 (so S1 is STILL retained because
-    //    default retention keeps 2 snapshots!). Step 6 MUST defer deletion of P_old!
+    // 3. Advance past 24h grace WITHOUT taking another snapshot yet: Step 4's `rep.flush()`
+    //    already created post-cutover Snapshot S2 (since 24h >= 6h snapshot interval), so the
+    //    retained set is `{S1 (pre-cutover), S2 (post-cutover)}`. Step 6 MUST defer deletion!
     env.clock.advance_ns(DEFAULT_GC_GRACE_NS + 10_000);
-    rep.force_snapshot().await.unwrap(); // S2 (retained set = {S1, S2})
 
     let r2 = pack_gc.run(false).await.unwrap();
     assert_eq!(r2.packs_deleted, 0);
@@ -643,6 +647,68 @@ async fn concurrent_restore_from_older_retained_snapshot_barrier() {
         env.remote.exists(&p_old_path).await.unwrap(),
         "P_old must NOT be deleted while pre-cutover snapshot S1 is still retained"
     );
+
+    // 3b. Actually restore from the older retained pre-cutover snapshot S1 while P_old is in
+    //     DrainingGrace after 24h grace expired: copy all remote objects EXCEPT S2 into a
+    //     snapshot-isolated remote store so `restore_volume` restores S1 directly and verify
+    //     100% of S1's bytes (keep.bin, drop1.bin, drop2.bin) read cleanly from P_old!
+    let s1_remote = Arc::new(OpenDalRemoteStore::in_memory().unwrap());
+    let manifest_bytes = env.remote.get(MANIFEST_REMOTE_PATH).await.unwrap();
+    s1_remote
+        .put(MANIFEST_REMOTE_PATH, manifest_bytes)
+        .await
+        .unwrap();
+    let snap_dir = snapshots_prefix(lm.local_epoch(), lm.local_holder_id());
+    for prefix in [LEASE_REMOTE_PREFIX, snap_dir.as_str(), "packs/"] {
+        for path in env.remote.list(prefix).await.unwrap() {
+            let canonical = path.trim_start_matches('/');
+            if canonical.ends_with('/')
+                || canonical.contains("00000002.")
+                || canonical.contains("/00000002/")
+            {
+                continue;
+            }
+            let bytes = env.remote.get(canonical).await.unwrap();
+            s1_remote.put(canonical, bytes).await.unwrap();
+        }
+    }
+    let s1_tmp = tempdir().unwrap();
+    let s1_data = s1_tmp.path().join("data");
+    let mut s1_opts =
+        RestoreOptions::new("restored-s1", "memory://").with_recovery_key(&env.recovery_key);
+    s1_opts.config_dir = Some(s1_tmp.path().join("config"));
+    s1_opts.data_dir = Some(s1_data.clone());
+    s1_opts.key_store_config = KeyStoreConfig::Env;
+    s1_opts.settle_window = Duration::ZERO;
+    let s1_restored = restore_volume(s1_opts, s1_remote.as_ref(), None, env.clock.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(s1_restored.source_snap_gen, 1);
+
+    let vfs_s1 = LocalVfs::open_with_runtime(
+        &s1_data,
+        env.keys.clone(),
+        env.clock.clone(),
+        0,
+        s1_remote.clone(),
+        SpaceManagerConfig::for_data_dir(&s1_data),
+    )
+    .unwrap();
+    for (name, expected) in [
+        (b"keep.bin".as_slice(), &keep_data),
+        (b"drop1.bin".as_slice(), &drop1_data),
+        (b"drop2.bin".as_slice(), &drop2_data),
+    ] {
+        let attr = vfs_s1.lookup(ROOT_INODE, name).unwrap();
+        let fh = vfs_s1.open(attr.inode, OpenFlags::READ).unwrap().fh;
+        let got = vfs_s1
+            .read_async(fh, 0, expected.len() as u32)
+            .await
+            .unwrap();
+        vfs_s1.release(fh).unwrap();
+        assert_eq!(&got, expected, "S1 restore bytes mismatch for {name:?}");
+    }
+    drop(vfs_s1);
 
     // 4. Take a second post-cutover snapshot S3 (pruning S1 so retained set = {S2, S3},
     //    all strictly post-dating cutover_commit_ns). Now Step 6 MUST delete P_old!
@@ -965,4 +1031,626 @@ async fn verify_volume_clean_tampered_manifest_missing_pack_and_corrupt_chunk() 
     assert!(!r_bad_mac.ok);
     assert!(!r_bad_mac.manifest_ok);
     assert!(r_bad_mac.manifest_error.is_some());
+}
+
+/// Wrapper `RemoteStore` that injects a higher-epoch `Lease` on the N-th `list("meta/leases/")`
+/// call to deterministically test pre-`DELETE` uncached `verify_lease()` fencing inside
+/// `sweep_orphans`.
+struct FencingOnNthLeaseListStore {
+    inner: Arc<FaultInjectingRemoteStore>,
+    volume_id: VolumeId,
+    keys: VolumeKeys,
+    clock: Arc<ManualClock>,
+    target_lease_list_call: usize,
+    lease_list_calls: AtomicUsize,
+    fenced: AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl RemoteStore for FencingOnNthLeaseListStore {
+    fn profile(&self) -> BackendProfile {
+        self.inner.profile()
+    }
+
+    async fn put(&self, path: &str, data: Vec<u8>) -> Result<(), RemoteError> {
+        self.inner.put(path, data).await
+    }
+
+    async fn put_if_not_exists(&self, path: &str, data: Vec<u8>) -> Result<bool, RemoteError> {
+        self.inner.put_if_not_exists(path, data).await
+    }
+
+    async fn get(&self, path: &str) -> Result<Vec<u8>, RemoteError> {
+        self.inner.get(path).await
+    }
+
+    async fn get_range(
+        &self,
+        path: &str,
+        range: std::ops::Range<u64>,
+    ) -> Result<Vec<u8>, RemoteError> {
+        self.inner.get_range(path, range).await
+    }
+
+    async fn exists(&self, path: &str) -> Result<bool, RemoteError> {
+        self.inner.exists(path).await
+    }
+
+    async fn list(&self, prefix: &str) -> Result<Vec<String>, RemoteError> {
+        if prefix == LEASE_REMOTE_PREFIX {
+            let n = self.lease_list_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == self.target_lease_list_call && !self.fenced.swap(true, Ordering::SeqCst) {
+                acquire_next_epoch(
+                    self.inner.as_ref(),
+                    self.volume_id,
+                    &self.keys,
+                    Uuid::new_v4(),
+                    self.clock.as_ref(),
+                    Duration::ZERO,
+                )
+                .await
+                .unwrap();
+            }
+        }
+        self.inner.list(prefix).await
+    }
+
+    async fn delete(&self, path: &str) -> Result<(), RemoteError> {
+        self.inner.delete(path).await
+    }
+
+    async fn create_dir(&self, path: &str) -> Result<(), RemoteError> {
+        self.inner.create_dir(path).await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fencing_at_step6_before_remote_delete_and_before_orphan_delete_halts_with_zero_deletes() {
+    // Part A: Fence at `GcStepPoint::BeforeRemoteDelete` in Step 6.
+    {
+        let env = setup_env("gc-fence-step6").await;
+        let (vfs, lm, packer, rep, _) = open_services(&env);
+
+        write_chunked_file(&vfs, "keep.bin", 81, 64 * 1024);
+        write_chunked_file(&vfs, "drop1.bin", 82, 128 * 1024);
+        write_chunked_file(&vfs, "drop2.bin", 83, 128 * 1024);
+        packer.flush().await.unwrap();
+        vfs.unlink(ROOT_INODE, b"drop1.bin").unwrap();
+        vfs.unlink(ROOT_INODE, b"drop2.bin").unwrap();
+
+        let p_old = vfs.meta_store().list_packs().unwrap()[0];
+        let p_old_path = pack_remote_path(p_old.created_epoch, p_old.pack_id);
+
+        env.clock.advance_ns(DEFAULT_GC_MIN_PACK_AGE_NS + 1_000);
+        let gc_base = PackGc::new(
+            vfs.clone(),
+            env.remote.clone(),
+            lm.clone(),
+            rep.clone(),
+            GcConfig {
+                retry_base_backoff: Duration::ZERO,
+                ..Default::default()
+            },
+        );
+        let r1 = gc_base.run(false).await.unwrap();
+        assert_eq!(r1.packs_compacted, 1);
+
+        // Expire grace and take 2 post-cutover snapshots so Step 6 reaches `BeforeRemoteDelete`.
+        env.clock.advance_ns(DEFAULT_GC_GRACE_NS + 10_000);
+        rep.force_snapshot().await.unwrap();
+        env.clock.advance_ns(1_000);
+        rep.force_snapshot().await.unwrap();
+
+        let remote_for_hook = env.remote.clone();
+        let keys_for_hook = env.keys.clone();
+        let clock_for_hook = env.clock.clone();
+        let vol_id = env.volume_id;
+        let fenced_gc = PackGc::new(
+            vfs.clone(),
+            env.remote.clone(),
+            lm.clone(),
+            rep.clone(),
+            GcConfig {
+                retry_base_backoff: Duration::ZERO,
+                ..Default::default()
+            },
+        )
+        .with_step_hook(Arc::new(move |pt| {
+            if pt == GcStepPoint::BeforeRemoteDelete {
+                let r = remote_for_hook.clone();
+                let k = keys_for_hook.clone();
+                let c = clock_for_hook.clone();
+                tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current().block_on(async move {
+                        acquire_next_epoch(
+                            r.as_ref(),
+                            vol_id,
+                            &k,
+                            Uuid::new_v4(),
+                            c.as_ref(),
+                            Duration::ZERO,
+                        )
+                        .await
+                        .unwrap();
+                    })
+                });
+            }
+            Ok(())
+        }));
+
+        let deletes_before = env.remote.counts().delete;
+        let err = fenced_gc.run(false).await.unwrap_err();
+        assert!(matches!(err, GcError::LeaseFenced));
+        assert_eq!(
+            env.remote.counts().delete,
+            deletes_before,
+            "Step 6 fencing at BeforeRemoteDelete must issue ZERO remote DELETEs"
+        );
+        assert!(env.remote.exists(&p_old_path).await.unwrap());
+    }
+
+    // Part B: Fence right before `sweep_orphans`'s `delete_batch_checked`.
+    {
+        let env = setup_env("gc-fence-orphan-del").await;
+        let (vfs, _lm, packer, rep, _gc) = open_services(&env);
+
+        write_chunked_file(&vfs, "alive.bin", 84, 64 * 1024);
+        packer.flush().await.unwrap();
+        rep.force_snapshot().await.unwrap();
+
+        let t0 = env.clock.now_ns();
+        let orphan_id = PackId::new_v7_at_ns(t0);
+        let orphan_path = pack_remote_path(1, orphan_id);
+        let dummy_chunk = vec![9u8; 8192];
+        let dummy_cid = env.keys.chunk_id(&dummy_chunk);
+        let enc = encode_pack(&env.keys, orphan_id, &[(dummy_cid, &dummy_chunk)]).unwrap();
+        env.remote.put(&orphan_path, enc.bytes).await.unwrap();
+
+        env.clock
+            .advance_ns(DEFAULT_GC_MIN_PACK_AGE_NS + 3600 * 1_000_000_000);
+
+        // Call #1: Step 1 `verify_lease_uncached`,
+        // Call #2: `sweep_orphans` entry `verify_lease_uncached`,
+        // Call #3: `sweep_orphans` `list_retained_snapshots`,
+        // Call #4: `delete_batch_checked` pre-DELETE `verify_lease_uncached` -> fence HERE!
+        let wrapped_remote = Arc::new(FencingOnNthLeaseListStore {
+            inner: env.remote.clone(),
+            volume_id: env.volume_id,
+            keys: env.keys.clone(),
+            clock: env.clock.clone(),
+            target_lease_list_call: 4,
+            lease_list_calls: AtomicUsize::new(0),
+            fenced: AtomicBool::new(false),
+        });
+        let lm_wrapped = Arc::new(
+            LeaseManager::open(
+                &env.data_dir,
+                wrapped_remote.clone(),
+                env.volume_id,
+                env.keys.clone(),
+                env.clock.clone(),
+            )
+            .unwrap()
+            .with_settle_window(Duration::ZERO),
+        );
+        let gc_wrapped = PackGc::new(
+            vfs.clone(),
+            wrapped_remote.clone(),
+            lm_wrapped,
+            rep.clone(),
+            GcConfig {
+                retry_base_backoff: Duration::ZERO,
+                ..Default::default()
+            },
+        );
+
+        let deletes_before = env.remote.counts().delete;
+        let err = gc_wrapped.run(true).await.unwrap_err();
+        assert!(matches!(err, GcError::LeaseFenced));
+        assert!(wrapped_remote.fenced.load(Ordering::SeqCst));
+        assert_eq!(
+            env.remote.counts().delete,
+            deletes_before,
+            "orphan sweep fencing right before delete_batch_checked must issue ZERO remote DELETEs"
+        );
+        assert!(env.remote.exists(&orphan_path).await.unwrap());
+    }
+}
+
+#[tokio::test]
+async fn orphan_sweep_preserves_bwal_only_packs_and_corrupt_snapshot_aborts_with_zero_deletes() {
+    let env = setup_env("gc-bwal-corrupt").await;
+    let (vfs, lm, packer, rep, pack_gc) = open_services(&env);
+
+    // 1. Create file 1 -> snapshot S1.
+    write_chunked_file(&vfs, "base.bin", 91, 64 * 1024);
+    packer.flush().await.unwrap();
+    rep.force_snapshot().await.unwrap(); // S1 (gen 1)
+
+    // 2. Create file 2 -> Pack P_bwal, ship `.bwal` ONLY (no new snapshot!).
+    write_chunked_file(&vfs, "bwal_only.bin", 92, 64 * 1024);
+    packer.flush().await.unwrap();
+    rep.flush().await.unwrap();
+
+    let packs = vfs.meta_store().list_packs().unwrap();
+    assert_eq!(packs.len(), 2);
+    let p_bwal = packs[1];
+    let p_bwal_path = pack_remote_path(p_bwal.created_epoch, p_bwal.pack_id);
+
+    // Remove `p_bwal` from local `meta.db` (simulating a Pack only referenced in S1's `.bwal`
+    // chain, not in S1's `.bsnap` and not in local `meta.db`), then age > 24h.
+    {
+        let meta_conn = open_meta_db(&env.data_dir.join("meta.db")).unwrap();
+        meta_conn
+            .execute(
+                "DELETE FROM chunks WHERE pack_id = ?1",
+                [p_bwal.pack_id.as_bytes().as_slice()],
+            )
+            .unwrap();
+        meta_conn
+            .execute(
+                "DELETE FROM packs WHERE pack_id = ?1",
+                [p_bwal.pack_id.as_bytes().as_slice()],
+            )
+            .unwrap();
+    }
+    env.clock
+        .advance_ns(DEFAULT_GC_MIN_PACK_AGE_NS + 3600 * 1_000_000_000);
+
+    // `sweep_orphans` MUST replay S1's `.bwal`, see `p_bwal`, and preserve it!
+    let sweep_rep = pack_gc.run(true).await.unwrap();
+    assert_eq!(sweep_rep.orphans_swept, 0);
+    assert!(
+        env.remote.exists(&p_bwal_path).await.unwrap(),
+        "Pack referenced only by a retained snapshot's .bwal MUST NOT be swept"
+    );
+
+    // 3. Plant an aged unreferenced orphan AND corrupt S1's retained snapshot manifest:
+    //    BOTH Step 6 and `sweep_orphans` must abort conservatively with `RetainedSnapshotError`
+    //    and ZERO remote `DELETE`s!
+    let orphan_id = PackId::new_v7_at_ns(env.clock.now_ns() - DEFAULT_GC_MIN_PACK_AGE_NS - 10_000);
+    let orphan_path = pack_remote_path(1, orphan_id);
+    let dummy_chunk = vec![3u8; 4096];
+    let dummy_cid = env.keys.chunk_id(&dummy_chunk);
+    let enc = encode_pack(&env.keys, orphan_id, &[(dummy_cid, &dummy_chunk)]).unwrap();
+    env.remote.put(&orphan_path, enc.bytes).await.unwrap();
+
+    // Tamper S1's `.manifest.json.enc`.
+    let snap_prefix = snapshots_prefix(lm.local_epoch(), lm.local_holder_id());
+    let snap_paths = env.remote.list(&snap_prefix).await.unwrap();
+    assert!(!snap_paths.is_empty());
+    let s1_manifest_path = snapshot_manifest_path(lm.local_epoch(), lm.local_holder_id(), 1);
+    let mut bad_manifest = env.remote.get(&s1_manifest_path).await.unwrap();
+    bad_manifest[0] ^= 0xFF;
+    env.remote
+        .put(&s1_manifest_path, bad_manifest)
+        .await
+        .unwrap();
+
+    // Test orphan sweep aborts conservatively with 0 DELETEs.
+    let deletes_before = env.remote.counts().delete;
+    let err = pack_gc.run(true).await.unwrap_err();
+    assert!(
+        matches!(err, GcError::RetainedSnapshotError(_)),
+        "expected RetainedSnapshotError on tampered manifest, got {err:?}"
+    );
+    assert_eq!(env.remote.counts().delete, deletes_before);
+    assert!(env.remote.exists(&orphan_path).await.unwrap());
+
+    // Also mark base pack as grace-expired `DrainingGrace` and verify Step 6 aborts with 0 DELETEs.
+    let p_base = packs[0];
+    {
+        let meta_conn = open_meta_db(&env.data_dir.join("meta.db")).unwrap();
+        meta_conn
+            .execute(
+                "UPDATE packs
+                 SET state = ?1, cutover_commit_ns = 1, grace_until_ns = 1, live_chunks = 0, live_raw_bytes = 0
+                 WHERE pack_id = ?2",
+                rusqlite::params![PACK_STATE_DRAINING_GRACE, p_base.pack_id.as_bytes().as_slice()],
+            )
+            .unwrap();
+    }
+    let deletes_before_s6 = env.remote.counts().delete;
+    let err_s6 = pack_gc.run(false).await.unwrap_err();
+    assert!(
+        matches!(err_s6, GcError::RetainedSnapshotError(_)),
+        "Step 6 must abort conservatively on tampered retained manifest, got {err_s6:?}"
+    );
+    assert_eq!(env.remote.counts().delete, deletes_before_s6);
+}
+
+#[tokio::test]
+async fn hard_crash_step0_recovers_compacting_state_in_meta_db() {
+    let env = setup_env("gc-step0-recovery").await;
+    let (vfs, _lm, packer, _rep, pack_gc) = open_services(&env);
+
+    write_chunked_file(&vfs, "steady.bin", 101, 64 * 1024);
+    packer.flush().await.unwrap();
+    let p = vfs.meta_store().list_packs().unwrap()[0];
+
+    // Simulate a hard crash leaving `state = 1 (Compacting)` and `cutover_commit_ns = NULL`
+    // directly in `meta.db`.
+    vfs.meta_store()
+        .mark_packs_compacting(vec![p.pack_id])
+        .unwrap();
+    assert_eq!(
+        vfs.meta_store()
+            .list_packs_by_state(PACK_STATE_COMPACTING)
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Running GC recovers `Compacting` back to `Active` in Step 0 (pack is < 24h and 100% live,
+    // so it stays `Active`).
+    let rep = pack_gc.run(false).await.unwrap();
+    assert_eq!(rep.packs_compacted, 0);
+    assert!(
+        vfs.meta_store()
+            .list_packs_by_state(PACK_STATE_COMPACTING)
+            .unwrap()
+            .is_empty()
+    );
+    let active = vfs
+        .meta_store()
+        .list_packs_by_state(PACK_STATE_ACTIVE)
+        .unwrap();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].pack_id, p.pack_id);
+}
+
+#[tokio::test]
+async fn verify_volume_fails_on_fenced_lease_and_pending_extents_and_zero_refcount() {
+    let env = setup_env("verify-invariants").await;
+    let (vfs, _lm, packer, _rep, _gc) = open_services(&env);
+
+    write_chunked_file(&vfs, "good.bin", 111, 64 * 1024);
+    packer.flush().await.unwrap();
+
+    // 1. Insert a dangling `pending_file_extents` row referencing a non-existent chunk -> fails!
+    let attr = vfs.lookup(ROOT_INODE, b"good.bin").unwrap();
+    let fake_cid = [0xABu8; 32];
+    {
+        let conn = open_meta_db(&env.data_dir.join("meta.db")).unwrap();
+        conn.execute(
+            "INSERT INTO pending_file_extents (inode, pending_generation, logical_offset, length, chunk_id, chunk_offset)
+             VALUES (?1, 1, 0, 4096, ?2, 0)",
+            rusqlite::params![attr.inode.0 as i64, fake_cid.as_slice()],
+        )
+        .unwrap();
+    }
+    let r_pending = verify_volume(
+        &env.data_dir,
+        env.remote.as_ref(),
+        env.volume_id,
+        &env.keys,
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(
+        !r_pending.ok,
+        "dangling pending_file_extents must fail verify"
+    );
+    assert!(
+        r_pending
+            .errors
+            .iter()
+            .any(|e| e.contains("pending_file_extents")),
+        "expected pending_file_extents error, got {:?}",
+        r_pending.errors
+    );
+
+    // Clean up pending_file_extents row, then corrupt `chunks.refcount = 0` for the live extent.
+    let cid = vfs.meta_store().read_extents(attr.inode).unwrap()[0]
+        .chunk_id
+        .unwrap();
+    {
+        let conn = open_meta_db(&env.data_dir.join("meta.db")).unwrap();
+        conn.execute("DELETE FROM pending_file_extents", [])
+            .unwrap();
+        conn.execute(
+            "UPDATE chunks SET refcount = 0 WHERE chunk_id = ?1",
+            [cid.as_bytes().as_slice()],
+        )
+        .unwrap();
+    }
+    let r_ref0 = verify_volume(
+        &env.data_dir,
+        env.remote.as_ref(),
+        env.volume_id,
+        &env.keys,
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(
+        !r_ref0.ok,
+        "file_extents pointing to refcount <= 0 must fail verify"
+    );
+    assert_eq!(r_ref0.dangling_extents, 1);
+
+    // Restore refcount = 1, then fence the Lease from Host B -> verify MUST fail with lease_ok=false!
+    {
+        let conn = open_meta_db(&env.data_dir.join("meta.db")).unwrap();
+        conn.execute(
+            "UPDATE chunks SET refcount = 1 WHERE chunk_id = ?1",
+            [cid.as_bytes().as_slice()],
+        )
+        .unwrap();
+    }
+    acquire_next_epoch(
+        env.remote.as_ref(),
+        env.volume_id,
+        &env.keys,
+        Uuid::new_v4(),
+        env.clock.as_ref(),
+        Duration::ZERO,
+    )
+    .await
+    .unwrap();
+
+    let r_fenced = verify_volume(
+        &env.data_dir,
+        env.remote.as_ref(),
+        env.volume_id,
+        &env.keys,
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(!r_fenced.ok, "fenced Lease must fail verify_volume");
+    assert!(!r_fenced.lease_ok, "fenced Lease must set lease_ok = false");
+    assert!(r_fenced.lease_fenced);
+    assert!(r_fenced.lease_error.is_some());
+    assert!(!r_fenced.errors.is_empty());
+}
+
+#[tokio::test]
+async fn ipc_gc_returns_erofs_on_readonly_or_fenced_and_rolls_back_compacting_on_cancel() {
+    let env = setup_env("gc-ipc-erofs-cancel").await;
+    let (vfs, lm, packer, rep, pack_gc) = open_services(&env);
+
+    // 1. Read-only mount handler returns `EROFS` for `IpcRequest::Gc`.
+    {
+        let sock_dir = tempdir().unwrap();
+        let sock_path = sock_dir.path().join("ro.sock");
+        let ro_handler = Arc::new(
+            VolumeIpcHandler::new(
+                "gc-ipc-erofs-cancel",
+                None,
+                true,
+                vfs.clone(),
+                vfs.pin_propagator(),
+                None,
+                Some(lm.clone()),
+                None,
+            )
+            .with_pack_gc(pack_gc.clone()),
+        );
+        let server = IpcServer::bind(&sock_path, ro_handler).unwrap();
+        let client = IpcClient::new(&sock_path);
+        let err = client
+            .request(
+                &IpcRequest::Gc {
+                    sweep_orphans: false,
+                },
+                |_| {},
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("EROFS"),
+            "read-only mount must return EROFS, got: {err}"
+        );
+        server.shutdown().await;
+    }
+
+    // 2. Cancellation during Step 2 repack rolls back `state = 1 (Compacting)` to `Active`!
+    write_chunked_file(&vfs, "keep_cancel.bin", 121, 64 * 1024);
+    write_chunked_file(&vfs, "drop_cancel1.bin", 122, 128 * 1024);
+    write_chunked_file(&vfs, "drop_cancel2.bin", 123, 128 * 1024);
+    packer.flush().await.unwrap();
+    vfs.unlink(ROOT_INODE, b"drop_cancel1.bin").unwrap();
+    vfs.unlink(ROOT_INODE, b"drop_cancel2.bin").unwrap();
+
+    // Evict the surviving chunk so Step 2 must perform a remote `get_range`, giving us a clean
+    // async window to trigger cancellation while the Pack is in `state = 1 (Compacting)`.
+    let attr = vfs.lookup(ROOT_INODE, b"keep_cancel.bin").unwrap();
+    let cid = vfs.meta_store().read_extents(attr.inode).unwrap()[0]
+        .chunk_id
+        .unwrap();
+    vfs.local_cache().evict_clean_chunk(&cid).unwrap();
+    env.clock.advance_ns(DEFAULT_GC_MIN_PACK_AGE_NS + 1_000);
+    env.remote
+        .set_get_range_delay(Some(Duration::from_millis(80)));
+
+    let sock_dir2 = tempdir().unwrap();
+    let sock_path2 = sock_dir2.path().join("rw.sock");
+    let rw_handler = Arc::new(
+        VolumeIpcHandler::new(
+            "gc-ipc-erofs-cancel",
+            None,
+            false,
+            vfs.clone(),
+            vfs.pin_propagator(),
+            Some(packer.clone()),
+            Some(lm.clone()),
+            None,
+        )
+        .with_replicator(rep.clone())
+        .with_pack_gc(pack_gc.clone()),
+    );
+    let server2 = IpcServer::bind(&sock_path2, rw_handler).unwrap();
+
+    // Send `IpcRequest::Gc` over raw Unix socket and disconnect mid-Step 2 (while `get_range`
+    // is sleeping 80ms) to trigger `CancellationToken::cancel()`.
+    {
+        use tokio::io::AsyncWriteExt;
+        let mut stream = tokio::net::UnixStream::connect(&sock_path2).await.unwrap();
+        let req_line = format!(
+            "{}\n",
+            serde_json::to_string(&IpcRequest::Gc {
+                sweep_orphans: false,
+            })
+            .unwrap()
+        );
+        stream.write_all(req_line.as_bytes()).await.unwrap();
+        stream.flush().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        drop(stream);
+    }
+
+    // Wait for the in-flight `get_range` + rollback to complete.
+    let mut rolled_back = false;
+    for _ in 0..40 {
+        if vfs
+            .meta_store()
+            .list_packs_by_state(PACK_STATE_COMPACTING)
+            .unwrap()
+            .is_empty()
+            && vfs
+                .meta_store()
+                .list_packs_by_state(PACK_STATE_ACTIVE)
+                .unwrap()
+                .len()
+                == 1
+        {
+            rolled_back = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    env.remote.set_get_range_delay(None);
+    assert!(
+        rolled_back,
+        "IPC disconnect cancellation must roll back Compacting Packs to Active"
+    );
+
+    // 3. Fenced mount returns `EROFS` for `IpcRequest::Gc`.
+    acquire_next_epoch(
+        env.remote.as_ref(),
+        env.volume_id,
+        &env.keys,
+        Uuid::new_v4(),
+        env.clock.as_ref(),
+        Duration::ZERO,
+    )
+    .await
+    .unwrap();
+    let client2 = IpcClient::new(&sock_path2);
+    let fenced_err = client2
+        .request(
+            &IpcRequest::Gc {
+                sweep_orphans: false,
+            },
+            |_| {},
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        fenced_err.to_string().contains("EROFS"),
+        "fenced mount must return EROFS, got: {fenced_err}"
+    );
+    server2.shutdown().await;
 }

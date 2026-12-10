@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use parking_lot::Mutex;
-use rusqlite::params;
+use rusqlite::{Connection, OpenFlags as SqliteOpenFlags, params};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -69,6 +69,26 @@ pub struct LocalLeaseState {
 /// Read the persisted Lease metadata from `local.db`.
 pub fn read_local_lease_state(local_db_path: &Path) -> Result<LocalLeaseState, LeaseError> {
     let conn = open_local_db(local_db_path)?;
+    read_local_lease_state_from_conn(&conn)
+}
+
+/// Read the persisted Lease metadata from `local.db` using a strictly read-only SQLite connection
+/// (`SQLITE_OPEN_READ_ONLY` + `PRAGMA busy_timeout = 5000`, never executing `PRAGMA journal_mode = WAL`)
+/// so concurrent read-only tools like `bottomless verify` never contend with a live mount.
+pub fn read_local_lease_state_readonly(
+    local_db_path: &Path,
+) -> Result<LocalLeaseState, LeaseError> {
+    let conn = Connection::open_with_flags(
+        local_db_path,
+        SqliteOpenFlags::SQLITE_OPEN_READ_ONLY | SqliteOpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(DbError::from)?;
+    conn.busy_timeout(Duration::from_millis(5_000))
+        .map_err(DbError::from)?;
+    read_local_lease_state_from_conn(&conn)
+}
+
+fn read_local_lease_state_from_conn(conn: &Connection) -> Result<LocalLeaseState, LeaseError> {
     let (epoch_i64, holder_str, verified_at_ns, fenced_i64): (i64, String, i64, i64) = conn
         .query_row(
             "SELECT lease_epoch, lease_holder_id, lease_verified_at_ns, lease_fenced

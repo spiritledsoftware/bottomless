@@ -13,6 +13,7 @@ use rusqlite::{Connection, OpenFlags as SqliteOpenFlags, OptionalExtension, para
 use smallvec::SmallVec;
 
 use crate::bpack::{PackChunkEntry, PackId};
+use crate::clock::Clock;
 use crate::crypto::{ChunkId, VolumeId};
 use crate::db::{STORAGE_KIND_CHUNKS, STORAGE_KIND_INLINE, open_meta_db};
 use crate::hot_cache::{CachedDentry, CachedInode, HotCache};
@@ -75,6 +76,8 @@ pub struct CheckpointResult {
     pub busy: i64,
     pub log: i64,
     pub checkpointed: i64,
+    /// Monotonic writer-thread timestamp sampled inside the quiesced checkpoint barrier.
+    pub checkpoint_ts_ns: i64,
 }
 
 /// Read-only connection pool over `meta.db`.
@@ -200,11 +203,14 @@ pub struct GcNewPackMeta {
 
 /// Request to atomically cut over compacted `P_old` Packs (or drain empty `live_chunks == 0` Packs)
 /// to `state = 2 (DrainingGrace)` in a single `meta.db` writer transaction.
+///
+/// The `cutover_commit_ns` timestamp is sampled monotonically on the dedicated writer thread
+/// inside `op_cutover_gc_pack` so every GC cutover is strictly totally ordered with respect to
+/// `checkpoint_truncate_quiesced()` snapshot checkpoints.
 #[derive(Debug, Clone)]
 pub struct GcCutoverRequest {
     pub old_pack_ids: Vec<PackId>,
     pub new_pack: Option<GcNewPackMeta>,
-    pub cutover_commit_ns: i64,
 }
 
 /// Outcome returned by [`MetaStore::cutover_gc_pack`].
@@ -493,6 +499,7 @@ impl MetaStore {
         data_dir: &Path,
         cache: Arc<HotCache>,
         handle_hooks: HandleHooks,
+        clock: Arc<dyn Clock>,
     ) -> Result<Self, VfsError> {
         let meta_db_path = data_dir.join("meta.db");
         let mut writer_conn =
@@ -516,6 +523,16 @@ impl MetaStore {
             (handle_hooks.on_dead_dirty_chunks)(dead_dirty);
         }
 
+        // Seed the writer thread's monotonic commit timestamp from any previously recorded
+        // `cutover_commit_ns` so checkpoints after a reopen strictly post-date prior cutovers.
+        let initial_commit_ts_ns: i64 = writer_conn
+            .query_row(
+                "SELECT COALESCE(MAX(cutover_commit_ns), 0) FROM packs",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(sqlite_err)?;
+
         let checkpoint_guard = Arc::new(RwLock::new(()));
         let read_pool = ReadPool::open(&meta_db_path, checkpoint_guard.clone())?;
         let wal_path = wal_path_for(&meta_db_path);
@@ -535,6 +552,8 @@ impl MetaStore {
                     handle_hooks,
                     writer_batches,
                     checkpoint_guard,
+                    clock,
+                    initial_commit_ts_ns,
                     rx,
                 );
             })
@@ -1129,11 +1148,15 @@ impl MetaStore {
         Ok(rows)
     }
 
-    /// Return the set of all `PackId`s currently present in `meta.db`'s `packs` table (all states).
+    /// Return the set of all `PackId`s currently referenced in `meta.db` (`packs` UNION `chunks`).
     pub fn list_all_referenced_pack_ids(&self) -> Result<HashSet<PackId>, VfsError> {
         let conn = self.read_pool.checkout();
         let mut stmt = conn
-            .prepare_cached("SELECT pack_id FROM packs")
+            .prepare_cached(
+                "SELECT pack_id FROM packs
+                 UNION
+                 SELECT DISTINCT pack_id FROM chunks WHERE pack_id IS NOT NULL",
+            )
             .map_err(sqlite_err)?;
         let mut out = HashSet::new();
         let rows = stmt
@@ -1608,6 +1631,12 @@ fn sweep_orphaned_unlinked_inodes(conn: &mut Connection) -> Result<Vec<ChunkId>,
     Ok(dead_chunks)
 }
 
+fn next_writer_ts(clock: &dyn Clock, last_commit_ts_ns: &mut i64) -> i64 {
+    let ts = clock.now_ns().max(last_commit_ts_ns.saturating_add(1));
+    *last_commit_ts_ns = ts;
+    ts
+}
+
 #[allow(clippy::too_many_arguments)]
 fn writer_loop(
     conn: Connection,
@@ -1617,13 +1646,22 @@ fn writer_loop(
     handle_hooks: HandleHooks,
     commit_batches: Arc<AtomicU64>,
     checkpoint_guard: Arc<RwLock<()>>,
+    clock: Arc<dyn Clock>,
+    mut last_commit_ts_ns: i64,
     rx: Receiver<WriteTask>,
 ) {
     let mut batch: Vec<WriteTask> = Vec::with_capacity(MAX_GROUP_COMMIT_BATCH);
 
     while let Ok(first) = rx.recv() {
         if first.is_barrier() {
-            execute_barrier_task(&conn, &wal_path, &checkpoint_guard, first);
+            execute_barrier_task(
+                &conn,
+                &wal_path,
+                &checkpoint_guard,
+                clock.as_ref(),
+                &mut last_commit_ts_ns,
+                first,
+            );
             continue;
         }
 
@@ -1649,11 +1687,20 @@ fn writer_loop(
             &cache,
             &handle_hooks,
             &commit_batches,
+            clock.as_ref(),
+            &mut last_commit_ts_ns,
             &mut batch,
         );
 
         if let Some(barrier) = pending_barrier {
-            execute_barrier_task(&conn, &wal_path, &checkpoint_guard, barrier);
+            execute_barrier_task(
+                &conn,
+                &wal_path,
+                &checkpoint_guard,
+                clock.as_ref(),
+                &mut last_commit_ts_ns,
+                barrier,
+            );
         }
     }
 }
@@ -1662,6 +1709,8 @@ fn execute_barrier_task(
     conn: &Connection,
     wal_path: &Path,
     checkpoint_guard: &RwLock<()>,
+    clock: &dyn Clock,
+    last_commit_ts_ns: &mut i64,
     task: WriteTask,
 ) {
     let res = match task.op {
@@ -1669,21 +1718,22 @@ fn execute_barrier_task(
         WriteOp::CheckpointTruncate => {
             let _guard = checkpoint_guard.write();
             conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
-                Ok(CheckpointResult {
-                    busy: r.get(0)?,
-                    log: r.get(1)?,
-                    checkpointed: r.get(2)?,
-                })
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
             })
             .map_err(sqlite_err)
-            .and_then(|cp| {
-                if cp.busy != 0 || cp.log != cp.checkpointed {
+            .and_then(|(busy, log, checkpointed)| {
+                if busy != 0 || log != checkpointed {
                     Err(VfsError::Io(format!(
-                        "quiesced PRAGMA wal_checkpoint(TRUNCATE) incomplete: busy={}, log={}, checkpointed={}",
-                        cp.busy, cp.log, cp.checkpointed
+                        "quiesced PRAGMA wal_checkpoint(TRUNCATE) incomplete: busy={busy}, log={log}, checkpointed={checkpointed}"
                     )))
                 } else {
-                    Ok(WriteOutcome::CheckpointTruncated(cp))
+                    let checkpoint_ts_ns = next_writer_ts(clock, last_commit_ts_ns);
+                    Ok(WriteOutcome::CheckpointTruncated(CheckpointResult {
+                        busy,
+                        log,
+                        checkpointed,
+                        checkpoint_ts_ns,
+                    }))
                 }
             })
         }
@@ -1702,6 +1752,8 @@ fn execute_group_commit_batch(
     cache: &HotCache,
     handle_hooks: &HandleHooks,
     commit_batches: &AtomicU64,
+    clock: &dyn Clock,
+    last_commit_ts_ns: &mut i64,
     batch: &mut Vec<WriteTask>,
 ) {
     if let Err(e) = conn.execute_batch("BEGIN IMMEDIATE") {
@@ -1758,7 +1810,14 @@ fn execute_group_commit_batch(
             on_pending_pin_state_changed: handle_hooks.on_pending_pin_state_changed.clone(),
         };
 
-        match execute_write_op(conn, case_policy, &tracked_hooks, task.op) {
+        match execute_write_op(
+            conn,
+            case_policy,
+            &tracked_hooks,
+            clock,
+            last_commit_ts_ns,
+            task.op,
+        ) {
             Ok(mut op_ok) => {
                 if let Err(e) = conn.execute_batch(&format!("RELEASE {sp}")) {
                     let msg = e.to_string();
@@ -2059,6 +2118,8 @@ fn execute_write_op(
     conn: &Connection,
     case_policy: CasePolicy,
     handle_hooks: &HandleHooks,
+    clock: &dyn Clock,
+    last_commit_ts_ns: &mut i64,
     op: WriteOp,
 ) -> ExecOpResult {
     match op {
@@ -2233,7 +2294,10 @@ fn execute_write_op(
         WriteOp::ResetCompactingPacks { pack_ids } => {
             op_reset_compacting_packs(conn, pack_ids.as_deref())
         }
-        WriteOp::CutoverGcPack(req) => op_cutover_gc_pack(conn, req),
+        WriteOp::CutoverGcPack(req) => {
+            let cutover_commit_ns = next_writer_ts(clock, last_commit_ts_ns);
+            op_cutover_gc_pack(conn, req, cutover_commit_ns)
+        }
         WriteOp::StampPacksGrace {
             pack_ids,
             grace_until_ns,
@@ -4731,7 +4795,11 @@ fn op_reset_compacting_packs(conn: &Connection, pack_ids: Option<&[PackId]>) -> 
     })
 }
 
-fn op_cutover_gc_pack(conn: &Connection, req: GcCutoverRequest) -> ExecOpResult {
+fn op_cutover_gc_pack(
+    conn: &Connection,
+    req: GcCutoverRequest,
+    cutover_commit_ns: i64,
+) -> ExecOpResult {
     let old_set: HashSet<PackId> = req.old_pack_ids.iter().copied().collect();
     let mut migrated_chunks: u64 = 0;
     let mut migrated_raw_bytes: u64 = 0;
@@ -4805,7 +4873,7 @@ fn op_cutover_gc_pack(conn: &Connection, req: GcCutoverRequest) -> ExecOpResult 
                 migrated_raw_bytes as i64,
                 migrated_chunks as i64,
                 PACK_STATE_ACTIVE,
-                req.cutover_commit_ns,
+                cutover_commit_ns,
             ],
         )
         .map_err(sqlite_err)?;
@@ -4816,6 +4884,13 @@ fn op_cutover_gc_pack(conn: &Connection, req: GcCutoverRequest) -> ExecOpResult 
     let mut deferred_pack_ids = Vec::new();
     let mut count_stmt = conn
         .prepare_cached("SELECT COUNT(*) FROM chunks WHERE pack_id = ?1")
+        .map_err(sqlite_err)?;
+    let mut live_stats_stmt = conn
+        .prepare_cached(
+            "SELECT COUNT(*), COALESCE(SUM(raw_len), 0)
+             FROM chunks
+             WHERE pack_id = ?1 AND refcount > 0",
+        )
         .map_err(sqlite_err)?;
     let mut drain_stmt = conn
         .prepare_cached(
@@ -4830,7 +4905,13 @@ fn op_cutover_gc_pack(conn: &Connection, req: GcCutoverRequest) -> ExecOpResult 
         .map_err(sqlite_err)?;
     let mut restore_stmt = conn
         .prepare_cached(
-            "UPDATE packs SET state = ?1 WHERE pack_id = ?2 AND state = ?3 AND cutover_commit_ns IS NULL",
+            "UPDATE packs
+             SET state = ?1,
+                 live_chunks = ?2,
+                 live_raw_bytes = ?3
+             WHERE pack_id = ?4
+               AND state IN (?5, ?6)
+               AND cutover_commit_ns IS NULL",
         )
         .map_err(sqlite_err)?;
 
@@ -4842,7 +4923,7 @@ fn op_cutover_gc_pack(conn: &Connection, req: GcCutoverRequest) -> ExecOpResult 
             let changed = drain_stmt
                 .execute(params![
                     PACK_STATE_DRAINING_GRACE,
-                    req.cutover_commit_ns,
+                    cutover_commit_ns,
                     old_id.as_bytes().as_slice(),
                     PACK_STATE_ACTIVE,
                     PACK_STATE_COMPACTING,
@@ -4852,10 +4933,18 @@ fn op_cutover_gc_pack(conn: &Connection, req: GcCutoverRequest) -> ExecOpResult 
                 draining_pack_ids.push(old_id);
             }
         } else {
+            let (live_chunks, live_raw_bytes): (i64, i64) = live_stats_stmt
+                .query_row([old_id.as_bytes().as_slice()], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .map_err(sqlite_err)?;
             let _ = restore_stmt
                 .execute(params![
                     PACK_STATE_ACTIVE,
+                    live_chunks,
+                    live_raw_bytes,
                     old_id.as_bytes().as_slice(),
+                    PACK_STATE_ACTIVE,
                     PACK_STATE_COMPACTING,
                 ])
                 .map_err(sqlite_err)?;
@@ -4921,7 +5010,8 @@ fn op_delete_drained_packs(conn: &Connection, pack_ids: &[PackId]) -> ExecOpResu
             "DELETE FROM packs
              WHERE pack_id = ?1
                AND state = ?2
-               AND grace_until_ns IS NOT NULL",
+               AND grace_until_ns IS NOT NULL
+               AND NOT EXISTS (SELECT 1 FROM chunks c WHERE c.pack_id = packs.pack_id)",
         )
         .map_err(sqlite_err)?;
     for &pid in pack_ids {

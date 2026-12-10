@@ -1136,15 +1136,17 @@ impl VolumeIpcHandler {
         progress.send("gc", 0, 6, 0, 0, Some("starting 6-step Pack GC".into()));
         let cancel_flag = cancel.flag();
         let prog_clone = progress.clone();
-        let res = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => {
-                return Err(IpcHandlerError::new("ECANCELED", "gc cancelled"));
-            }
-            r = pack_gc.run_cancellable(sweep_orphans, &cancel_flag, move |stage, done, total, msg| {
-                prog_clone.send(stage, done, total, 0, 0, Some(msg.to_string()));
-            }) => r,
-        };
+        // Drive cancellation through `cancel_flag` inside `run_cancellable` rather than aborting
+        // the future via `tokio::select!`, so in-flight `Compacting` Packs roll back cleanly.
+        let res = pack_gc
+            .run_cancellable(
+                sweep_orphans,
+                &cancel_flag,
+                move |stage, done, total, msg| {
+                    prog_clone.send(stage, done, total, 0, 0, Some(msg.to_string()));
+                },
+            )
+            .await;
         let report = match res {
             Ok(r) => {
                 self.set_auth_error(None);

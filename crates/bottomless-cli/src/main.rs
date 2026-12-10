@@ -952,6 +952,9 @@ async fn run_mount(args: MountArgs) -> Result<(), String> {
         if let Some(ref cb) = circuit_breaker {
             pack_gc = pack_gc.with_circuit_breaker(Arc::clone(cb));
         }
+        if let Some(ref auth) = auth_error_slot {
+            pack_gc = pack_gc.with_auth_error(Arc::clone(auth));
+        }
         let pack_gc = Arc::new(pack_gc);
         let packer_handle = packer.clone().spawn_background();
         let replicator_handle = replicator.clone().spawn_background();
@@ -1679,6 +1682,12 @@ async fn run_gc(args: GcArgs) -> Result<(), String> {
         )
         .map_err(|e| e.to_string())?,
     );
+    // Verify remote Lease (uncached) BEFORE opening `LocalVfs` so a fenced host never mutates
+    // `meta.db` via mount-time recovery or GC.
+    lease_manager
+        .verify_lease_uncached()
+        .await
+        .map_err(|e| e.to_string())?;
     let vfs = Arc::new(
         LocalVfs::open_with_keys(&vol_cfg.data_dir, keys, clock).map_err(|e| e.to_string())?,
     );

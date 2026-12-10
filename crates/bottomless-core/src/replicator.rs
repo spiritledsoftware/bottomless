@@ -16,7 +16,7 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use crate::crypto::{CryptoError, VolumeId, VolumeKeys, decrypt_aead, encrypt_aead};
-use crate::lease::{LeaseError, LeaseManager};
+use crate::lease::{LeaseError, LeaseManager, list_verified_leases};
 use crate::local_cache::{LocalCache, LocalReplicationState};
 use crate::local_vfs::LocalVfs;
 use crate::manifest::epoch_prefix;
@@ -1510,19 +1510,20 @@ impl Replicator {
         // Step 2: Quiesced `PRAGMA wal_checkpoint(TRUNCATE)` asserting `busy == 0 && log == checkpointed`.
         // Step 3: Reset WAL cursor in `local.db` while keeping `needs_full_snapshot = 1`.
         let vfs = self.vfs.clone();
-        spawn_blocking_rep(move || {
-            let _ = vfs.meta_store().checkpoint_truncate_quiesced()?;
+        let checkpoint_ts_ns = spawn_blocking_rep(move || {
+            let cp = vfs.meta_store().checkpoint_truncate_quiesced()?;
             vfs.local_cache().reset_wal_progress_keep_needs_snapshot()?;
             sweep_wal_stage_dir(vfs.local_cache().data_dir());
-            Ok(())
+            Ok(cp.checkpoint_ts_ns)
         })
         .await?;
         *checkpointed = true;
 
         // Step 4: Stream frozen `meta.db` into 1 MiB AEAD frames (`wal_autocheckpoint = 0` + `run_lock`
         // keeps `meta.db` untouched while concurrent writes go into a fresh `meta.db-wal`).
+        // Stamp `SnapshotManifest.created_at_ns` with the exact monotonic writer-thread
+        // `checkpoint_ts_ns` so every snapshot is strictly totally ordered against Pack GC cutovers.
         let volume_id = self.vfs.meta_store().volume_id();
-        let now_ns = self.vfs.clock().now_ns();
         let vfs = self.vfs.clone();
 
         let encoded = spawn_blocking_rep(move || {
@@ -1533,7 +1534,7 @@ impl Replicator {
                 epoch,
                 holder_id,
                 next_snap_gen,
-                now_ns,
+                checkpoint_ts_ns,
             )
         })
         .await?;
@@ -1556,6 +1557,7 @@ impl Replicator {
         .await?;
         *completed = true;
 
+        let now_ns = self.vfs.clock().now_ns();
         {
             let mut rt = self.runtime.lock();
             rt.last_snapshot_ns = Some(now_ns);
@@ -1651,40 +1653,118 @@ impl Replicator {
             .copied()
             .collect();
 
-        if complete_gens.len() <= retain {
+        if complete_gens.len() < retain {
             return Ok(0);
         }
 
-        let complete_vec: Vec<u64> = complete_gens.into_iter().collect();
-        let cutoff_idx = complete_vec.len() - retain;
-        let oldest_retained = complete_vec[cutoff_idx];
-        let old_complete: Vec<u64> = complete_vec[..cutoff_idx].to_vec();
+        let mut delete_paths: Vec<String> = Vec::new();
+        let mut pruned_complete_count = 0usize;
 
-        let mut gens_to_delete: BTreeSet<u64> = old_complete.iter().copied().collect();
-        // Also sweep any incomplete `.db.zst.enc` or orphaned `.manifest.json.enc` older than the
-        // oldest retained complete generation.
-        for snap_gen in all_data_gens.union(&manifest_gens) {
-            if *snap_gen < oldest_retained {
-                gens_to_delete.insert(*snap_gen);
+        if complete_gens.len() > retain {
+            let complete_vec: Vec<u64> = complete_gens.iter().copied().collect();
+            let cutoff_idx = complete_vec.len() - retain;
+            let oldest_retained = complete_vec[cutoff_idx];
+            let old_complete: Vec<u64> = complete_vec[..cutoff_idx].to_vec();
+            pruned_complete_count += old_complete.len();
+
+            let mut gens_to_delete: BTreeSet<u64> = old_complete.iter().copied().collect();
+            // Also sweep any incomplete `.db.zst.enc` or orphaned `.manifest.json.enc` older than the
+            // oldest retained complete generation.
+            for snap_gen in all_data_gens.union(&manifest_gens) {
+                if *snap_gen < oldest_retained {
+                    gens_to_delete.insert(*snap_gen);
+                }
+            }
+
+            for &snap_gen in &gens_to_delete {
+                delete_paths.push(snapshot_manifest_path(epoch, holder_id, snap_gen));
+                delete_paths.push(snapshot_data_path(epoch, holder_id, snap_gen));
+
+                let wal_prefix = bwal_dir_prefix(epoch, holder_id, snap_gen);
+                match with_remote_lane(RemoteLane::Background, self.remote.list(&wal_prefix)).await
+                {
+                    Ok(bwal_paths) => {
+                        for p in bwal_paths {
+                            if let Some(seq) = parse_bwal_seq(epoch, holder_id, snap_gen, &p) {
+                                delete_paths
+                                    .push(bwal_remote_path(epoch, holder_id, snap_gen, seq));
+                            }
+                        }
+                    }
+                    Err(RemoteError::NotFound(_)) => {}
+                    Err(e) => return Err(ReplicatorError::Remote(e)),
+                }
             }
         }
 
-        let mut delete_paths: Vec<String> = Vec::new();
-        for &snap_gen in &gens_to_delete {
-            delete_paths.push(snapshot_manifest_path(epoch, holder_id, snap_gen));
-            delete_paths.push(snapshot_data_path(epoch, holder_id, snap_gen));
+        // Once the current epoch has `>= retain_snapshots` complete snapshots, also prune
+        // superseded older-epoch (`lease.epoch < epoch`) snapshot manifests, `.bsnap`s, and
+        // `.bwal`s so Step 6 and orphan sweep do not retain pre-restore Packs forever.
+        let volume_id = self.vfs.meta_store().volume_id();
+        let older_leases = list_verified_leases(self.remote.as_ref(), volume_id, self.vfs.keys())
+            .await
+            .map_err(map_lease_error)?;
+        for old_lease in older_leases.into_iter().filter(|l| l.epoch < epoch) {
+            let old_prefix = snapshots_prefix(old_lease.epoch, old_lease.holder_id);
+            let old_paths =
+                match with_remote_lane(RemoteLane::Background, self.remote.list(&old_prefix)).await
+                {
+                    Ok(p) => p,
+                    Err(RemoteError::NotFound(_)) => continue,
+                    Err(e) => return Err(ReplicatorError::Remote(e)),
+                };
+            let mut old_manifest_gens: BTreeSet<u64> = BTreeSet::new();
+            let mut old_data_gens: BTreeSet<u64> = BTreeSet::new();
+            for p in &old_paths {
+                if let Some(g) =
+                    parse_snapshot_manifest_gen(old_lease.epoch, old_lease.holder_id, p)
+                {
+                    old_manifest_gens.insert(g);
+                } else if let Some(g) =
+                    parse_snapshot_data_gen(old_lease.epoch, old_lease.holder_id, p)
+                {
+                    old_data_gens.insert(g);
+                }
+            }
+            pruned_complete_count += old_manifest_gens.intersection(&old_data_gens).count();
 
-            let wal_prefix = bwal_dir_prefix(epoch, holder_id, snap_gen);
-            match with_remote_lane(RemoteLane::Background, self.remote.list(&wal_prefix)).await {
-                Ok(bwal_paths) => {
-                    for p in bwal_paths {
-                        if let Some(seq) = parse_bwal_seq(epoch, holder_id, snap_gen, &p) {
-                            delete_paths.push(bwal_remote_path(epoch, holder_id, snap_gen, seq));
+            let old_all_gens: BTreeSet<u64> =
+                old_manifest_gens.union(&old_data_gens).copied().collect();
+            for snap_gen in old_all_gens {
+                if old_manifest_gens.contains(&snap_gen) {
+                    delete_paths.push(snapshot_manifest_path(
+                        old_lease.epoch,
+                        old_lease.holder_id,
+                        snap_gen,
+                    ));
+                }
+                if old_data_gens.contains(&snap_gen) {
+                    delete_paths.push(snapshot_data_path(
+                        old_lease.epoch,
+                        old_lease.holder_id,
+                        snap_gen,
+                    ));
+                }
+                let wal_prefix = bwal_dir_prefix(old_lease.epoch, old_lease.holder_id, snap_gen);
+                match with_remote_lane(RemoteLane::Background, self.remote.list(&wal_prefix)).await
+                {
+                    Ok(bwal_paths) => {
+                        for p in bwal_paths {
+                            if let Some(seq) =
+                                parse_bwal_seq(old_lease.epoch, old_lease.holder_id, snap_gen, &p)
+                            {
+                                delete_paths.push(bwal_remote_path(
+                                    old_lease.epoch,
+                                    old_lease.holder_id,
+                                    snap_gen,
+                                    seq,
+                                ));
+                            }
                         }
                     }
+                    Err(RemoteError::NotFound(_)) => {}
+                    Err(e) => return Err(ReplicatorError::Remote(e)),
                 }
-                Err(RemoteError::NotFound(_)) => {}
-                Err(e) => return Err(ReplicatorError::Remote(e)),
             }
         }
 
@@ -1697,7 +1777,7 @@ impl Replicator {
             .delete_batch_checked(&refs)
             .await
             .map_err(map_lease_error)?;
-        Ok(old_complete.len())
+        Ok(pruned_complete_count)
     }
 
     async fn ensure_not_fenced(&self) -> Result<(), ReplicatorError> {

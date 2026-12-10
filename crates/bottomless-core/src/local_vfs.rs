@@ -376,7 +376,12 @@ impl LocalVfs {
             }),
         };
 
-        let meta = Arc::new(MetaStore::open(data_dir, cache, handle_hooks)?);
+        let meta = Arc::new(MetaStore::open(
+            data_dir,
+            cache,
+            handle_hooks,
+            clock.clone(),
+        )?);
         let keys = Arc::new(keys);
 
         // Mount-time crash recovery: seal any surviving live working files in `work/`, then
@@ -1854,6 +1859,7 @@ impl LocalVfs {
         mut pending_missing: Vec<ChunkId>,
         allow_prefetch: bool,
     ) -> Result<Vec<u8>, VfsError> {
+        self.note_activity();
         const MAX_HYDRATE_ATTEMPTS: usize = 3;
         for _ in 0..MAX_HYDRATE_ATTEMPTS {
             if !pending_missing.is_empty() {
@@ -1979,6 +1985,7 @@ impl LocalVfs {
         offset: u64,
         size: u32,
     ) -> Result<(InlineReadResult, InodeId, Option<Vec<FileExtent>>), VfsError> {
+        self.note_activity();
         try_read_inline_detailed_parts(
             &self.handles,
             &self.staging,
