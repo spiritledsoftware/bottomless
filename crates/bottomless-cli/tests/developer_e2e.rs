@@ -3,9 +3,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use bottomless_core::clock::SystemClock;
-use bottomless_core::config::KeyStoreConfig;
+use bottomless_core::config::{KeyStoreConfig, PlatformPaths};
 use bottomless_core::crypto::VolumeKeys;
 use bottomless_core::init::{InitOptions, init_volume};
 use bottomless_core::keystore::{InMemoryKeyStore, KeyStore, RECOVERY_KEY_ENV_VAR};
@@ -44,6 +45,49 @@ fn short_tempdir() -> TempDir {
             .prefix("bl21-")
             .tempdir()
             .expect("create tempdir")
+    }
+}
+
+/// Create a short-path per-test runtime directory (mode `0700` on Unix) so `TMPDIR` and
+/// `XDG_RUNTIME_DIR` isolate each test's Unix IPC sockets and stay well under the 104-byte
+/// `sun_path` limit.
+fn create_runtime_dir(base: &Path) -> PathBuf {
+    let rt = base.join("rt");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&rt)
+            .expect("create isolated runtime dir");
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(&rt).expect("create isolated runtime dir");
+    }
+    rt
+}
+
+fn test_ipc_socket_path(runtime_dir: &Path, volume: &str) -> PathBuf {
+    #[cfg(unix)]
+    let uid = unsafe { libc::geteuid() };
+    #[cfg(not(unix))]
+    let uid = 0u32;
+    let sock =
+        PlatformPaths::ipc_socket_path_with_env(volume, Some(runtime_dir), Some(runtime_dir), uid);
+    assert!(
+        sock.as_os_str().as_encoded_bytes().len() < 100,
+        "isolated IPC socket path must stay < 100 bytes: {}",
+        sock.display()
+    );
+    sock
+}
+
+fn wait_for_socket_gone(socket_path: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while socket_path.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(25));
     }
 }
 
@@ -484,7 +528,8 @@ fn cli_service_template_renders_launchd_and_systemd() {
 
     let unit = String::from_utf8_lossy(&linux_out.stdout);
     assert!(unit.contains("ExecStart=/usr/local/bin/bottomless mount \"dev 100%%\" \"/home/dev/mnt/work dir\" --readonly"));
-    assert!(unit.contains("ExecStop=/usr/local/bin/bottomless unmount \"dev 100%%\""));
+    assert!(unit.contains("ExecStop=-/usr/local/bin/bottomless unmount \"dev 100%%\""));
+    assert!(unit.contains("UMask=0077"));
     assert!(unit.contains("Restart=on-failure"));
     assert!(unit.contains("RestartSec=5"));
     assert!(unit.contains("WantedBy=default.target"));
@@ -494,11 +539,12 @@ fn cli_service_template_renders_launchd_and_systemd() {
 #[test]
 fn cli_mount_daemon_early_exit_reports_log_tail_and_sets_0600_log_perms() {
     let tmp = short_tempdir();
+    let rt_dir = create_runtime_dir(tmp.path());
     let remote_dir = tmp.path().join("remote");
     let config_dir = tmp.path().join("cfg");
     let data_dir = tmp.path().join("data");
     let mountpoint = tmp.path().join("mnt");
-    let keyfile = tmp.path().join("dev.key.json");
+    let keyfile = tmp.path().join("dev-early.key.json");
     let log_dir = tmp.path().join("logs");
     let log_file = log_dir.join("daemon.log");
 
@@ -506,7 +552,7 @@ fn cli_mount_daemon_early_exit_reports_log_tail_and_sets_0600_log_perms() {
         .args([
             "init",
             "--name",
-            "dev",
+            "dev-early",
             "--remote",
             &format!("file://{}", remote_dir.display()),
             "--config-dir",
@@ -518,6 +564,8 @@ fn cli_mount_daemon_early_exit_reports_log_tail_and_sets_0600_log_perms() {
             "--keyfile",
             keyfile.to_str().unwrap(),
         ])
+        .env("TMPDIR", &rt_dir)
+        .env("XDG_RUNTIME_DIR", &rt_dir)
         .env("BOTTOMLESS_KEYFILE_PASSPHRASE", "daemon-test-pass")
         .output()
         .expect("run bottomless init");
@@ -532,7 +580,7 @@ fn cli_mount_daemon_early_exit_reports_log_tail_and_sets_0600_log_perms() {
     let daemon_out = Command::new(bottomless_bin())
         .args([
             "mount",
-            "dev",
+            "dev-early",
             "--mountpoint",
             mountpoint.to_str().unwrap(),
             "--daemon",
@@ -541,6 +589,8 @@ fn cli_mount_daemon_early_exit_reports_log_tail_and_sets_0600_log_perms() {
             "--log-file",
             log_file.to_str().unwrap(),
         ])
+        .env("TMPDIR", &rt_dir)
+        .env("XDG_RUNTIME_DIR", &rt_dir)
         .env_remove("BOTTOMLESS_KEYFILE_PASSPHRASE")
         .output()
         .expect("run bottomless mount --daemon");
@@ -879,42 +929,66 @@ struct DaemonMountGuard {
     volume: String,
     config_dir: PathBuf,
     mountpoint: PathBuf,
+    runtime_dir: PathBuf,
+    socket_path: PathBuf,
     unmounted: bool,
 }
 
 impl DaemonMountGuard {
-    fn new(volume: impl Into<String>, config_dir: PathBuf, mountpoint: PathBuf) -> Self {
+    fn new(
+        volume: impl Into<String>,
+        config_dir: PathBuf,
+        mountpoint: PathBuf,
+        runtime_dir: PathBuf,
+    ) -> Self {
+        let volume = volume.into();
+        let socket_path = test_ipc_socket_path(&runtime_dir, &volume);
         Self {
-            volume: volume.into(),
+            volume,
             config_dir,
             mountpoint,
+            runtime_dir,
+            socket_path,
             unmounted: false,
         }
     }
 
-    fn unmount(&mut self) -> Result<(), String> {
+    async fn unmount_async(&mut self) -> Result<(), String> {
         if self.unmounted {
             return Ok(());
         }
-        let out = Command::new(bottomless_bin())
-            .args([
-                "unmount",
-                &self.volume,
-                "--config-dir",
-                self.config_dir.to_str().unwrap(),
-            ])
-            .output()
-            .map_err(|e| format!("failed to run bottomless unmount: {e}"))?;
-        self.unmounted = true;
-        if !out.status.success() {
-            return Err(format!(
-                "bottomless unmount '{}' failed: stdout={}, stderr={}",
-                self.volume,
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            ));
+        let volume = self.volume.clone();
+        let config_dir = self.config_dir.clone();
+        let runtime_dir = self.runtime_dir.clone();
+        let socket_path = self.socket_path.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            let out = Command::new(bottomless_bin())
+                .args([
+                    "unmount",
+                    &volume,
+                    "--config-dir",
+                    config_dir.to_str().unwrap(),
+                ])
+                .env("TMPDIR", &runtime_dir)
+                .env("XDG_RUNTIME_DIR", &runtime_dir)
+                .output()
+                .map_err(|e| format!("failed to run bottomless unmount: {e}"))?;
+            if !out.status.success() {
+                return Err(format!(
+                    "bottomless unmount '{volume}' failed: stdout={}, stderr={}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                ));
+            }
+            wait_for_socket_gone(&socket_path);
+            Ok(())
+        })
+        .await
+        .map_err(|e| format!("unmount task panicked: {e}"))?;
+        if res.is_ok() {
+            self.unmounted = true;
         }
-        Ok(())
+        res
     }
 }
 
@@ -928,8 +1002,11 @@ impl Drop for DaemonMountGuard {
                     "--config-dir",
                     self.config_dir.to_str().unwrap(),
                 ])
+                .env("TMPDIR", &self.runtime_dir)
+                .env("XDG_RUNTIME_DIR", &self.runtime_dir)
                 .output();
             let _ = bottomless_fuse::platform::unmount_path(&self.mountpoint);
+            wait_for_socket_gone(&self.socket_path);
             self.unmounted = true;
         }
     }
@@ -955,6 +1032,38 @@ fn run_cmd(program: &str, args: &[&str], cwd: Option<&Path>, envs: &[(&str, &str
     );
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
+
+async fn run_cmd_async(
+    program: &str,
+    args: &[&str],
+    cwd: Option<&Path>,
+    envs: &[(&str, &str)],
+) -> String {
+    let program = program.to_string();
+    let args: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+    let cwd = cwd.map(Path::to_path_buf);
+    let envs: Vec<(String, String)> = envs
+        .iter()
+        .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+        .collect();
+    tokio::task::spawn_blocking(move || {
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let env_refs: Vec<(&str, &str)> =
+            envs.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        run_cmd(&program, &arg_refs, cwd.as_deref(), &env_refs)
+    })
+    .await
+    .expect("spawn_blocking command task panicked")
+}
+
+const GIT_ISOLATED_ENV: [(&str, &str); 6] = [
+    ("GIT_CONFIG_GLOBAL", "/dev/null"),
+    ("GIT_CONFIG_NOSYSTEM", "1"),
+    ("GIT_AUTHOR_NAME", "Bottomless E2E"),
+    ("GIT_AUTHOR_EMAIL", "e2e@bottomless.local"),
+    ("GIT_COMMITTER_NAME", "Bottomless E2E"),
+    ("GIT_COMMITTER_EMAIL", "e2e@bottomless.local"),
+];
 
 fn seed_git_rust_project(seed_dir: &Path) {
     fs::create_dir_all(seed_dir.join("src")).unwrap();
@@ -997,24 +1106,23 @@ mod tests {
     )
     .unwrap();
 
-    let git_env = [
-        ("GIT_AUTHOR_NAME", "Bottomless E2E"),
-        ("GIT_AUTHOR_EMAIL", "e2e@bottomless.local"),
-        ("GIT_COMMITTER_NAME", "Bottomless E2E"),
-        ("GIT_COMMITTER_EMAIL", "e2e@bottomless.local"),
-    ];
-    run_cmd("git", &["init", "-b", "main"], Some(seed_dir), &git_env);
-    run_cmd("git", &["add", "-A"], Some(seed_dir), &git_env);
+    run_cmd(
+        "git",
+        &["init", "-b", "main"],
+        Some(seed_dir),
+        &GIT_ISOLATED_ENV,
+    );
+    run_cmd("git", &["add", "-A"], Some(seed_dir), &GIT_ISOLATED_ENV);
     run_cmd(
         "git",
         &["commit", "-m", "initial seed"],
         Some(seed_dir),
-        &git_env,
+        &GIT_ISOLATED_ENV,
     );
 }
 
 fn hash_tracked_files(project_dir: &Path) -> BTreeMap<String, [u8; 32]> {
-    let list = run_cmd("git", &["ls-files"], Some(project_dir), &[]);
+    let list = run_cmd("git", &["ls-files"], Some(project_dir), &GIT_ISOLATED_ENV);
     let mut map = BTreeMap::new();
     for rel in list.lines().filter(|l| !l.trim().is_empty()) {
         let bytes = fs::read(project_dir.join(rel))
@@ -1025,6 +1133,13 @@ fn hash_tracked_files(project_dir: &Path) -> BTreeMap<String, [u8; 32]> {
     map
 }
 
+async fn hash_tracked_files_async(project_dir: &Path) -> BTreeMap<String, [u8; 32]> {
+    let dir = project_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || hash_tracked_files(&dir))
+        .await
+        .expect("hash_tracked_files task panicked")
+}
+
 async fn run_mounted_developer_e2e(backend: TestBackend) {
     if let Err(reason) = check_mount_prerequisites() {
         eprintln!("skipping mounted developer E2E test: {reason}");
@@ -1032,28 +1147,52 @@ async fn run_mounted_developer_e2e(backend: TestBackend) {
     }
 
     let tmp = short_tempdir();
+    let rt_dir = create_runtime_dir(tmp.path());
     let seed_dir = tmp.path().join("seed");
-    seed_git_rust_project(&seed_dir);
+    let seed_clone = seed_dir.clone();
+    tokio::task::spawn_blocking(move || seed_git_rust_project(&seed_clone))
+        .await
+        .unwrap();
 
     let config_dir = tmp.path().join("cfg1");
     let data_dir = tmp.path().join("data1");
     let mountpoint = tmp.path().join("mnt1");
     let log_file = tmp.path().join("daemon1.log");
 
-    let (_mock_s3, remote_uri, s3_endpoint): (Option<MockS3Server>, String, Option<String>) =
-        match backend {
-            TestBackend::File => {
-                let remote_dir = tmp.path().join("remote");
-                (None, format!("file://{}", remote_dir.display()), None)
-            }
-            TestBackend::MockS3 => {
-                let srv = MockS3Server::start().await;
-                let ep = srv.endpoint.clone();
-                (Some(srv), "s3://e2e-bucket/dev-vol".to_string(), Some(ep))
-            }
-        };
+    let (vol_name, restored_vol_name, _mock_s3, remote_uri, s3_endpoint): (
+        &str,
+        &str,
+        Option<MockS3Server>,
+        String,
+        Option<String>,
+    ) = match backend {
+        TestBackend::File => {
+            let remote_dir = tmp.path().join("remote");
+            (
+                "dev-file",
+                "dev-file-restored",
+                None,
+                format!("file://{}", remote_dir.display()),
+                None,
+            )
+        }
+        TestBackend::MockS3 => {
+            let srv = MockS3Server::start().await;
+            let ep = srv.endpoint.clone();
+            (
+                "dev-s3",
+                "dev-s3-restored",
+                Some(srv),
+                "s3://e2e-bucket/dev-vol".to_string(),
+                Some(ep),
+            )
+        }
+    };
 
+    let rt_dir_str = rt_dir.to_str().unwrap().to_string();
     let mut base_envs: Vec<(&str, &str)> = vec![
+        ("TMPDIR", rt_dir_str.as_str()),
+        ("XDG_RUNTIME_DIR", rt_dir_str.as_str()),
         ("AWS_ACCESS_KEY_ID", "test-access-key"),
         ("AWS_SECRET_ACCESS_KEY", "test-secret-key"),
         ("AWS_EC2_METADATA_DISABLED", "true"),
@@ -1063,7 +1202,7 @@ async fn run_mounted_developer_e2e(backend: TestBackend) {
     let mut init_args = vec![
         "init",
         "--name",
-        "dev",
+        vol_name,
         "--remote",
         remote_uri.as_str(),
         "--config-dir",
@@ -1076,16 +1215,16 @@ async fn run_mounted_developer_e2e(backend: TestBackend) {
     if let Some(ref ep) = s3_endpoint {
         init_args.extend(["--s3-endpoint", ep.as_str(), "--s3-region", "us-east-1"]);
     }
-    let init_stdout = run_cmd(bottomless_bin(), &init_args, None, &base_envs);
+    let init_stdout = run_cmd_async(bottomless_bin(), &init_args, None, &base_envs).await;
     let recovery_key = extract_recovery_key(&init_stdout);
     base_envs.push((RECOVERY_KEY_ENV_VAR, recovery_key.as_str()));
 
     // 2. Mount via `bottomless mount --daemon`.
-    let mount_out = run_cmd(
+    let mount_out = run_cmd_async(
         bottomless_bin(),
         &[
             "mount",
-            "dev",
+            vol_name,
             "--mountpoint",
             mountpoint.to_str().unwrap(),
             "--daemon",
@@ -1096,22 +1235,22 @@ async fn run_mounted_developer_e2e(backend: TestBackend) {
         ],
         None,
         &base_envs,
-    );
+    )
+    .await;
     assert!(
         mount_out.contains("as daemon"),
         "expected daemon mount confirmation, got: {mount_out}"
     );
-    let mut guard = DaemonMountGuard::new("dev", config_dir.clone(), mountpoint.clone());
+    let mut guard = DaemonMountGuard::new(
+        vol_name,
+        config_dir.clone(),
+        mountpoint.clone(),
+        rt_dir.clone(),
+    );
 
     // 3. Git clone, branch, edit/add inline + chunked files, commit, cargo build & test.
     let work_dir = mountpoint.join("workspace");
-    let git_env = [
-        ("GIT_AUTHOR_NAME", "Bottomless E2E"),
-        ("GIT_AUTHOR_EMAIL", "e2e@bottomless.local"),
-        ("GIT_COMMITTER_NAME", "Bottomless E2E"),
-        ("GIT_COMMITTER_EMAIL", "e2e@bottomless.local"),
-    ];
-    run_cmd(
+    run_cmd_async(
         "git",
         &[
             "clone",
@@ -1119,14 +1258,23 @@ async fn run_mounted_developer_e2e(backend: TestBackend) {
             work_dir.to_str().unwrap(),
         ],
         None,
-        &git_env,
-    );
-    run_cmd("git", &["status"], Some(&work_dir), &git_env);
-    run_cmd("git", &["checkout", "-b", "dev"], Some(&work_dir), &git_env);
+        &GIT_ISOLATED_ENV,
+    )
+    .await;
+    run_cmd_async("git", &["status"], Some(&work_dir), &GIT_ISOLATED_ENV).await;
+    run_cmd_async(
+        "git",
+        &["checkout", "-b", "dev"],
+        Some(&work_dir),
+        &GIT_ISOLATED_ENV,
+    )
+    .await;
 
-    fs::write(
-        work_dir.join("src/lib.rs"),
-        r#"pub fn checksum(bytes: &[u8]) -> u64 {
+    let work_dir_write = work_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        fs::write(
+            work_dir_write.join("src/lib.rs"),
+            r#"pub fn checksum(bytes: &[u8]) -> u64 {
     bytes.iter().fold(1u64, |acc, &b| acc.wrapping_mul(33).wrapping_add(u64::from(b)))
 }
 
@@ -1141,53 +1289,60 @@ mod tests {
     }
 }
 "#,
-    )
-    .unwrap();
-    fs::write(
-        work_dir.join("assets/dev_24k.bin"),
-        deterministic_bytes(0xcafe_babe, 24 * 1024),
-    )
+        )
+        .unwrap();
+        fs::write(
+            work_dir_write.join("assets/dev_24k.bin"),
+            deterministic_bytes(0xcafe_babe, 24 * 1024),
+        )
+        .unwrap();
+    })
+    .await
     .unwrap();
 
-    run_cmd("git", &["add", "-A"], Some(&work_dir), &git_env);
-    run_cmd(
+    run_cmd_async("git", &["add", "-A"], Some(&work_dir), &GIT_ISOLATED_ENV).await;
+    run_cmd_async(
         "git",
         &["commit", "-m", "dev edits"],
         Some(&work_dir),
-        &git_env,
-    );
+        &GIT_ISOLATED_ENV,
+    )
+    .await;
 
     let target_dir = work_dir.join("target");
     let cargo_env = [("CARGO_TARGET_DIR", target_dir.to_str().unwrap())];
-    run_cmd(
+    run_cmd_async(
         "cargo",
         &["build", "--offline"],
         Some(&work_dir),
         &cargo_env,
-    );
-    run_cmd("cargo", &["test", "--offline"], Some(&work_dir), &cargo_env);
+    )
+    .await;
+    run_cmd_async("cargo", &["test", "--offline"], Some(&work_dir), &cargo_env).await;
 
     // 4. Record BLAKE3 hashes of every tracked file.
-    let expected_hashes = hash_tracked_files(&work_dir);
+    let expected_hashes = hash_tracked_files_async(&work_dir).await;
 
-    // 5. Flush -> Evict to 0 -> assert clean_unpinned_bytes == 0 -> cold Hydrate -> verify --full -> unmount.
-    run_cmd(
+    // 5. Flush -> Evict to 0 -> assert clean_unpinned_bytes == 0 -> unmount + remount (drops kernel
+    // FUSE `FOPEN_KEEP_CACHE`) -> cold Hydrate -> assert clean_unpinned_bytes > 0 -> verify --full -> unmount.
+    run_cmd_async(
         bottomless_bin(),
         &[
             "flush",
-            "dev",
+            vol_name,
             "--config-dir",
             config_dir.to_str().unwrap(),
             "--json",
         ],
         None,
         &base_envs,
-    );
-    run_cmd(
+    )
+    .await;
+    run_cmd_async(
         bottomless_bin(),
         &[
             "evict",
-            "dev",
+            vol_name,
             "--target-bytes",
             "0",
             "--config-dir",
@@ -1196,19 +1351,21 @@ mod tests {
         ],
         None,
         &base_envs,
-    );
-    let status_raw = run_cmd(
+    )
+    .await;
+    let status_raw = run_cmd_async(
         bottomless_bin(),
         &[
             "status",
-            "dev",
+            vol_name,
             "--config-dir",
             config_dir.to_str().unwrap(),
             "--json",
         ],
         None,
         &base_envs,
-    );
+    )
+    .await;
     let status_json: serde_json::Value = serde_json::from_str(&status_raw).unwrap();
     assert_eq!(
         status_json["cache"]["clean_unpinned_bytes"].as_u64(),
@@ -1216,17 +1373,77 @@ mod tests {
         "expected cache.clean_unpinned_bytes == 0 after evict --target-bytes 0: {status_raw}"
     );
 
-    // Cold Hydrate reads + git integrity checks.
-    let cold_hashes = hash_tracked_files(&work_dir);
-    assert_eq!(cold_hashes, expected_hashes, "cold Hydrate hashes mismatch");
-    run_cmd("git", &["status"], Some(&work_dir), &git_env);
-    run_cmd("git", &["fsck", "--full"], Some(&work_dir), &git_env);
+    // Unmount and remount so the OS FUSE page cache (`FOPEN_KEEP_CACHE`) is guaranteed cold
+    // before exercising remote `Hydrate`.
+    guard
+        .unmount_async()
+        .await
+        .expect("unmount before cold Hydrate remount");
 
-    let verify_raw = run_cmd(
+    let log_file_cold = tmp.path().join("daemon1-cold.log");
+    run_cmd_async(
+        bottomless_bin(),
+        &[
+            "mount",
+            vol_name,
+            "--mountpoint",
+            mountpoint.to_str().unwrap(),
+            "--daemon",
+            "--config-dir",
+            config_dir.to_str().unwrap(),
+            "--log-file",
+            log_file_cold.to_str().unwrap(),
+        ],
+        None,
+        &base_envs,
+    )
+    .await;
+    let mut guard_cold = DaemonMountGuard::new(
+        vol_name,
+        config_dir.clone(),
+        mountpoint.clone(),
+        rt_dir.clone(),
+    );
+
+    // Cold Hydrate reads + git integrity checks.
+    let cold_hashes = hash_tracked_files_async(&work_dir).await;
+    assert_eq!(cold_hashes, expected_hashes, "cold Hydrate hashes mismatch");
+    run_cmd_async("git", &["status"], Some(&work_dir), &GIT_ISOLATED_ENV).await;
+    run_cmd_async(
+        "git",
+        &["fsck", "--full"],
+        Some(&work_dir),
+        &GIT_ISOLATED_ENV,
+    )
+    .await;
+
+    let post_hydrate_raw = run_cmd_async(
+        bottomless_bin(),
+        &[
+            "status",
+            vol_name,
+            "--config-dir",
+            config_dir.to_str().unwrap(),
+            "--json",
+        ],
+        None,
+        &base_envs,
+    )
+    .await;
+    let post_hydrate_json: serde_json::Value = serde_json::from_str(&post_hydrate_raw).unwrap();
+    assert!(
+        post_hydrate_json["cache"]["clean_unpinned_bytes"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0,
+        "expected cache.clean_unpinned_bytes > 0 after cold Hydrate reads: {post_hydrate_raw}"
+    );
+
+    let verify_raw = run_cmd_async(
         bottomless_bin(),
         &[
             "verify",
-            "dev",
+            vol_name,
             "--full",
             "--config-dir",
             config_dir.to_str().unwrap(),
@@ -1234,7 +1451,8 @@ mod tests {
         ],
         None,
         &base_envs,
-    );
+    )
+    .await;
     let verify_json: serde_json::Value = serde_json::from_str(&verify_raw).unwrap();
     assert_eq!(
         verify_json["ok"].as_bool(),
@@ -1246,7 +1464,10 @@ mod tests {
         "expected chunks_verified > 0: {verify_raw}"
     );
 
-    guard.unmount().expect("unmount original Volume");
+    guard_cold
+        .unmount_async()
+        .await
+        .expect("unmount original Volume");
 
     // 6. Wipe local data_dir -> restore -> remount --daemon -> git fsck --full + byte-for-byte hash match.
     fs::remove_dir_all(&data_dir).expect("wipe local data_dir");
@@ -1259,7 +1480,7 @@ mod tests {
     let mut restore_args = vec![
         "restore",
         "--name",
-        "dev-restored",
+        restored_vol_name,
         "--remote",
         remote_uri.as_str(),
         "--config-dir",
@@ -1272,13 +1493,14 @@ mod tests {
     if let Some(ref ep) = s3_endpoint {
         restore_args.extend(["--s3-endpoint", ep.as_str(), "--s3-region", "us-east-1"]);
     }
-    run_cmd(bottomless_bin(), &restore_args, None, &base_envs);
+    run_cmd_async(bottomless_bin(), &restore_args, None, &base_envs).await;
 
-    run_cmd(
+    run_cmd_async(
         bottomless_bin(),
         &[
             "mount",
-            "dev-restored",
+            restored_vol_name,
+            "--mountpoint",
             mountpoint2.to_str().unwrap(),
             "--daemon",
             "--config-dir",
@@ -1288,23 +1510,33 @@ mod tests {
         ],
         None,
         &base_envs,
+    )
+    .await;
+    let mut guard2 = DaemonMountGuard::new(
+        restored_vol_name,
+        config_dir2,
+        mountpoint2.clone(),
+        rt_dir.clone(),
     );
-    let mut guard2 = DaemonMountGuard::new("dev-restored", config_dir2, mountpoint2.clone());
 
     let restored_work_dir = mountpoint2.join("workspace");
-    run_cmd(
+    run_cmd_async(
         "git",
         &["fsck", "--full"],
         Some(&restored_work_dir),
-        &git_env,
-    );
-    let restored_hashes = hash_tracked_files(&restored_work_dir);
+        &GIT_ISOLATED_ENV,
+    )
+    .await;
+    let restored_hashes = hash_tracked_files_async(&restored_work_dir).await;
     assert_eq!(
         restored_hashes, expected_hashes,
         "restored Volume tracked files do not match original BLAKE3 hashes"
     );
 
-    guard2.unmount().expect("unmount restored Volume");
+    guard2
+        .unmount_async()
+        .await
+        .expect("unmount restored Volume");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

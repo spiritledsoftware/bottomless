@@ -448,7 +448,6 @@ dependencies = [
  "tokio",
  "toml",
  "url",
- "uuid",
  "zeroize",
 ]
 

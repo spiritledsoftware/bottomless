@@ -16,13 +16,12 @@
 
 [Unit]
 Description=Bottomless Volume (%i)
-After=network-online.target
-Wants=network-online.target
 
 [Service]
 Type=simple
+UMask=0077
 ExecStart=/usr/local/bin/bottomless mount %i %h/bottomless/%i
-ExecStop=/usr/local/bin/bottomless unmount %i
+ExecStop=-/usr/local/bin/bottomless unmount %i
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=30

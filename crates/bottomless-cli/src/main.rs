@@ -883,12 +883,21 @@ async fn run_init(args: InitArgs) -> Result<(), String> {
 }
 
 async fn run_mount(args: MountArgs) -> Result<(), String> {
-    let mountpoint = args.resolved_mountpoint()?;
+    let mountpoint = absolutize_path(&args.resolved_mountpoint()?)?;
     if args.daemon && !args.daemon_child {
         return run_mount_daemon(args, mountpoint).await;
     }
 
-    let paths = PlatformPaths::resolve(args.config_dir, None).map_err(|e| e.to_string())?;
+    let config_dir = args
+        .config_dir
+        .as_deref()
+        .map(absolutize_path)
+        .transpose()?;
+    if args.daemon_child {
+        let _ = std::env::set_current_dir("/");
+    }
+
+    let paths = PlatformPaths::resolve(config_dir, None).map_err(|e| e.to_string())?;
     let config_path = paths.config_file();
     let app_cfg = AppConfig::load(&config_path).map_err(|e| e.to_string())?;
 
@@ -1904,8 +1913,23 @@ async fn run_verify(args: VerifyArgs) -> Result<(), String> {
     Ok(())
 }
 
-async fn run_mount_daemon(args: MountArgs, mountpoint: PathBuf) -> Result<(), String> {
-    let paths = PlatformPaths::resolve(args.config_dir.clone(), None).map_err(|e| e.to_string())?;
+fn absolutize_path(path: &Path) -> Result<PathBuf, String> {
+    if path.is_absolute() {
+        Ok(path.to_path_buf())
+    } else {
+        let cwd = std::env::current_dir()
+            .map_err(|e| format!("failed to resolve current directory: {e}"))?;
+        Ok(cwd.join(path))
+    }
+}
+
+async fn run_mount_daemon(args: MountArgs, abs_mountpoint: PathBuf) -> Result<(), String> {
+    let abs_config_dir = args
+        .config_dir
+        .as_deref()
+        .map(absolutize_path)
+        .transpose()?;
+    let paths = PlatformPaths::resolve(abs_config_dir.clone(), None).map_err(|e| e.to_string())?;
     let config_path = paths.config_file();
     let app_cfg = AppConfig::load(&config_path).map_err(|e| e.to_string())?;
     let vol_cfg = app_cfg.volumes.get(&args.volume).ok_or_else(|| {
@@ -1925,10 +1949,10 @@ async fn run_mount_daemon(args: MountArgs, mountpoint: PathBuf) -> Result<(), St
         ));
     }
 
-    let log_path = args
-        .log_file
-        .clone()
-        .unwrap_or_else(|| vol_cfg.data_dir.join("daemon.log"));
+    let log_path = match args.log_file.as_deref() {
+        Some(p) => absolutize_path(p)?,
+        None => absolutize_path(&vol_cfg.data_dir.join("daemon.log"))?,
+    };
     let (log_file, log_start_offset) = prepare_daemon_log_file(&log_path, &vol_cfg.data_dir)?;
     let stdout_file = log_file
         .try_clone()
@@ -1940,9 +1964,10 @@ async fn run_mount_daemon(args: MountArgs, mountpoint: PathBuf) -> Result<(), St
     let mut cmd = ProcessCommand::new(&exe);
     cmd.arg("mount")
         .arg(&args.volume)
-        .arg(&mountpoint)
+        .arg("--mountpoint")
+        .arg(&abs_mountpoint)
         .arg("--daemon-child");
-    if let Some(ref cfg_dir) = args.config_dir {
+    if let Some(ref cfg_dir) = abs_config_dir {
         cmd.arg("--config-dir").arg(cfg_dir);
     }
     if args.readonly {
@@ -1977,6 +2002,7 @@ async fn run_mount_daemon(args: MountArgs, mountpoint: PathBuf) -> Result<(), St
 
     let client = IpcClient::new(&socket_path);
     let deadline = Instant::now() + DAEMON_STARTUP_TIMEOUT;
+    let expected_mountpoint = abs_mountpoint.display().to_string();
 
     loop {
         if let Some(status) = child
@@ -1990,33 +2016,42 @@ async fn run_mount_daemon(args: MountArgs, mountpoint: PathBuf) -> Result<(), St
             ));
         }
 
-        if let Ok(data) = client.request(&IpcRequest::Status, |_| {}).await {
-            let report: Option<StatusReport> = serde_json::from_value(data).ok();
-            let mounted_at = report
-                .as_ref()
-                .and_then(|r| r.mountpoint.as_deref())
-                .map(ToOwned::to_owned)
-                .unwrap_or_else(|| mountpoint.display().to_string());
-            let mode = if report.as_ref().is_some_and(|r| r.read_only) {
-                "read-only"
-            } else {
-                "read-write"
-            };
-            println!(
-                "Mounted Bottomless Volume '{}' as daemon (pid {}, {}) at {}",
-                args.volume, pid, mode, mounted_at
-            );
-            println!("  IPC Socket: {}", socket_path.display());
-            println!("  Log File:   {}", log_path.display());
-            return Ok(());
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if !remaining.is_zero()
+            && let Ok(Ok(data)) =
+                tokio::time::timeout(remaining, client.request(&IpcRequest::Status, |_| {})).await
+        {
+            if let Some(status) = child
+                .try_wait()
+                .map_err(|e| format!("failed to check daemon child status: {e}"))?
+            {
+                let tail = read_log_tail(&log_path, log_start_offset, DAEMON_LOG_TAIL_BYTES);
+                return Err(format!(
+                    "daemon process (pid {pid}) exited early with {status}; log ({}):\n{tail}",
+                    log_path.display()
+                ));
+            }
+
+            if let Ok(report) = serde_json::from_value::<StatusReport>(data)
+                && report.mountpoint.as_deref() == Some(expected_mountpoint.as_str())
+            {
+                let mode = if report.read_only {
+                    "read-only"
+                } else {
+                    "read-write"
+                };
+                println!(
+                    "Mounted Bottomless Volume '{}' as daemon (pid {}, {}) at {}",
+                    args.volume, pid, mode, expected_mountpoint
+                );
+                println!("  IPC Socket: {}", socket_path.display());
+                println!("  Log File:   {}", log_path.display());
+                return Ok(());
+            }
         }
 
         if Instant::now() >= deadline {
-            let exit_note = match child.try_wait() {
-                Ok(Some(status)) => format!("exited with {status}"),
-                Ok(None) => "still starting".to_string(),
-                Err(e) => format!("status check failed: {e}"),
-            };
+            let exit_note = terminate_wedged_daemon(&mut child, pid);
             let tail = read_log_tail(&log_path, log_start_offset, DAEMON_LOG_TAIL_BYTES);
             return Err(format!(
                 "timed out after {}s waiting for daemon (pid {pid}, {exit_note}) on IPC socket {}; log ({}):\n{tail}",
@@ -2026,45 +2061,130 @@ async fn run_mount_daemon(args: MountArgs, mountpoint: PathBuf) -> Result<(), St
             ));
         }
 
-        tokio::time::sleep(DAEMON_POLL_INTERVAL).await;
+        let sleep_for =
+            DAEMON_POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now()));
+        if !sleep_for.is_zero() {
+            tokio::time::sleep(sleep_for).await;
+        }
     }
+}
+
+fn terminate_wedged_daemon(child: &mut std::process::Child, pid: u32) -> String {
+    match child.try_wait() {
+        Ok(Some(status)) => return format!("exited with {status}"),
+        Ok(None) => {}
+        Err(e) => return format!("status check failed: {e}"),
+    }
+
+    #[cfg(unix)]
+    {
+        if let Ok(raw_pid) = libc::pid_t::try_from(pid) {
+            // SAFETY: `raw_pid` is the live child process we spawned and have not yet reaped.
+            unsafe {
+                libc::kill(raw_pid, libc::SIGTERM);
+            }
+        }
+        let term_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < term_deadline {
+            match child.try_wait() {
+                Ok(Some(status)) => return format!("terminated on timeout ({status})"),
+                Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+                Err(e) => return format!("status check failed after SIGTERM: {e}"),
+            }
+        }
+    }
+
+    let _ = child.kill();
+    match child.wait() {
+        Ok(status) => format!("killed after timeout ({status})"),
+        Err(e) => format!("kill wait failed: {e}"),
+    }
+}
+
+fn validate_daemon_log_parent(parent: &Path) -> Result<(), String> {
+    let meta = std::fs::symlink_metadata(parent).map_err(|e| {
+        format!(
+            "failed to stat daemon log directory '{}': {e}",
+            parent.display()
+        )
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(format!(
+            "daemon log directory '{}' must be a real directory (not a symlink)",
+            parent.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: `geteuid()` is always safe to call on Unix.
+        let euid = unsafe { libc::geteuid() };
+        if meta.uid() != euid {
+            return Err(format!(
+                "daemon log directory '{}' is owned by uid {}, expected uid {euid}",
+                parent.display(),
+                meta.uid()
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn prepare_daemon_log_file(log_path: &Path, volume_data_dir: &Path) -> Result<(File, u64), String> {
     if let Some(parent) = log_path.parent()
         && !parent.as_os_str().is_empty()
     {
-        let existed = parent.exists();
-        if !existed {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                std::fs::DirBuilder::new()
-                    .recursive(true)
-                    .mode(0o700)
-                    .create(parent)
-                    .map_err(|e| {
+        let existed = match std::fs::symlink_metadata(parent) {
+            Ok(_) => {
+                validate_daemon_log_parent(parent)?;
+                true
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    std::fs::DirBuilder::new()
+                        .recursive(true)
+                        .mode(0o700)
+                        .create(parent)
+                        .map_err(|e| {
+                            format!(
+                                "failed to create daemon log directory '{}': {e}",
+                                parent.display()
+                            )
+                        })?;
+                }
+                #[cfg(not(unix))]
+                {
+                    std::fs::create_dir_all(parent).map_err(|e| {
                         format!(
                             "failed to create daemon log directory '{}': {e}",
                             parent.display()
                         )
                     })?;
+                }
+                validate_daemon_log_parent(parent)?;
+                false
             }
-            #[cfg(not(unix))]
-            {
-                std::fs::create_dir_all(parent).map_err(|e| {
-                    format!(
-                        "failed to create daemon log directory '{}': {e}",
-                        parent.display()
-                    )
-                })?;
+            Err(e) => {
+                return Err(format!(
+                    "failed to inspect daemon log directory '{}': {e}",
+                    parent.display()
+                ));
             }
-        }
+        };
 
         #[cfg(unix)]
         if !existed || parent == volume_data_dir || parent.starts_with(volume_data_dir) {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700)).map_err(
+                |e| {
+                    format!(
+                        "failed to set 0700 permissions on daemon log directory '{}': {e}",
+                        parent.display()
+                    )
+                },
+            )?;
         }
     }
 
@@ -2073,36 +2193,64 @@ fn prepare_daemon_log_file(log_path: &Path, volume_data_dir: &Path) -> Result<(F
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
     let file = opts
         .open(log_path)
         .map_err(|e| format!("failed to open daemon log '{}': {e}", log_path.display()))?;
 
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("failed to stat daemon log '{}': {e}", log_path.display()))?;
+    if !meta.is_file() {
+        return Err(format!(
+            "daemon log '{}' must be a regular file",
+            log_path.display()
+        ));
+    }
+
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(log_path, std::fs::Permissions::from_mode(0o600)).map_err(
-            |e| {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        // SAFETY: `geteuid()` is always safe to call on Unix.
+        let euid = unsafe { libc::geteuid() };
+        if meta.uid() != euid {
+            return Err(format!(
+                "daemon log '{}' is owned by uid {}, expected uid {euid}",
+                log_path.display(),
+                meta.uid()
+            ));
+        }
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| {
                 format!(
                     "failed to set 0600 permissions on daemon log '{}': {e}",
                     log_path.display()
                 )
-            },
-        )?;
+            })?;
     }
 
-    let start_offset = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let start_offset = meta.len();
     Ok((file, start_offset))
 }
 
 fn read_log_tail(log_path: &Path, start_offset: u64, max_bytes: usize) -> String {
-    let Ok(mut file) = File::open(log_path) else {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let Ok(mut file) = opts.open(log_path) else {
         return "<unable to open log file>".to_string();
     };
     let Ok(meta) = file.metadata() else {
         return "<unable to stat log file>".to_string();
     };
+    if !meta.is_file() {
+        return "<log path is not a regular file>".to_string();
+    }
     let end = meta.len();
     let effective_start = if end > start_offset {
         let new_bytes = end - start_offset;
@@ -2151,9 +2299,13 @@ fn run_service_template(args: ServiceTemplateArgs) -> Result<(), String> {
         .or_else(|| std::env::current_exe().ok())
         .unwrap_or_else(|| PathBuf::from("/usr/local/bin/bottomless"));
 
-    let log_file = args
-        .log_file
-        .unwrap_or_else(|| default_data_dir.join("daemon.log"));
+    let log_file = match args.log_file {
+        Some(p) => Some(p),
+        None => match args.platform {
+            ServicePlatform::Macos => Some(default_data_dir.join("daemon.log")),
+            ServicePlatform::Linux => None,
+        },
+    };
 
     let rendered = render_service_template(&ServiceTemplateOptions {
         platform: args.platform,

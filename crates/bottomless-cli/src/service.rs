@@ -21,7 +21,7 @@ pub struct ServiceTemplateOptions {
     pub volume: String,
     pub mountpoint: PathBuf,
     pub binary: PathBuf,
-    pub log_file: PathBuf,
+    pub log_file: Option<PathBuf>,
     pub config_dir: Option<PathBuf>,
     pub readonly: bool,
 }
@@ -34,9 +34,26 @@ pub fn render_service_template(opts: &ServiceTemplateOptions) -> Result<String, 
     }
     validate_path("mountpoint", &opts.mountpoint)?;
     validate_path("binary", &opts.binary)?;
-    validate_path("log-file", &opts.log_file)?;
+    if let Some(ref log_file) = opts.log_file {
+        validate_path("log-file", log_file)?;
+    }
     if let Some(ref cfg) = opts.config_dir {
         validate_path("config-dir", cfg)?;
+    }
+
+    if opts.platform == ServicePlatform::Linux {
+        if opts.volume.ends_with('\\') {
+            return Err(
+                "volume must not end with a trailing backslash in systemd units".to_string(),
+            );
+        }
+        if let Some(ref log_file) = opts.log_file
+            && log_file.to_string_lossy().ends_with('\\')
+        {
+            return Err(
+                "log-file path must not end with a trailing backslash in systemd units".to_string(),
+            );
+        }
     }
 
     match opts.platform {
@@ -46,10 +63,8 @@ pub fn render_service_template(opts: &ServiceTemplateOptions) -> Result<String, 
 }
 
 fn validate_no_control_chars(field: &str, value: &str) -> Result<(), String> {
-    if value.chars().any(|c| c == '\0' || c == '\r' || c == '\n') {
-        return Err(format!(
-            "{field} must not contain NUL or newline characters"
-        ));
+    if value.chars().any(char::is_control) {
+        return Err(format!("{field} must not contain control characters"));
     }
     Ok(())
 }
@@ -60,6 +75,9 @@ fn validate_path(field: &str, path: &Path) -> Result<(), String> {
         .ok_or_else(|| format!("{field} path must be valid UTF-8: {}", path.display()))?;
     if s.is_empty() {
         return Err(format!("{field} path must not be empty"));
+    }
+    if !path.is_absolute() {
+        return Err(format!("{field} path must be absolute: {}", path.display()));
     }
     validate_no_control_chars(field, s)
 }
@@ -81,31 +99,62 @@ pub fn escape_xml(input: &str) -> String {
 }
 
 /// Derive a safe `launchd` label suffix from a Volume name.
+///
+/// Collapses consecutive `-` characters, trims leading and trailing `-`, and falls back to
+/// `"volume"` if no valid label characters remain.
 pub fn sanitize_launchd_label_segment(volume: &str) -> String {
-    let sanitized: String = volume
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
-                c
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    if sanitized.is_empty() {
-        "default".to_string()
-    } else {
-        sanitized
+    let mut out = String::with_capacity(volume.len());
+    let mut prev_dash = false;
+    for c in volume.chars() {
+        if c.is_ascii_alphanumeric() || matches!(c, '.' | '_') {
+            out.push(c);
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
     }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    if out.is_empty() {
+        "volume".to_string()
+    } else {
+        out
+    }
+}
+
+/// Sanitize text for interpolation inside an XML `<!-- ... -->` comment (XML 1.0 §2.5).
+///
+/// Guarantees `--` never appears anywhere in the output and the output never ends with `-`,
+/// eliminating XML parse errors and `-->` comment breakout.
+pub fn sanitize_xml_comment(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut prev_dash = false;
+    for ch in input.chars() {
+        if ch == '-' {
+            if !prev_dash {
+                out.push('-');
+                prev_dash = true;
+            }
+        } else {
+            out.push(ch);
+            prev_dash = false;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    out
 }
 
 /// Quote and escape a single argument for a `systemd` `ExecStart=` / `ExecStop=` directive.
 ///
-/// Escapes `%` as `%%` so literal percent signs are never interpreted as systemd specifiers,
-/// and wraps arguments containing whitespace or shell/systemd metacharacters in double quotes
-/// with `\` and `"` backslash-escaped.
+/// Escapes `%` as `%%` and `$` as `$$` so literal percent and dollar signs are never interpreted
+/// as systemd specifiers or environment variable expansions, and wraps arguments containing
+/// whitespace or shell/systemd metacharacters in double quotes with `\` and `"` backslash-escaped.
 pub fn quote_systemd_arg(arg: &str) -> String {
-    let specifier_safe = arg.replace('%', "%%");
+    let specifier_safe = arg.replace('%', "%%").replace('$', "$$");
     let needs_quotes = specifier_safe.is_empty()
         || specifier_safe.chars().any(|c| {
             c.is_whitespace()
@@ -162,8 +211,18 @@ fn render_launchd_plist(opts: &ServiceTemplateOptions) -> String {
         program_args_xml.push_str("</string>\n");
     }
 
-    let log_escaped = escape_xml(&opts.log_file.to_string_lossy());
+    let log_xml = match opts.log_file {
+        Some(ref log_file) => {
+            let log_escaped = escape_xml(&log_file.to_string_lossy());
+            format!(
+                "    <key>StandardOutPath</key>\n    <string>{log_escaped}</string>\n    <key>StandardErrorPath</key>\n    <string>{log_escaped}</string>\n"
+            )
+        }
+        None => String::new(),
+    };
     let label_escaped = escape_xml(&label);
+    let label_comment = sanitize_xml_comment(&label);
+    let vol_comment = sanitize_xml_comment(&opts.volume);
 
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -173,8 +232,8 @@ fn render_launchd_plist(opts: &ServiceTemplateOptions) -> String {
   Zero secrets are stored in this file; credentials are loaded from the configured KeyStore.
 
   Install:
-    cp {label}.plist ~/Library/LaunchAgents/{label}.plist
-    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/{label}.plist
+    cp {label_comment}.plist ~/Library/LaunchAgents/{label_comment}.plist
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/{label_comment}.plist
 -->
 <plist version="1.0">
 <dict>
@@ -190,20 +249,16 @@ fn render_launchd_plist(opts: &ServiceTemplateOptions) -> String {
         <key>SuccessfulExit</key>
         <false/>
     </dict>
-    <key>StandardOutPath</key>
-    <string>{log_escaped}</string>
-    <key>StandardErrorPath</key>
-    <string>{log_escaped}</string>
-    <key>ProcessType</key>
+{log_xml}    <key>ProcessType</key>
     <string>Interactive</string>
 </dict>
 </plist>
 "#,
-        vol_comment = opts.volume.replace("--", "- -"),
-        label = label,
+        vol_comment = vol_comment,
+        label_comment = label_comment,
         label_escaped = label_escaped,
         program_args_xml = program_args_xml,
-        log_escaped = log_escaped,
+        log_xml = log_xml,
     )
 }
 
@@ -223,7 +278,13 @@ fn render_systemd_unit(opts: &ServiceTemplateOptions) -> String {
         exec_start.push_str(" --readonly");
     }
 
-    let log_escaped = escape_systemd_specifiers(&opts.log_file.to_string_lossy());
+    let log_directives = match opts.log_file {
+        Some(ref log_file) => {
+            let log_escaped = escape_systemd_specifiers(&log_file.to_string_lossy());
+            format!("StandardOutput=append:{log_escaped}\nStandardError=append:{log_escaped}\n")
+        }
+        None => String::new(),
+    };
     let desc_vol = escape_systemd_specifiers(&opts.volume);
 
     format!(
@@ -238,19 +299,16 @@ fn render_systemd_unit(opts: &ServiceTemplateOptions) -> String {
 
 [Unit]
 Description=Bottomless Volume ({desc_vol})
-After=network-online.target
-Wants=network-online.target
 
 [Service]
 Type=simple
+UMask=0077
 ExecStart={exec_start}
-ExecStop={exec_stop}
+ExecStop=-{exec_stop}
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=30
-StandardOutput=append:{log_escaped}
-StandardError=append:{log_escaped}
-
+{log_directives}
 [Install]
 WantedBy=default.target
 "#,
@@ -258,13 +316,71 @@ WantedBy=default.target
         desc_vol = desc_vol,
         exec_start = exec_start,
         exec_stop = exec_stop,
-        log_escaped = log_escaped,
+        log_directives = log_directives,
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn assert_valid_xml_comment_and_plist(rendered: &str) {
+        let start = rendered
+            .find("<!--")
+            .expect("rendered plist must contain XML comment");
+        let after_start = &rendered[start + 4..];
+        let end = after_start
+            .find("-->")
+            .expect("rendered plist must close XML comment");
+        let comment_body = &after_start[..end];
+        assert!(
+            !comment_body.contains("--"),
+            "XML comment must not contain '--' (XML 1.0 §2.5): {comment_body:?}"
+        );
+        assert!(
+            !comment_body.ends_with('-'),
+            "XML comment must not end with '-': {comment_body:?}"
+        );
+        // Ensure no second stray comment terminator or injected <key> outside <dict>.
+        let after_comment = &after_start[end + 3..];
+        assert!(
+            !after_comment.contains("-->"),
+            "unexpected extra '-->' after XML comment"
+        );
+        assert!(
+            after_comment
+                .trim_start()
+                .starts_with("<plist version=\"1.0\">"),
+            "plist root element must immediately follow comment, got: {:?}",
+            &after_comment[..after_comment.len().min(60)]
+        );
+
+        #[cfg(target_os = "macos")]
+        {
+            use std::io::Write;
+            use std::process::{Command, Stdio};
+            let mut child = Command::new("plutil")
+                .args(["-lint", "-"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn plutil -lint -");
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(rendered.as_bytes())
+                .unwrap();
+            let output = child.wait_with_output().unwrap();
+            assert!(
+                output.status.success(),
+                "plutil -lint rejected plist:\nstdout: {}\nstderr: {}\nplist:\n{rendered}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
 
     #[test]
     fn launchd_plist_escapes_xml_special_characters() {
@@ -273,14 +389,19 @@ mod tests {
             volume: "dev & <alpha> \"v1\" 'a'".to_string(),
             mountpoint: PathBuf::from("/Users/alice/Volumes/dev & <alpha>"),
             binary: PathBuf::from("/usr/local/bin/bottomless"),
-            log_file: PathBuf::from("/Users/alice/Library/Logs/bottomless & <dev>.log"),
+            log_file: Some(PathBuf::from(
+                "/Users/alice/Library/Logs/bottomless & <dev>.log",
+            )),
             config_dir: Some(PathBuf::from("/Users/alice/.config/bottomless's")),
             readonly: true,
         };
 
         let rendered = render_service_template(&opts).unwrap();
+        assert_valid_xml_comment_and_plist(&rendered);
         assert!(rendered.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>"));
-        assert!(rendered.contains("<key>Label</key>"));
+        assert!(rendered.contains(
+            "<key>Label</key>\n    <string>com.bottomless.mount.dev-alpha-v1-a</string>"
+        ));
         assert!(rendered.contains("<key>ProgramArguments</key>"));
         assert!(rendered.contains("<key>RunAtLoad</key>"));
         assert!(rendered.contains("<key>KeepAlive</key>"));
@@ -298,46 +419,119 @@ mod tests {
     }
 
     #[test]
-    fn systemd_unit_quotes_spaces_quotes_and_percents() {
+    fn launchd_plist_prevents_xml_comment_breakout() {
+        let opts = ServiceTemplateOptions {
+            platform: ServicePlatform::Macos,
+            volume: "a--->b<key>Injected</key>".to_string(),
+            mountpoint: PathBuf::from("/Users/alice/Volumes/dev"),
+            binary: PathBuf::from("/usr/local/bin/bottomless"),
+            log_file: Some(PathBuf::from("/Users/alice/Library/Logs/dev.log")),
+            config_dir: None,
+            readonly: false,
+        };
+
+        let rendered = render_service_template(&opts).unwrap();
+        assert_valid_xml_comment_and_plist(&rendered);
+        assert!(rendered.contains("<string>a---&gt;b&lt;key&gt;Injected&lt;/key&gt;</string>"));
+        assert_eq!(sanitize_launchd_label_segment("---"), "volume");
+        assert_eq!(sanitize_launchd_label_segment("--dev--vol--"), "dev-vol");
+        assert_eq!(sanitize_xml_comment("foo---"), "foo");
+    }
+
+    #[test]
+    fn systemd_unit_quotes_spaces_quotes_percents_and_dollars() {
         let opts = ServiceTemplateOptions {
             platform: ServicePlatform::Linux,
-            volume: "work 100% \"main\"".to_string(),
-            mountpoint: PathBuf::from("/home/alice/my volumes/work%1"),
+            volume: "work 100% \"main\" $VAR ${HOME}".to_string(),
+            mountpoint: PathBuf::from("/home/alice/my volumes/work%1/$USER"),
             binary: PathBuf::from("/usr/local/bin/bottomless"),
-            log_file: PathBuf::from("/home/alice/.local/share/bottomless/work%1.log"),
+            log_file: Some(PathBuf::from(
+                "/home/alice/.local/share/bottomless/work%1.log",
+            )),
             config_dir: Some(PathBuf::from("/home/alice/.config/bottomless dir")),
             readonly: false,
         };
 
         let rendered = render_service_template(&opts).unwrap();
         assert!(rendered.contains("[Unit]"));
+        assert!(!rendered.contains("network-online.target"));
         assert!(rendered.contains("[Service]"));
+        assert!(rendered.contains("UMask=0077"));
         assert!(rendered.contains("[Install]\nWantedBy=default.target"));
         assert!(rendered.contains("Restart=on-failure"));
         assert!(rendered.contains("RestartSec=5"));
         assert!(rendered.contains(
-            r#"ExecStart=/usr/local/bin/bottomless mount "work 100%% \"main\"" "/home/alice/my volumes/work%%1" --config-dir "/home/alice/.config/bottomless dir""#
+            r#"ExecStart=/usr/local/bin/bottomless mount "work 100%% \"main\" $$VAR $${HOME}" "/home/alice/my volumes/work%%1/$$USER" --config-dir "/home/alice/.config/bottomless dir""#
         ));
         assert!(rendered.contains(
-            r#"ExecStop=/usr/local/bin/bottomless unmount "work 100%% \"main\"" --config-dir "/home/alice/.config/bottomless dir""#
+            r#"ExecStop=-/usr/local/bin/bottomless unmount "work 100%% \"main\" $$VAR $${HOME}" --config-dir "/home/alice/.config/bottomless dir""#
         ));
         assert!(
             rendered
                 .contains("StandardOutput=append:/home/alice/.local/share/bottomless/work%%1.log")
         );
+        assert!(
+            rendered
+                .contains("StandardError=append:/home/alice/.local/share/bottomless/work%%1.log")
+        );
     }
 
     #[test]
-    fn rejects_newlines_in_volume_or_paths() {
+    fn systemd_unit_omits_log_directives_when_log_file_is_none() {
         let opts = ServiceTemplateOptions {
             platform: ServicePlatform::Linux,
-            volume: "bad\nname".to_string(),
-            mountpoint: PathBuf::from("/mnt/dev"),
+            volume: "dev".to_string(),
+            mountpoint: PathBuf::from("/home/alice/bottomless/dev"),
             binary: PathBuf::from("/usr/local/bin/bottomless"),
-            log_file: PathBuf::from("/tmp/dev.log"),
+            log_file: None,
             config_dir: None,
             readonly: false,
         };
-        assert!(render_service_template(&opts).is_err());
+
+        let rendered = render_service_template(&opts).unwrap();
+        assert!(!rendered.contains("StandardOutput="));
+        assert!(!rendered.contains("StandardError="));
+        assert!(rendered.contains("UMask=0077"));
+        assert!(rendered.contains("ExecStop=-/usr/local/bin/bottomless unmount dev"));
+    }
+
+    #[test]
+    fn rejects_control_chars_relative_paths_and_trailing_backslash() {
+        let base = ServiceTemplateOptions {
+            platform: ServicePlatform::Linux,
+            volume: "dev".to_string(),
+            mountpoint: PathBuf::from("/mnt/dev"),
+            binary: PathBuf::from("/usr/local/bin/bottomless"),
+            log_file: Some(PathBuf::from("/tmp/dev.log")),
+            config_dir: None,
+            readonly: false,
+        };
+
+        // Control chars (newline, tab, NUL)
+        let mut bad_nl = base.clone();
+        bad_nl.volume = "bad\nname".to_string();
+        assert!(render_service_template(&bad_nl).is_err());
+
+        let mut bad_tab = base.clone();
+        bad_tab.volume = "bad\tname".to_string();
+        assert!(render_service_template(&bad_tab).is_err());
+
+        // Relative paths
+        let mut rel_mnt = base.clone();
+        rel_mnt.mountpoint = PathBuf::from("relative/mnt");
+        assert!(render_service_template(&rel_mnt).is_err());
+
+        let mut rel_log = base.clone();
+        rel_log.log_file = Some(PathBuf::from("relative/dev.log"));
+        assert!(render_service_template(&rel_log).is_err());
+
+        // Trailing backslash in systemd directives
+        let mut trail_vol = base.clone();
+        trail_vol.volume = "dev\\".to_string();
+        assert!(render_service_template(&trail_vol).is_err());
+
+        let mut trail_log = base;
+        trail_log.log_file = Some(PathBuf::from("/tmp/dev.log\\"));
+        assert!(render_service_template(&trail_log).is_err());
     }
 }

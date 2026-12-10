@@ -126,10 +126,18 @@ DATA_DIR="${WORKDIR}/data"
 MOUNTPOINT="${WORKDIR}/mnt"
 LOG_FILE="${WORKDIR}/daemon.log"
 NATIVE_DIR="${WORKDIR}/native"
+RUNTIME_DIR="${WORKDIR}/rt"
 VOLUME_NAME="bench"
 MOUNTED=0
 RESULTS_FILE="${WORKDIR}/results.ndjson"
 : > "${RESULTS_FILE}"
+
+mkdir -p "${RUNTIME_DIR}"
+chmod 0700 "${RUNTIME_DIR}"
+export TMPDIR="${RUNTIME_DIR}"
+export XDG_RUNTIME_DIR="${RUNTIME_DIR}"
+export GIT_CONFIG_GLOBAL=/dev/null
+export GIT_CONFIG_NOSYSTEM=1
 
 LOCAL_REMOTE_DIR=""
 if [[ -z "${REMOTE_URI}" ]]; then
@@ -144,6 +152,12 @@ cleanup() {
   local exit_code=$?
   if [[ "${MOUNTED}" -eq 1 ]]; then
     "${BOTTOMLESS_BIN}" unmount "${VOLUME_NAME}" --config-dir "${CONFIG_DIR}" >/dev/null 2>&1 || true
+    if command -v fusermount3 >/dev/null 2>&1; then
+      fusermount3 -u "${MOUNTPOINT}" >/dev/null 2>&1 || true
+    fi
+    if command -v fusermount >/dev/null 2>&1; then
+      fusermount -u "${MOUNTPOINT}" >/dev/null 2>&1 || true
+    fi
     if command -v umount >/dev/null 2>&1; then
       umount "${MOUNTPOINT}" >/dev/null 2>&1 || true
     fi
@@ -155,6 +169,31 @@ cleanup() {
   exit "${exit_code}"
 }
 trap cleanup EXIT INT TERM
+
+wait_for_daemon_socket_gone() {
+  local sock_dir="${RUNTIME_DIR}/bottomless"
+  local attempts=0
+  while [[ ${attempts} -lt 200 ]]; do
+    if [[ ! -d "${sock_dir}" ]] || ! ls "${sock_dir}"/*.sock >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 0.025
+    attempts=$((attempts + 1))
+  done
+}
+
+remount_cold() {
+  "${BOTTOMLESS_BIN}" evict "${VOLUME_NAME}" --target-bytes 0 --config-dir "${CONFIG_DIR}" --json >/dev/null
+  "${BOTTOMLESS_BIN}" unmount "${VOLUME_NAME}" --config-dir "${CONFIG_DIR}" >/dev/null
+  MOUNTED=0
+  wait_for_daemon_socket_gone
+  "${BOTTOMLESS_BIN}" mount "${VOLUME_NAME}" \
+    --mountpoint "${MOUNTPOINT}" \
+    --daemon \
+    --config-dir "${CONFIG_DIR}" \
+    --log-file "${LOG_FILE}" >/dev/null
+  MOUNTED=1
+}
 
 now_ns() {
   python3 -c 'import time; print(time.monotonic_ns())'
@@ -266,12 +305,10 @@ generate_seq_file() {
 import os, sys
 path = sys.argv[1]
 mib = int(sys.argv[2])
-unit = os.urandom(1024 * 1024)
 with open(path, "wb") as f:
-    for i in range(mib):
-        # Mix counter prefix so chunks are distinct across MiB boundaries
-        f.write(i.to_bytes(8, "little"))
-        f.write(unit[8:])
+    for _ in range(mib):
+        # Generate unique random bytes per MiB so FastCDC cannot deduplicate Chunks.
+        f.write(os.urandom(1024 * 1024))
 PY
 }
 
@@ -408,19 +445,17 @@ export BOTTOMLESS_RECOVERY_KEY="${RECOVERY_KEY}"
   --log-file "${LOG_FILE}" >/dev/null
 MOUNTED=1
 
-# Populate datasets inside Bottomless Volume
+# Populate datasets inside Bottomless Volume and flush so `bottomless_cached` measures
+# flushed, hydrated Local Cache rather than dirty staging files.
 generate_tree_workload "${MOUNTPOINT}/tree" "${TREE_FILES}"
 generate_single_chunk_files "${MOUNTPOINT}/chunks" "${SINGLE_CHUNK_FILES}"
 generate_seq_file "${MOUNTPOINT}/seq.bin" "${SEQ_MIB}"
+"${BOTTOMLESS_BIN}" flush "${VOLUME_NAME}" --config-dir "${CONFIG_DIR}" --json >/dev/null
 
 # (a), (c), (d) on hydrated Local Cache
 run_tier_tree_and_single_chunk "${MOUNTPOINT}" "bottomless_cached"
 run_tier_seq_read "${MOUNTPOINT}/seq.bin" "bottomless_cached"
 run_tier_rand_read "${MOUNTPOINT}/seq.bin" "bottomless_cached"
-
-# Flush + Evict all clean unpinned Chunks so remote storage is populated and Local Cache is cold
-"${BOTTOMLESS_BIN}" flush "${VOLUME_NAME}" --config-dir "${CONFIG_DIR}" --json >/dev/null
-"${BOTTOMLESS_BIN}" evict "${VOLUME_NAME}" --target-bytes 0 --config-dir "${CONFIG_DIR}" --json >/dev/null
 
 # (b) Ephemeral cargo build + rm -rf target within the 10s quiet window asserting 0 remote Pack PUTs
 seed_cargo_crate "${MOUNTPOINT}/crate"
@@ -431,8 +466,22 @@ T_BUILD_START="$(now_ns)"
 CARGO_TARGET_DIR="${MOUNTPOINT}/crate/target" cargo build --offline --manifest-path "${MOUNTPOINT}/crate/Cargo.toml" >/dev/null 2>&1
 rm -rf "${MOUNTPOINT}/crate/target"
 T_BUILD_END="$(now_ns)"
+BUILD_NS=$((T_BUILD_END - T_BUILD_START))
 BUILD_MS="$(elapsed_ms "${T_BUILD_START}" "${T_BUILD_END}")"
 record_metric "b_ephemeral_cargo_build_rm" "bottomless_quiet_10s" "latency_ms" "${BUILD_MS}" "ms"
+
+if [[ "${BUILD_NS}" -ge 10000000000 ]]; then
+  echo "error: ephemeral cargo build + rm -rf target took ${BUILD_MS} ms (must complete in < 10000 ms quiet window)" >&2
+  exit 1
+fi
+
+FLUSH_JSON="$("${BOTTOMLESS_BIN}" flush "${VOLUME_NAME}" --config-dir "${CONFIG_DIR}" --json)"
+PACKS_UPLOADED="$(python3 -c 'import json, sys; print(json.loads(sys.stdin.read())["packs_uploaded"])' <<< "${FLUSH_JSON}")"
+record_metric "b_ephemeral_flush_packs_uploaded" "bottomless_quiet_10s" "pack_puts" "${PACKS_UPLOADED}" "packs"
+if [[ "${PACKS_UPLOADED}" -ne 0 ]]; then
+  echo "error: expected flush packs_uploaded == 0 after ephemeral cargo build + rm -rf target, observed ${PACKS_UPLOADED}" >&2
+  exit 1
+fi
 
 PACKS_AFTER="$(count_remote_packs)"
 if [[ "${PACKS_BEFORE}" != "-1" && "${PACKS_AFTER}" != "-1" ]]; then
@@ -444,14 +493,15 @@ if [[ "${PACKS_BEFORE}" != "-1" && "${PACKS_AFTER}" != "-1" ]]; then
   fi
 fi
 
-# Re-evict before cold remote Hydrate benchmarks
-"${BOTTOMLESS_BIN}" evict "${VOLUME_NAME}" --target-bytes 0 --config-dir "${CONFIG_DIR}" --json >/dev/null
+# Evict + unmount/remount before each cold remote Hydrate benchmark so kernel FUSE
+# `FOPEN_KEEP_CACHE` cannot bypass remote Hydrate.
+remount_cold
 run_tier_tree_and_single_chunk "${MOUNTPOINT}" "bottomless_cold"
 
-"${BOTTOMLESS_BIN}" evict "${VOLUME_NAME}" --target-bytes 0 --config-dir "${CONFIG_DIR}" --json >/dev/null
+remount_cold
 run_tier_seq_read "${MOUNTPOINT}/seq.bin" "bottomless_cold"
 
-"${BOTTOMLESS_BIN}" evict "${VOLUME_NAME}" --target-bytes 0 --config-dir "${CONFIG_DIR}" --json >/dev/null
+remount_cold
 run_tier_rand_read "${MOUNTPOINT}/seq.bin" "bottomless_cold"
 
 if [[ -n "${JSON_OUT}" ]]; then
