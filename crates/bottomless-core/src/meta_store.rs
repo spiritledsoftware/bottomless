@@ -145,6 +145,21 @@ pub struct CommitPackOutcome {
     pub promoted_inodes: Vec<InodeId>,
 }
 
+/// Remote `.bpack` location of a packed `Chunk` joined from `chunks` + `packs` in `meta.db`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChunkLocation {
+    pub chunk_id: ChunkId,
+    pub pack_id: PackId,
+    pub created_epoch: u64,
+    pub pack_offset: u64,
+    pub pack_enc_len: u32,
+    pub raw_len: u32,
+    pub compression: u8,
+    pub is_pinned: bool,
+}
+
+type ChunkLocationRow = (Vec<u8>, i64, i64, i64, i64, i64, bool);
+
 /// Write operations executed serially (with opportunistic group commit) on the dedicated writer thread.
 pub enum WriteOp {
     Create {
@@ -717,6 +732,132 @@ impl MetaStore {
             }
         }
         Ok(out)
+    }
+
+    /// Look up the remote `.bpack` location of a single packed `Chunk` (`pack_id IS NOT NULL`).
+    pub fn get_chunk_location(
+        &self,
+        chunk_id: &ChunkId,
+    ) -> Result<Option<ChunkLocation>, VfsError> {
+        let conn = self.read_pool.checkout();
+        let row: Option<ChunkLocationRow> = conn
+            .query_row(
+                "SELECT c.pack_id, p.created_epoch, c.pack_offset, c.pack_enc_len,
+                        c.raw_len, c.compression, c.pinned_refcount > 0
+                 FROM chunks c
+                 JOIN packs p ON p.pack_id = c.pack_id
+                 WHERE c.chunk_id = ?1 AND c.pack_id IS NOT NULL",
+                [chunk_id.as_bytes().as_slice()],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(sqlite_err)?;
+
+        let Some((
+            pack_id_blob,
+            created_epoch,
+            pack_offset,
+            pack_enc_len,
+            raw_len,
+            compression,
+            is_pinned,
+        )) = row
+        else {
+            return Ok(None);
+        };
+        let pack_arr: [u8; 16] = pack_id_blob.try_into().map_err(|v: Vec<u8>| {
+            VfsError::Io(format!("invalid pack_id length {} in chunks", v.len()))
+        })?;
+        Ok(Some(ChunkLocation {
+            chunk_id: *chunk_id,
+            pack_id: PackId::from_bytes(pack_arr),
+            created_epoch: created_epoch.max(1) as u64,
+            pack_offset: pack_offset.max(0) as u64,
+            pack_enc_len: pack_enc_len.max(0) as u32,
+            raw_len: raw_len.max(0) as u32,
+            compression: compression as u8,
+            is_pinned,
+        }))
+    }
+
+    /// Look up remote `.bpack` locations for a batch of `ChunkIds` in a single read transaction.
+    pub fn get_chunk_locations_batch(
+        &self,
+        chunk_ids: &[ChunkId],
+    ) -> Result<HashMap<ChunkId, ChunkLocation>, VfsError> {
+        if chunk_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let conn = self.read_pool.checkout();
+        with_read_tx(&conn, |c| {
+            let mut stmt = c
+                .prepare_cached(
+                    "SELECT c.pack_id, p.created_epoch, c.pack_offset, c.pack_enc_len,
+                            c.raw_len, c.compression, c.pinned_refcount > 0
+                     FROM chunks c
+                     JOIN packs p ON p.pack_id = c.pack_id
+                     WHERE c.chunk_id = ?1 AND c.pack_id IS NOT NULL",
+                )
+                .map_err(sqlite_err)?;
+            let mut out = HashMap::with_capacity(chunk_ids.len());
+            for &cid in chunk_ids {
+                if out.contains_key(&cid) {
+                    continue;
+                }
+                let row: Option<ChunkLocationRow> = stmt
+                    .query_row([cid.as_bytes().as_slice()], |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                            r.get(6)?,
+                        ))
+                    })
+                    .optional()
+                    .map_err(sqlite_err)?;
+                if let Some((
+                    pack_id_blob,
+                    created_epoch,
+                    pack_offset,
+                    pack_enc_len,
+                    raw_len,
+                    compression,
+                    is_pinned,
+                )) = row
+                {
+                    let pack_arr: [u8; 16] = pack_id_blob.try_into().map_err(|v: Vec<u8>| {
+                        VfsError::Io(format!("invalid pack_id length {} in chunks", v.len()))
+                    })?;
+                    out.insert(
+                        cid,
+                        ChunkLocation {
+                            chunk_id: cid,
+                            pack_id: PackId::from_bytes(pack_arr),
+                            created_epoch: created_epoch.max(1) as u64,
+                            pack_offset: pack_offset.max(0) as u64,
+                            pack_enc_len: pack_enc_len.max(0) as u32,
+                            raw_len: raw_len.max(0) as u32,
+                            compression: compression as u8,
+                            is_pinned,
+                        },
+                    );
+                }
+            }
+            Ok(out)
+        })
     }
 
     /// Snapshot all `chunks` rows as `chunk_id -> MetaChunkState` (`is_packed`, `is_pinned`)
