@@ -1,17 +1,22 @@
 //! Short Unix stream socket NDJSON IPC control plane (DESIGN.md §10).
 //!
 //! Security & hygiene:
-//! - Parent directory created with mode `0700`; socket bound and immediately `chmod 0600`.
-//! - Stale socket files receiving `ECONNREFUSED` are removed before bind.
-//! - Every accepted connection verifies peer UID == effective UID via `getpeereid` (macOS) or
-//!   `SO_PEERCRED` (Linux), rejecting and closing mismatched peers immediately.
+//! - Parent directory validated (real directory, non-symlink, owned by effective UID) and set to
+//!   mode `0700`.
+//! - Socket created via `AF_UNIX`/`SOCK_STREAM`, `bind()`, `chmod 0600` strictly BEFORE `listen()`,
+//!   rejecting symlinks/non-sockets at `socket_path` and cleaning up stale `ECONNREFUSED` sockets.
+//! - Every accepted connection (and every client connection) verifies peer UID == effective UID
+//!   via `UnixStream::peer_cred()` (`getpeereid` on macOS, `SO_PEERCRED` on Linux).
 //! - NDJSON protocol: client sends 1 JSON [`IpcRequest`] line; server streams 0+
 //!   [`IpcMessage::Progress`] lines followed by terminal [`IpcMessage::Ok`] or [`IpcMessage::Err`].
-//! - Client disconnect mid-operation immediately triggers [`CancellationToken`].
+//! - Client full-close/disconnect mid-operation immediately triggers [`CancellationToken`], while
+//!   client half-close (`SHUT_WR`, e.g. `echo '...' | nc -U ...`) completes normally.
 
 use std::fs;
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,13 +27,13 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::circuit_breaker::BreakerState;
 use crate::lease::{LeaseManager, read_local_lease_state};
 use crate::local_vfs::LocalVfs;
-use crate::packer::Packer;
+use crate::packer::{Packer, PackerError};
 use crate::pin::PinPropagator;
 use crate::vfs::VfsError;
 
@@ -38,6 +43,17 @@ const MAX_UNIX_SUN_PATH_BYTES: usize = 103;
 /// Maximum size of a single incoming NDJSON request line (`64 KiB`).
 const MAX_REQUEST_LINE_BYTES: usize = 64 * 1024;
 
+/// Maximum size of a single incoming NDJSON response line (`1 MiB`).
+const MAX_RESPONSE_LINE_BYTES: usize = 1024 * 1024;
+
+/// Number of chunks evicted per `spawn_blocking` batch during path-scoped `Evict`.
+const EVICT_PATH_BLOCKING_BATCH: usize = 32;
+
+/// Unmount request channel carrying a completion `oneshot` so `bottomless unmount <vol>` waits
+/// for unmount + flush and surfaces `EBUSY` errors cleanly.
+pub type UnmountRequestSender = mpsc::UnboundedSender<oneshot::Sender<Result<(), String>>>;
+pub type UnmountRequestReceiver = mpsc::UnboundedReceiver<oneshot::Sender<Result<(), String>>>;
+
 /// Errors returned by [`IpcServer`] and [`IpcClient`].
 #[derive(Debug, Error)]
 pub enum IpcError {
@@ -45,12 +61,18 @@ pub enum IpcError {
     PathTooLong(usize),
     #[error("another Bottomless daemon is already listening on {}", .0.display())]
     AlreadyListening(PathBuf),
+    #[error("unsafe IPC path {}: {reason}", path.display())]
+    UnsafePath { path: PathBuf, reason: String },
+    #[error("IPC peer UID mismatch (expected {expected}, got {actual})")]
+    PeerUidMismatch { expected: u32, actual: u32 },
     #[error("IPC i/o error: {0}")]
     Io(#[from] io::Error),
     #[error("IPC JSON error: {0}")]
     Json(#[from] serde_json::Error),
     #[error("daemon returned error [{code}]: {message}")]
     Remote { code: String, message: String },
+    #[error("IPC response line exceeds 1 MiB limit")]
+    ResponseTooLarge,
     #[error("IPC connection closed before terminal response")]
     ConnectionClosed,
     #[error("operation cancelled by client disconnect")]
@@ -304,6 +326,10 @@ impl CancellationToken {
         self.cancelled.load(Ordering::Acquire)
     }
 
+    pub fn flag(&self) -> Arc<AtomicBool> {
+        self.cancelled.clone()
+    }
+
     pub async fn cancelled(&self) {
         if self.is_cancelled() {
             return;
@@ -370,7 +396,7 @@ pub struct VolumeIpcHandler {
     pin_propagator: Arc<PinPropagator>,
     packer: Option<Arc<Packer>>,
     lease_manager: Option<Arc<LeaseManager>>,
-    unmount_tx: Option<watch::Sender<bool>>,
+    unmount_tx: Option<UnmountRequestSender>,
     auth_error: Arc<RwLock<Option<String>>>,
 }
 
@@ -384,8 +410,12 @@ impl VolumeIpcHandler {
         pin_propagator: Arc<PinPropagator>,
         packer: Option<Arc<Packer>>,
         lease_manager: Option<Arc<LeaseManager>>,
-        unmount_tx: Option<watch::Sender<bool>>,
+        unmount_tx: Option<UnmountRequestSender>,
     ) -> Self {
+        let auth_error = vfs
+            .hydrator()
+            .map(|h| h.auth_error_slot())
+            .unwrap_or_else(|| Arc::new(RwLock::new(None)));
         Self {
             volume_name: volume_name.into(),
             mountpoint,
@@ -395,8 +425,17 @@ impl VolumeIpcHandler {
             packer,
             lease_manager,
             unmount_tx,
-            auth_error: Arc::new(RwLock::new(None)),
+            auth_error,
         }
+    }
+
+    fn is_read_only(&self) -> bool {
+        self.read_only || self.lease_manager.as_ref().is_some_and(|lm| lm.is_fenced())
+    }
+
+    /// Share the surfaced auth-error slot across `Hydrator`, `Packer`, and `VolumeIpcHandler`.
+    pub fn auth_error_slot(&self) -> Arc<RwLock<Option<String>>> {
+        self.auth_error.clone()
     }
 
     /// Record or clear a surfaced authentication error (such as Google Drive `invalid_grant`).
@@ -427,7 +466,7 @@ impl IpcHandler for VolumeIpcHandler {
                     .await
             }
             IpcRequest::Flush => self.handle_flush(progress, cancel).await,
-            IpcRequest::Unmount => self.handle_unmount().await,
+            IpcRequest::Unmount => self.handle_unmount(progress).await,
         }
     }
 }
@@ -438,7 +477,7 @@ impl VolumeIpcHandler {
         let lease_manager = self.lease_manager.clone();
         let volume_name = self.volume_name.clone();
         let mountpoint = self.mountpoint.as_ref().map(|p| p.display().to_string());
-        let read_only = self.read_only || lease_manager.as_ref().is_some_and(|lm| lm.is_fenced());
+        let read_only = self.is_read_only();
         let auth_error = self.auth_error();
 
         let report =
@@ -561,6 +600,12 @@ impl VolumeIpcHandler {
         progress: ProgressSender,
         cancel: CancellationToken,
     ) -> Result<serde_json::Value, IpcHandlerError> {
+        if self.is_read_only() {
+            return Err(IpcHandlerError::new(
+                "EROFS",
+                "Volume is read-only or Lease-fenced; pin unavailable",
+            ));
+        }
         if cancel.is_cancelled() {
             return Err(IpcHandlerError::new("ECANCELED", "pin cancelled"));
         }
@@ -611,6 +656,12 @@ impl VolumeIpcHandler {
         progress: ProgressSender,
         cancel: CancellationToken,
     ) -> Result<serde_json::Value, IpcHandlerError> {
+        if self.is_read_only() {
+            return Err(IpcHandlerError::new(
+                "EROFS",
+                "Volume is read-only or Lease-fenced; unpin unavailable",
+            ));
+        }
         if cancel.is_cancelled() {
             return Err(IpcHandlerError::new("ECANCELED", "unpin cancelled"));
         }
@@ -648,10 +699,12 @@ impl VolumeIpcHandler {
         let meta = self.vfs.meta_store().clone();
         let local_cache = self.vfs.local_cache().clone();
         let path_for_scan = path.clone();
+        let cancel_flag = cancel.flag();
         let (target_inode, files_scanned, to_hydrate, chunks_already_cached, bytes_total) =
             tokio::task::spawn_blocking(move || {
                 let (inode, _) = meta.resolve_path(&path_for_scan)?;
-                let (files, chunks) = meta.list_subtree_inodes_and_chunks(inode)?;
+                let (files, chunks) =
+                    meta.list_subtree_inodes_and_chunks_cancellable(inode, &cancel_flag)?;
                 let mut missing = Vec::new();
                 let mut cached = 0usize;
                 let mut bytes_total = 0u64;
@@ -670,7 +723,13 @@ impl VolumeIpcHandler {
             })
             .await
             .map_err(|e| IpcHandlerError::new("EIO", format!("hydrate scan failed: {e}")))?
-            .map_err(IpcHandlerError::from_vfs)?;
+            .map_err(|err| {
+                if cancel.is_cancelled() && matches!(err, VfsError::WouldBlock) {
+                    IpcHandlerError::new("ECANCELED", "hydrate cancelled")
+                } else {
+                    IpcHandlerError::from_vfs(err)
+                }
+            })?;
 
         let total_chunks = to_hydrate.len() as u64;
         let mut chunks_hydrated = 0usize;
@@ -697,14 +756,6 @@ impl VolumeIpcHandler {
                 r = hydrator.hydrate_chunk(cid) => r,
             };
             if let Err(err) = res {
-                if matches!(
-                    err,
-                    crate::hydrate::HydrateError::Remote(crate::remote::RemoteError::InvalidGrant(
-                        _
-                    ))
-                ) {
-                    self.set_auth_error(Some(err.to_string()));
-                }
                 return Err(IpcHandlerError::from_vfs(err.into_vfs_error()));
             }
             chunks_hydrated += 1;
@@ -738,27 +789,59 @@ impl VolumeIpcHandler {
         progress: ProgressSender,
         cancel: CancellationToken,
     ) -> Result<serde_json::Value, IpcHandlerError> {
+        match (&path, target_bytes) {
+            (Some(_), Some(_)) => {
+                return Err(IpcHandlerError::new(
+                    "EINVAL",
+                    "specify either path or target_bytes, not both",
+                ));
+            }
+            (None, None) => {
+                return Err(IpcHandlerError::new(
+                    "EINVAL",
+                    "specify either a path or --target-bytes",
+                ));
+            }
+            _ => {}
+        }
+
         let evictor = self
             .vfs
             .evictor()
             .ok_or_else(|| IpcHandlerError::new("ENOSYS", "no Evictor attached to this Volume"))?;
 
+        if evictor.is_paused_for_pin_propagation() {
+            return Err(IpcHandlerError::new(
+                "EBUSY",
+                "eviction is paused while positive pin propagation drains",
+            ));
+        }
+
         if let Some(ref p) = path {
             let meta = self.vfs.meta_store().clone();
             let p_clone = p.clone();
+            let cancel_flag = cancel.flag();
             let chunks = tokio::task::spawn_blocking(move || {
                 let (inode, _) = meta.resolve_path(&p_clone)?;
-                let (_, chunks) = meta.list_subtree_inodes_and_chunks(inode)?;
+                let (_, chunks) =
+                    meta.list_subtree_inodes_and_chunks_cancellable(inode, &cancel_flag)?;
                 Ok::<_, VfsError>(chunks)
             })
             .await
             .map_err(|e| IpcHandlerError::new("EIO", format!("evict scan failed: {e}")))?
-            .map_err(IpcHandlerError::from_vfs)?;
+            .map_err(|err| {
+                if cancel.is_cancelled() && matches!(err, VfsError::WouldBlock) {
+                    IpcHandlerError::new("ECANCELED", "evict cancelled")
+                } else {
+                    IpcHandlerError::from_vfs(err)
+                }
+            })?;
 
             let total = chunks.len() as u64;
             let mut chunks_evicted = 0usize;
             let mut bytes_freed = 0u64;
             let mut chunks_skipped = 0usize;
+            let mut processed = 0usize;
 
             progress.send(
                 "evict",
@@ -769,28 +852,56 @@ impl VolumeIpcHandler {
                 Some(format!("evicting clean unpinned chunks under {p}")),
             );
 
-            for (idx, chunk) in chunks.into_iter().enumerate() {
+            for batch in chunks.chunks(EVICT_PATH_BLOCKING_BATCH) {
                 if cancel.is_cancelled() {
                     return Err(IpcHandlerError::new("ECANCELED", "evict cancelled"));
                 }
+                if evictor.is_paused_for_pin_propagation() {
+                    return Err(IpcHandlerError::new(
+                        "EBUSY",
+                        "eviction paused for positive pin propagation",
+                    ));
+                }
                 let ev = evictor.clone();
-                let cid = chunk.chunk_id;
-                let res = tokio::task::spawn_blocking(move || ev.evict_chunk(cid))
-                    .await
-                    .map_err(|e| IpcHandlerError::new("EIO", format!("evict task failed: {e}")))?
-                    .map_err(IpcHandlerError::from_vfs)?;
-                match res {
-                    Some(freed) => {
-                        chunks_evicted += 1;
-                        bytes_freed = bytes_freed.saturating_add(freed);
+                let batch_ids: Vec<_> = batch.iter().map(|c| c.chunk_id).collect();
+                let batch_cancel = cancel.flag();
+                let (b_evicted, b_freed, b_skipped) = tokio::task::spawn_blocking(
+                    move || -> Result<(usize, u64, usize), VfsError> {
+                        let mut ev_cnt = 0usize;
+                        let mut freed = 0u64;
+                        let mut skipped = 0usize;
+                        for cid in batch_ids {
+                            if batch_cancel.load(Ordering::Acquire) {
+                                return Err(VfsError::WouldBlock);
+                            }
+                            match ev.evict_chunk(cid)? {
+                                Some(b) => {
+                                    ev_cnt += 1;
+                                    freed = freed.saturating_add(b);
+                                }
+                                None => {
+                                    skipped += 1;
+                                }
+                            }
+                        }
+                        Ok((ev_cnt, freed, skipped))
+                    },
+                )
+                .await
+                .map_err(|e| IpcHandlerError::new("EIO", format!("evict task failed: {e}")))?
+                .map_err(|err| {
+                    if cancel.is_cancelled() && matches!(err, VfsError::WouldBlock) {
+                        IpcHandlerError::new("ECANCELED", "evict cancelled")
+                    } else {
+                        IpcHandlerError::from_vfs(err)
                     }
-                    None => {
-                        chunks_skipped += 1;
-                    }
-                }
-                if (idx + 1) % 32 == 0 || idx + 1 == total as usize {
-                    progress.send("evict", (idx + 1) as u64, total, bytes_freed, 0, None);
-                }
+                })?;
+
+                chunks_evicted += b_evicted;
+                bytes_freed = bytes_freed.saturating_add(b_freed);
+                chunks_skipped += b_skipped;
+                processed += batch.len();
+                progress.send("evict", processed as u64, total, bytes_freed, 0, None);
             }
 
             let report = EvictReport {
@@ -804,10 +915,10 @@ impl VolumeIpcHandler {
                 .map_err(|e| IpcHandlerError::new("EIO", format!("serialize evict failed: {e}")));
         }
 
+        let target = target_bytes.expect("validated above");
         if cancel.is_cancelled() {
             return Err(IpcHandlerError::new("ECANCELED", "evict cancelled"));
         }
-        let target = target_bytes.unwrap_or(0);
         progress.send(
             "evict",
             0,
@@ -816,10 +927,22 @@ impl VolumeIpcHandler {
             target,
             Some(format!("evicting cache down to {target} bytes")),
         );
-        let summary = tokio::task::spawn_blocking(move || evictor.evict_to_target(target))
-            .await
-            .map_err(|e| IpcHandlerError::new("EIO", format!("evict task failed: {e}")))?
-            .map_err(IpcHandlerError::from_vfs)?;
+        let cancel_flag = cancel.flag();
+        let prog_clone = progress.clone();
+        let summary = tokio::task::spawn_blocking(move || {
+            evictor.evict_to_target_cancellable(target, &cancel_flag, |chunks, bytes| {
+                prog_clone.send("evict", chunks, chunks, bytes, target, None);
+            })
+        })
+        .await
+        .map_err(|e| IpcHandlerError::new("EIO", format!("evict task failed: {e}")))?
+        .map_err(|err| {
+            if cancel.is_cancelled() && matches!(err, VfsError::WouldBlock) {
+                IpcHandlerError::new("ECANCELED", "evict cancelled")
+            } else {
+                IpcHandlerError::from_vfs(err)
+            }
+        })?;
         progress.send(
             "evict",
             1,
@@ -845,6 +968,12 @@ impl VolumeIpcHandler {
         progress: ProgressSender,
         cancel: CancellationToken,
     ) -> Result<serde_json::Value, IpcHandlerError> {
+        if self.is_read_only() {
+            return Err(IpcHandlerError::new(
+                "EROFS",
+                "Volume is read-only or Lease-fenced; flush unavailable",
+            ));
+        }
         let Some(ref packer) = self.packer else {
             return Err(IpcHandlerError::new(
                 "EROFS",
@@ -862,27 +991,30 @@ impl VolumeIpcHandler {
             0,
             Some("sealing staged writes and uploading Dirty Chunks".into()),
         );
+        let cancel_flag = cancel.flag();
+        let prog_clone = progress.clone();
         let res = tokio::select! {
             biased;
             _ = cancel.cancelled() => {
                 return Err(IpcHandlerError::new("ECANCELED", "flush cancelled"));
             }
-            r = packer.flush() => r,
+            r = packer.flush_cancellable(&cancel_flag, move |packs, bytes| {
+                prog_clone.send("flush", packs, packs, bytes, bytes, None);
+            }) => r,
         };
         let summary = match res {
             Ok(s) => s,
+            Err(PackerError::Cancelled) => {
+                return Err(IpcHandlerError::new("ECANCELED", "flush cancelled"));
+            }
+            Err(PackerError::LeaseFenced) => {
+                return Err(IpcHandlerError::new(
+                    "EROFS",
+                    "volume lease is fenced; remote uploads are halted",
+                ));
+            }
             Err(err) => {
-                if matches!(
-                    err,
-                    crate::packer::PackerError::Remote(crate::remote::RemoteError::InvalidGrant(_))
-                ) {
-                    self.set_auth_error(Some(err.to_string()));
-                }
-                let code = match err {
-                    crate::packer::PackerError::LeaseFenced => "EROFS",
-                    _ => "EIO",
-                };
-                return Err(IpcHandlerError::new(code, err.to_string()));
+                return Err(IpcHandlerError::new("EIO", err.to_string()));
             }
         };
         progress.send(
@@ -907,17 +1039,57 @@ impl VolumeIpcHandler {
             .map_err(|e| IpcHandlerError::new("EIO", format!("serialize flush failed: {e}")))
     }
 
-    async fn handle_unmount(&self) -> Result<serde_json::Value, IpcHandlerError> {
-        if let Some(ref tx) = self.unmount_tx {
-            let _ = tx.send(true);
-            let report = UnmountReport { initiated: true };
-            serde_json::to_value(report)
-                .map_err(|e| IpcHandlerError::new("EIO", format!("serialize unmount failed: {e}")))
-        } else {
-            Err(IpcHandlerError::new(
+    async fn handle_unmount(
+        &self,
+        progress: ProgressSender,
+    ) -> Result<serde_json::Value, IpcHandlerError> {
+        let Some(ref tx) = self.unmount_tx else {
+            return Err(IpcHandlerError::new(
                 "ENOSYS",
                 "unmount trigger is not wired on this IPC server",
-            ))
+            ));
+        };
+        progress.send(
+            "unmount",
+            0,
+            1,
+            0,
+            0,
+            Some(format!("unmounting Volume '{}'", self.volume_name)),
+        );
+        let (done_tx, done_rx) = oneshot::channel();
+        tx.send(done_tx)
+            .map_err(|_| IpcHandlerError::new("EIO", "daemon unmount loop is no longer running"))?;
+        match done_rx.await {
+            Ok(Ok(())) => {
+                progress.send(
+                    "unmount",
+                    1,
+                    1,
+                    0,
+                    0,
+                    Some(format!("unmounted Volume '{}'", self.volume_name)),
+                );
+                let report = UnmountReport { initiated: true };
+                serde_json::to_value(report).map_err(|e| {
+                    IpcHandlerError::new("EIO", format!("serialize unmount failed: {e}"))
+                })
+            }
+            Ok(Err(msg)) => {
+                let code = if msg.to_ascii_lowercase().contains("busy") {
+                    "EBUSY"
+                } else {
+                    "EIO"
+                };
+                Err(IpcHandlerError::new(code, msg))
+            }
+            Err(_) => {
+                // Daemon exited cleanly after unmounting before replying.
+                let report = UnmountReport { initiated: true };
+                serde_json::to_value(report).map_err(|e| {
+                    IpcHandlerError::new("EIO", format!("serialize unmount failed: {e}"))
+                })
+            }
         }
     }
 }
@@ -925,9 +1097,10 @@ impl VolumeIpcHandler {
 /// Handle to a running Unix stream socket [`IpcServer`].
 ///
 /// Calling [`IpcServerHandle::shutdown`] or dropping cleanly stops accepting connections and
-/// removes the socket file from disk.
+/// removes the socket file from disk (guarded by an [`AtomicBool`] so double-unlink cannot race).
 pub struct IpcServerHandle {
     socket_path: PathBuf,
+    cleaned_up: Arc<AtomicBool>,
     shutdown_tx: watch::Sender<bool>,
     join_handle: Option<JoinHandle<()>>,
 }
@@ -951,19 +1124,97 @@ impl IpcServerHandle {
         if let Some(handle) = self.join_handle.take() {
             let _ = handle.await;
         }
-        let _ = fs::remove_file(&self.socket_path);
+        if !self.cleaned_up.swap(true, Ordering::AcqRel) {
+            let path = self.socket_path.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = fs::remove_file(&path);
+            })
+            .await;
+        }
     }
 }
 
 impl Drop for IpcServerHandle {
     fn drop(&mut self) {
         let _ = self.shutdown_tx.send(true);
-        let _ = fs::remove_file(&self.socket_path);
+        if !self.cleaned_up.swap(true, Ordering::AcqRel) {
+            let _ = fs::remove_file(&self.socket_path);
+        }
     }
 }
 
-/// Unix stream socket NDJSON IPC server with `0700` dir, `0600` socket, stale-socket cleanup,
-/// peer UID verification (`getpeereid` / `SO_PEERCRED`), and client-disconnect cancellation.
+/// Bind an `AF_UNIX`/`SOCK_STREAM` socket, set mode `0o600` BEFORE `listen()`, and wrap it in a
+/// non-blocking [`tokio::net::UnixListener`] (eliminating any `bind()` -> `chmod` listen window).
+fn bind_unix_listener_0600(socket_path: &Path) -> io::Result<UnixListener> {
+    let path_bytes = socket_path.as_os_str().as_bytes();
+    if path_bytes.len() > MAX_UNIX_SUN_PATH_BYTES || path_bytes.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid Unix socket path",
+        ));
+    }
+
+    // SAFETY: standard POSIX `socket(AF_UNIX, SOCK_STREAM, 0)`.
+    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    // SAFETY: zero-initialized `sockaddr_un` with `sun_path` bounds checked above.
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            path_bytes.as_ptr(),
+            addr.sun_path.as_mut_ptr().cast::<u8>(),
+            path_bytes.len(),
+        );
+    }
+    let addr_len = (std::mem::offset_of!(libc::sockaddr_un, sun_path) + path_bytes.len() + 1)
+        as libc::socklen_t;
+    #[cfg(target_os = "macos")]
+    {
+        addr.sun_len = addr_len as u8;
+    }
+
+    // SAFETY: `fd` is an open Unix socket fd and `addr`/`addr_len` are valid.
+    let bind_rc = unsafe { libc::bind(fd, (&raw const addr).cast::<libc::sockaddr>(), addr_len) };
+    if bind_rc != 0 {
+        let err = io::Error::last_os_error();
+        unsafe {
+            libc::close(fd);
+        }
+        return Err(err);
+    }
+
+    // Enforce 0600 strictly BEFORE calling `listen()` so no peer can connect before permissions tighten.
+    if let Err(err) = fs::set_permissions(socket_path, fs::Permissions::from_mode(0o600)) {
+        unsafe {
+            libc::close(fd);
+        }
+        let _ = fs::remove_file(socket_path);
+        return Err(err);
+    }
+
+    // SAFETY: `fd` is bound and ready to listen.
+    let listen_rc = unsafe { libc::listen(fd, 128) };
+    if listen_rc != 0 {
+        let err = io::Error::last_os_error();
+        unsafe {
+            libc::close(fd);
+        }
+        let _ = fs::remove_file(socket_path);
+        return Err(err);
+    }
+
+    // SAFETY: `fd` is a valid listening Unix socket whose ownership transfers to `std_listener`.
+    let std_listener = unsafe { std::os::unix::net::UnixListener::from_raw_fd(fd) };
+    std_listener.set_nonblocking(true)?;
+    UnixListener::from_std(std_listener)
+}
+
+/// Unix stream socket NDJSON IPC server with validated `0700` dir, pre-listen `0600` socket,
+/// stale-socket cleanup, peer UID verification (`peer_cred`), and client-disconnect cancellation.
 pub struct IpcServer;
 
 impl IpcServer {
@@ -990,42 +1241,76 @@ impl IpcServer {
             return Err(IpcError::PathTooLong(path_len));
         }
 
+        // SAFETY: `geteuid()` is always safe to call on Unix.
+        let current_euid = unsafe { libc::geteuid() };
+
         if let Some(parent) = socket_path.parent()
             && !parent.as_os_str().is_empty()
         {
-            fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(parent)?;
+            match fs::symlink_metadata(parent) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() || !meta.is_dir() {
+                        return Err(IpcError::UnsafePath {
+                            path: parent.to_path_buf(),
+                            reason: "IPC socket parent must be a real directory (not a symlink)"
+                                .into(),
+                        });
+                    }
+                    if meta.uid() != current_euid {
+                        return Err(IpcError::UnsafePath {
+                            path: parent.to_path_buf(),
+                            reason: format!(
+                                "IPC socket parent owned by uid {} (expected {})",
+                                meta.uid(),
+                                current_euid
+                            ),
+                        });
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    fs::DirBuilder::new()
+                        .recursive(true)
+                        .mode(0o700)
+                        .create(parent)?;
+                }
+                Err(e) => return Err(IpcError::Io(e)),
+            }
             // Explicitly enforce 0700 regardless of process umask.
             fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
         }
 
-        // Remove stale socket file if connect returns ECONNREFUSED; fail if already live.
-        if fs::symlink_metadata(&socket_path).is_ok() {
-            match std::os::unix::net::UnixStream::connect(&socket_path) {
-                Ok(_) => return Err(IpcError::AlreadyListening(socket_path)),
-                Err(err)
-                    if matches!(
-                        err.kind(),
-                        io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
-                    ) =>
-                {
-                    let _ = fs::remove_file(&socket_path);
+        // Validate existing path at `socket_path`: reject symlinks/non-sockets, remove only stale
+        // Unix domain sockets returning `ECONNREFUSED`.
+        match fs::symlink_metadata(&socket_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_socket() {
+                    return Err(IpcError::UnsafePath {
+                        path: socket_path,
+                        reason: "existing path is not a Unix domain socket".into(),
+                    });
                 }
-                Err(err) => {
-                    // Non-socket leftover or unreachable stale file: try removing it.
-                    if fs::remove_file(&socket_path).is_err() {
-                        return Err(IpcError::Io(err));
+                match std::os::unix::net::UnixStream::connect(&socket_path) {
+                    Ok(_) => return Err(IpcError::AlreadyListening(socket_path)),
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+                        ) =>
+                    {
+                        fs::remove_file(&socket_path)?;
                     }
+                    Err(err) => return Err(IpcError::Io(err)),
                 }
             }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(IpcError::Io(e)),
         }
 
-        let listener = UnixListener::bind(&socket_path)?;
-        fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600))?;
+        let listener = bind_unix_listener_0600(&socket_path)?;
 
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let cleaned_up = Arc::new(AtomicBool::new(false));
+        let cleaned_for_task = cleaned_up.clone();
         let sock_for_cleanup = socket_path.clone();
 
         let join_handle = tokio::spawn(async move {
@@ -1051,57 +1336,27 @@ impl IpcServer {
                     }
                 }
             }
-            let _ = fs::remove_file(&sock_for_cleanup);
+            if !cleaned_for_task.swap(true, Ordering::AcqRel) {
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = fs::remove_file(&sock_for_cleanup);
+                })
+                .await;
+            }
         });
 
         Ok(IpcServerHandle {
             socket_path,
+            cleaned_up,
             shutdown_tx,
             join_handle: Some(join_handle),
         })
     }
 }
 
-/// Read the connected Unix stream peer's effective UID.
-#[cfg(target_os = "macos")]
+/// Read the connected Unix stream peer's effective UID via Tokio's cross-platform `peer_cred()`
+/// (`getpeereid` on macOS, `SO_PEERCRED` on Linux — zero `unsafe`).
 pub fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
-    use std::os::unix::io::AsRawFd;
-    let mut euid: libc::uid_t = 0;
-    let mut egid: libc::gid_t = 0;
-    // SAFETY: `stream.as_raw_fd()` is a valid open Unix socket descriptor and `euid`/`egid`
-    // are valid writable pointers.
-    let rc = unsafe { libc::getpeereid(stream.as_raw_fd(), &raw mut euid, &raw mut egid) };
-    if rc != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(euid)
-}
-
-/// Read the connected Unix stream peer's effective UID via `SO_PEERCRED`.
-#[cfg(target_os = "linux")]
-pub fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
-    use std::os::unix::io::AsRawFd;
-    let mut cred = libc::ucred {
-        pid: 0,
-        uid: 0,
-        gid: 0,
-    };
-    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-    // SAFETY: `stream.as_raw_fd()` is a valid open Unix socket descriptor and `cred`/`len`
-    // match `SOL_SOCKET` / `SO_PEERCRED`.
-    let rc = unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            (&raw mut cred).cast::<libc::c_void>(),
-            &raw mut len,
-        )
-    };
-    if rc != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(cred.uid)
+    Ok(stream.peer_cred()?.uid())
 }
 
 async fn handle_connection<H: IpcHandler>(stream: UnixStream, expected_uid: u32, handler: Arc<H>) {
@@ -1153,35 +1408,37 @@ async fn handle_connection<H: IpcHandler>(stream: UnixStream, expected_uid: u32,
     let (prog_tx, mut prog_rx) = mpsc::unbounded_channel::<IpcMessage>();
     let progress = ProgressSender { tx: prog_tx };
 
-    // Spawn a disconnect watcher on the socket's read half so client close immediately cancels.
-    let cancel_for_read = cancel.clone();
-    let disconnect_task = tokio::spawn(async move {
-        let mut buf = [0u8; 64];
-        loop {
-            match reader.read(&mut buf).await {
-                Ok(0) | Err(_) => {
-                    cancel_for_read.cancel();
-                    break;
-                }
-                Ok(_) => {}
-            }
-        }
-    });
-
-    // Run handler concurrently while forwarding Progress frames to the client.
+    // Run handler concurrently while forwarding Progress frames and watching for client full-close
+    // (write `BrokenPipe` or `POLLHUP`/`POLLERR` on the write side) WITHOUT cancelling on benign
+    // `SHUT_WR` half-close (e.g. `echo '...' | nc -U ...`).
     let cancel_for_handler = cancel.clone();
     let handler_fut = handler.handle(req, progress, cancel_for_handler);
     tokio::pin!(handler_fut);
+
+    let mut prog_open = true;
+    let mut disconnect_poll = tokio::time::interval(std::time::Duration::from_millis(25));
+    disconnect_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    disconnect_poll.tick().await;
 
     let outcome = loop {
         tokio::select! {
             res = &mut handler_fut => {
                 break res;
             }
-            maybe_msg = prog_rx.recv() => {
-                if let Some(msg) = maybe_msg
-                    && write_ndjson_line(&mut write_half, &msg).await.is_err()
-                {
+            maybe_msg = prog_rx.recv(), if prog_open => {
+                match maybe_msg {
+                    Some(msg) => {
+                        if write_ndjson_line(&mut write_half, &msg).await.is_err() {
+                            cancel.cancel();
+                        }
+                    }
+                    None => {
+                        prog_open = false;
+                    }
+                }
+            }
+            _ = disconnect_poll.tick(), if !cancel.is_cancelled() => {
+                if is_peer_write_closed(write_half.as_ref()) {
                     cancel.cancel();
                 }
             }
@@ -1204,7 +1461,23 @@ async fn handle_connection<H: IpcHandler>(stream: UnixStream, expected_uid: u32,
     };
     let _ = write_ndjson_line(&mut write_half, &terminal).await;
     let _ = write_half.shutdown().await;
-    disconnect_task.abort();
+    drop(reader);
+}
+
+/// Non-blocking check whether the peer has closed its read end (`POLLHUP`/`POLLERR` on
+/// `POLLOUT`), distinguishing full client disconnect from benign `SHUT_WR` half-close.
+fn is_peer_write_closed(stream: &UnixStream) -> bool {
+    let mut pfd = libc::pollfd {
+        fd: stream.as_raw_fd(),
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    // SAFETY: `pfd` is a valid single-element `pollfd` for an open Unix socket descriptor.
+    let rc = unsafe { libc::poll(&raw mut pfd, 1, 0) };
+    if rc < 0 {
+        return true;
+    }
+    (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0
 }
 
 async fn write_ndjson_line<W: AsyncWriteExt + Unpin>(
@@ -1230,13 +1503,21 @@ impl IpcClient {
         }
     }
 
-    /// Returns `true` if a live daemon is currently accepting connections at `socket_path`.
-    pub fn is_daemon_running(socket_path: &Path) -> bool {
-        std::os::unix::net::UnixStream::connect(socket_path).is_ok()
+    /// Returns `true` if a live daemon owned by the current effective UID is currently accepting
+    /// connections at `socket_path`.
+    pub async fn is_daemon_running(socket_path: &Path) -> bool {
+        let Ok(stream) = UnixStream::connect(socket_path).await else {
+            return false;
+        };
+        // SAFETY: `geteuid()` is always safe to call on Unix.
+        let expected_uid = unsafe { libc::geteuid() };
+        peer_uid(&stream).is_ok_and(|uid| uid == expected_uid)
     }
 
     /// Send an [`IpcRequest`], invoking `on_progress` for each streamed [`ProgressInfo`] frame,
     /// and return the terminal [`IpcMessage::Ok`] payload.
+    ///
+    /// Verifies the server's peer UID == current `geteuid()` and caps response lines at `1 MiB`.
     pub async fn request<F>(
         &self,
         req: &IpcRequest,
@@ -1246,6 +1527,16 @@ impl IpcClient {
         F: FnMut(ProgressInfo),
     {
         let stream = UnixStream::connect(&self.socket_path).await?;
+        // SAFETY: `geteuid()` is always safe to call on Unix.
+        let expected_uid = unsafe { libc::geteuid() };
+        let actual_uid = peer_uid(&stream)?;
+        if actual_uid != expected_uid {
+            return Err(IpcError::PeerUidMismatch {
+                expected: expected_uid,
+                actual: actual_uid,
+            });
+        }
+
         let (read_half, mut write_half) = stream.into_split();
 
         let mut encoded = serde_json::to_vec(req)?;
@@ -1257,9 +1548,14 @@ impl IpcClient {
         let mut line = String::new();
         loop {
             line.clear();
-            let n = reader.read_line(&mut line).await?;
+            let mut limited = (&mut reader).take((MAX_RESPONSE_LINE_BYTES + 1) as u64);
+            let n = limited.read_line(&mut line).await?;
+            drop(limited);
             if n == 0 {
                 return Err(IpcError::ConnectionClosed);
+            }
+            if n > MAX_RESPONSE_LINE_BYTES {
+                return Err(IpcError::ResponseTooLarge);
             }
             let msg: IpcMessage = serde_json::from_str(line.trim())?;
             match msg {

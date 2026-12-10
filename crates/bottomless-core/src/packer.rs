@@ -5,13 +5,16 @@ use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use parking_lot::RwLock;
 use thiserror::Error;
 use tokio::sync::{Mutex as AsyncMutex, watch};
 use tokio::task::JoinHandle;
 
 use crate::bpack::{BpackError, PackId, encode_pack, pack_remote_path};
+use crate::circuit_breaker::CircuitBreaker;
 use crate::crypto::ChunkId;
 use crate::lease::{LeaseError, LeaseManager};
 use crate::local_vfs::LocalVfs;
@@ -64,6 +67,8 @@ pub enum PackerError {
     ChunkDigestMismatch(ChunkId),
     #[error("{0} dirty chunks remain in meta.db but their local cache files are missing")]
     MissingLocalChunks(usize),
+    #[error("flush cancelled")]
+    Cancelled,
 }
 
 /// Configuration for [`Packer`] coalescing thresholds, backpressure guards, and retry behavior.
@@ -162,6 +167,8 @@ pub struct Packer {
     remote: Arc<dyn RemoteStore>,
     config: PackerConfig,
     lease_manager: Option<Arc<LeaseManager>>,
+    circuit_breaker: Option<Arc<CircuitBreaker>>,
+    auth_error: Option<Arc<RwLock<Option<String>>>>,
     /// Serializes `tick()` / `flush()` passes so concurrent callers do not duplicate-pack
     /// the same Dirty Chunks. Never blocks `LocalVfs` reads, writes, or unlinks.
     run_lock: AsyncMutex<()>,
@@ -183,6 +190,8 @@ impl Packer {
             remote,
             config,
             lease_manager: None,
+            circuit_breaker: None,
+            auth_error: None,
             run_lock: AsyncMutex::new(()),
         }
     }
@@ -191,6 +200,20 @@ impl Packer {
     /// `flush()` runs an uncached Lease verification before any remote writes.
     pub fn with_lease_manager(mut self, lease_manager: Arc<LeaseManager>) -> Self {
         self.lease_manager = Some(lease_manager);
+        self
+    }
+
+    /// Attach a [`CircuitBreaker`] so remote upload transport failures/successes keep online/offline
+    /// status synchronized across `Hydrator`, `Packer`, and `bottomless status`.
+    pub fn with_circuit_breaker(mut self, circuit_breaker: Arc<CircuitBreaker>) -> Self {
+        self.circuit_breaker = Some(circuit_breaker);
+        self
+    }
+
+    /// Attach a shared surfaced authentication error slot (set on `InvalidGrant`, cleared on
+    /// successful remote operations).
+    pub fn with_auth_error(mut self, auth_error: Arc<RwLock<Option<String>>>) -> Self {
+        self.auth_error = Some(auth_error);
         self
     }
 
@@ -294,7 +317,27 @@ impl Packer {
     /// `Dirty Chunks` until none remain, promote all eligible `pending_file_extents`, and
     /// `fdatasync(meta.db-wal)`.
     pub async fn flush(&self) -> Result<PackerRunSummary, PackerError> {
+        let never = AtomicBool::new(false);
+        self.flush_cancellable(&never, |_, _| {}).await
+    }
+
+    /// Cancellable variant of [`Self::flush`] reporting `(packs_uploaded, bytes_uploaded)` after
+    /// each Pack commit and aborting between Pack uploads if `cancelled` becomes `true`.
+    pub async fn flush_cancellable<F>(
+        &self,
+        cancelled: &AtomicBool,
+        mut on_progress: F,
+    ) -> Result<PackerRunSummary, PackerError>
+    where
+        F: FnMut(u64, u64),
+    {
+        if cancelled.load(Ordering::Acquire) {
+            return Err(PackerError::Cancelled);
+        }
         let _guard = self.run_lock.lock().await;
+        if cancelled.load(Ordering::Acquire) {
+            return Err(PackerError::Cancelled);
+        }
         self.ensure_not_fenced().await?;
         self.verify_lease_uncached().await?;
 
@@ -308,6 +351,9 @@ impl Packer {
         let pack_target = self.remote.profile().pack_target_bytes.max(1);
 
         loop {
+            if cancelled.load(Ordering::Acquire) {
+                return Err(PackerError::Cancelled);
+            }
             let candidates = self.collect_dirty_candidates_async().await?;
             if candidates.is_empty() {
                 break;
@@ -315,6 +361,7 @@ impl Packer {
             let packs_before = summary.packs_uploaded;
             self.pack_and_upload_batches(&candidates, pack_target, true, &mut summary)
                 .await?;
+            on_progress(summary.packs_uploaded as u64, summary.bytes_uploaded);
             if summary.packs_uploaded == packs_before {
                 let vfs = self.vfs.clone();
                 let remaining =
@@ -562,11 +609,28 @@ impl Packer {
             };
 
             match self.remote.put(remote_path, payload).await {
-                Ok(()) => return Ok(()),
+                Ok(()) => {
+                    if let Some(ref cb) = self.circuit_breaker {
+                        cb.record_external_success();
+                    }
+                    if let Some(ref slot) = self.auth_error {
+                        *slot.write() = None;
+                    }
+                    return Ok(());
+                }
                 Err(RemoteError::Unsupported(msg)) => {
                     return Err(PackerError::Remote(RemoteError::Unsupported(msg)));
                 }
+                Err(RemoteError::InvalidGrant(msg)) => {
+                    if let Some(ref slot) = self.auth_error {
+                        *slot.write() = Some(format!("invalid_grant: {msg}"));
+                    }
+                    return Err(PackerError::Remote(RemoteError::InvalidGrant(msg)));
+                }
                 Err(err) => {
+                    if let Some(ref cb) = self.circuit_breaker {
+                        cb.record_external_remote_error(&err);
+                    }
                     if let Some(lm) = &self.lease_manager {
                         lm.invalidate_verify_cache();
                     }

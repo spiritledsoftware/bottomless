@@ -269,6 +269,26 @@ impl CircuitBreaker {
         }
     }
 
+    /// Record a remote success observed by an external caller (e.g. `Packer` or startup `Lease`
+    /// verification) so the breaker transitions back to `Closed` when remote storage is reachable.
+    pub fn record_external_success(&self) {
+        let g = self.inner.lock();
+        let generation = g.generation;
+        let is_probe = matches!(g.state, BreakerState::HalfOpen);
+        drop(g);
+        self.record_success_for(generation, is_probe);
+    }
+
+    /// Record a [`RemoteError`] observed by an external caller (e.g. `Packer` or startup `Lease`
+    /// verification) so transport/availability failures trip `Open` and surface offline status.
+    pub fn record_external_remote_error(&self, err: &RemoteError) {
+        let g = self.inner.lock();
+        let generation = g.generation;
+        let is_probe = matches!(g.state, BreakerState::HalfOpen);
+        drop(g);
+        self.record_remote_error_for(generation, is_probe, err);
+    }
+
     /// Record a successful remote response for `permit_gen`.
     fn record_success_for(&self, permit_gen: u64, is_probe: bool) {
         let mut g = self.inner.lock();

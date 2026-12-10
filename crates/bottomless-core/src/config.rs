@@ -16,14 +16,15 @@ pub const CONFIG_FILE_NAME: &str = "config.toml";
 /// Strict byte-length ceiling for Unix domain socket paths (below macOS's `104 B` `sun_path` limit).
 pub const MAX_IPC_SOCKET_PATH_BYTES: usize = 100;
 
-/// Derive a deterministic, filesystem-safe short identifier `<vol_short>` from a Volume name
-/// for Unix domain socket filenames (guaranteed `<= 24` ASCII bytes).
+/// Derive a deterministic, lowercase, filesystem-safe short identifier `<vol_short>` from a
+/// Volume name for Unix domain socket filenames (guaranteed `<= 24` ASCII bytes, immune to
+/// macOS APFS case collisions).
 pub fn volume_short_name(name: &str) -> String {
     let is_clean_short = !name.is_empty()
         && name.len() <= 24
         && name
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_');
     if is_clean_short {
         return name.to_owned();
     }
@@ -34,7 +35,7 @@ pub fn volume_short_name(name: &str) -> String {
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
+                c.to_ascii_lowercase()
             } else {
                 '_'
             }
@@ -186,7 +187,14 @@ impl PlatformPaths {
         let _ = xdg_runtime_dir;
 
         if let Some(base) = primary_base {
-            let candidate = base.join("bottomless").join(&file_name);
+            // Never place a shared `bottomless/` directory directly in world-writable `/tmp`
+            // without a `<uid>` suffix (even when `TMPDIR=/tmp` on macOS).
+            let subdir = if base == Path::new("/tmp") || base == Path::new("/private/tmp") {
+                format!("bottomless-{uid}")
+            } else {
+                "bottomless".to_owned()
+            };
+            let candidate = base.join(subdir).join(&file_name);
             if candidate.as_os_str().as_encoded_bytes().len() < MAX_IPC_SOCKET_PATH_BYTES {
                 return candidate;
             }

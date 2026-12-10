@@ -162,7 +162,9 @@ CREATE TABLE IF NOT EXISTS pins (
 CREATE TABLE IF NOT EXISTS pending_pin_propagations (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     root_inode INTEGER NOT NULL,
-    delta INTEGER NOT NULL
+    delta INTEGER NOT NULL,
+    last_cookie INTEGER NOT NULL DEFAULT 0,
+    max_cookie INTEGER NOT NULL DEFAULT 0
 );
 "#;
 
@@ -257,7 +259,38 @@ pub fn open_meta_db(path: &Path) -> Result<Connection, DbError> {
          PRAGMA foreign_keys = OFF;",
     )?;
     enable_persist_wal(&conn)?;
+    migrate_meta_db(&conn)?;
     Ok(conn)
+}
+
+/// Apply additive schema migrations to an existing `meta.db` if needed.
+fn migrate_meta_db(conn: &Connection) -> Result<(), DbError> {
+    let table_exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'pending_pin_propagations')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !table_exists {
+        return Ok(());
+    }
+    let cols: Vec<String> = conn
+        .prepare("PRAGMA table_info(pending_pin_propagations)")?
+        .query_map([], |r| r.get::<_, String>(1))?
+        .filter_map(Result::ok)
+        .collect();
+    if !cols.iter().any(|c| c == "last_cookie") {
+        conn.execute(
+            "ALTER TABLE pending_pin_propagations ADD COLUMN last_cookie INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    if !cols.iter().any(|c| c == "max_cookie") {
+        conn.execute(
+            "ALTER TABLE pending_pin_propagations ADD COLUMN max_cookie INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    Ok(())
 }
 
 /// Open `local.db` with WAL mode and `PRAGMA synchronous = FULL`.

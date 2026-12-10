@@ -338,11 +338,12 @@ struct EvictArgs {
     /// Local Volume name from config.toml
     volume: String,
 
-    /// Optional Volume-relative path to evict
+    /// Optional Volume-relative path to evict (mutually exclusive with --target-bytes)
+    #[arg(conflicts_with = "target_bytes")]
     path: Option<String>,
 
     /// Optional target Local Cache size in bytes (LRU eviction down to target)
-    #[arg(long)]
+    #[arg(long, conflicts_with = "path")]
     target_bytes: Option<u64>,
 
     /// Override configuration directory (defaults to platform config dir)
@@ -732,6 +733,7 @@ async fn run_mount(args: MountArgs) -> Result<(), String> {
     );
 
     let mut effective_readonly = args.readonly;
+    let mut initial_offline_err: Option<bottomless_core::remote::RemoteError> = None;
     if lease_manager.is_fenced() {
         eprintln!(
             "warning: Volume '{}' Lease is fenced; mounting read-only so local edits remain readable",
@@ -752,8 +754,9 @@ async fn run_mount(args: MountArgs) -> Result<(), String> {
                 );
                 effective_readonly = true;
             }
-            Err(LeaseError::Remote(ref err)) if err.is_transport_or_availability() => {
+            Err(LeaseError::Remote(err)) if err.is_transport_or_availability() => {
                 eprintln!("warning: unable to verify Lease with remote (starting offline): {err}");
+                initial_offline_err = Some(err);
             }
             Err(err) => return Err(format!("failed to verify remote Lease: {err}")),
         }
@@ -772,26 +775,91 @@ async fn run_mount(args: MountArgs) -> Result<(), String> {
     );
     let vfs: Arc<dyn Vfs> = local_vfs.clone();
 
+    let hydrator = local_vfs.hydrator();
+    let circuit_breaker = hydrator.as_ref().map(|h| h.circuit_breaker().clone());
+    let auth_error_slot = hydrator.as_ref().map(|h| h.auth_error_slot());
+
+    if let (Some(cb), Some(err)) = (&circuit_breaker, &initial_offline_err) {
+        cb.record_external_remote_error(err);
+    }
+
+    let probe_handle = circuit_breaker.as_ref().map(|cb| {
+        let lm_probe = Arc::clone(&lease_manager);
+        let auth_probe = auth_error_slot.clone();
+        cb.clone().spawn_background_probe(move || {
+            let lm = Arc::clone(&lm_probe);
+            let auth = auth_probe.clone();
+            async move {
+                match lm.verify_lease_uncached().await {
+                    Ok(_) => {
+                        if let Some(slot) = auth {
+                            *slot.write() = None;
+                        }
+                        Ok(())
+                    }
+                    Err(LeaseError::Remote(err)) => {
+                        if let bottomless_core::remote::RemoteError::InvalidGrant(ref msg) = err
+                            && let Some(slot) = auth
+                        {
+                            *slot.write() = Some(format!("invalid_grant: {msg}"));
+                        }
+                        Err(err)
+                    }
+                    Err(_) => Ok(()),
+                }
+            }
+        })
+    });
+
     let evictor_handle = local_vfs.evictor().map(|ev| ev.spawn_background());
     let pin_propagator = local_vfs.pin_propagator();
     let pin_handle = pin_propagator.clone().spawn_background();
 
     let packer_and_handle = if !effective_readonly {
-        let packer = Arc::new(
-            Packer::new(
-                local_vfs.clone(),
-                remote,
-                PackerConfig::for_data_dir(&vol_cfg.data_dir),
-            )
-            .with_lease_manager(Arc::clone(&lease_manager)),
-        );
+        let mut packer = Packer::new(
+            local_vfs.clone(),
+            remote,
+            PackerConfig::for_data_dir(&vol_cfg.data_dir),
+        )
+        .with_lease_manager(Arc::clone(&lease_manager));
+        if let Some(ref cb) = circuit_breaker {
+            packer = packer.with_circuit_breaker(Arc::clone(cb));
+        }
+        if let Some(ref auth) = auth_error_slot {
+            packer = packer.with_auth_error(Arc::clone(auth));
+        }
+        let packer = Arc::new(packer);
         let handle = packer.clone().spawn_background();
         Some((packer, handle))
     } else {
         None
     };
 
-    let (ipc_unmount_tx, ipc_unmount_rx) = tokio::sync::watch::channel(false);
+    let mut mount_cfg = MountConfig::new(args.volume.clone());
+    mount_cfg.data_dir = Some(vol_cfg.data_dir.clone());
+    mount_cfg.read_only = effective_readonly;
+    mount_cfg.fenced_flag = Some(lease_manager.fenced_flag());
+
+    let mounted = match mount_volume(vfs, clock, &args.mountpoint, mount_cfg) {
+        Ok(m) => m,
+        Err(err) => {
+            pin_handle.shutdown().await;
+            if let Some((_, handle)) = packer_and_handle {
+                handle.shutdown().await;
+            }
+            if let Some(ev_handle) = evictor_handle {
+                ev_handle.shutdown().await;
+            }
+            if let Some(p_handle) = probe_handle {
+                p_handle.shutdown().await;
+            }
+            return Err(err.to_string());
+        }
+    };
+
+    // Bind IPC server strictly AFTER `mount_volume` succeeds so clients never connect to a
+    // half-mounted daemon.
+    let (ipc_unmount_tx, ipc_unmount_rx) = tokio::sync::mpsc::unbounded_channel();
     let socket_path = paths.ipc_socket_path(&args.volume);
     let ipc_handler = Arc::new(VolumeIpcHandler::new(
         args.volume.clone(),
@@ -806,37 +874,21 @@ async fn run_mount(args: MountArgs) -> Result<(), String> {
     let ipc_handle = match IpcServer::bind(&socket_path, ipc_handler) {
         Ok(h) => h,
         Err(err) => {
+            let _ = tokio::task::spawn_blocking(move || mounted.unmount()).await;
             pin_handle.shutdown().await;
             if let Some((_, handle)) = packer_and_handle {
                 handle.shutdown().await;
             }
             if let Some(ev_handle) = evictor_handle {
                 ev_handle.shutdown().await;
+            }
+            if let Some(p_handle) = probe_handle {
+                p_handle.shutdown().await;
             }
             return Err(format!(
                 "failed to bind IPC socket '{}': {err}",
                 socket_path.display()
             ));
-        }
-    };
-
-    let mut mount_cfg = MountConfig::new(args.volume.clone());
-    mount_cfg.data_dir = Some(vol_cfg.data_dir.clone());
-    mount_cfg.read_only = effective_readonly;
-    mount_cfg.fenced_flag = Some(lease_manager.fenced_flag());
-
-    let mounted = match mount_volume(vfs, clock, &args.mountpoint, mount_cfg) {
-        Ok(m) => m,
-        Err(err) => {
-            ipc_handle.shutdown().await;
-            pin_handle.shutdown().await;
-            if let Some((_, handle)) = packer_and_handle {
-                handle.shutdown().await;
-            }
-            if let Some(ev_handle) = evictor_handle {
-                ev_handle.shutdown().await;
-            }
-            return Err(err.to_string());
         }
     };
 
@@ -854,12 +906,15 @@ async fn run_mount(args: MountArgs) -> Result<(), String> {
         socket_path.display()
     );
 
+    let unmount_reply_slot: UnmountReplySlot = Arc::new(tokio::sync::Mutex::new(None));
     let wait_res = mounted
-        .wait_or_shutdown(wait_for_shutdown_or_ipc(ipc_unmount_rx))
+        .wait_or_shutdown(wait_for_shutdown_or_ipc(
+            ipc_unmount_rx,
+            Arc::clone(&unmount_reply_slot),
+        ))
         .await
         .map_err(|e| e.to_string());
 
-    ipc_handle.shutdown().await;
     pin_handle.shutdown().await;
 
     if let Some((packer, handle)) = packer_and_handle {
@@ -874,22 +929,35 @@ async fn run_mount(args: MountArgs) -> Result<(), String> {
     if let Some(ev_handle) = evictor_handle {
         ev_handle.shutdown().await;
     }
+    if let Some(p_handle) = probe_handle {
+        p_handle.shutdown().await;
+    }
+
+    // Deliver final unmount result (including any EBUSY error) back to `bottomless unmount <vol>`
+    // BEFORE shutting down the IPC listener so the client receives the terminal frame.
+    if let Some(reply_tx) = unmount_reply_slot.lock().await.take() {
+        let _ = reply_tx.send(wait_res.clone());
+    }
+    ipc_handle.shutdown().await;
 
     wait_res
 }
 
+type UnmountReplySlot =
+    Arc<tokio::sync::Mutex<Option<tokio::sync::oneshot::Sender<Result<(), String>>>>>;
+
 async fn wait_for_shutdown_or_ipc(
-    mut ipc_unmount_rx: tokio::sync::watch::Receiver<bool>,
+    mut ipc_unmount_rx: bottomless_core::ipc::UnmountRequestReceiver,
+    reply_slot: UnmountReplySlot,
 ) -> Result<(), String> {
     tokio::select! {
         res = wait_for_shutdown_signal() => res,
-        _ = async {
-            while !*ipc_unmount_rx.borrow() {
-                if ipc_unmount_rx.changed().await.is_err() {
-                    std::future::pending::<()>().await;
-                }
+        maybe_reply = ipc_unmount_rx.recv() => {
+            if let Some(reply_tx) = maybe_reply {
+                *reply_slot.lock().await = Some(reply_tx);
             }
-        } => Ok(()),
+            Ok(())
+        }
     }
 }
 
@@ -938,26 +1006,29 @@ fn resolve_ipc_socket_path(config_dir: Option<PathBuf>, volume: &str) -> Result<
 }
 
 async fn run_unmount(args: UnmountArgs) -> Result<(), String> {
-    let target_path = Path::new(&args.target);
-    if target_path.exists() {
-        unmount_path(target_path).map_err(|e| e.to_string())?;
-        println!("Unmounted {}", target_path.display());
-        return Ok(());
+    // Prefer live Volume IPC when `target` is a bare Volume name (no path separators) with a
+    // running daemon, even if a local directory with the same name happens to exist in CWD.
+    let looks_like_path = args.target.contains('/') || args.target.contains('\\');
+    if !looks_like_path {
+        let socket_path = resolve_ipc_socket_path(args.config_dir.clone(), &args.target)?;
+        if IpcClient::is_daemon_running(&socket_path).await {
+            let client = IpcClient::new(&socket_path);
+            client
+                .request(&IpcRequest::Unmount, |p| emit_progress_stderr(p, false))
+                .await
+                .map_err(|e| e.to_string())?;
+            println!("Unmounted Bottomless Volume '{}'", args.target);
+            return Ok(());
+        }
     }
 
-    let socket_path = resolve_ipc_socket_path(args.config_dir, &args.target)?;
-    if IpcClient::is_daemon_running(&socket_path) {
-        let client = IpcClient::new(&socket_path);
-        client
-            .request(&IpcRequest::Unmount, |_| {})
-            .await
-            .map_err(|e| e.to_string())?;
-        println!("Requested unmount of Bottomless Volume '{}'", args.target);
-        return Ok(());
-    }
-
-    unmount_path(target_path).map_err(|e| e.to_string())?;
-    println!("Unmounted {}", target_path.display());
+    let target_path = PathBuf::from(&args.target);
+    let display = target_path.display().to_string();
+    tokio::task::spawn_blocking(move || unmount_path(&target_path))
+        .await
+        .map_err(|e| format!("unmount task failed: {e}"))?
+        .map_err(|e| e.to_string())?;
+    println!("Unmounted {display}");
     Ok(())
 }
 
@@ -1140,6 +1211,9 @@ async fn run_hydrate(args: HydrateArgs) -> Result<(), String> {
 }
 
 async fn run_evict(args: EvictArgs) -> Result<(), String> {
+    if args.path.is_none() && args.target_bytes.is_none() {
+        return Err("evict requires either a <path> or --target-bytes <bytes>".into());
+    }
     let socket_path = resolve_ipc_socket_path(args.config_dir, &args.volume)?;
     let client = IpcClient::new(&socket_path);
     let suppress_progress = args.json;
@@ -1175,7 +1249,7 @@ async fn run_flush(args: FlushArgs) -> Result<(), String> {
 
     // Route over live daemon IPC when mounted; fall back to standalone offline flush otherwise.
     let socket_path = paths.ipc_socket_path(&args.volume);
-    if IpcClient::is_daemon_running(&socket_path) {
+    if IpcClient::is_daemon_running(&socket_path).await {
         let client = IpcClient::new(&socket_path);
         let suppress_progress = args.json;
         let data = client

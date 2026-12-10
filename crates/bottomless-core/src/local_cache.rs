@@ -620,6 +620,41 @@ impl LocalCache {
         is_pinned: bool,
         now_ns: i64,
     ) -> Result<bool, VfsError> {
+        self.write_clean_chunk_inner(chunk_id, data, is_pinned, None, now_ns)
+            .map(|opt| opt.unwrap_or(false))
+    }
+
+    /// Race-free variant of [`Self::write_clean_chunk`] that verifies
+    /// `local_state.pin_sync_gen == expected_pin_sync_gen` under `local_db.lock()` before
+    /// inserting `is_pinned`.
+    ///
+    /// Returns `Ok(None)` if a concurrent Pin/Unpin bumped `pin_sync_gen` after the caller read
+    /// `meta.db`, signaling the caller to re-read `is_pinned` and retry (with zero lock inversion).
+    pub fn write_clean_chunk_if_pin_gen_matches(
+        &self,
+        chunk_id: ChunkId,
+        data: &[u8],
+        is_pinned: bool,
+        expected_pin_sync_gen: u64,
+        now_ns: i64,
+    ) -> Result<Option<bool>, VfsError> {
+        self.write_clean_chunk_inner(
+            chunk_id,
+            data,
+            is_pinned,
+            Some(expected_pin_sync_gen),
+            now_ns,
+        )
+    }
+
+    fn write_clean_chunk_inner(
+        &self,
+        chunk_id: ChunkId,
+        data: &[u8],
+        is_pinned: bool,
+        expected_pin_sync_gen: Option<u64>,
+        now_ns: i64,
+    ) -> Result<Option<bool>, VfsError> {
         let dst_path = self.chunk_path(&chunk_id);
         let disk_bytes = data.len() as u64;
         let _in_flight_guard = self.acquire_in_flight_chunks(&[chunk_id]);
@@ -675,6 +710,18 @@ impl LocalCache {
 
         let changed = {
             let conn = self.local_db.lock();
+            if let Some(expected_gen) = expected_pin_sync_gen {
+                let current_gen: i64 = conn
+                    .query_row(
+                        "SELECT pin_sync_gen FROM local_state WHERE id = 1",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| VfsError::Io(format!("query pin_sync_gen failed: {e}")))?;
+                if current_gen.max(0) as u64 != expected_gen {
+                    return Ok(None);
+                }
+            }
             conn.execute(
                 "INSERT OR IGNORE INTO local_chunks
                  (chunk_id, disk_bytes, state, is_pinned, last_access_ns, dirty_since_ns)
@@ -694,10 +741,10 @@ impl LocalCache {
             if let Some(sm) = self.space_manager() {
                 sm.add_clean(disk_bytes, is_pinned);
             }
-            Ok(true)
+            Ok(Some(true))
         } else {
             self.record_chunk_access(chunk_id, now_ns);
-            Ok(false)
+            Ok(Some(false))
         }
     }
 
@@ -1153,24 +1200,6 @@ impl LocalCache {
     /// Read the current `pin_sync_gen` from `local.db`'s `local_state`.
     pub fn pin_sync_gen(&self) -> Result<u64, VfsError> {
         let conn = self.local_db.lock();
-        let gen_i64: i64 = conn
-            .query_row(
-                "SELECT pin_sync_gen FROM local_state WHERE id = 1",
-                [],
-                |r| r.get(0),
-            )
-            .map_err(|e| VfsError::Io(format!("query local_state.pin_sync_gen failed: {e}")))?;
-        Ok(gen_i64.max(0) as u64)
-    }
-
-    /// Increment `local_state.pin_sync_gen` and return the new generation.
-    pub fn bump_pin_sync_gen(&self) -> Result<u64, VfsError> {
-        let conn = self.local_db.lock();
-        conn.execute(
-            "UPDATE local_state SET pin_sync_gen = pin_sync_gen + 1 WHERE id = 1",
-            [],
-        )
-        .map_err(|e| VfsError::Io(format!("update local_state.pin_sync_gen failed: {e}")))?;
         let gen_i64: i64 = conn
             .query_row(
                 "SELECT pin_sync_gen FROM local_state WHERE id = 1",

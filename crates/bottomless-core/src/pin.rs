@@ -4,12 +4,13 @@
 //! - Enforces dual-guard budget admission (`cache_max_bytes` and `host_free_floor_bytes`) before
 //!   accepting a `Pin`, rejecting with [`VfsError::NoSpace`] (`ENOSPC`) if pinning would breach
 //!   the budget.
-//! - Drains `pending_pin_propagations` in deterministic `2,000`-inode batches via
-//!   [`PinPropagator::drain_batch`] and [`PinPropagator::spawn_background`].
-//! - Pauses [`Evictor`] while any `delta > 0` propagation rows remain pending so newly pinned
-//!   `Chunks` are never evicted before `local_chunks.is_pinned` is synced.
-//! - Enqueues background [`Hydrator`] hydration for newly pinned (`0 -> >0`) evicted `Chunks`.
+//! - Drains `pending_pin_propagations` in deterministic `2,000`-inode batches using durable
+//!   `(last_cookie, max_cookie)` cursors persisted in `meta.db`.
+//! - Coordinates with `MetaStore`'s writer-thread post-commit hooks so [`Evictor`] pause/unpause
+//!   is race-free and background [`Hydrator`] hydration of newly pinned evicted `Chunks` is
+//!   deferred until positive pin propagations have drained and [`Evictor`] is unpaused.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -19,7 +20,6 @@ use tokio::task::JoinHandle;
 
 use crate::clock::Clock;
 use crate::crypto::ChunkId;
-use crate::evictor::Evictor;
 use crate::hydrate::Hydrator;
 use crate::local_cache::LocalCache;
 use crate::meta_store::{MetaStore, PIN_PROPAGATION_BATCH_SIZE};
@@ -86,16 +86,13 @@ pub fn check_pin_budget_admission(
     space_manager: &SpaceManager,
     estimate: &PinBudgetEstimate,
 ) -> Result<(), VfsError> {
-    if estimate.cached_clean_unpinned_bytes == 0 && estimate.evicted_unpinned_bytes == 0 {
-        return Ok(());
-    }
-
     space_manager.force_refresh_host_free();
     let snap = space_manager.snapshot();
     let cfg = space_manager.config();
 
     // Guard 1: non-evictable bytes (existing pinned + dirty + newly pinned clean + newly pinned
-    // evicted) must not exceed `cache_max_bytes`.
+    // evicted) must not exceed `cache_max_bytes`. Enforced even for dirty-only targets so
+    // pinning cannot be accepted when existing pinned+dirty already breaches the cap.
     let non_evictable_after = u128::from(snap.clean_pinned_bytes)
         + u128::from(snap.dirty_bytes)
         + u128::from(estimate.cached_clean_unpinned_bytes)
@@ -105,7 +102,7 @@ pub fn check_pin_budget_admission(
     }
 
     // Guard 2: even if all *other* unpinned clean bytes are evicted, hydrating newly pinned
-    // evicted chunks (and locking newly pinned clean chunks) must leave at least
+    // evicted chunks (and pinning newly pinned clean chunks) must leave at least
     // `host_free_floor_bytes` available on the host filesystem.
     let evictable_other = snap
         .clean_unpinned_bytes
@@ -166,19 +163,21 @@ impl PinPropagatorHandle {
     }
 }
 
-/// Coordinates inode-anchored `Pin`/`Unpin` operations, budget admission, `Evictor` pausing,
-/// `2,000`-inode background `pending_pin_propagations` draining, and background `Hydrate` of
-/// newly pinned evicted `Chunks`.
+/// Coordinates inode-anchored `Pin`/`Unpin` operations, serialized dual-guard budget admission,
+/// `2,000`-inode durable `pending_pin_propagations` draining, and deferred background `Hydrate`
+/// of newly pinned evicted `Chunks`.
 pub struct PinPropagator {
     meta: Arc<MetaStore>,
     local_cache: Arc<LocalCache>,
     space_manager: Option<Arc<SpaceManager>>,
-    evictor: Option<Arc<Evictor>>,
     hydrator: Option<Arc<Hydrator>>,
     clock: Arc<dyn Clock>,
     wake_notify: Arc<Notify>,
+    deferred_hydrates: Arc<Mutex<Vec<ChunkId>>>,
+    /// Serializes `pin_inode` budget admission checks + commits so concurrent `pin` requests
+    /// cannot race past `cache_max_bytes` or `host_free_floor_bytes`.
+    pin_admission_lock: Mutex<()>,
     batch_size: usize,
-    cursor: Mutex<(Option<i64>, u64)>,
 }
 
 impl std::fmt::Debug for PinPropagator {
@@ -190,25 +189,26 @@ impl std::fmt::Debug for PinPropagator {
 }
 
 impl PinPropagator {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         meta: Arc<MetaStore>,
         local_cache: Arc<LocalCache>,
         space_manager: Option<Arc<SpaceManager>>,
-        evictor: Option<Arc<Evictor>>,
         hydrator: Option<Arc<Hydrator>>,
         clock: Arc<dyn Clock>,
         wake_notify: Arc<Notify>,
+        deferred_hydrates: Arc<Mutex<Vec<ChunkId>>>,
     ) -> Self {
         Self {
             meta,
             local_cache,
             space_manager,
-            evictor,
             hydrator,
             clock,
             wake_notify,
+            deferred_hydrates,
+            pin_admission_lock: Mutex::new(()),
             batch_size: PIN_PROPAGATION_BATCH_SIZE,
-            cursor: Mutex::new((None, 0)),
         }
     }
 
@@ -226,14 +226,21 @@ impl PinPropagator {
         self.wake_notify.notify_one();
     }
 
-    /// Pin `inode` after checking dual-guard budget admission against [`SpaceManager`].
+    /// Pin `inode` after checking serialized dual-guard budget admission against [`SpaceManager`].
     pub fn pin_inode(
         &self,
         inode: InodeId,
         original_path: impl Into<String>,
     ) -> Result<PinResult, VfsError> {
+        let _admission_guard = self.pin_admission_lock.lock();
+
         let already_pinned = self.meta.is_directly_pinned(inode)?;
         if !already_pinned && let Some(ref sm) = self.space_manager {
+            // Drain any in-flight pending propagations first so `SpaceManager` reflects accurate
+            // `clean_pinned_bytes` before evaluating this request's budget.
+            if self.meta.count_pending_pin_propagations()? > 0 {
+                let _ = self.drain_all()?;
+            }
             let estimate = estimate_pin_budget(&self.meta, &self.local_cache, inode)?;
             check_pin_budget_admission(sm, &estimate)?;
         }
@@ -242,14 +249,15 @@ impl PinPropagator {
             .meta
             .pin_inode(inode, original_path.into(), self.clock.now_ns())?;
 
-        if outcome.pending_propagation {
-            if let Some(ref ev) = self.evictor {
-                ev.set_paused_for_pin_propagation(true);
-            }
-            self.notify();
-        }
+        let chunks_queued_hydrate = outcome
+            .newly_pinned_chunks
+            .iter()
+            .filter(|cid| !self.local_cache.is_chunk_cached(cid))
+            .count();
 
-        let chunks_queued_hydrate = self.enqueue_hydrate_for_evicted(&outcome.newly_pinned_chunks);
+        if !outcome.pending_propagation {
+            let _ = self.flush_deferred_hydrates();
+        }
 
         Ok(PinResult {
             inode,
@@ -270,9 +278,6 @@ impl PinPropagator {
     /// Remove the direct Pin anchored on `inode`.
     pub fn unpin_inode(&self, inode: InodeId) -> Result<UnpinResult, VfsError> {
         let outcome = self.meta.unpin_inode(inode)?;
-        if outcome.pending_propagation {
-            self.notify();
-        }
         Ok(UnpinResult {
             inode,
             was_pinned: outcome.changed,
@@ -288,32 +293,23 @@ impl PinPropagator {
         self.unpin_inode(inode)
     }
 
-    /// Drain a single `batch_size` (`2,000`-inode) batch from `pending_pin_propagations`.
+    /// Drain a single `batch_size` (`2,000`-inode) batch from `pending_pin_propagations` using
+    /// its durable `(last_cookie, max_cookie)` cursor in `meta.db`.
     ///
-    /// Keeps [`Evictor`] paused while any `delta > 0` propagation rows remain pending and
-    /// enqueues background [`Hydrator`] hydration for newly pinned evicted `Chunks`.
+    /// `Evictor` pause/unpause is driven strictly by `MetaStore`'s post-commit writer-thread
+    /// hook; deferred background `Hydrate` is flushed once `has_positive_pending == false`.
     pub fn drain_batch(&self) -> Result<PinDrainSummary, VfsError> {
-        if let Some(ref ev) = self.evictor
-            && self.meta.has_positive_pending_pin_propagations()?
-        {
-            ev.set_paused_for_pin_propagation(true);
-        }
+        let outcome = self.meta.drain_pin_propagation_batch(self.batch_size)?;
 
-        let (resume_prop_id, after_cookie) = *self.cursor.lock();
-        let outcome =
-            self.meta
-                .drain_pin_propagation_batch(self.batch_size, resume_prop_id, after_cookie)?;
-        *self.cursor.lock() = (outcome.prop_id, outcome.next_cookie);
-
-        if let Some(ref ev) = self.evictor {
-            ev.set_paused_for_pin_propagation(outcome.has_positive_pending);
-        }
-
-        let chunks_queued_hydrate = self.enqueue_hydrate_for_evicted(&outcome.newly_pinned_chunks);
+        let chunks_queued_hydrate = if !outcome.has_positive_pending {
+            self.flush_deferred_hydrates()
+        } else {
+            0
+        };
 
         Ok(PinDrainSummary {
             batches_executed: usize::from(
-                outcome.inodes_updated > 0 || outcome.row_completed || outcome.prop_id.is_some(),
+                outcome.inodes_updated > 0 || outcome.row_completed || outcome.has_more_pending,
             ),
             inodes_updated: outcome.inodes_updated,
             chunks_newly_pinned: outcome.newly_pinned_chunks.len(),
@@ -342,6 +338,29 @@ impl PinPropagator {
         Ok(total)
     }
 
+    /// Flush queued newly-pinned evicted `Chunks` to background [`Hydrator`] once no `delta > 0`
+    /// pin propagations remain pending (so [`Evictor`] is unpaused).
+    pub fn flush_deferred_hydrates(&self) -> usize {
+        if self
+            .meta
+            .has_positive_pending_pin_propagations()
+            .unwrap_or(true)
+        {
+            return 0;
+        }
+        let Some(ref hydrator) = self.hydrator else {
+            return 0;
+        };
+        let queued: Vec<ChunkId> = {
+            let mut q = self.deferred_hydrates.lock();
+            if q.is_empty() {
+                return 0;
+            }
+            std::mem::take(&mut *q)
+        };
+        spawn_background_pin_hydrate(hydrator, &self.local_cache, queued)
+    }
+
     /// Spawn the background Tokio task that drains `pending_pin_propagations` in `2,000`-inode
     /// batches whenever notified or on mount recovery.
     pub fn spawn_background(self: Arc<Self>) -> PinPropagatorHandle {
@@ -366,7 +385,11 @@ impl PinPropagator {
                     }
                     _ = notify.notified() => {
                         let prop = self.clone();
-                        let _ = tokio::task::spawn_blocking(move || prop.drain_all()).await;
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let _ = prop.drain_all();
+                            let _ = prop.flush_deferred_hydrates();
+                        })
+                        .await;
                     }
                     _ = poll_tick.tick() => {
                         let prop = self.clone();
@@ -374,6 +397,7 @@ impl PinPropagator {
                             if prop.meta.count_pending_pin_propagations().unwrap_or(0) > 0 {
                                 let _ = prop.drain_all();
                             }
+                            let _ = prop.flush_deferred_hydrates();
                         })
                         .await;
                     }
@@ -386,36 +410,37 @@ impl PinPropagator {
             join_handle,
         }
     }
+}
 
-    /// Enqueue background `Hydrate` for any newly pinned (`0 -> >0`) chunks that are currently
-    /// evicted from `Local Cache`.
-    fn enqueue_hydrate_for_evicted(&self, newly_pinned: &[ChunkId]) -> usize {
-        if newly_pinned.is_empty() {
-            return 0;
-        }
-        let Some(ref hydrator) = self.hydrator else {
-            return 0;
-        };
-        let evicted: Vec<ChunkId> = newly_pinned
-            .iter()
-            .copied()
-            .filter(|cid| !self.local_cache.is_chunk_cached(cid))
-            .collect();
-        if evicted.is_empty() {
-            return 0;
-        }
-        let count = evicted.len();
-        let hyd = hydrator.clone();
-        if let Some(handle) = hyd
-            .runtime_handle()
-            .or_else(|| tokio::runtime::Handle::try_current().ok())
-        {
-            handle.spawn(async move {
-                let _ = hyd.hydrate_chunks(&evicted).await;
-            });
-            count
-        } else {
-            0
-        }
+/// Non-blocking helper that spawns background [`Hydrator::hydrate_chunks`] for deduplicated,
+/// currently-evicted `ChunkId`s without blocking the caller (safe to invoke from hooks).
+pub(crate) fn spawn_background_pin_hydrate(
+    hydrator: &Arc<Hydrator>,
+    local_cache: &LocalCache,
+    chunk_ids: Vec<ChunkId>,
+) -> usize {
+    if chunk_ids.is_empty() {
+        return 0;
+    }
+    let mut seen = HashSet::with_capacity(chunk_ids.len());
+    let evicted: Vec<ChunkId> = chunk_ids
+        .into_iter()
+        .filter(|cid| seen.insert(*cid) && !local_cache.is_chunk_cached(cid))
+        .collect();
+    if evicted.is_empty() {
+        return 0;
+    }
+    let count = evicted.len();
+    let hyd = hydrator.clone();
+    if let Some(handle) = hyd
+        .runtime_handle()
+        .or_else(|| tokio::runtime::Handle::try_current().ok())
+    {
+        handle.spawn(async move {
+            let _ = hyd.hydrate_chunks(&evicted).await;
+        });
+        count
+    } else {
+        0
     }
 }

@@ -752,7 +752,16 @@ async fn cli_live_ipc_status_pin_unpin_evict_hydrate_flush_unmount() {
 
     let packer = Arc::new(Packer::new(vfs.clone(), remote, PackerConfig::default()));
     let prop = vfs.pin_propagator();
-    let (unmount_tx, unmount_rx) = tokio::sync::watch::channel(false);
+    let (unmount_tx, mut unmount_rx) =
+        tokio::sync::mpsc::unbounded_channel::<tokio::sync::oneshot::Sender<Result<(), String>>>();
+    let unmount_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let unmount_called_bg = unmount_called.clone();
+    tokio::spawn(async move {
+        if let Some(reply) = unmount_rx.recv().await {
+            unmount_called_bg.store(true, std::sync::atomic::Ordering::Release);
+            let _ = reply.send(Ok(()));
+        }
+    });
 
     let uid = unsafe { libc::geteuid() };
     let sock_path = PlatformPaths::ipc_socket_path_with_env(
@@ -798,7 +807,6 @@ async fn cli_live_ipc_status_pin_unpin_evict_hydrate_flush_unmount() {
     assert!(String::from_utf8_lossy(&out_flush.stdout).contains("via live daemon"));
 
     // 2. `bottomless status ipc-vol --json`
-
     let runner = run_cli_owned.clone();
     let out_status =
         tokio::task::spawn_blocking(move || runner(vec!["status", "ipc-vol", "--json"]))
@@ -812,6 +820,7 @@ async fn cli_live_ipc_status_pin_unpin_evict_hydrate_flush_unmount() {
     let status: StatusReport = serde_json::from_slice(&out_status.stdout).unwrap();
     assert_eq!(status.volume_name, "ipc-vol");
     assert_eq!(status.circuit_breaker.state, "closed");
+    assert!(status.cache.clean_unpinned_bytes >= 200 * 1024);
 
     // 3. `bottomless evict ipc-vol /doc.bin`
     let runner = run_cli_owned.clone();
@@ -824,6 +833,13 @@ async fn cli_live_ipc_status_pin_unpin_evict_hydrate_flush_unmount() {
         "evict failed: {}",
         String::from_utf8_lossy(&out_evict.stderr)
     );
+    let runner = run_cli_owned.clone();
+    let out_status2 =
+        tokio::task::spawn_blocking(move || runner(vec!["status", "ipc-vol", "--json"]))
+            .await
+            .unwrap();
+    let status2: StatusReport = serde_json::from_slice(&out_status2.stdout).unwrap();
+    assert_eq!(status2.cache.clean_unpinned_bytes, 0);
 
     // 4. `bottomless hydrate ipc-vol /doc.bin`
     let runner = run_cli_owned.clone();
@@ -848,6 +864,15 @@ async fn cli_live_ipc_status_pin_unpin_evict_hydrate_flush_unmount() {
         String::from_utf8_lossy(&out_pin.stderr)
     );
     let runner = run_cli_owned.clone();
+    let out_status3 =
+        tokio::task::spawn_blocking(move || runner(vec!["status", "ipc-vol", "--json"]))
+            .await
+            .unwrap();
+    let status3: StatusReport = serde_json::from_slice(&out_status3.stdout).unwrap();
+    assert_eq!(status3.pins.direct_pins, 1);
+    assert!(status3.cache.clean_pinned_bytes >= 200 * 1024);
+
+    let runner = run_cli_owned.clone();
     let out_unpin =
         tokio::task::spawn_blocking(move || runner(vec!["unpin", "ipc-vol", "/doc.bin"]))
             .await
@@ -857,6 +882,14 @@ async fn cli_live_ipc_status_pin_unpin_evict_hydrate_flush_unmount() {
         "unpin failed: {}",
         String::from_utf8_lossy(&out_unpin.stderr)
     );
+    let runner = run_cli_owned.clone();
+    let out_status4 =
+        tokio::task::spawn_blocking(move || runner(vec!["status", "ipc-vol", "--json"]))
+            .await
+            .unwrap();
+    let status4: StatusReport = serde_json::from_slice(&out_status4.stdout).unwrap();
+    assert_eq!(status4.pins.direct_pins, 0);
+    assert_eq!(status4.cache.clean_pinned_bytes, 0);
 
     // 6. `bottomless unmount ipc-vol` triggers live daemon unmount via IPC
     let runner = run_cli_owned.clone();
@@ -868,7 +901,180 @@ async fn cli_live_ipc_status_pin_unpin_evict_hydrate_flush_unmount() {
         "unmount failed: {}",
         String::from_utf8_lossy(&out_unmount.stderr)
     );
-    assert!(*unmount_rx.borrow());
+    assert!(unmount_called.load(std::sync::atomic::Ordering::Acquire));
 
     server.shutdown().await;
+}
+
+#[test]
+fn cli_live_mounted_volume_ipc_e2e() {
+    if let Err(reason) = bottomless_fuse::platform::check_mount_prerequisites() {
+        eprintln!("skipping live mounted CLI IPC E2E test: {reason}");
+        return;
+    }
+
+    use std::fs;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    use bottomless_core::config::PlatformPaths;
+    use bottomless_core::ipc::StatusReport;
+
+    let runtime_dir = tempfile::Builder::new()
+        .prefix("bl-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let tmp = tempdir().unwrap();
+    let remote_dir = tmp.path().join("remote");
+    let config_dir = tmp.path().join("config");
+    let data_dir = tmp.path().join("data");
+    let mountpoint = tmp.path().join("mnt");
+    fs::create_dir_all(&mountpoint).unwrap();
+
+    let init_out = Command::new(bottomless_bin())
+        .args([
+            "init",
+            "--name",
+            "live-ipc",
+            "--remote",
+            &format!("file://{}", remote_dir.display()),
+            "--config-dir",
+            config_dir.to_str().unwrap(),
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--key-store",
+            "env",
+        ])
+        .output()
+        .expect("failed to run bottomless init");
+    assert!(
+        init_out.status.success(),
+        "init failed: {}",
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+    let recovery_key = extract_recovery_key(&String::from_utf8_lossy(&init_out.stdout));
+
+    struct MountGuard {
+        child: Option<std::process::Child>,
+        mountpoint: std::path::PathBuf,
+    }
+    impl Drop for MountGuard {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.child.take() {
+                let _ = Command::new(bottomless_bin())
+                    .args(["unmount", self.mountpoint.to_str().unwrap()])
+                    .output();
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    let child = Command::new(bottomless_bin())
+        .args([
+            "mount",
+            "live-ipc",
+            mountpoint.to_str().unwrap(),
+            "--config-dir",
+            config_dir.to_str().unwrap(),
+        ])
+        .env("BOTTOMLESS_RECOVERY_KEY", &recovery_key)
+        .env("TMPDIR", runtime_dir.path())
+        .env("XDG_RUNTIME_DIR", runtime_dir.path())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("failed to spawn bottomless mount");
+    let mut guard = MountGuard {
+        child: Some(child),
+        mountpoint: mountpoint.clone(),
+    };
+
+    let uid = unsafe { libc::geteuid() };
+    let sock_path = PlatformPaths::ipc_socket_path_with_env(
+        "live-ipc",
+        Some(runtime_dir.path()),
+        Some(runtime_dir.path()),
+        uid,
+    );
+
+    // Wait for IPC socket to appear (bound strictly after mount_volume succeeds).
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !sock_path.exists() {
+        if let Some(status) = guard.child.as_mut().unwrap().try_wait().unwrap() {
+            panic!("bottomless mount exited early with {status}");
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for IPC socket"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let run_cli = |args: &[&str]| {
+        Command::new(bottomless_bin())
+            .args(args)
+            .env("TMPDIR", runtime_dir.path())
+            .env("XDG_RUNTIME_DIR", runtime_dir.path())
+            .env("BOTTOMLESS_CONFIG_DIR", &config_dir)
+            .output()
+            .expect("failed to run bottomless CLI")
+    };
+
+    // Write a 200 KiB chunked file through the live FUSE mountpoint.
+    let payload = vec![0xCDu8; 200 * 1024];
+    fs::write(mountpoint.join("live.bin"), &payload).unwrap();
+
+    // Flush via live daemon IPC, then verify status -> evict -> hydrate -> pin -> unpin -> unmount!
+    let flush_out = run_cli(&["flush", "live-ipc"]);
+    assert!(
+        flush_out.status.success(),
+        "flush failed: {}",
+        String::from_utf8_lossy(&flush_out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&flush_out.stdout).contains("via live daemon"));
+
+    let st1: StatusReport =
+        serde_json::from_slice(&run_cli(&["status", "live-ipc", "--json"]).stdout).unwrap();
+    assert!(st1.cache.clean_unpinned_bytes >= 200 * 1024);
+
+    assert!(
+        run_cli(&["evict", "live-ipc", "/live.bin"])
+            .status
+            .success()
+    );
+    let st2: StatusReport =
+        serde_json::from_slice(&run_cli(&["status", "live-ipc", "--json"]).stdout).unwrap();
+    assert_eq!(st2.cache.clean_unpinned_bytes, 0);
+
+    assert!(
+        run_cli(&["hydrate", "live-ipc", "/live.bin"])
+            .status
+            .success()
+    );
+    assert!(run_cli(&["pin", "live-ipc", "/live.bin"]).status.success());
+    let st3: StatusReport =
+        serde_json::from_slice(&run_cli(&["status", "live-ipc", "--json"]).stdout).unwrap();
+    assert_eq!(st3.pins.direct_pins, 1);
+    assert!(st3.cache.clean_pinned_bytes >= 200 * 1024);
+
+    assert!(
+        run_cli(&["unpin", "live-ipc", "/live.bin"])
+            .status
+            .success()
+    );
+    let st4: StatusReport =
+        serde_json::from_slice(&run_cli(&["status", "live-ipc", "--json"]).stdout).unwrap();
+    assert_eq!(st4.pins.direct_pins, 0);
+
+    // Unmount by Volume name via live IPC!
+    let unmount_out = run_cli(&["unmount", "live-ipc"]);
+    assert!(
+        unmount_out.status.success(),
+        "unmount via IPC failed: {}",
+        String::from_utf8_lossy(&unmount_out.stderr)
+    );
+
+    let exit = guard.child.take().unwrap().wait().unwrap();
+    assert!(exit.success(), "mount daemon exited with {exit}");
 }
