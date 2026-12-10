@@ -21,7 +21,9 @@ clap = { version = "4.5", features = ["derive", "env"] }
 hex = "0.4"
 icu_casemap = "2.4"
 keyring = { version = "3.6", default-features = false, features = ["apple-native", "windows-native", "async-secret-service", "async-io", "crypto-rust"] }
+lru = "0.14"
 opendal = { version = "0.59.5", default-features = false, features = ["services-fs", "services-memory"] }
+parking_lot = "0.12"
 rand = "0.8"
 rusqlite = { version = "0.35", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
