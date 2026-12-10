@@ -168,6 +168,55 @@ pub struct CommitPackRequest {
     pub entries: Vec<PackChunkEntry>,
 }
 
+/// Canonical `packs.state` values per `DESIGN.md` §3.1.
+pub const PACK_STATE_ACTIVE: i64 = 0;
+pub const PACK_STATE_COMPACTING: i64 = 1;
+pub const PACK_STATE_DRAINING_GRACE: i64 = 2;
+
+/// Row snapshot from `meta.db`'s `packs` table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PackRow {
+    pub pack_id: PackId,
+    pub created_epoch: u64,
+    pub total_bytes: u64,
+    pub payload_raw_bytes: u64,
+    pub live_raw_bytes: u64,
+    pub live_chunks: u64,
+    pub state: i64,
+    pub created_at_ns: i64,
+    pub cutover_commit_ns: Option<i64>,
+    pub grace_until_ns: Option<i64>,
+}
+
+/// Newly encoded `P_new` metadata supplied to [`GcCutoverRequest`].
+#[derive(Debug, Clone)]
+pub struct GcNewPackMeta {
+    pub pack_id: PackId,
+    pub created_epoch: u64,
+    pub total_bytes: u64,
+    pub payload_raw_bytes: u64,
+    pub entries: Vec<PackChunkEntry>,
+}
+
+/// Request to atomically cut over compacted `P_old` Packs (or drain empty `live_chunks == 0` Packs)
+/// to `state = 2 (DrainingGrace)` in a single `meta.db` writer transaction.
+#[derive(Debug, Clone)]
+pub struct GcCutoverRequest {
+    pub old_pack_ids: Vec<PackId>,
+    pub new_pack: Option<GcNewPackMeta>,
+    pub cutover_commit_ns: i64,
+}
+
+/// Outcome returned by [`MetaStore::cutover_gc_pack`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GcCutoverOutcome {
+    pub new_pack_id: Option<PackId>,
+    pub migrated_chunks: u64,
+    pub migrated_raw_bytes: u64,
+    pub draining_pack_ids: Vec<PackId>,
+    pub deferred_pack_ids: Vec<PackId>,
+}
+
 /// Summary returned by [`MetaStore::commit_pack`].
 #[derive(Debug, Clone)]
 pub struct CommitPackOutcome {
@@ -328,6 +377,20 @@ pub enum WriteOp {
         fdatasync_wal: bool,
     },
     CommitPack(CommitPackRequest),
+    MarkPacksCompacting {
+        pack_ids: Vec<PackId>,
+    },
+    ResetCompactingPacks {
+        pack_ids: Option<Vec<PackId>>,
+    },
+    CutoverGcPack(GcCutoverRequest),
+    StampPacksGrace {
+        pack_ids: Vec<PackId>,
+        grace_until_ns: i64,
+    },
+    DeleteDrainedPacks {
+        pack_ids: Vec<PackId>,
+    },
     PromoteReadyPending,
     PinInode {
         inode: InodeId,
@@ -360,6 +423,8 @@ pub enum WriteOutcome {
     /// closed staged working file on the caller thread after commit without deadlocking the writer).
     DeletedInode(Option<InodeId>),
     PackCommitted(CommitPackOutcome),
+    Count(usize),
+    GcCutover(GcCutoverOutcome),
     PromotedInodes(Vec<InodeId>),
     PinOp(PinOpOutcome),
     PinPropagationBatch(PinPropagationBatchOutcome),
@@ -1019,6 +1084,181 @@ impl MetaStore {
             WriteOutcome::PackCommitted(outcome) => Ok(outcome),
             _ => Err(VfsError::Io(
                 "unexpected writer outcome for commit_pack".into(),
+            )),
+        }
+    }
+
+    /// List all `Pack` rows currently recorded in `meta.db`'s `packs` table.
+    pub fn list_packs(&self) -> Result<Vec<PackRow>, VfsError> {
+        let conn = self.read_pool.checkout();
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT pack_id, created_epoch, total_bytes, payload_raw_bytes,
+                        live_raw_bytes, live_chunks, state, created_at_ns,
+                        cutover_commit_ns, grace_until_ns
+                 FROM packs
+                 ORDER BY created_at_ns ASC",
+            )
+            .map_err(sqlite_err)?;
+        let rows = stmt
+            .query_map([], parse_pack_row)
+            .map_err(sqlite_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(sqlite_err)?;
+        Ok(rows)
+    }
+
+    /// List `Pack` rows in `meta.db` matching `state` (`0=Active, 1=Compacting, 2=DrainingGrace`).
+    pub fn list_packs_by_state(&self, state: i64) -> Result<Vec<PackRow>, VfsError> {
+        let conn = self.read_pool.checkout();
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT pack_id, created_epoch, total_bytes, payload_raw_bytes,
+                        live_raw_bytes, live_chunks, state, created_at_ns,
+                        cutover_commit_ns, grace_until_ns
+                 FROM packs
+                 WHERE state = ?1
+                 ORDER BY created_at_ns ASC",
+            )
+            .map_err(sqlite_err)?;
+        let rows = stmt
+            .query_map([state], parse_pack_row)
+            .map_err(sqlite_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(sqlite_err)?;
+        Ok(rows)
+    }
+
+    /// Return the set of all `PackId`s currently present in `meta.db`'s `packs` table (all states).
+    pub fn list_all_referenced_pack_ids(&self) -> Result<HashSet<PackId>, VfsError> {
+        let conn = self.read_pool.checkout();
+        let mut stmt = conn
+            .prepare_cached("SELECT pack_id FROM packs")
+            .map_err(sqlite_err)?;
+        let mut out = HashSet::new();
+        let rows = stmt
+            .query_map([], |r| r.get::<_, Vec<u8>>(0))
+            .map_err(sqlite_err)?;
+        for row in rows {
+            let blob = row.map_err(sqlite_err)?;
+            let arr: [u8; 16] = blob
+                .try_into()
+                .map_err(|_| VfsError::Io("invalid pack_id length in packs table".into()))?;
+            out.insert(PackId::from_bytes(arr));
+        }
+        Ok(out)
+    }
+
+    /// List all live (`refcount > 0`) packed `Chunk` locations currently pointing into any of
+    /// `pack_ids`.
+    pub fn list_live_chunks_in_packs(
+        &self,
+        pack_ids: &[PackId],
+    ) -> Result<Vec<ChunkLocation>, VfsError> {
+        if pack_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.read_pool.checkout();
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT c.chunk_id, p.created_epoch, c.pack_offset, c.pack_enc_len,
+                        c.raw_len, c.compression, c.pinned_refcount > 0
+                 FROM chunks c
+                 INNER JOIN packs p ON p.pack_id = c.pack_id
+                 WHERE c.pack_id = ?1 AND c.refcount > 0
+                 ORDER BY c.pack_offset ASC",
+            )
+            .map_err(sqlite_err)?;
+        let mut out = Vec::new();
+        for &pid in pack_ids {
+            let rows = stmt
+                .query_map([pid.as_bytes().as_slice()], |r| {
+                    Ok((
+                        r.get::<_, Vec<u8>>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, i64>(4)?,
+                        r.get::<_, i64>(5)?,
+                        r.get::<_, bool>(6)?,
+                    ))
+                })
+                .map_err(sqlite_err)?;
+            for row in rows {
+                let (cid_blob, created_epoch, pack_offset, pack_enc_len, raw_len, comp, is_pinned) =
+                    row.map_err(sqlite_err)?;
+                let cid_arr: [u8; 32] = cid_blob
+                    .try_into()
+                    .map_err(|_| VfsError::Io("invalid chunk_id length in chunks".into()))?;
+                out.push(ChunkLocation {
+                    chunk_id: ChunkId::from_bytes(cid_arr),
+                    pack_id: pid,
+                    created_epoch: created_epoch as u64,
+                    pack_offset: pack_offset as u64,
+                    pack_enc_len: pack_enc_len as u32,
+                    raw_len: raw_len as u32,
+                    compression: comp as u8,
+                    is_pinned,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Transition `Active` (`state = 0`) Packs to `Compacting` (`state = 1`).
+    pub fn mark_packs_compacting(&self, pack_ids: Vec<PackId>) -> Result<usize, VfsError> {
+        match self.submit(WriteOp::MarkPacksCompacting { pack_ids })? {
+            WriteOutcome::Count(n) => Ok(n),
+            _ => Err(VfsError::Io(
+                "unexpected writer outcome for mark_packs_compacting".into(),
+            )),
+        }
+    }
+
+    /// Roll back `Compacting` (`state = 1`, `cutover_commit_ns IS NULL`) Packs to `Active` (`state = 0`).
+    pub fn reset_compacting_packs(&self, pack_ids: Option<Vec<PackId>>) -> Result<usize, VfsError> {
+        match self.submit(WriteOp::ResetCompactingPacks { pack_ids })? {
+            WriteOutcome::Count(n) => Ok(n),
+            _ => Err(VfsError::Io(
+                "unexpected writer outcome for reset_compacting_packs".into(),
+            )),
+        }
+    }
+
+    /// Atomically cut over compacted `P_old` Packs (or drain empty `live_chunks == 0` Packs) to
+    /// `state = 2 (DrainingGrace)` with `cutover_commit_ns` set and `grace_until_ns = NULL`.
+    pub fn cutover_gc_pack(&self, req: GcCutoverRequest) -> Result<GcCutoverOutcome, VfsError> {
+        match self.submit(WriteOp::CutoverGcPack(req))? {
+            WriteOutcome::GcCutover(outcome) => Ok(outcome),
+            _ => Err(VfsError::Io(
+                "unexpected writer outcome for cutover_gc_pack".into(),
+            )),
+        }
+    }
+
+    /// Stamp `grace_until_ns` on `DrainingGrace` (`state = 2`) Packs whose `grace_until_ns IS NULL`.
+    pub fn stamp_packs_grace(
+        &self,
+        pack_ids: Vec<PackId>,
+        grace_until_ns: i64,
+    ) -> Result<usize, VfsError> {
+        match self.submit(WriteOp::StampPacksGrace {
+            pack_ids,
+            grace_until_ns,
+        })? {
+            WriteOutcome::Count(n) => Ok(n),
+            _ => Err(VfsError::Io(
+                "unexpected writer outcome for stamp_packs_grace".into(),
+            )),
+        }
+    }
+
+    /// Delete `DrainingGrace` Pack rows from `meta.db` AFTER remote deletion has succeeded.
+    pub fn delete_drained_packs(&self, pack_ids: Vec<PackId>) -> Result<usize, VfsError> {
+        match self.submit(WriteOp::DeleteDrainedPacks { pack_ids })? {
+            WriteOutcome::Count(n) => Ok(n),
+            _ => Err(VfsError::Io(
+                "unexpected writer outcome for delete_drained_packs".into(),
             )),
         }
     }
@@ -1989,6 +2229,16 @@ fn execute_write_op(
             fdatasync_wal: _,
         } => op_seal_inline(conn, inode, &data, mtime_ns, ctime_ns),
         WriteOp::CommitPack(req) => op_commit_pack(conn, req),
+        WriteOp::MarkPacksCompacting { pack_ids } => op_mark_packs_compacting(conn, &pack_ids),
+        WriteOp::ResetCompactingPacks { pack_ids } => {
+            op_reset_compacting_packs(conn, pack_ids.as_deref())
+        }
+        WriteOp::CutoverGcPack(req) => op_cutover_gc_pack(conn, req),
+        WriteOp::StampPacksGrace {
+            pack_ids,
+            grace_until_ns,
+        } => op_stamp_packs_grace(conn, &pack_ids, grace_until_ns),
+        WriteOp::DeleteDrainedPacks { pack_ids } => op_delete_drained_packs(conn, &pack_ids),
         WriteOp::PromoteReadyPending => {
             let mut pin_sync = ChunkPinSync::default();
             let (promoted, mutations, dead_chunks) =
@@ -4395,6 +4645,299 @@ fn op_commit_pack(conn: &Connection, req: CommitPackRequest) -> ExecOpResult {
             now_ns: req.created_at_ns,
         }),
         pin_sync,
+        pending_pin_touched: false,
+    })
+}
+
+fn parse_pack_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PackRow> {
+    let blob: Vec<u8> = r.get(0)?;
+    let arr: [u8; 16] = blob.try_into().map_err(|_| {
+        rusqlite::Error::InvalidColumnType(0, "pack_id".into(), rusqlite::types::Type::Blob)
+    })?;
+    Ok(PackRow {
+        pack_id: PackId::from_bytes(arr),
+        created_epoch: r.get::<_, i64>(1)?.max(0) as u64,
+        total_bytes: r.get::<_, i64>(2)?.max(0) as u64,
+        payload_raw_bytes: r.get::<_, i64>(3)?.max(0) as u64,
+        live_raw_bytes: r.get::<_, i64>(4)?.max(0) as u64,
+        live_chunks: r.get::<_, i64>(5)?.max(0) as u64,
+        state: r.get(6)?,
+        created_at_ns: r.get(7)?,
+        cutover_commit_ns: r.get(8)?,
+        grace_until_ns: r.get(9)?,
+    })
+}
+
+fn op_mark_packs_compacting(conn: &Connection, pack_ids: &[PackId]) -> ExecOpResult {
+    let mut updated = 0usize;
+    let mut stmt = conn
+        .prepare_cached("UPDATE packs SET state = ?1 WHERE pack_id = ?2 AND state = ?3")
+        .map_err(sqlite_err)?;
+    for &pid in pack_ids {
+        updated += stmt
+            .execute(params![
+                PACK_STATE_COMPACTING,
+                pid.as_bytes().as_slice(),
+                PACK_STATE_ACTIVE,
+            ])
+            .map_err(sqlite_err)?;
+    }
+    Ok(OpSuccess {
+        outcome: WriteOutcome::Count(updated),
+        mutations: Vec::new(),
+        dead_chunks: Vec::new(),
+        state_sync: None,
+        pin_sync: ChunkPinSync::default(),
+        pending_pin_touched: false,
+    })
+}
+
+fn op_reset_compacting_packs(conn: &Connection, pack_ids: Option<&[PackId]>) -> ExecOpResult {
+    let updated = match pack_ids {
+        None => conn
+            .execute(
+                "UPDATE packs SET state = ?1 WHERE state = ?2 AND cutover_commit_ns IS NULL",
+                params![PACK_STATE_ACTIVE, PACK_STATE_COMPACTING],
+            )
+            .map_err(sqlite_err)?,
+        Some(ids) => {
+            let mut count = 0usize;
+            let mut stmt = conn
+                .prepare_cached(
+                    "UPDATE packs
+                     SET state = ?1
+                     WHERE pack_id = ?2 AND state = ?3 AND cutover_commit_ns IS NULL",
+                )
+                .map_err(sqlite_err)?;
+            for &pid in ids {
+                count += stmt
+                    .execute(params![
+                        PACK_STATE_ACTIVE,
+                        pid.as_bytes().as_slice(),
+                        PACK_STATE_COMPACTING,
+                    ])
+                    .map_err(sqlite_err)?;
+            }
+            count
+        }
+    };
+    Ok(OpSuccess {
+        outcome: WriteOutcome::Count(updated),
+        mutations: Vec::new(),
+        dead_chunks: Vec::new(),
+        state_sync: None,
+        pin_sync: ChunkPinSync::default(),
+        pending_pin_touched: false,
+    })
+}
+
+fn op_cutover_gc_pack(conn: &Connection, req: GcCutoverRequest) -> ExecOpResult {
+    let old_set: HashSet<PackId> = req.old_pack_ids.iter().copied().collect();
+    let mut migrated_chunks: u64 = 0;
+    let mut migrated_raw_bytes: u64 = 0;
+    let mut new_pack_id: Option<PackId> = None;
+
+    if let Some(ref np) = req.new_pack {
+        let new_pid_blob = np.pack_id.as_bytes().as_slice();
+        let mut lookup_stmt = conn
+            .prepare_cached("SELECT pack_id, refcount FROM chunks WHERE chunk_id = ?1")
+            .map_err(sqlite_err)?;
+        let mut update_stmt = conn
+            .prepare_cached(
+                "UPDATE chunks
+                 SET pack_id = ?1, pack_offset = ?2, pack_enc_len = ?3, compression = ?4
+                 WHERE chunk_id = ?5 AND pack_id = ?6 AND refcount > 0",
+            )
+            .map_err(sqlite_err)?;
+
+        for entry in &np.entries {
+            let existing: Option<(Option<Vec<u8>>, i64)> = lookup_stmt
+                .query_row([entry.chunk_id.as_bytes().as_slice()], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .optional()
+                .map_err(sqlite_err)?;
+
+            let Some((Some(cur_pack_blob), refcount)) = existing else {
+                continue;
+            };
+            if refcount <= 0 {
+                continue;
+            }
+            let Ok(cur_pack_arr): Result<[u8; 16], _> = cur_pack_blob.as_slice().try_into() else {
+                continue;
+            };
+            let cur_pack_id = PackId::from_bytes(cur_pack_arr);
+            if !old_set.contains(&cur_pack_id) {
+                continue;
+            }
+
+            let changed = update_stmt
+                .execute(params![
+                    new_pid_blob,
+                    entry.pack_offset as i64,
+                    i64::from(entry.pack_enc_len),
+                    i64::from(entry.compression),
+                    entry.chunk_id.as_bytes().as_slice(),
+                    cur_pack_id.as_bytes().as_slice(),
+                ])
+                .map_err(sqlite_err)?;
+            if changed > 0 {
+                migrated_chunks += 1;
+                migrated_raw_bytes = migrated_raw_bytes.saturating_add(u64::from(entry.raw_len));
+            }
+        }
+
+        // Always record `P_new` in `packs` (with exact migrated counts; if all chunks were
+        // concurrently unlinked during Step 2, `P_new` starts with `live_chunks = 0` and will be
+        // cleanly drained on the next pass rather than becoming an orphan).
+        conn.execute(
+            "INSERT INTO packs (
+                pack_id, created_epoch, total_bytes, payload_raw_bytes,
+                live_raw_bytes, live_chunks, state, created_at_ns,
+                cutover_commit_ns, grace_until_ns
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, NULL)",
+            params![
+                new_pid_blob,
+                np.created_epoch as i64,
+                np.total_bytes as i64,
+                np.payload_raw_bytes as i64,
+                migrated_raw_bytes as i64,
+                migrated_chunks as i64,
+                PACK_STATE_ACTIVE,
+                req.cutover_commit_ns,
+            ],
+        )
+        .map_err(sqlite_err)?;
+        new_pack_id = Some(np.pack_id);
+    }
+
+    let mut draining_pack_ids = Vec::with_capacity(req.old_pack_ids.len());
+    let mut deferred_pack_ids = Vec::new();
+    let mut count_stmt = conn
+        .prepare_cached("SELECT COUNT(*) FROM chunks WHERE pack_id = ?1")
+        .map_err(sqlite_err)?;
+    let mut drain_stmt = conn
+        .prepare_cached(
+            "UPDATE packs
+             SET live_chunks = 0,
+                 live_raw_bytes = 0,
+                 state = ?1,
+                 cutover_commit_ns = ?2,
+                 grace_until_ns = NULL
+             WHERE pack_id = ?3 AND state IN (?4, ?5)",
+        )
+        .map_err(sqlite_err)?;
+    let mut restore_stmt = conn
+        .prepare_cached(
+            "UPDATE packs SET state = ?1 WHERE pack_id = ?2 AND state = ?3 AND cutover_commit_ns IS NULL",
+        )
+        .map_err(sqlite_err)?;
+
+    for &old_id in &req.old_pack_ids {
+        let remaining: i64 = count_stmt
+            .query_row([old_id.as_bytes().as_slice()], |r| r.get(0))
+            .map_err(sqlite_err)?;
+        if remaining == 0 {
+            let changed = drain_stmt
+                .execute(params![
+                    PACK_STATE_DRAINING_GRACE,
+                    req.cutover_commit_ns,
+                    old_id.as_bytes().as_slice(),
+                    PACK_STATE_ACTIVE,
+                    PACK_STATE_COMPACTING,
+                ])
+                .map_err(sqlite_err)?;
+            if changed > 0 {
+                draining_pack_ids.push(old_id);
+            }
+        } else {
+            let _ = restore_stmt
+                .execute(params![
+                    PACK_STATE_ACTIVE,
+                    old_id.as_bytes().as_slice(),
+                    PACK_STATE_COMPACTING,
+                ])
+                .map_err(sqlite_err)?;
+            deferred_pack_ids.push(old_id);
+        }
+    }
+
+    Ok(OpSuccess {
+        outcome: WriteOutcome::GcCutover(GcCutoverOutcome {
+            new_pack_id,
+            migrated_chunks,
+            migrated_raw_bytes,
+            draining_pack_ids,
+            deferred_pack_ids,
+        }),
+        mutations: Vec::new(),
+        dead_chunks: Vec::new(),
+        state_sync: None,
+        pin_sync: ChunkPinSync::default(),
+        pending_pin_touched: false,
+    })
+}
+
+fn op_stamp_packs_grace(
+    conn: &Connection,
+    pack_ids: &[PackId],
+    grace_until_ns: i64,
+) -> ExecOpResult {
+    let mut updated = 0usize;
+    let mut stmt = conn
+        .prepare_cached(
+            "UPDATE packs
+             SET grace_until_ns = ?1
+             WHERE pack_id = ?2
+               AND state = ?3
+               AND cutover_commit_ns IS NOT NULL
+               AND grace_until_ns IS NULL",
+        )
+        .map_err(sqlite_err)?;
+    for &pid in pack_ids {
+        updated += stmt
+            .execute(params![
+                grace_until_ns,
+                pid.as_bytes().as_slice(),
+                PACK_STATE_DRAINING_GRACE,
+            ])
+            .map_err(sqlite_err)?;
+    }
+    Ok(OpSuccess {
+        outcome: WriteOutcome::Count(updated),
+        mutations: Vec::new(),
+        dead_chunks: Vec::new(),
+        state_sync: None,
+        pin_sync: ChunkPinSync::default(),
+        pending_pin_touched: false,
+    })
+}
+
+fn op_delete_drained_packs(conn: &Connection, pack_ids: &[PackId]) -> ExecOpResult {
+    let mut deleted = 0usize;
+    let mut stmt = conn
+        .prepare_cached(
+            "DELETE FROM packs
+             WHERE pack_id = ?1
+               AND state = ?2
+               AND grace_until_ns IS NOT NULL",
+        )
+        .map_err(sqlite_err)?;
+    for &pid in pack_ids {
+        deleted += stmt
+            .execute(params![
+                pid.as_bytes().as_slice(),
+                PACK_STATE_DRAINING_GRACE,
+            ])
+            .map_err(sqlite_err)?;
+    }
+    Ok(OpSuccess {
+        outcome: WriteOutcome::Count(deleted),
+        mutations: Vec::new(),
+        dead_chunks: Vec::new(),
+        state_sync: None,
+        pin_sync: ChunkPinSync::default(),
         pending_pin_touched: false,
     })
 }

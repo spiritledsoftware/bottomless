@@ -1,0 +1,490 @@
+//! Remote integrity auditing for `bottomless verify [--full]` (DESIGN.md §4, §7, §10).
+//!
+//! Checks:
+//! 1. `meta/volume.json` exists, parses, matches `volume_id`, and passes constant-time
+//!    `key_check_tag` MAC verification (`VolumeManifest::verify`).
+//! 2. Remote `Lease` state under `meta/leases/`: AEAD-verifies all Lease records, identifies the
+//!    deterministic winner `(epoch, holder_id)`, compares against `local.db`, and reports `fenced`.
+//! 3. Metadata & remote `Pack` existence: verifies every non-null `file_extents.chunk_id` exists
+//!    in `chunks` with `pack_id IS NOT NULL`, and checks remote existence (`HEAD`/`exists`) for
+//!    every `Pack` referenced by live `chunks`.
+//! 4. With `full = true`: downloads every referenced `.bpack`, verifies header/trailer/footer AAD,
+//!    and verifies every live `Chunk`'s XChaCha20-Poly1305 AEAD tag, bounded decompression, and
+//!    keyed BLAKE3 `ChunkId` digest.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
+
+use rusqlite::{Connection, OpenFlags};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::bpack::{PackId, decode_chunk_record, decode_pack_footer, pack_remote_path};
+use crate::crypto::{ChunkId, VolumeId, VolumeKeys};
+use crate::lease::{list_verified_leases, read_local_lease_state, select_lease_winner};
+use crate::manifest::{MANIFEST_REMOTE_PATH, VolumeManifest};
+use crate::remote::{RemoteLane, RemoteStore, with_remote_lane};
+
+/// Errors returned when `verify_volume` cannot open local metadata or encounters a fatal setup failure.
+#[derive(Debug, Error)]
+pub enum VerifyError {
+    #[error("sqlite error opening meta.db: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("local Lease state error: {0}")]
+    Lease(#[from] crate::lease::LeaseError),
+    #[error("blocking task join error: {0}")]
+    Join(String),
+}
+
+/// Structured integrity audit report returned by [`verify_volume`] and `bottomless verify`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifyReport {
+    pub ok: bool,
+    pub manifest_ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_error: Option<String>,
+    pub lease_ok: bool,
+    pub lease_local_epoch: u64,
+    pub lease_local_holder: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_winner_epoch: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_winner_holder: Option<String>,
+    pub lease_fenced: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_error: Option<String>,
+    pub extents_checked: u64,
+    pub dangling_extents: u64,
+    pub packs_checked: u64,
+    pub missing_packs: Vec<String>,
+    pub full_scan: bool,
+    pub chunks_verified: u64,
+    pub bytes_verified: u64,
+    pub corrupt_packs: Vec<String>,
+    pub corrupt_chunks: Vec<String>,
+    pub errors: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+struct LiveChunkMeta {
+    chunk_id: ChunkId,
+    pack_offset: u64,
+    pack_enc_len: u32,
+    raw_len: u32,
+    compression: u8,
+}
+
+#[derive(Debug)]
+struct MetaAuditSnapshot {
+    extents_checked: u64,
+    dangling_extents: u64,
+    /// Distinct Packs referenced by live chunks: `pack_id -> created_epoch`.
+    referenced_packs: BTreeMap<PackId, u64>,
+    /// Live packed chunks grouped by `pack_id`.
+    chunks_by_pack: HashMap<PackId, Vec<LiveChunkMeta>>,
+    /// Any structural metadata anomalies (e.g. chunk pointing to missing `packs` row).
+    meta_errors: Vec<String>,
+}
+
+/// Run a full or metadata+HEAD integrity audit against a Volume's local `meta.db`/`local.db`
+/// and its remote object store.
+pub async fn verify_volume(
+    data_dir: &Path,
+    remote: &dyn RemoteStore,
+    volume_id: VolumeId,
+    keys: &VolumeKeys,
+    full: bool,
+) -> Result<VerifyReport, VerifyError> {
+    let local_db_path = data_dir.join("local.db");
+    let local_lease = read_local_lease_state(&local_db_path)?;
+
+    let mut report = VerifyReport {
+        ok: false,
+        manifest_ok: false,
+        manifest_error: None,
+        lease_ok: false,
+        lease_local_epoch: local_lease.lease_epoch,
+        lease_local_holder: local_lease.lease_holder_id.to_string(),
+        lease_winner_epoch: None,
+        lease_winner_holder: None,
+        lease_fenced: local_lease.lease_fenced,
+        lease_error: None,
+        extents_checked: 0,
+        dangling_extents: 0,
+        packs_checked: 0,
+        missing_packs: Vec::new(),
+        full_scan: full,
+        chunks_verified: 0,
+        bytes_verified: 0,
+        corrupt_packs: Vec::new(),
+        corrupt_chunks: Vec::new(),
+        errors: Vec::new(),
+    };
+
+    // 1. Verify `meta/volume.json` exists, parses, matches `volume_id`, and passes MAC check.
+    match with_remote_lane(RemoteLane::Foreground, remote.get(MANIFEST_REMOTE_PATH)).await {
+        Ok(raw) => match serde_json::from_slice::<VolumeManifest>(&raw) {
+            Ok(manifest) => {
+                if manifest.volume_id != volume_id {
+                    let msg = format!(
+                        "remote volume_id {} does not match local volume_id {}",
+                        manifest.volume_id, volume_id
+                    );
+                    report.manifest_error = Some(msg.clone());
+                    report.errors.push(format!("manifest: {msg}"));
+                } else if let Err(err) = manifest.verify(keys) {
+                    let msg = err.to_string();
+                    report.manifest_error = Some(msg.clone());
+                    report.errors.push(format!("manifest: {msg}"));
+                } else {
+                    report.manifest_ok = true;
+                }
+            }
+            Err(err) => {
+                let msg = format!("invalid manifest JSON: {err}");
+                report.manifest_error = Some(msg.clone());
+                report.errors.push(format!("manifest: {msg}"));
+            }
+        },
+        Err(err) => {
+            let msg = format!("failed to fetch {MANIFEST_REMOTE_PATH}: {err}");
+            report.manifest_error = Some(msg.clone());
+            report.errors.push(format!("manifest: {msg}"));
+        }
+    }
+
+    // 2. Verify remote `Lease` records under `meta/leases/` and compare against `local.db`.
+    match list_verified_leases(remote, volume_id, keys).await {
+        Ok(records) => match select_lease_winner(&records) {
+            Some(winner) => {
+                report.lease_ok = true;
+                report.lease_winner_epoch = Some(winner.epoch);
+                report.lease_winner_holder = Some(winner.holder_id.to_string());
+                let remote_fenced = winner.epoch != local_lease.lease_epoch
+                    || winner.holder_id != local_lease.lease_holder_id;
+                report.lease_fenced = local_lease.lease_fenced || remote_fenced;
+            }
+            None => {
+                let msg = "no valid AEAD-authenticated Lease records found under meta/leases/"
+                    .to_string();
+                report.lease_error = Some(msg.clone());
+                report.errors.push(format!("lease: {msg}"));
+            }
+        },
+        Err(err) => {
+            let msg = err.to_string();
+            report.lease_error = Some(msg.clone());
+            report.errors.push(format!("lease: {msg}"));
+        }
+    }
+
+    // 3. Inspect `meta.db` read-only for extent->chunk invariants and live Pack references.
+    let meta_db_path = data_dir.join("meta.db");
+    let snapshot = tokio::task::spawn_blocking(move || audit_meta_db(&meta_db_path))
+        .await
+        .map_err(|e| VerifyError::Join(e.to_string()))??;
+
+    report.extents_checked = snapshot.extents_checked;
+    report.dangling_extents = snapshot.dangling_extents;
+    if snapshot.dangling_extents > 0 {
+        report.errors.push(format!(
+            "found {} dangling file_extents rows missing packed chunks",
+            snapshot.dangling_extents
+        ));
+    }
+    report.errors.extend(snapshot.meta_errors);
+
+    // 4. Verify remote existence (`HEAD`/`exists`) of every referenced Pack, and if `full`,
+    //    download & verify `.bpack` header/trailer/footer + every live Chunk AEAD + BLAKE3 digest.
+    for (pack_id, created_epoch) in &snapshot.referenced_packs {
+        report.packs_checked += 1;
+        let path = pack_remote_path(*created_epoch, *pack_id);
+
+        let exists = match with_remote_lane(RemoteLane::Foreground, remote.exists(&path)).await {
+            Ok(ex) => ex,
+            Err(err) => {
+                report.missing_packs.push(path.clone());
+                report
+                    .errors
+                    .push(format!("failed to stat remote Pack '{path}': {err}"));
+                continue;
+            }
+        };
+        if !exists {
+            report.missing_packs.push(path.clone());
+            report.errors.push(format!("missing remote Pack '{path}'"));
+            continue;
+        }
+
+        if !full {
+            continue;
+        }
+
+        let pack_bytes = match with_remote_lane(RemoteLane::Foreground, remote.get(&path)).await {
+            Ok(b) => b,
+            Err(err) => {
+                report.corrupt_packs.push(path.clone());
+                report
+                    .errors
+                    .push(format!("failed to download remote Pack '{path}': {err}"));
+                continue;
+            }
+        };
+
+        let keys_clone = keys.clone();
+        let pid = *pack_id;
+        let live_chunks = snapshot
+            .chunks_by_pack
+            .get(&pid)
+            .cloned()
+            .unwrap_or_default();
+        let path_clone = path.clone();
+
+        let pack_check = tokio::task::spawn_blocking(move || {
+            verify_pack_bytes(&keys_clone, pid, &path_clone, &pack_bytes, &live_chunks)
+        })
+        .await
+        .map_err(|e| VerifyError::Join(e.to_string()))?;
+
+        report.chunks_verified += pack_check.chunks_verified;
+        report.bytes_verified = report
+            .bytes_verified
+            .saturating_add(pack_check.bytes_verified);
+        if pack_check.pack_corrupt {
+            report.corrupt_packs.push(path);
+        }
+        report.corrupt_chunks.extend(pack_check.corrupt_chunks);
+        report.errors.extend(pack_check.errors);
+    }
+
+    report.ok = report.manifest_ok
+        && report.lease_ok
+        && report.dangling_extents == 0
+        && report.missing_packs.is_empty()
+        && report.corrupt_packs.is_empty()
+        && report.corrupt_chunks.is_empty()
+        && report.errors.is_empty();
+
+    Ok(report)
+}
+
+#[derive(Default)]
+struct PackVerifyOutcome {
+    pack_corrupt: bool,
+    chunks_verified: u64,
+    bytes_verified: u64,
+    corrupt_chunks: Vec<String>,
+    errors: Vec<String>,
+}
+
+fn verify_pack_bytes(
+    keys: &VolumeKeys,
+    expected_pack_id: PackId,
+    path: &str,
+    pack_bytes: &[u8],
+    live_chunks: &[LiveChunkMeta],
+) -> PackVerifyOutcome {
+    let mut out = PackVerifyOutcome::default();
+
+    let index = match decode_pack_footer(keys, pack_bytes) {
+        Ok(idx) => idx,
+        Err(err) => {
+            out.pack_corrupt = true;
+            out.errors.push(format!(
+                "corrupt .bpack header/trailer/footer in '{path}': {err}"
+            ));
+            return out;
+        }
+    };
+
+    if index.pack_id != expected_pack_id {
+        out.pack_corrupt = true;
+        out.errors.push(format!(
+            "pack_id mismatch in '{path}': header has {}, expected {}",
+            index.pack_id, expected_pack_id
+        ));
+        return out;
+    }
+
+    for chunk in live_chunks {
+        let start = chunk.pack_offset as usize;
+        let end = match start.checked_add(chunk.pack_enc_len as usize) {
+            Some(e) if e <= pack_bytes.len() => e,
+            _ => {
+                out.corrupt_chunks.push(chunk.chunk_id.to_hex());
+                out.errors.push(format!(
+                    "chunk {} range [{}..+{}) out of bounds for Pack '{path}' (len {})",
+                    chunk.chunk_id.to_hex(),
+                    chunk.pack_offset,
+                    chunk.pack_enc_len,
+                    pack_bytes.len()
+                ));
+                continue;
+            }
+        };
+
+        let record = &pack_bytes[start..end];
+        match decode_chunk_record(
+            keys,
+            expected_pack_id,
+            chunk.chunk_id,
+            chunk.pack_offset,
+            record,
+        ) {
+            Ok(plaintext) => {
+                if plaintext.len() != chunk.raw_len as usize {
+                    out.corrupt_chunks.push(chunk.chunk_id.to_hex());
+                    out.errors.push(format!(
+                        "chunk {} raw_len mismatch in '{path}': meta={}, decoded={}",
+                        chunk.chunk_id.to_hex(),
+                        chunk.raw_len,
+                        plaintext.len()
+                    ));
+                } else {
+                    out.chunks_verified += 1;
+                    out.bytes_verified = out.bytes_verified.saturating_add(plaintext.len() as u64);
+                }
+            }
+            Err(err) => {
+                out.corrupt_chunks.push(chunk.chunk_id.to_hex());
+                out.errors.push(format!(
+                    "chunk {} failed AEAD/BLAKE3 verification in '{path}': {err}",
+                    chunk.chunk_id.to_hex()
+                ));
+            }
+        }
+    }
+
+    // Verify footer entry metadata agrees with `meta.db` for every live chunk.
+    let footer_map: HashMap<ChunkId, (u64, u32, u32, u8)> = index
+        .entries
+        .iter()
+        .map(|e| {
+            (
+                e.chunk_id,
+                (e.pack_offset, e.pack_enc_len, e.raw_len, e.compression),
+            )
+        })
+        .collect();
+    for chunk in live_chunks {
+        match footer_map.get(&chunk.chunk_id) {
+            Some(&(off, enc_len, raw_len, comp))
+                if off == chunk.pack_offset
+                    && enc_len == chunk.pack_enc_len
+                    && raw_len == chunk.raw_len
+                    && comp == chunk.compression => {}
+            _ => {
+                let hex_id = chunk.chunk_id.to_hex();
+                if !out.corrupt_chunks.contains(&hex_id) {
+                    out.corrupt_chunks.push(hex_id.clone());
+                }
+                out.errors.push(format!(
+                    "chunk {hex_id} metadata in meta.db disagrees with authenticated footer in '{path}'"
+                ));
+            }
+        }
+    }
+
+    out
+}
+
+fn audit_meta_db(meta_db_path: &Path) -> Result<MetaAuditSnapshot, VerifyError> {
+    let conn = Connection::open_with_flags(
+        meta_db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+
+    let extents_checked: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM file_extents WHERE chunk_id IS NOT NULL",
+        [],
+        |r| r.get(0),
+    )?;
+
+    let dangling_extents: i64 = conn.query_row(
+        "SELECT COUNT(*)
+         FROM file_extents fe
+         LEFT JOIN chunks c ON c.chunk_id = fe.chunk_id
+         WHERE fe.chunk_id IS NOT NULL
+           AND (c.chunk_id IS NULL OR c.pack_id IS NULL)",
+        [],
+        |r| r.get(0),
+    )?;
+
+    let mut meta_errors = Vec::new();
+    let mut referenced_packs: BTreeMap<PackId, u64> = BTreeMap::new();
+    let mut chunks_by_pack: HashMap<PackId, Vec<LiveChunkMeta>> = HashMap::new();
+
+    // Check every live packed chunk (`refcount > 0 AND pack_id IS NOT NULL`) has a matching `packs` row.
+    let mut stmt = conn.prepare(
+        "SELECT c.chunk_id, c.pack_id, p.created_epoch, c.pack_offset, c.pack_enc_len,
+                c.raw_len, c.compression
+         FROM chunks c
+         LEFT JOIN packs p ON p.pack_id = c.pack_id
+         WHERE c.refcount > 0 AND c.pack_id IS NOT NULL",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, Vec<u8>>(0)?,
+            r.get::<_, Vec<u8>>(1)?,
+            r.get::<_, Option<i64>>(2)?,
+            r.get::<_, Option<i64>>(3)?,
+            r.get::<_, Option<i64>>(4)?,
+            r.get::<_, i64>(5)?,
+            r.get::<_, i64>(6)?,
+        ))
+    })?;
+
+    for row in rows {
+        let (cid_blob, pid_blob, epoch_opt, off_opt, enc_opt, raw_len, comp) = row?;
+        let Ok(cid_arr): Result<[u8; 32], _> = cid_blob.try_into() else {
+            meta_errors.push("invalid chunk_id byte length in chunks table".into());
+            continue;
+        };
+        let chunk_id = ChunkId::from_bytes(cid_arr);
+        let Ok(pid_arr): Result<[u8; 16], _> = pid_blob.try_into() else {
+            meta_errors.push(format!(
+                "invalid pack_id byte length for chunk {}",
+                chunk_id.to_hex()
+            ));
+            continue;
+        };
+        let pack_id = PackId::from_bytes(pid_arr);
+
+        let Some(created_epoch_i64) = epoch_opt else {
+            meta_errors.push(format!(
+                "live chunk {} references missing Pack {} in packs table",
+                chunk_id.to_hex(),
+                pack_id.to_hex()
+            ));
+            continue;
+        };
+        let (Some(pack_offset), Some(pack_enc_len)) = (off_opt, enc_opt) else {
+            meta_errors.push(format!(
+                "live packed chunk {} is missing pack_offset/pack_enc_len",
+                chunk_id.to_hex()
+            ));
+            continue;
+        };
+
+        let created_epoch = created_epoch_i64.max(0) as u64;
+        referenced_packs.insert(pack_id, created_epoch);
+        chunks_by_pack
+            .entry(pack_id)
+            .or_default()
+            .push(LiveChunkMeta {
+                chunk_id,
+                pack_offset: pack_offset.max(0) as u64,
+                pack_enc_len: pack_enc_len.max(0) as u32,
+                raw_len: raw_len.max(0) as u32,
+                compression: comp.max(0) as u8,
+            });
+    }
+
+    Ok(MetaAuditSnapshot {
+        extents_checked: extents_checked.max(0) as u64,
+        dangling_extents: dangling_extents.max(0) as u64,
+        referenced_packs,
+        chunks_by_pack,
+        meta_errors,
+    })
+}

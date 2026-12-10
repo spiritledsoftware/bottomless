@@ -7,6 +7,7 @@ use std::sync::Arc;
 use bottomless_core::clock::SystemClock;
 use bottomless_core::config::{AppConfig, KeyStoreConfig, PlatformPaths, VolumeConfig};
 use bottomless_core::crypto::VolumeKeys;
+use bottomless_core::gc::{GcConfig, GcReport, PackGc};
 use bottomless_core::gdrive_auth::{
     DRIVE_FILE_AFFINITY_GUIDANCE, GDRIVE_AUTH_ENDPOINT, GDRIVE_TOKEN_ENDPOINT, GdriveCredentials,
     LoopbackRedirectListener, PkceChallenge, build_authorization_url,
@@ -29,6 +30,7 @@ use bottomless_core::remote::{OpenDalRemoteStore, RemoteStore};
 use bottomless_core::replicator::{Replicator, ReplicatorConfig};
 use bottomless_core::restore::{RestoreOptions, restore_volume};
 use bottomless_core::space_manager::SpaceManagerConfig;
+use bottomless_core::verify::verify_volume;
 use bottomless_core::vfs::{CasePolicy, Vfs};
 use bottomless_fuse::platform::unmount_path;
 use bottomless_fuse::{MountConfig, mount_volume};
@@ -72,6 +74,10 @@ enum Commands {
     Evict(EvictArgs),
     /// Restore a Bottomless Volume onto this host from remote object storage
     Restore(RestoreArgs),
+    /// Compact fragmented/empty remote Packs and optionally sweep unreferenced orphan Packs
+    Gc(GcArgs),
+    /// Audit remote manifest MAC, Lease state, Pack existence, and optional full Chunk integrity
+    Verify(VerifyArgs),
 }
 
 #[derive(Debug, Parser)]
@@ -406,6 +412,50 @@ struct RestoreArgs {
     allow_partial_wal: bool,
 }
 
+#[derive(Debug, Parser)]
+struct GcArgs {
+    /// Local Volume name from config.toml
+    volume: String,
+
+    /// Also sweep unreferenced remote `.bpack` objects (`<= local.lease_epoch`, age `> 24h`)
+    #[arg(long, default_value_t = false)]
+    sweep_orphans: bool,
+
+    /// Override configuration directory (defaults to platform config dir)
+    #[arg(long, env = "BOTTOMLESS_CONFIG_DIR")]
+    config_dir: Option<PathBuf>,
+
+    /// Environment variable holding the keyfile passphrase (used with keyfile KeyStore)
+    #[arg(long, default_value = DEFAULT_PASSPHRASE_ENV)]
+    passphrase_env: String,
+
+    /// Emit machine-readable JSON output
+    #[arg(long, default_value_t = false)]
+    json: bool,
+}
+
+#[derive(Debug, Parser)]
+struct VerifyArgs {
+    /// Local Volume name from config.toml
+    volume: String,
+
+    /// Download and verify every live Chunk's AEAD tag, decompression, and BLAKE3 digest
+    #[arg(long, default_value_t = false)]
+    full: bool,
+
+    /// Override configuration directory (defaults to platform config dir)
+    #[arg(long, env = "BOTTOMLESS_CONFIG_DIR")]
+    config_dir: Option<PathBuf>,
+
+    /// Environment variable holding the keyfile passphrase (used with keyfile KeyStore)
+    #[arg(long, default_value = DEFAULT_PASSPHRASE_ENV)]
+    passphrase_env: String,
+
+    /// Emit machine-readable JSON output
+    #[arg(long, default_value_t = false)]
+    json: bool,
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -433,6 +483,8 @@ async fn run(cli: Cli) -> Result<(), String> {
         Commands::Hydrate(args) => run_hydrate(args).await,
         Commands::Evict(args) => run_evict(args).await,
         Commands::Restore(args) => run_restore(args).await,
+        Commands::Gc(args) => run_gc(args).await,
+        Commands::Verify(args) => run_verify(args).await,
     }
 }
 
@@ -875,6 +927,7 @@ async fn run_mount(args: MountArgs) -> Result<(), String> {
             Arc::clone(&lease_manager),
             ReplicatorConfig::default(),
         ));
+        let remote_for_gc = remote.clone();
         let mut packer = Packer::new(
             local_vfs.clone(),
             remote,
@@ -889,9 +942,28 @@ async fn run_mount(args: MountArgs) -> Result<(), String> {
             packer = packer.with_auth_error(Arc::clone(auth));
         }
         let packer = Arc::new(packer);
+        let mut pack_gc = PackGc::new(
+            local_vfs.clone(),
+            remote_for_gc,
+            Arc::clone(&lease_manager),
+            Arc::clone(&replicator),
+            GcConfig::default(),
+        );
+        if let Some(ref cb) = circuit_breaker {
+            pack_gc = pack_gc.with_circuit_breaker(Arc::clone(cb));
+        }
+        let pack_gc = Arc::new(pack_gc);
         let packer_handle = packer.clone().spawn_background();
         let replicator_handle = replicator.clone().spawn_background();
-        Some((packer, packer_handle, replicator, replicator_handle))
+        let pack_gc_handle = pack_gc.clone().spawn_background();
+        Some((
+            packer,
+            packer_handle,
+            replicator,
+            replicator_handle,
+            pack_gc,
+            pack_gc_handle,
+        ))
     } else {
         None
     };
@@ -905,7 +977,8 @@ async fn run_mount(args: MountArgs) -> Result<(), String> {
         Ok(m) => m,
         Err(err) => {
             pin_handle.shutdown().await;
-            if let Some((_, packer_handle, _, replicator_handle)) = bg_services {
+            if let Some((_, packer_handle, _, replicator_handle, _, pack_gc_handle)) = bg_services {
+                pack_gc_handle.shutdown().await;
                 packer_handle.shutdown().await;
                 replicator_handle.shutdown().await;
             }
@@ -929,12 +1002,14 @@ async fn run_mount(args: MountArgs) -> Result<(), String> {
         effective_readonly,
         local_vfs.clone(),
         pin_propagator,
-        bg_services.as_ref().map(|(p, _, _, _)| Arc::clone(p)),
+        bg_services.as_ref().map(|(p, _, _, _, _, _)| Arc::clone(p)),
         Some(Arc::clone(&lease_manager)),
         Some(ipc_unmount_tx),
     );
-    if let Some((_, _, ref replicator, _)) = bg_services {
-        ipc_handler = ipc_handler.with_replicator(Arc::clone(replicator));
+    if let Some((_, _, ref replicator, _, ref pack_gc, _)) = bg_services {
+        ipc_handler = ipc_handler
+            .with_replicator(Arc::clone(replicator))
+            .with_pack_gc(Arc::clone(pack_gc));
     }
     let ipc_handler = Arc::new(ipc_handler);
     let ipc_handle = match IpcServer::bind(&socket_path, ipc_handler) {
@@ -942,7 +1017,8 @@ async fn run_mount(args: MountArgs) -> Result<(), String> {
         Err(err) => {
             let _ = tokio::task::spawn_blocking(move || mounted.unmount()).await;
             pin_handle.shutdown().await;
-            if let Some((_, packer_handle, _, replicator_handle)) = bg_services {
+            if let Some((_, packer_handle, _, replicator_handle, _, pack_gc_handle)) = bg_services {
+                pack_gc_handle.shutdown().await;
                 packer_handle.shutdown().await;
                 replicator_handle.shutdown().await;
             }
@@ -984,7 +1060,10 @@ async fn run_mount(args: MountArgs) -> Result<(), String> {
 
     pin_handle.shutdown().await;
 
-    if let Some((packer, packer_handle, replicator, replicator_handle)) = bg_services {
+    if let Some((packer, packer_handle, replicator, replicator_handle, _, pack_gc_handle)) =
+        bg_services
+    {
+        pack_gc_handle.shutdown().await;
         packer_handle.shutdown().await;
         if let Err(err) = packer.flush().await {
             eprintln!(
@@ -1536,5 +1615,188 @@ async fn run_restore(args: RestoreArgs) -> Result<(), String> {
         }
     }
 
+    Ok(())
+}
+
+async fn run_gc(args: GcArgs) -> Result<(), String> {
+    let paths = PlatformPaths::resolve(args.config_dir, None).map_err(|e| e.to_string())?;
+
+    // Route over live daemon IPC when mounted; fall back to standalone direct GC otherwise.
+    let socket_path = paths.ipc_socket_path(&args.volume);
+    if IpcClient::is_daemon_running(&socket_path).await {
+        let client = IpcClient::new(&socket_path);
+        let suppress_progress = args.json;
+        let data = client
+            .request(
+                &IpcRequest::Gc {
+                    sweep_orphans: args.sweep_orphans,
+                },
+                |p| emit_progress_stderr(p, suppress_progress),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+
+        if args.json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&data).map_err(|e| e.to_string())?
+            );
+            return Ok(());
+        }
+
+        let report: GcReport = serde_json::from_value(data).map_err(|e| e.to_string())?;
+        print_gc_report(&args.volume, &report, true);
+        return Ok(());
+    }
+
+    let config_path = paths.config_file();
+    let app_cfg = AppConfig::load(&config_path).map_err(|e| e.to_string())?;
+    let vol_cfg = app_cfg.volumes.get(&args.volume).ok_or_else(|| {
+        format!(
+            "volume '{}' not found in {}",
+            args.volume,
+            config_path.display()
+        )
+    })?;
+
+    let _volume_lock = VolumeLock::acquire(&vol_cfg.data_dir, &args.volume)?;
+    let keystore = build_volume_keystore(vol_cfg, &args.passphrase_env)?;
+    let keys = load_volume_keys(vol_cfg, keystore.as_ref())?;
+    let remote = Arc::new(
+        OpenDalRemoteStore::from_config(vol_cfg, &args.volume, Some(keystore.as_ref()))
+            .map_err(|e| e.to_string())?,
+    );
+    verify_remote_manifest(remote.as_ref(), &keys, false).await?;
+
+    let clock = Arc::new(SystemClock::new());
+    let lease_manager = Arc::new(
+        LeaseManager::open(
+            &vol_cfg.data_dir,
+            remote.clone(),
+            vol_cfg.volume_id,
+            keys.clone(),
+            clock.clone(),
+        )
+        .map_err(|e| e.to_string())?,
+    );
+    let vfs = Arc::new(
+        LocalVfs::open_with_keys(&vol_cfg.data_dir, keys, clock).map_err(|e| e.to_string())?,
+    );
+    let replicator = Arc::new(Replicator::new(
+        vfs.clone(),
+        remote.clone(),
+        Arc::clone(&lease_manager),
+        ReplicatorConfig::default(),
+    ));
+    let pack_gc = PackGc::new(vfs, remote, lease_manager, replicator, GcConfig::default());
+    let report = pack_gc
+        .run(args.sweep_orphans)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+
+    print_gc_report(&args.volume, &report, false);
+    Ok(())
+}
+
+fn print_gc_report(volume: &str, report: &GcReport, via_daemon: bool) {
+    let mode = if via_daemon { " (via live daemon)" } else { "" };
+    println!(
+        "Pack GC complete for Bottomless Volume '{volume}'{mode}: compacted={} empty_drained={} new_packs={} chunks_migrated={} ({} B), grace_stamped={}, deleted={}, deferred_by_snapshot_barrier={}, orphans_swept={}",
+        report.packs_compacted,
+        report.packs_empty_drained,
+        report.new_packs_created,
+        report.chunks_migrated,
+        report.bytes_migrated,
+        report.packs_grace_stamped,
+        report.packs_deleted,
+        report.packs_deferred_by_snapshot_barrier,
+        report.orphans_swept,
+    );
+}
+
+async fn run_verify(args: VerifyArgs) -> Result<(), String> {
+    let paths = PlatformPaths::resolve(args.config_dir, None).map_err(|e| e.to_string())?;
+    let config_path = paths.config_file();
+    let app_cfg = AppConfig::load(&config_path).map_err(|e| e.to_string())?;
+    let vol_cfg = app_cfg.volumes.get(&args.volume).ok_or_else(|| {
+        format!(
+            "volume '{}' not found in {}",
+            args.volume,
+            config_path.display()
+        )
+    })?;
+
+    let keystore = build_volume_keystore(vol_cfg, &args.passphrase_env)?;
+    let keys = load_volume_keys(vol_cfg, keystore.as_ref())?;
+    let remote = OpenDalRemoteStore::from_config(vol_cfg, &args.volume, Some(keystore.as_ref()))
+        .map_err(|e| e.to_string())?;
+
+    let report = verify_volume(
+        &vol_cfg.data_dir,
+        &remote,
+        vol_cfg.volume_id,
+        &keys,
+        args.full,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "Verify Bottomless Volume '{}': {}",
+            args.volume,
+            if report.ok { "OK" } else { "FAILED" }
+        );
+        println!(
+            "  Manifest MAC:     {}",
+            if report.manifest_ok { "ok" } else { "FAILED" }
+        );
+        println!(
+            "  Lease:            local_epoch={} winner_epoch={:?} fenced={}",
+            report.lease_local_epoch, report.lease_winner_epoch, report.lease_fenced
+        );
+        println!(
+            "  Extents:          checked={} dangling={}",
+            report.extents_checked, report.dangling_extents
+        );
+        println!(
+            "  Packs:            checked={} missing={} corrupt={}",
+            report.packs_checked,
+            report.missing_packs.len(),
+            report.corrupt_packs.len()
+        );
+        if report.full_scan {
+            println!(
+                "  Chunks (--full):  verified={} ({} B) corrupt={}",
+                report.chunks_verified,
+                report.bytes_verified,
+                report.corrupt_chunks.len()
+            );
+        }
+        for err in &report.errors {
+            eprintln!("  integrity error: {err}");
+        }
+    }
+
+    if !report.ok {
+        return Err(format!(
+            "integrity verification failed for Volume '{}' ({} error(s))",
+            args.volume,
+            report.errors.len()
+        ));
+    }
     Ok(())
 }

@@ -8,6 +8,7 @@ use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -212,6 +213,7 @@ pub struct LocalVfs {
     virtual_capacity_bytes: u64,
     sealer_shared: Arc<SealerShared>,
     sealer_thread: Option<JoinHandle<()>>,
+    last_activity_ns: AtomicI64,
 }
 
 impl std::fmt::Debug for LocalVfs {
@@ -420,6 +422,7 @@ impl LocalVfs {
             virtual_capacity_bytes: DEFAULT_VIRTUAL_CAPACITY_BYTES,
             sealer_shared,
             sealer_thread: Some(sealer_thread),
+            last_activity_ns: AtomicI64::new(0),
         })
     }
 
@@ -586,6 +589,17 @@ impl LocalVfs {
 
     pub fn clock(&self) -> &Arc<dyn Clock> {
         &self.clock
+    }
+
+    /// Record recent foreground write/hydrate activity timestamp from the Volume's `Clock`.
+    pub fn note_activity(&self) {
+        self.last_activity_ns
+            .store(self.clock.now_ns(), Ordering::Relaxed);
+    }
+
+    /// Timestamp (`Clock::now_ns`) of the last recorded foreground write/hydrate activity (`0` if none).
+    pub fn last_activity_ns(&self) -> i64 {
+        self.last_activity_ns.load(Ordering::Relaxed)
     }
 
     pub fn commit_batches(&self) -> u64 {
@@ -1361,6 +1375,7 @@ impl Vfs for LocalVfs {
     }
 
     fn write(&self, fh: FileHandle, offset: u64, data: &[u8]) -> Result<u32, VfsError> {
+        self.note_activity();
         let state = self.handles.read().get(fh).ok_or(VfsError::BadFileHandle)?;
         if !state.is_writable() {
             return Err(VfsError::BadFileHandle);
@@ -1826,6 +1841,7 @@ impl LocalVfs {
         offset: u64,
         size: u32,
     ) -> Result<Vec<u8>, VfsError> {
+        self.note_activity();
         self.read_async_with_missing(fh, offset, size, Vec::new(), true)
             .await
     }

@@ -1,0 +1,1326 @@
+//! 6-step crash-safe `Pack` GC/compaction and epoch-safe orphan sweep (DESIGN.md §3.1, §7, §8).
+//!
+//! State machine (`packs.state`: `0=Active`, `1=Compacting`, `2=DrainingGrace`):
+//! 1. Uncached `verify_lease_uncached()` (`LeaseFenced` -> abort).
+//! 2. In-memory repack of live `Chunks` from `P_old` into `P_new` (zero `Local Cache` LRU pollution).
+//! 3. Atomic `meta.db` cutover (`chunks` -> `P_new`, `P_old` -> `DrainingGrace` with `cutover_commit_ns`, `grace_until_ns = NULL`).
+//! 4. Force remote WAL replication (`Replicator::flush()`).
+//! 5. Stamp `grace_until_ns = remote_wal_ack_time + 24h`.
+//! 6. Once `now >= grace_until_ns` AND all retained snapshots post-date `cutover_commit_ns` (or do
+//!    not reference `P_old`), run uncached `verify_lease_uncached()` immediately before remote
+//!    `DELETE` and then remove `P_old` rows from `meta.db`.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use parking_lot::Mutex;
+use rusqlite::Connection;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use tokio::sync::{Mutex as AsyncMutex, watch};
+use tokio::task::JoinHandle;
+use uuid::Uuid;
+
+use crate::bpack::{
+    BpackError, PackId, decode_chunk_record, encode_pack, pack_remote_path, parse_pack_remote_path,
+};
+use crate::circuit_breaker::{BreakerState, CircuitBreaker};
+use crate::crypto::{ChunkId, VolumeId, VolumeKeys};
+use crate::lease::{LeaseError, LeaseManager, list_verified_leases};
+use crate::local_vfs::LocalVfs;
+use crate::meta_store::{
+    ChunkLocation, GcCutoverRequest, GcNewPackMeta, PACK_STATE_ACTIVE, PACK_STATE_DRAINING_GRACE,
+    PackRow,
+};
+use crate::remote::{RemoteError, RemoteLane, RemoteStore, with_remote_lane};
+use crate::replicator::{
+    Replicator, ReplicatorError, SnapshotManifest, bwal_dir_prefix, bwal_remote_path, decode_bsnap,
+    decode_bwal, parse_bwal_seq, parse_snapshot_data_gen, parse_snapshot_manifest_gen,
+    snapshot_data_path, snapshot_manifest_path, snapshots_prefix,
+};
+use crate::vfs::VfsError;
+
+/// Default background `Pack` GC cadence (`6h` online & idle per DESIGN.md §8).
+pub const DEFAULT_GC_INTERVAL_NS: i64 = 6 * 3600 * 1_000_000_000;
+
+/// Default background epoch-safe orphan sweep cadence (`7d` per DESIGN.md §8).
+pub const DEFAULT_ORPHAN_SWEEP_INTERVAL_NS: i64 = 7 * 86_400 * 1_000_000_000;
+
+/// Minimum `Pack` age before sparse or small-Pack compaction (`24h` per DESIGN.md §8).
+pub const DEFAULT_GC_MIN_PACK_AGE_NS: i64 = 24 * 3600 * 1_000_000_000;
+
+/// Grace period after remote WAL ACK before a `DrainingGrace` `Pack` may be deleted (`24h`).
+pub const DEFAULT_GC_GRACE_NS: i64 = 24 * 3600 * 1_000_000_000;
+
+/// Minimum age for an unreferenced remote `.bpack` before orphan sweep may delete it (`24h`).
+pub const DEFAULT_ORPHAN_MIN_AGE_NS: i64 = 24 * 3600 * 1_000_000_000;
+
+/// Live byte ratio threshold (`< 50%`) triggering compaction for `Pack`s aged `>= 24h`.
+pub const DEFAULT_GC_LIVE_RATIO_THRESHOLD: f64 = 0.50;
+
+/// Small-Pack payload ratio threshold (`< 25%` of `pack_target`).
+pub const DEFAULT_GC_SMALL_PACK_RATIO: f64 = 0.25;
+
+/// Minimum number of small `Pack`s (`>= 4`) aged `>= 24h` required to trigger coalesced repacking.
+pub const DEFAULT_GC_MIN_SMALL_PACKS: usize = 4;
+
+/// Default idle window (`60s`) without write/hydrate traffic before background GC runs.
+pub const DEFAULT_GC_IDLE_THRESHOLD_NS: i64 = 60 * 1_000_000_000;
+
+/// Default poll interval for the background `PackGc` task.
+pub const DEFAULT_GC_POLL_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Default maximum retry attempts for uploading repacked `P_new` immutable buffers.
+pub const DEFAULT_GC_MAX_UPLOAD_RETRIES: usize = 3;
+
+/// Default base retry backoff for uploading repacked `P_new` immutable buffers.
+pub const DEFAULT_GC_RETRY_BACKOFF: Duration = Duration::from_millis(100);
+
+const BG_ERROR_BACKOFF_MIN: Duration = Duration::from_secs(5);
+const BG_ERROR_BACKOFF_MAX: Duration = Duration::from_secs(300);
+
+/// Deterministic fault-injection transition points in the 6-step `Pack` GC state machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GcStepPoint {
+    /// Immediately after `P_new` is uploaded (or empty `P_old`s selected) and before Step 3 SQLite cutover.
+    BeforeCutover,
+    /// Immediately after Step 3 SQLite cutover commits and before Step 4 `Replicator::flush()`.
+    AfterCutoverBeforeWalFlush,
+    /// Immediately after Step 4 `Replicator::flush()` succeeds and before Step 5 `grace_until_ns` stamp.
+    AfterWalFlushBeforeGraceStamp,
+    /// Immediately after Step 5 `grace_until_ns` is stamped and before Step 6 deletion check.
+    AfterGraceStampBeforeDelete,
+    /// Immediately after Step 6 snapshot barrier passes and before uncached `verify_lease()` + remote `DELETE`.
+    BeforeRemoteDelete,
+}
+
+/// Optional callback invoked at each [`GcStepPoint`] for deterministic crash/fault-injection tests.
+pub type GcStepHook = Arc<dyn Fn(GcStepPoint) -> Result<(), GcError> + Send + Sync>;
+
+/// Errors returned by [`PackGc`] operations.
+#[derive(Debug, Error)]
+pub enum GcError {
+    #[error("vfs/metadata error: {0}")]
+    Vfs(#[from] VfsError),
+    #[error("bpack codec error: {0}")]
+    Bpack(#[from] BpackError),
+    #[error("remote store error: {0}")]
+    Remote(#[from] RemoteError),
+    #[error("lease error: {0}")]
+    Lease(#[from] LeaseError),
+    #[error("volume lease is fenced; Pack GC and remote deletes are halted")]
+    LeaseFenced,
+    #[error("metadata replication error: {0}")]
+    Replicator(#[from] ReplicatorError),
+    #[error("sqlite error inspecting retained snapshot: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("i/o error: {0}")]
+    Io(#[from] io::Error),
+    #[error("retained snapshot verification failed (aborting deletion conservatively): {0}")]
+    RetainedSnapshotError(String),
+    #[error("gc cancelled")]
+    Cancelled,
+    #[error("injected GC fault at {0:?}")]
+    InjectedFault(GcStepPoint),
+}
+
+/// Configuration for [`PackGc`].
+#[derive(Debug, Clone)]
+pub struct GcConfig {
+    pub gc_interval_ns: i64,
+    pub orphan_sweep_interval_ns: i64,
+    pub min_pack_age_ns: i64,
+    pub grace_period_ns: i64,
+    pub orphan_min_age_ns: i64,
+    pub live_ratio_threshold: f64,
+    pub small_pack_ratio: f64,
+    pub min_small_packs: usize,
+    pub idle_threshold_ns: i64,
+    pub poll_interval: Duration,
+    pub max_upload_retries: usize,
+    pub retry_base_backoff: Duration,
+}
+
+impl Default for GcConfig {
+    fn default() -> Self {
+        Self {
+            gc_interval_ns: DEFAULT_GC_INTERVAL_NS,
+            orphan_sweep_interval_ns: DEFAULT_ORPHAN_SWEEP_INTERVAL_NS,
+            min_pack_age_ns: DEFAULT_GC_MIN_PACK_AGE_NS,
+            grace_period_ns: DEFAULT_GC_GRACE_NS,
+            orphan_min_age_ns: DEFAULT_ORPHAN_MIN_AGE_NS,
+            live_ratio_threshold: DEFAULT_GC_LIVE_RATIO_THRESHOLD,
+            small_pack_ratio: DEFAULT_GC_SMALL_PACK_RATIO,
+            min_small_packs: DEFAULT_GC_MIN_SMALL_PACKS,
+            idle_threshold_ns: DEFAULT_GC_IDLE_THRESHOLD_NS,
+            poll_interval: DEFAULT_GC_POLL_INTERVAL,
+            max_upload_retries: DEFAULT_GC_MAX_UPLOAD_RETRIES,
+            retry_base_backoff: DEFAULT_GC_RETRY_BACKOFF,
+        }
+    }
+}
+
+/// Structured summary returned by [`PackGc::run`] and `bottomless gc`.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GcReport {
+    pub packs_compacted: usize,
+    pub packs_empty_drained: usize,
+    pub new_packs_created: usize,
+    pub chunks_migrated: usize,
+    pub bytes_migrated: u64,
+    pub packs_grace_stamped: usize,
+    pub packs_deleted: usize,
+    pub packs_deferred_by_snapshot_barrier: usize,
+    pub orphans_swept: usize,
+    pub orphans_skipped_newer_epoch: usize,
+    pub orphans_skipped_too_young: usize,
+    pub orphans_skipped_referenced: usize,
+}
+
+/// Handle to a running background [`PackGc`] Tokio task.
+pub struct PackGcHandle {
+    shutdown_tx: watch::Sender<bool>,
+    join_handle: JoinHandle<()>,
+}
+
+impl PackGcHandle {
+    /// Signal the background GC task to stop and await its clean exit.
+    pub async fn shutdown(self) {
+        let _ = self.shutdown_tx.send(true);
+        let _ = self.join_handle.await;
+    }
+}
+
+#[derive(Debug, Clone)]
+struct RetainedSnapshot {
+    epoch: u64,
+    holder_id: Uuid,
+    snap_gen: u64,
+    manifest: SnapshotManifest,
+}
+
+/// 6-step crash-safe `Pack` GC/compaction and epoch-safe orphan sweep coordinator.
+pub struct PackGc {
+    vfs: Arc<LocalVfs>,
+    remote: Arc<dyn RemoteStore>,
+    lease_manager: Arc<LeaseManager>,
+    replicator: Arc<Replicator>,
+    circuit_breaker: Option<Arc<CircuitBreaker>>,
+    config: GcConfig,
+    step_hook: Option<GcStepHook>,
+    run_lock: AsyncMutex<()>,
+    last_gc_ns: Mutex<Option<i64>>,
+    last_orphan_sweep_ns: Mutex<Option<i64>>,
+}
+
+impl std::fmt::Debug for PackGc {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PackGc")
+            .field("config", &self.config)
+            .field("has_step_hook", &self.step_hook.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl PackGc {
+    pub fn new(
+        vfs: Arc<LocalVfs>,
+        remote: Arc<dyn RemoteStore>,
+        lease_manager: Arc<LeaseManager>,
+        replicator: Arc<Replicator>,
+        config: GcConfig,
+    ) -> Self {
+        Self {
+            vfs,
+            remote,
+            lease_manager,
+            replicator,
+            circuit_breaker: None,
+            config,
+            step_hook: None,
+            run_lock: AsyncMutex::new(()),
+            last_gc_ns: Mutex::new(None),
+            last_orphan_sweep_ns: Mutex::new(None),
+        }
+    }
+
+    /// Attach a [`CircuitBreaker`] so background GC skips work while offline.
+    pub fn with_circuit_breaker(mut self, circuit_breaker: Arc<CircuitBreaker>) -> Self {
+        self.circuit_breaker = Some(circuit_breaker);
+        self
+    }
+
+    /// Attach a deterministic [`GcStepHook`] for crash/fault-injection testing.
+    pub fn with_step_hook(mut self, hook: GcStepHook) -> Self {
+        self.step_hook = Some(hook);
+        self
+    }
+
+    pub fn config(&self) -> &GcConfig {
+        &self.config
+    }
+
+    /// Execute an on-demand 6-step `Pack` GC pass (and optional epoch-safe orphan sweep).
+    pub async fn run(&self, sweep_orphans: bool) -> Result<GcReport, GcError> {
+        let cancel = AtomicBool::new(false);
+        self.run_cancellable(sweep_orphans, &cancel, |_, _, _, _| {})
+            .await
+    }
+
+    /// Execute a cancellable 6-step `Pack` GC pass with streaming progress callbacks.
+    pub async fn run_cancellable<F>(
+        &self,
+        sweep_orphans: bool,
+        cancel_flag: &AtomicBool,
+        mut on_progress: F,
+    ) -> Result<GcReport, GcError>
+    where
+        F: FnMut(&str, u64, u64, &str),
+    {
+        let _guard = self.run_lock.lock().await;
+        self.run_locked(sweep_orphans, cancel_flag, &mut on_progress)
+            .await
+    }
+
+    /// Execute one background scheduling tick:
+    /// skips work while offline (`CircuitBreaker` Open), while `Lease`-fenced, or while foreground
+    /// write/hydrate traffic is not idle. Runs GC every `gc_interval_ns` (`6h`) and orphan sweep
+    /// every `orphan_sweep_interval_ns` (`7d`).
+    pub async fn tick_background(&self) -> Result<Option<GcReport>, GcError> {
+        if self.lease_manager.is_fenced() {
+            return Ok(None);
+        }
+        if let Some(ref cb) = self.circuit_breaker
+            && matches!(cb.state(), BreakerState::Open { .. })
+        {
+            return Ok(None);
+        }
+
+        let now_ns = self.vfs.clock().now_ns();
+        let last_activity = self.vfs.last_activity_ns();
+        if last_activity > 0 && now_ns.saturating_sub(last_activity) < self.config.idle_threshold_ns
+        {
+            return Ok(None);
+        }
+
+        let gc_due = {
+            let last = *self.last_gc_ns.lock();
+            last.is_none_or(|t| now_ns.saturating_sub(t) >= self.config.gc_interval_ns)
+        };
+        let sweep_due = {
+            let last = *self.last_orphan_sweep_ns.lock();
+            last.is_none_or(|t| now_ns.saturating_sub(t) >= self.config.orphan_sweep_interval_ns)
+        };
+
+        if !gc_due && !sweep_due {
+            return Ok(None);
+        }
+
+        let cancel = AtomicBool::new(false);
+        let _guard = self.run_lock.lock().await;
+        let report = self
+            .run_locked(sweep_due, &cancel, &mut |_, _, _, _| {})
+            .await?;
+
+        let done_ns = self.vfs.clock().now_ns();
+        *self.last_gc_ns.lock() = Some(done_ns);
+        if sweep_due {
+            *self.last_orphan_sweep_ns.lock() = Some(done_ns);
+        }
+        Ok(Some(report))
+    }
+
+    /// Spawn the background `PackGc` Tokio task (`6h` idle GC + `7d` orphan sweep).
+    pub fn spawn_background(self: Arc<Self>) -> PackGcHandle {
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let poll_interval = self.config.poll_interval.max(Duration::from_millis(50));
+
+        let join_handle = tokio::spawn(async move {
+            let mut err_backoff = BG_ERROR_BACKOFF_MIN;
+            loop {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+                let sleep_for = match self.tick_background().await {
+                    Ok(_) => {
+                        err_backoff = BG_ERROR_BACKOFF_MIN;
+                        poll_interval
+                    }
+                    Err(GcError::LeaseFenced) => {
+                        err_backoff = BG_ERROR_BACKOFF_MAX;
+                        BG_ERROR_BACKOFF_MAX
+                    }
+                    Err(_) => {
+                        let d = err_backoff;
+                        err_backoff = (err_backoff * 2).min(BG_ERROR_BACKOFF_MAX);
+                        d
+                    }
+                };
+
+                tokio::select! {
+                    _ = tokio::time::sleep(sleep_for) => {}
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+        PackGcHandle {
+            shutdown_tx,
+            join_handle,
+        }
+    }
+
+    async fn run_locked<F>(
+        &self,
+        sweep_orphans: bool,
+        cancel_flag: &AtomicBool,
+        on_progress: &mut F,
+    ) -> Result<GcReport, GcError>
+    where
+        F: FnMut(&str, u64, u64, &str),
+    {
+        if cancel_flag.load(Ordering::Acquire) {
+            return Err(GcError::Cancelled);
+        }
+
+        let mut report = GcReport::default();
+
+        // Step 0: Crash recovery — roll back any interrupted `Compacting` (state = 1,
+        // `cutover_commit_ns IS NULL`) Packs back to `Active` (`state = 0`).
+        let meta = self.vfs.meta_store().clone();
+        tokio::task::spawn_blocking(move || meta.reset_compacting_packs(None))
+            .await
+            .map_err(|e| GcError::Vfs(VfsError::Io(format!("gc recovery join error: {e}"))))??;
+
+        // Step 1: Uncached Lease verification before any Pack GC or remote delete work.
+        on_progress("gc", 0, 6, "verifying remote Lease (uncached)");
+        self.verify_lease_uncached().await?;
+
+        // Crash recovery for Step 3 -> Step 5: resume any `DrainingGrace` Packs whose
+        // `cutover_commit_ns IS NOT NULL` and `grace_until_ns IS NULL` at Step 4 (WAL flush)
+        // followed by Step 5 (grace deadline stamp).
+        let ungraced_ids = self.list_ungraced_draining_packs().await?;
+        if !ungraced_ids.is_empty() {
+            on_progress(
+                "gc",
+                3,
+                6,
+                "resuming Step 4/5 for draining Packs missing grace deadline",
+            );
+            self.flush_wal_and_stamp_grace(&ungraced_ids, &mut report)
+                .await?;
+        }
+
+        if cancel_flag.load(Ordering::Acquire) {
+            return Err(GcError::Cancelled);
+        }
+
+        // Candidate selection from `Active` (`state = 0`) Packs.
+        let now_ns = self.vfs.clock().now_ns();
+        let pack_target = self.remote.profile().pack_target_bytes;
+        let active_packs = self.list_packs_by_state(PACK_STATE_ACTIVE).await?;
+        let (empty_packs, repack_batches) =
+            self.select_candidates(&active_packs, now_ns, pack_target);
+
+        let mut newly_draining: Vec<PackId> = Vec::new();
+
+        // Drain `live_chunks == 0` Packs directly via Step 3 (no repack needed).
+        if !empty_packs.is_empty() {
+            self.fire_hook(GcStepPoint::BeforeCutover)?;
+            let empty_ids: Vec<PackId> = empty_packs.iter().map(|p| p.pack_id).collect();
+            let cutover_ns = self.vfs.clock().now_ns();
+            let meta = self.vfs.meta_store().clone();
+            let outcome = tokio::task::spawn_blocking(move || {
+                meta.cutover_gc_pack(GcCutoverRequest {
+                    old_pack_ids: empty_ids,
+                    new_pack: None,
+                    cutover_commit_ns: cutover_ns,
+                })
+            })
+            .await
+            .map_err(|e| GcError::Vfs(VfsError::Io(format!("gc cutover join error: {e}"))))??;
+
+            report.packs_empty_drained += outcome.draining_pack_ids.len();
+            newly_draining.extend(outcome.draining_pack_ids);
+            self.fire_hook(GcStepPoint::AfterCutoverBeforeWalFlush)?;
+        }
+
+        // Step 2 + Step 3: In-memory repack (zero Local Cache LRU pollution) + atomic cutover.
+        let total_batches = repack_batches.len() as u64;
+        for (idx, batch) in repack_batches.into_iter().enumerate() {
+            if cancel_flag.load(Ordering::Acquire) {
+                return Err(GcError::Cancelled);
+            }
+            on_progress(
+                "gc",
+                idx as u64,
+                total_batches.max(1),
+                "repacking fragmented/small Packs in memory",
+            );
+
+            let batch_ids: Vec<PackId> = batch.iter().map(|p| p.pack_id).collect();
+            let meta = self.vfs.meta_store().clone();
+            let mark_ids = batch_ids.clone();
+            tokio::task::spawn_blocking(move || meta.mark_packs_compacting(mark_ids))
+                .await
+                .map_err(|e| {
+                    GcError::Vfs(VfsError::Io(format!("gc mark compacting join error: {e}")))
+                })??;
+
+            let step2_res = self.repack_batch_in_memory(&batch_ids, cancel_flag).await;
+            let new_pack_meta = match step2_res {
+                Ok(meta_opt) => meta_opt,
+                Err(err) => {
+                    let meta = self.vfs.meta_store().clone();
+                    let rollback_ids = batch_ids.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        meta.reset_compacting_packs(Some(rollback_ids))
+                    })
+                    .await;
+                    return Err(err);
+                }
+            };
+
+            if let Err(err) = self.fire_hook(GcStepPoint::BeforeCutover) {
+                let meta = self.vfs.meta_store().clone();
+                let rollback_ids = batch_ids.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    meta.reset_compacting_packs(Some(rollback_ids))
+                })
+                .await;
+                return Err(err);
+            }
+
+            let cutover_ns = self.vfs.clock().now_ns();
+            let meta = self.vfs.meta_store().clone();
+            let cutover_old_ids = batch_ids.clone();
+            let outcome = tokio::task::spawn_blocking(move || {
+                meta.cutover_gc_pack(GcCutoverRequest {
+                    old_pack_ids: cutover_old_ids,
+                    new_pack: new_pack_meta,
+                    cutover_commit_ns: cutover_ns,
+                })
+            })
+            .await
+            .map_err(|e| GcError::Vfs(VfsError::Io(format!("gc cutover join error: {e}"))))??;
+
+            if outcome.new_pack_id.is_some() {
+                report.new_packs_created += 1;
+            }
+            report.packs_compacted += outcome.draining_pack_ids.len();
+            report.chunks_migrated += outcome.migrated_chunks as usize;
+            report.bytes_migrated = report
+                .bytes_migrated
+                .saturating_add(outcome.migrated_raw_bytes);
+            newly_draining.extend(outcome.draining_pack_ids);
+
+            self.fire_hook(GcStepPoint::AfterCutoverBeforeWalFlush)?;
+        }
+
+        // Step 4 + Step 5: Force remote WAL replication and stamp `grace_until_ns = ack_time + 24h`.
+        if !newly_draining.is_empty() {
+            on_progress(
+                "gc",
+                4,
+                6,
+                "flushing metadata WAL and stamping Pack grace deadline",
+            );
+            self.flush_wal_and_stamp_grace(&newly_draining, &mut report)
+                .await?;
+        }
+
+        if cancel_flag.load(Ordering::Acquire) {
+            return Err(GcError::Cancelled);
+        }
+
+        // Step 6: Safe deletion barrier + uncached `verify_lease()` immediately before `DELETE`.
+        on_progress(
+            "gc",
+            5,
+            6,
+            "evaluating grace-expired Packs for safe deletion",
+        );
+        self.delete_grace_expired_packs(&mut report).await?;
+
+        // Optional epoch-safe orphan sweep.
+        if sweep_orphans {
+            if cancel_flag.load(Ordering::Acquire) {
+                return Err(GcError::Cancelled);
+            }
+            on_progress("gc", 6, 6, "running epoch-safe orphan Pack sweep");
+            self.sweep_orphans(&mut report).await?;
+        }
+
+        Ok(report)
+    }
+
+    fn fire_hook(&self, point: GcStepPoint) -> Result<(), GcError> {
+        if let Some(ref hook) = self.step_hook {
+            hook(point)?;
+        }
+        Ok(())
+    }
+
+    async fn verify_lease_uncached(&self) -> Result<(), GcError> {
+        match self.lease_manager.verify_lease_uncached().await {
+            Ok(_) => Ok(()),
+            Err(LeaseError::Fenced { .. }) => Err(GcError::LeaseFenced),
+            Err(e) => Err(GcError::Lease(e)),
+        }
+    }
+
+    async fn list_packs_by_state(&self, state: i64) -> Result<Vec<PackRow>, GcError> {
+        let meta = self.vfs.meta_store().clone();
+        tokio::task::spawn_blocking(move || meta.list_packs_by_state(state))
+            .await
+            .map_err(|e| {
+                GcError::Vfs(VfsError::Io(format!("list_packs_by_state join error: {e}")))
+            })?
+            .map_err(GcError::Vfs)
+    }
+
+    async fn list_ungraced_draining_packs(&self) -> Result<Vec<PackId>, GcError> {
+        let draining = self.list_packs_by_state(PACK_STATE_DRAINING_GRACE).await?;
+        Ok(draining
+            .into_iter()
+            .filter(|p| p.cutover_commit_ns.is_some() && p.grace_until_ns.is_none())
+            .map(|p| p.pack_id)
+            .collect())
+    }
+
+    fn select_candidates(
+        &self,
+        active_packs: &[PackRow],
+        now_ns: i64,
+        pack_target: u64,
+    ) -> (Vec<PackRow>, Vec<Vec<PackRow>>) {
+        let mut empty_packs = Vec::new();
+        let mut sparse_packs = Vec::new();
+        let mut small_candidates = Vec::new();
+
+        let small_threshold = ((pack_target as f64) * self.config.small_pack_ratio) as u64;
+
+        for &p in active_packs {
+            if p.live_chunks == 0 {
+                empty_packs.push(p);
+                continue;
+            }
+
+            let age_ns = now_ns.saturating_sub(p.created_at_ns);
+            if age_ns < self.config.min_pack_age_ns {
+                continue;
+            }
+
+            let is_sparse = p.payload_raw_bytes > 0
+                && (p.live_raw_bytes as f64) / (p.payload_raw_bytes as f64)
+                    < self.config.live_ratio_threshold;
+            if is_sparse {
+                sparse_packs.push(p);
+                continue;
+            }
+
+            if p.payload_raw_bytes < small_threshold {
+                small_candidates.push(p);
+            }
+        }
+
+        let mut to_repack = sparse_packs;
+        if small_candidates.len() >= self.config.min_small_packs {
+            to_repack.extend(small_candidates);
+        }
+
+        if to_repack.is_empty() {
+            return (empty_packs, Vec::new());
+        }
+
+        // Group repacking candidates into `pack_target`-sized batches so small/sparse Packs
+        // coalesce into well-sized `P_new` Packs.
+        let mut batches: Vec<Vec<PackRow>> = Vec::new();
+        let mut cur_batch: Vec<PackRow> = Vec::new();
+        let mut cur_live_bytes: u64 = 0;
+
+        for p in to_repack {
+            if !cur_batch.is_empty()
+                && cur_live_bytes.saturating_add(p.live_raw_bytes) > pack_target
+            {
+                batches.push(std::mem::take(&mut cur_batch));
+                cur_live_bytes = 0;
+            }
+            cur_live_bytes = cur_live_bytes.saturating_add(p.live_raw_bytes);
+            cur_batch.push(p);
+        }
+        if !cur_batch.is_empty() {
+            batches.push(cur_batch);
+        }
+
+        (empty_packs, batches)
+    }
+
+    /// Step 2: Fetch live Chunks of `batch_pack_ids` directly into memory WITHOUT touching
+    /// `Local Cache` LRU (`last_access_ns`), `local_chunks`, or `SpaceManager`, encode `P_new`,
+    /// and upload `P_new` with an immutable retry buffer on `RemoteLane::Background`.
+    async fn repack_batch_in_memory(
+        &self,
+        batch_pack_ids: &[PackId],
+        cancel_flag: &AtomicBool,
+    ) -> Result<Option<GcNewPackMeta>, GcError> {
+        let meta = self.vfs.meta_store().clone();
+        let ids_owned = batch_pack_ids.to_vec();
+        let live_locs: Vec<ChunkLocation> =
+            tokio::task::spawn_blocking(move || meta.list_live_chunks_in_packs(&ids_owned))
+                .await
+                .map_err(|e| {
+                    GcError::Vfs(VfsError::Io(format!("list_live_chunks join error: {e}")))
+                })??;
+
+        if live_locs.is_empty() {
+            return Ok(None);
+        }
+
+        let keys = self.vfs.keys().clone();
+        let local_cache = self.vfs.local_cache().clone();
+        let mut chunk_payloads: Vec<(ChunkId, Vec<u8>)> = Vec::with_capacity(live_locs.len());
+
+        for loc in live_locs {
+            if cancel_flag.load(Ordering::Acquire) {
+                return Err(GcError::Cancelled);
+            }
+
+            // Try reading an already-cached local copy directly via read-only FD without touching
+            // `ChunkFdCache`, `last_access_ns`, `local_chunks`, or `SpaceManager`.
+            let lc = local_cache.clone();
+            let k_local = keys.clone();
+            let cid = loc.chunk_id;
+            let local_bytes =
+                tokio::task::spawn_blocking(move || -> Result<Option<Vec<u8>>, VfsError> {
+                    match lc.read_chunk_all(&cid)? {
+                        Some(bytes) if k_local.chunk_id(&bytes) == cid => Ok(Some(bytes)),
+                        _ => Ok(None),
+                    }
+                })
+                .await
+                .map_err(|e| {
+                    GcError::Vfs(VfsError::Io(format!("read_chunk_all join error: {e}")))
+                })??;
+
+            let plaintext = match local_bytes {
+                Some(bytes) => bytes,
+                None => {
+                    // Fetch directly from remote `P_old` into memory — NEVER insert into Local Cache!
+                    let remote_path = pack_remote_path(loc.created_epoch, loc.pack_id);
+                    let range_end = loc
+                        .pack_offset
+                        .checked_add(u64::from(loc.pack_enc_len))
+                        .ok_or_else(|| {
+                            GcError::Bpack(BpackError::InvalidChunkRecord(
+                                "chunk range overflow".into(),
+                            ))
+                        })?;
+                    let record = with_remote_lane(
+                        RemoteLane::Background,
+                        self.remote
+                            .get_range(&remote_path, loc.pack_offset..range_end),
+                    )
+                    .await?;
+
+                    let k_dec = keys.clone();
+                    tokio::task::spawn_blocking(move || {
+                        decode_chunk_record(
+                            &k_dec,
+                            loc.pack_id,
+                            loc.chunk_id,
+                            loc.pack_offset,
+                            &record,
+                        )
+                    })
+                    .await
+                    .map_err(|e| {
+                        GcError::Vfs(VfsError::Io(format!("decode_chunk_record join error: {e}")))
+                    })??
+                }
+            };
+
+            chunk_payloads.push((loc.chunk_id, plaintext));
+        }
+
+        let new_pack_id = PackId::new_v7_at_ns(self.vfs.clock().now_ns());
+        let local_epoch = self.lease_manager.local_epoch();
+        let k_enc = keys.clone();
+        let encoded = tokio::task::spawn_blocking(move || {
+            let slices: Vec<(ChunkId, &[u8])> = chunk_payloads
+                .iter()
+                .map(|(cid, bytes)| (*cid, bytes.as_slice()))
+                .collect();
+            encode_pack(&k_enc, new_pack_id, &slices)
+        })
+        .await
+        .map_err(|e| GcError::Vfs(VfsError::Io(format!("encode_pack join error: {e}"))))??;
+
+        let remote_path = pack_remote_path(local_epoch, encoded.pack_id);
+        let total_bytes = encoded.bytes.len() as u64;
+        self.upload_background_immutable(&remote_path, encoded.bytes)
+            .await?;
+
+        Ok(Some(GcNewPackMeta {
+            pack_id: encoded.pack_id,
+            created_epoch: local_epoch,
+            total_bytes,
+            payload_raw_bytes: encoded.payload_raw_bytes,
+            entries: encoded.entries,
+        }))
+    }
+
+    async fn upload_background_immutable(
+        &self,
+        remote_path: &str,
+        immutable_bytes: Vec<u8>,
+    ) -> Result<(), GcError> {
+        let mut attempt = 0usize;
+        loop {
+            let res = with_remote_lane(
+                RemoteLane::Background,
+                self.remote.put(remote_path, immutable_bytes.clone()),
+            )
+            .await;
+            match res {
+                Ok(()) => return Ok(()),
+                Err(err) => {
+                    if attempt >= self.config.max_upload_retries
+                        || !err.is_transport_or_availability()
+                    {
+                        return Err(GcError::Remote(err));
+                    }
+                    let shift = attempt.min(6) as u32;
+                    let delay = self.config.retry_base_backoff.saturating_mul(1u32 << shift);
+                    attempt += 1;
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Step 4 (force remote WAL flush) + Step 5 (stamp `grace_until_ns = remote_wal_ack_time + 24h`).
+    async fn flush_wal_and_stamp_grace(
+        &self,
+        draining_ids: &[PackId],
+        report: &mut GcReport,
+    ) -> Result<(), GcError> {
+        if draining_ids.is_empty() {
+            return Ok(());
+        }
+
+        // Step 4: Force remote WAL replication so `DrainingGrace` + `P_new` are remotely durable.
+        match self.replicator.flush().await {
+            Ok(_) => {}
+            Err(ReplicatorError::LeaseFenced)
+            | Err(ReplicatorError::Lease(LeaseError::Fenced { .. })) => {
+                return Err(GcError::LeaseFenced);
+            }
+            Err(e) => return Err(GcError::Replicator(e)),
+        }
+        self.fire_hook(GcStepPoint::AfterWalFlushBeforeGraceStamp)?;
+
+        // Step 5: Capture remote WAL ACK time AFTER `Replicator::flush()` succeeds and stamp grace.
+        let remote_wal_ack_time = self.vfs.clock().now_ns();
+        let grace_until_ns = remote_wal_ack_time.saturating_add(self.config.grace_period_ns);
+        let meta = self.vfs.meta_store().clone();
+        let ids = draining_ids.to_vec();
+        let stamped =
+            tokio::task::spawn_blocking(move || meta.stamp_packs_grace(ids, grace_until_ns))
+                .await
+                .map_err(|e| {
+                    GcError::Vfs(VfsError::Io(format!("stamp_packs_grace join error: {e}")))
+                })??;
+
+        report.packs_grace_stamped += stamped;
+        self.fire_hook(GcStepPoint::AfterGraceStampBeforeDelete)?;
+        Ok(())
+    }
+
+    /// Step 6: Evaluate grace-expired `DrainingGrace` Packs against the retained-snapshot barrier,
+    /// run an uncached `verify_lease()` immediately before remote `DELETE`, and remove rows from `meta.db`.
+    async fn delete_grace_expired_packs(&self, report: &mut GcReport) -> Result<(), GcError> {
+        let now_ns = self.vfs.clock().now_ns();
+        let draining = self.list_packs_by_state(PACK_STATE_DRAINING_GRACE).await?;
+        let grace_expired: Vec<PackRow> = draining
+            .into_iter()
+            .filter(|p| {
+                p.cutover_commit_ns.is_some() && p.grace_until_ns.is_some_and(|g| now_ns >= g)
+            })
+            .collect();
+
+        if grace_expired.is_empty() {
+            return Ok(());
+        }
+
+        let local_epoch = self.lease_manager.local_epoch();
+        let local_holder = self.lease_manager.local_holder_id();
+        let volume_id = self.vfs.meta_store().volume_id();
+        let keys = self.vfs.keys().clone();
+
+        let retained =
+            list_retained_snapshots(self.remote.as_ref(), volume_id, &keys, local_epoch).await?;
+
+        // Cache of hydrated `packs` IDs for any older-epoch retained snapshot with
+        // `created_at_ns <= cutover_commit_ns` so each older snapshot is inspected at most once.
+        let mut older_snap_packs_cache: HashMap<(u64, Uuid, u64), HashSet<PackId>> = HashMap::new();
+
+        let mut eligible: Vec<PackRow> = Vec::new();
+        for p in grace_expired {
+            let cutover_ns = p.cutover_commit_ns.expect("filtered above");
+
+            // Require at least one retained snapshot post-dating `cutover_commit_ns` in the
+            // current epoch (or overall `<= local_epoch`) so a concurrent `restore` cannot fall
+            // back to a pre-cutover snapshot lacking the cutover.
+            let current_epoch_snaps: Vec<&RetainedSnapshot> = retained
+                .iter()
+                .filter(|s| s.epoch == local_epoch && s.holder_id == local_holder)
+                .collect();
+
+            let has_post_cutover_snap = retained
+                .iter()
+                .any(|s| s.manifest.created_at_ns > cutover_ns);
+            if !has_post_cutover_snap {
+                report.packs_deferred_by_snapshot_barrier += 1;
+                continue;
+            }
+
+            // Every retained snapshot of the current epoch MUST strictly post-date `cutover_commit_ns`.
+            if current_epoch_snaps
+                .iter()
+                .any(|s| s.manifest.created_at_ns <= cutover_ns)
+            {
+                report.packs_deferred_by_snapshot_barrier += 1;
+                continue;
+            }
+
+            // For any retained snapshot from an older epoch (`<= local_epoch`) whose
+            // `created_at_ns <= cutover_commit_ns`, verify `p.pack_id` is NOT referenced by that
+            // snapshot (or its replayed `.bwal`s).
+            let mut blocked_by_older_snap = false;
+            for snap in retained
+                .iter()
+                .filter(|s| !(s.epoch == local_epoch && s.holder_id == local_holder))
+            {
+                if snap.manifest.created_at_ns > cutover_ns {
+                    continue;
+                }
+                let key = (snap.epoch, snap.holder_id, snap.snap_gen);
+                if let std::collections::hash_map::Entry::Vacant(entry) =
+                    older_snap_packs_cache.entry(key)
+                {
+                    let pack_ids = collect_snapshot_referenced_packs(
+                        self.remote.as_ref(),
+                        volume_id,
+                        &keys,
+                        snap,
+                    )
+                    .await?;
+                    entry.insert(pack_ids);
+                }
+                if older_snap_packs_cache
+                    .get(&key)
+                    .is_some_and(|set| set.contains(&p.pack_id))
+                {
+                    blocked_by_older_snap = true;
+                    break;
+                }
+            }
+
+            if blocked_by_older_snap {
+                report.packs_deferred_by_snapshot_barrier += 1;
+                continue;
+            }
+
+            eligible.push(p);
+        }
+
+        if eligible.is_empty() {
+            return Ok(());
+        }
+
+        self.fire_hook(GcStepPoint::BeforeRemoteDelete)?;
+
+        let remote_paths: Vec<String> = eligible
+            .iter()
+            .map(|p| pack_remote_path(p.created_epoch, p.pack_id))
+            .collect();
+        let path_refs: Vec<&str> = remote_paths.iter().map(String::as_str).collect();
+
+        // Mandatory uncached `verify_lease()` immediately before remote `DELETE`.
+        match self.lease_manager.delete_batch_checked(&path_refs).await {
+            Ok(_) => {}
+            Err(LeaseError::Fenced { .. }) => return Err(GcError::LeaseFenced),
+            Err(e) => return Err(GcError::Lease(e)),
+        }
+
+        let deleted_ids: Vec<PackId> = eligible.iter().map(|p| p.pack_id).collect();
+        let meta = self.vfs.meta_store().clone();
+        let removed = tokio::task::spawn_blocking(move || meta.delete_drained_packs(deleted_ids))
+            .await
+            .map_err(|e| {
+                GcError::Vfs(VfsError::Io(format!(
+                    "delete_drained_packs join error: {e}"
+                )))
+            })??;
+        report.packs_deleted += removed;
+
+        Ok(())
+    }
+
+    /// Epoch-safe orphan sweep:
+    /// 1. Runs uncached `verify_lease_uncached()` FIRST.
+    /// 2. Lists `packs/` and strictly ignores any `created_epoch > local.lease_epoch` or unparseable names.
+    /// 3. Requires age strictly `> 24h` (via deterministic UUIDv7 `PackId::timestamp_ns()`).
+    /// 4. Collects all referenced `PackId`s from local `meta.db` AND every retained snapshot
+    ///    (plus `.bwal`s) of epochs `<= local.lease_epoch` (aborting conservatively on any snapshot error).
+    /// 5. Deletes ONLY unreferenced orphans via `LeaseManager::delete_batch_checked` (uncached
+    ///    `verify_lease()` immediately before remote `DELETE`).
+    async fn sweep_orphans(&self, report: &mut GcReport) -> Result<(), GcError> {
+        // Uncached Lease verification FIRST.
+        self.verify_lease_uncached().await?;
+
+        let local_epoch = self.lease_manager.local_epoch();
+        let now_ns = self.vfs.clock().now_ns();
+        let volume_id = self.vfs.meta_store().volume_id();
+        let keys = self.vfs.keys().clone();
+
+        let pack_paths =
+            with_remote_lane(RemoteLane::Foreground, self.remote.list("packs/")).await?;
+
+        let mut aged_candidates: Vec<(String, PackId)> = Vec::new();
+        for raw_path in pack_paths {
+            let canonical = raw_path.trim_start_matches('/');
+            let Some((epoch, pack_id)) = parse_pack_remote_path(canonical) else {
+                continue;
+            };
+            if epoch > local_epoch {
+                report.orphans_skipped_newer_epoch += 1;
+                continue;
+            }
+            let Some(created_ns) = pack_id.timestamp_ns() else {
+                report.orphans_skipped_too_young += 1;
+                continue;
+            };
+            if now_ns.saturating_sub(created_ns) <= self.config.orphan_min_age_ns {
+                report.orphans_skipped_too_young += 1;
+                continue;
+            }
+            aged_candidates.push((canonical.to_string(), pack_id));
+        }
+
+        if aged_candidates.is_empty() {
+            return Ok(());
+        }
+
+        // Build complete referenced `PackId` set from local `meta.db` AND every retained snapshot
+        // of epochs `<= local_epoch`.
+        let meta = self.vfs.meta_store().clone();
+        let mut referenced: HashSet<PackId> =
+            tokio::task::spawn_blocking(move || meta.list_all_referenced_pack_ids())
+                .await
+                .map_err(|e| {
+                    GcError::Vfs(VfsError::Io(format!(
+                        "list_all_referenced_pack_ids join error: {e}"
+                    )))
+                })??;
+
+        let retained =
+            list_retained_snapshots(self.remote.as_ref(), volume_id, &keys, local_epoch).await?;
+        for snap in &retained {
+            let snap_packs =
+                collect_snapshot_referenced_packs(self.remote.as_ref(), volume_id, &keys, snap)
+                    .await?;
+            referenced.extend(snap_packs);
+        }
+
+        let mut to_delete: Vec<String> = Vec::new();
+        for (path, pack_id) in aged_candidates {
+            if referenced.contains(&pack_id) {
+                report.orphans_skipped_referenced += 1;
+            } else {
+                to_delete.push(path);
+            }
+        }
+
+        if to_delete.is_empty() {
+            return Ok(());
+        }
+
+        let path_refs: Vec<&str> = to_delete.iter().map(String::as_str).collect();
+        let deleted = match self.lease_manager.delete_batch_checked(&path_refs).await {
+            Ok(n) => n,
+            Err(LeaseError::Fenced { .. }) => return Err(GcError::LeaseFenced),
+            Err(e) => return Err(GcError::Lease(e)),
+        };
+        report.orphans_swept += deleted;
+
+        Ok(())
+    }
+}
+
+/// Discover and AEAD-verify all retained complete snapshots across verified Lease epochs
+/// `<= max_epoch`.
+async fn list_retained_snapshots(
+    remote: &dyn RemoteStore,
+    volume_id: VolumeId,
+    keys: &VolumeKeys,
+    max_epoch: u64,
+) -> Result<Vec<RetainedSnapshot>, GcError> {
+    let mut leases = list_verified_leases(remote, volume_id, keys).await?;
+    leases.retain(|l| l.epoch <= max_epoch);
+
+    let mut out = Vec::new();
+    for lease in leases {
+        let prefix = snapshots_prefix(lease.epoch, lease.holder_id);
+        let paths = match with_remote_lane(RemoteLane::Foreground, remote.list(&prefix)).await {
+            Ok(p) => p,
+            Err(RemoteError::NotFound(_)) => continue,
+            Err(e) => return Err(GcError::Remote(e)),
+        };
+
+        let mut manifest_gens: BTreeSet<u64> = BTreeSet::new();
+        let mut data_gens: BTreeSet<u64> = BTreeSet::new();
+        for p in &paths {
+            if let Some(g) = parse_snapshot_manifest_gen(lease.epoch, lease.holder_id, p) {
+                manifest_gens.insert(g);
+            } else if let Some(g) = parse_snapshot_data_gen(lease.epoch, lease.holder_id, p) {
+                data_gens.insert(g);
+            }
+        }
+
+        for snap_gen in manifest_gens {
+            if !data_gens.contains(&snap_gen) {
+                continue;
+            }
+            let manifest_path = snapshot_manifest_path(lease.epoch, lease.holder_id, snap_gen);
+            let raw =
+                match with_remote_lane(RemoteLane::Foreground, remote.get(&manifest_path)).await {
+                    Ok(b) => b,
+                    Err(RemoteError::NotFound(_)) => continue,
+                    Err(e) => return Err(GcError::Remote(e)),
+                };
+            let manifest = SnapshotManifest::decrypt(&manifest_path, &raw, keys).map_err(|e| {
+                GcError::RetainedSnapshotError(format!(
+                    "failed to decrypt snapshot manifest '{manifest_path}': {e}"
+                ))
+            })?;
+            if manifest.volume_id != volume_id
+                || manifest.epoch != lease.epoch
+                || manifest.holder_id != lease.holder_id
+                || manifest.snap_gen != snap_gen
+            {
+                return Err(GcError::RetainedSnapshotError(format!(
+                    "snapshot manifest '{manifest_path}' metadata mismatch"
+                )));
+            }
+            out.push(RetainedSnapshot {
+                epoch: lease.epoch,
+                holder_id: lease.holder_id,
+                snap_gen,
+                manifest,
+            });
+        }
+    }
+
+    Ok(out)
+}
+
+/// Hydrate a retained `.bsnap` into a temporary SQLite file, collect all `pack_id`s from its
+/// `packs` table, replay any contiguous `.bwal`s for that generation, and collect any newly
+/// added `pack_id`s as well. Any corruption/decryption error aborts conservatively.
+async fn collect_snapshot_referenced_packs(
+    remote: &dyn RemoteStore,
+    volume_id: VolumeId,
+    keys: &VolumeKeys,
+    snap: &RetainedSnapshot,
+) -> Result<HashSet<PackId>, GcError> {
+    let data_path = snapshot_data_path(snap.epoch, snap.holder_id, snap.snap_gen);
+    let bsnap_bytes = with_remote_lane(RemoteLane::Foreground, remote.get(&data_path))
+        .await
+        .map_err(|e| {
+            GcError::RetainedSnapshotError(format!(
+                "failed to fetch retained snapshot '{data_path}': {e}"
+            ))
+        })?;
+
+    let tmp_dir = TempDirGuard::new("bottomless-gc-snap")?;
+    let db_path = tmp_dir.path().join("meta.db");
+
+    let k_dec = keys.clone();
+    let manifest_clone = snap.manifest.clone();
+    let db_path_clone = db_path.clone();
+    let (mut pack_ids, page_size) =
+        tokio::task::spawn_blocking(move || -> Result<(HashSet<PackId>, u32), GcError> {
+            let db_bytes = decode_bsnap(&bsnap_bytes, &manifest_clone, &k_dec).map_err(|e| {
+                GcError::RetainedSnapshotError(format!("failed to decode retained .bsnap: {e}"))
+            })?;
+            fs::write(&db_path_clone, &db_bytes)?;
+            let page_size = read_sqlite_page_size(&db_path_clone)?;
+            let ids = read_pack_ids_from_sqlite(&db_path_clone)?;
+            Ok((ids, page_size))
+        })
+        .await
+        .map_err(|e| GcError::Vfs(VfsError::Io(format!("snapshot decode join error: {e}"))))??;
+
+    // Also replay any contiguous `.bwal`s under this snapshot generation and union their `packs`.
+    let wal_prefix = bwal_dir_prefix(snap.epoch, snap.holder_id, snap.snap_gen);
+    let wal_paths = match with_remote_lane(RemoteLane::Foreground, remote.list(&wal_prefix)).await {
+        Ok(p) => p,
+        Err(RemoteError::NotFound(_)) => return Ok(pack_ids),
+        Err(e) => return Err(GcError::Remote(e)),
+    };
+
+    let mut seq_to_path: BTreeMap<u64, String> = BTreeMap::new();
+    for p in wal_paths {
+        if let Some(seq) = parse_bwal_seq(snap.epoch, snap.holder_id, snap.snap_gen, &p) {
+            seq_to_path.insert(
+                seq,
+                bwal_remote_path(snap.epoch, snap.holder_id, snap.snap_gen, seq),
+            );
+        }
+    }
+
+    for (expected_seq, (seq, path)) in (1u64..).zip(seq_to_path) {
+        if seq != expected_seq {
+            break;
+        }
+        let ciphertext = with_remote_lane(RemoteLane::Foreground, remote.get(&path))
+            .await
+            .map_err(|e| {
+                GcError::RetainedSnapshotError(format!(
+                    "failed to fetch retained .bwal '{path}': {e}"
+                ))
+            })?;
+        let k_wal = keys.clone();
+        let db_p = db_path.clone();
+        let snap_epoch = snap.epoch;
+        let snap_holder = snap.holder_id;
+        let snap_gen = snap.snap_gen;
+        tokio::task::spawn_blocking(move || -> Result<(), GcError> {
+            let decoded = decode_bwal(
+                &k_wal,
+                &volume_id,
+                snap_epoch,
+                &snap_holder,
+                snap_gen,
+                seq,
+                &ciphertext,
+            )
+            .map_err(|e| {
+                GcError::RetainedSnapshotError(format!(
+                    "failed to decode retained .bwal {seq}: {e}"
+                ))
+            })?;
+            if decoded.page_size != page_size || decoded.db_size_after_commit == 0 {
+                return Err(GcError::RetainedSnapshotError(format!(
+                    "retained .bwal {seq} has invalid page_size/db_size"
+                )));
+            }
+            apply_pages_to_sqlite_file(
+                &db_p,
+                page_size,
+                decoded.db_size_after_commit,
+                &decoded.pages,
+            )?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| GcError::Vfs(VfsError::Io(format!("bwal replay join error: {e}"))))??;
+    }
+
+    let db_path_after = db_path.clone();
+    let after_ids = tokio::task::spawn_blocking(move || read_pack_ids_from_sqlite(&db_path_after))
+        .await
+        .map_err(|e| GcError::Vfs(VfsError::Io(format!("read_pack_ids join error: {e}"))))??;
+    pack_ids.extend(after_ids);
+
+    Ok(pack_ids)
+}
+
+fn read_pack_ids_from_sqlite(path: &Path) -> Result<HashSet<PackId>, GcError> {
+    let conn = Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    let mut stmt = conn.prepare("SELECT pack_id FROM packs")?;
+    let mut out = HashSet::new();
+    let rows = stmt.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
+    for row in rows {
+        let blob = row?;
+        let arr: [u8; 16] = blob.try_into().map_err(|_| {
+            GcError::RetainedSnapshotError("invalid pack_id length in retained snapshot".into())
+        })?;
+        out.insert(PackId::from_bytes(arr));
+    }
+    Ok(out)
+}
+
+fn read_sqlite_page_size(path: &Path) -> Result<u32, GcError> {
+    let mut file = File::open(path)?;
+    let mut header = [0u8; 100];
+    file.read_exact(&mut header)?;
+    if &header[..16] != b"SQLite format 3\0" {
+        return Err(GcError::RetainedSnapshotError(
+            "invalid SQLite header in retained snapshot".into(),
+        ));
+    }
+    let raw = u16::from_be_bytes([header[16], header[17]]);
+    Ok(if raw == 1 { 65_536 } else { u32::from(raw) })
+}
+
+fn apply_pages_to_sqlite_file(
+    path: &Path,
+    page_size: u32,
+    db_size_pages: u32,
+    pages: &[(u32, Vec<u8>)],
+) -> Result<(), GcError> {
+    let mut file = OpenOptions::new().read(true).write(true).open(path)?;
+    let ps = u64::from(page_size);
+    for (pgno, data) in pages {
+        if *pgno == 0 || data.len() != page_size as usize {
+            return Err(GcError::RetainedSnapshotError(format!(
+                "invalid page ({pgno}, len={}) in retained .bwal",
+                data.len()
+            )));
+        }
+        let offset = u64::from(*pgno - 1).saturating_mul(ps);
+        file.seek(SeekFrom::Start(offset))?;
+        file.write_all(data)?;
+    }
+    file.set_len(u64::from(db_size_pages).saturating_mul(ps))?;
+    Ok(())
+}
+
+struct TempDirGuard {
+    path: PathBuf,
+}
+
+impl TempDirGuard {
+    fn new(prefix: &str) -> Result<Self, io::Error> {
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir)?;
+        Ok(Self { path: dir })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
