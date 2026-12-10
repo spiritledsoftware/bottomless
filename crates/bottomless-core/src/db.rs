@@ -197,7 +197,8 @@ CREATE INDEX IF NOT EXISTS idx_local_chunks_evict
 CREATE TABLE IF NOT EXISTS active_write_files (
     inode INTEGER PRIMARY KEY,
     rel_path TEXT NOT NULL,
-    dirty_since_ns INTEGER NOT NULL
+    dirty_since_ns INTEGER NOT NULL,
+    stage_meta TEXT
 );
 "#;
 
@@ -399,6 +400,18 @@ pub fn init_local_db(path: &Path, holder_id: Uuid, now_ns: i64) -> Result<Connec
 pub fn ensure_local_db(path: &Path, now_ns: i64) -> Result<Connection, DbError> {
     let mut conn = open_local_db(path)?;
     conn.execute_batch(LOCAL_DB_SCHEMA)?;
+    // Migrate pre-existing local.db tables that predate `active_write_files.stage_meta`.
+    let has_stage_meta: bool = conn
+        .prepare("PRAGMA table_info(active_write_files)")?
+        .query_map([], |r| r.get::<_, String>(1))?
+        .filter_map(Result::ok)
+        .any(|col| col == "stage_meta");
+    if !has_stage_meta {
+        conn.execute(
+            "ALTER TABLE active_write_files ADD COLUMN stage_meta TEXT",
+            [],
+        )?;
+    }
     let tx = conn.transaction()?;
     tx.execute(
         "INSERT OR IGNORE INTO local_state (

@@ -72,6 +72,20 @@ fn fastcdc_golden_vector_boundary_determinism() {
     let byte_cuts: Vec<(u64, usize)> = cuts.iter().map(|c| (c.offset, c.length)).collect();
     assert_eq!(byte_cuts, stream_cuts);
 
+    // Pinned FastCDC 3.2 v2020 Level2 (128 KiB / 512 KiB / 2 MiB, seed 0) golden cut vector
+    // for SplitMix64(0xB077_01E5_5001, 4 MiB). Any drift in crate algorithm, bounds,
+    // normalization level, or seed will fail this assertion loudly.
+    const EXPECTED_GOLDEN_CUTS: &[(u64, usize)] = &[
+        (0, 605_866),
+        (605_866, 531_212),
+        (1_137_078, 634_449),
+        (1_771_527, 847_820),
+        (2_619_347, 674_107),
+        (3_293_454, 702_124),
+        (3_995_578, 198_726),
+    ];
+    assert_eq!(byte_cuts.as_slice(), EXPECTED_GOLDEN_CUTS);
+
     // Must split 4 MiB into multiple chunks respecting [min, max] on every non-final chunk.
     assert!(cuts.len() >= 4, "expected >= 4 chunks, got {}", cuts.len());
     let mut expected_off = 0u64;
@@ -92,26 +106,27 @@ fn fastcdc_golden_vector_boundary_determinism() {
 
 #[test]
 fn fastcdc_prefix_insertion_resynchronizes_boundaries() {
-    // Inserting 4 KiB at offset 0 of a 4 MiB buffer must resynchronize with the original
-    // chunk boundaries within the first 1-2 chunks (shifted by +4096).
+    // Inserting 4 KiB at offset 0 of a 4 MiB buffer must shift all downstream cut boundaries
+    // by exactly +4096 once FastCDC resynchronizes within the first 1-2 chunks.
+    const INSERT_LEN: usize = 4096;
     let base = deterministic_bytes(0xCAFE_BABE_1234, 4 * 1024 * 1024);
     let base_cuts = chunk_bytes(&base).unwrap();
     assert!(base_cuts.len() >= 4);
 
-    let mut patched = base.clone();
-    for b in &mut patched[..4096] {
-        *b ^= 0xFF;
-    }
-    let patched_cuts = chunk_bytes(&patched).unwrap();
+    let mut inserted = Vec::with_capacity(INSERT_LEN + base.len());
+    inserted.extend_from_slice(&deterministic_bytes(0xDEAD_BEEF, INSERT_LEN));
+    inserted.extend_from_slice(&base);
+    let inserted_cuts = chunk_bytes(&inserted).unwrap();
 
-    // After the first chunk boundary, remaining boundaries must match identically.
-    let base_tail: Vec<(u64, usize)> = base_cuts[2..]
+    // After the first 2 chunks, every remaining cut boundary must match `base_cuts` shifted by +4096.
+    let expected_shifted_tail: Vec<(u64, usize)> = base_cuts[2..]
+        .iter()
+        .map(|c| (c.offset + INSERT_LEN as u64, c.length))
+        .collect();
+    let actual_tail: Vec<(u64, usize)> = inserted_cuts
+        [inserted_cuts.len() - expected_shifted_tail.len()..]
         .iter()
         .map(|c| (c.offset, c.length))
         .collect();
-    let patched_tail: Vec<(u64, usize)> = patched_cuts[patched_cuts.len() - base_tail.len()..]
-        .iter()
-        .map(|c| (c.offset, c.length))
-        .collect();
-    assert_eq!(base_tail, patched_tail);
+    assert_eq!(actual_tail, expected_shifted_tail);
 }

@@ -1,6 +1,6 @@
 //! Content-addressed 256-bucket `Local Cache` and 64-shard read-only `Chunk` FD cache (DESIGN.md §6).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::num::NonZeroUsize;
@@ -154,6 +154,37 @@ impl ChunkFdCache {
     }
 }
 
+/// RAII guard pinning a batch of [`ChunkId`]s as in-flight during sealing so a concurrent
+/// `unlink`/`rename` cleanup cannot delete a deduplicated `Chunk` file between writing it
+/// to `Local Cache` and incrementing its refcount in `meta.db`.
+pub struct InFlightChunkGuard {
+    in_flight: Arc<Mutex<HashMap<ChunkId, usize>>>,
+    chunk_ids: Vec<ChunkId>,
+}
+
+impl Drop for InFlightChunkGuard {
+    fn drop(&mut self) {
+        let mut map = self.in_flight.lock();
+        for cid in &self.chunk_ids {
+            if let Some(count) = map.get_mut(cid) {
+                *count -= 1;
+                if *count == 0 {
+                    map.remove(cid);
+                }
+            }
+        }
+    }
+}
+
+/// Row from `local.db`'s `active_write_files` table.
+#[derive(Debug, Clone)]
+pub struct ActiveWriteFile {
+    pub inode: InodeId,
+    pub rel_path: String,
+    pub dirty_since_ns: i64,
+    pub stage_meta: Option<String>,
+}
+
 /// Bounded local content-addressed `Chunk` store (`chunks/<ab>/<hex>`, `tmp/`, `work/`, `local.db`).
 pub struct LocalCache {
     data_dir: PathBuf,
@@ -162,6 +193,7 @@ pub struct LocalCache {
     work_dir: PathBuf,
     fd_cache: ChunkFdCache,
     local_db: Mutex<Connection>,
+    in_flight_writes: Arc<Mutex<HashMap<ChunkId, usize>>>,
     tmp_seq: AtomicU64,
 }
 
@@ -204,8 +236,26 @@ impl LocalCache {
             work_dir,
             fd_cache,
             local_db: Mutex::new(local_db),
+            in_flight_writes: Arc::new(Mutex::new(HashMap::new())),
             tmp_seq: AtomicU64::new(1),
         })
+    }
+
+    /// Pin `chunk_ids` as in-flight until the returned [`InFlightChunkGuard`] is dropped.
+    pub fn acquire_in_flight_chunks(&self, chunk_ids: &[ChunkId]) -> InFlightChunkGuard {
+        let mut unique = Vec::with_capacity(chunk_ids.len());
+        let mut seen = HashSet::with_capacity(chunk_ids.len());
+        let mut map = self.in_flight_writes.lock();
+        for &cid in chunk_ids {
+            if seen.insert(cid) {
+                *map.entry(cid).or_insert(0) += 1;
+                unique.push(cid);
+            }
+        }
+        InFlightChunkGuard {
+            in_flight: self.in_flight_writes.clone(),
+            chunk_ids: unique,
+        }
     }
 
     pub fn data_dir(&self) -> &Path {
@@ -225,7 +275,7 @@ impl LocalCache {
         format!("work/{}.dat", inode.0)
     }
 
-    /// Absolute path to an inode's staging file (`<data_dir>/work/<inode>.dat`).
+    /// Absolute path to an inode's working file (`<data_dir>/work/<inode>.dat`).
     pub fn work_file_path(&self, inode: InodeId) -> PathBuf {
         self.work_dir.join(format!("{}.dat", inode.0))
     }
@@ -398,13 +448,26 @@ impl LocalCache {
     }
 
     /// Evict `chunk_id` from the FD cache **before** unlinking its file and removing its
-    /// `local_chunks` row.
+    /// `local_chunks` row. Any `ChunkId` currently pinned in `in_flight_writes` is skipped so a
+    /// concurrent seal referencing the same deduplicated chunk never loses its file.
     pub fn delete_chunks(&self, chunk_ids: &[ChunkId]) -> Result<(), VfsError> {
         if chunk_ids.is_empty() {
             return Ok(());
         }
 
-        for chunk_id in chunk_ids {
+        let to_delete: Vec<ChunkId> = {
+            let in_flight = self.in_flight_writes.lock();
+            chunk_ids
+                .iter()
+                .copied()
+                .filter(|cid| !in_flight.contains_key(cid))
+                .collect()
+        };
+        if to_delete.is_empty() {
+            return Ok(());
+        }
+
+        for chunk_id in &to_delete {
             // DESIGN.md §6: ALWAYS evict/close from FD cache BEFORE unlink()!
             self.fd_cache.evict(chunk_id);
             let path = self.chunk_path(chunk_id);
@@ -428,7 +491,7 @@ impl LocalCache {
             let mut stmt = tx
                 .prepare_cached("DELETE FROM local_chunks WHERE chunk_id = ?1")
                 .map_err(|e| VfsError::Io(format!("local.db prepare delete failed: {e}")))?;
-            for chunk_id in chunk_ids {
+            for chunk_id in &to_delete {
                 stmt.execute([chunk_id.as_bytes().as_slice()])
                     .map_err(|e| VfsError::Io(format!("local.db delete chunk failed: {e}")))?;
             }
@@ -438,19 +501,22 @@ impl LocalCache {
         Ok(())
     }
 
-    /// Record or update an active working file row in `local.db`.
+    /// Record or update an active working file row (and its serialized staging metadata) in `local.db`.
     pub fn upsert_active_write_file(
         &self,
         inode: InodeId,
         rel_path: &str,
         dirty_since_ns: i64,
+        stage_meta_json: Option<&str>,
     ) -> Result<(), VfsError> {
         let conn = self.local_db.lock();
         conn.execute(
-            "INSERT INTO active_write_files (inode, rel_path, dirty_since_ns)
-             VALUES (?1, ?2, ?3)
-             ON CONFLICT(inode) DO UPDATE SET rel_path = excluded.rel_path",
-            params![inode.0 as i64, rel_path, dirty_since_ns],
+            "INSERT INTO active_write_files (inode, rel_path, dirty_since_ns, stage_meta)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(inode) DO UPDATE SET
+                 rel_path = excluded.rel_path,
+                 stage_meta = excluded.stage_meta",
+            params![inode.0 as i64, rel_path, dirty_since_ns, stage_meta_json],
         )
         .map_err(|e| VfsError::Io(format!("upsert active_write_files failed: {e}")))?;
         Ok(())
@@ -468,18 +534,19 @@ impl LocalCache {
     }
 
     /// List all `active_write_files` rows in `local.db`.
-    pub fn list_active_write_files(&self) -> Result<Vec<(InodeId, String, i64)>, VfsError> {
+    pub fn list_active_write_files(&self) -> Result<Vec<ActiveWriteFile>, VfsError> {
         let conn = self.local_db.lock();
         let mut stmt = conn
-            .prepare("SELECT inode, rel_path, dirty_since_ns FROM active_write_files")
+            .prepare("SELECT inode, rel_path, dirty_since_ns, stage_meta FROM active_write_files")
             .map_err(|e| VfsError::Io(format!("query active_write_files failed: {e}")))?;
         let rows = stmt
             .query_map([], |r| {
-                Ok((
-                    InodeId(r.get::<_, i64>(0)? as u64),
-                    r.get::<_, String>(1)?,
-                    r.get::<_, i64>(2)?,
-                ))
+                Ok(ActiveWriteFile {
+                    inode: InodeId(r.get::<_, i64>(0)? as u64),
+                    rel_path: r.get::<_, String>(1)?,
+                    dirty_since_ns: r.get::<_, i64>(2)?,
+                    stage_meta: r.get::<_, Option<String>>(3)?,
+                })
             })
             .map_err(|e| VfsError::Io(format!("map active_write_files failed: {e}")))?;
         let mut out = Vec::new();

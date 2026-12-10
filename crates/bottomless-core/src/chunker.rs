@@ -29,12 +29,13 @@ pub struct ChunkCut {
 /// Construct a streaming FastCDC v2020 chunker with Bottomless's canonical parameters
 /// (`128 KiB` min / `512 KiB` avg / `2 MiB` max, `Normalization::Level2`, seed `0`).
 pub fn chunk_stream<R: Read>(reader: R) -> StreamCDC<R> {
-    StreamCDC::with_level(
+    StreamCDC::with_level_and_seed(
         reader,
         CHUNK_MIN_BYTES,
         CHUNK_AVG_BYTES,
         CHUNK_MAX_BYTES,
         CHUNK_NORMALIZATION,
+        CHUNK_SEED,
     )
 }
 

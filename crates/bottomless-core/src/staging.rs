@@ -10,11 +10,24 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
 
 use crate::chunker::{CHUNK_MAX_BYTES, chunk_stream};
 use crate::crypto::{ChunkId, VolumeKeys};
 use crate::local_cache::LocalCache;
 use crate::vfs::{FileExtent, INLINE_MAX_BYTES, InodeId, VfsError};
+
+/// Durable host-local staging metadata persisted in `local.db`'s `active_write_files.stage_meta`
+/// so mount-time crash recovery restores exact `valid_base_len`, `staged_size`, and sub-block
+/// `dirty_ranges` without block-aligned `SEEK_DATA` ambiguity.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StageMeta {
+    pub valid_base_len: u64,
+    pub staged_size: u64,
+    pub dirty_ranges: Vec<(u64, u64)>,
+    pub mtime_ns: i64,
+    pub ctime_ns: i64,
+}
 
 /// Mutable open-file staging state held under an inode's per-inode state lock.
 #[derive(Debug)]
@@ -155,9 +168,7 @@ impl StagedFile {
                 .map_err(|e| VfsError::Io(format!("set_len work file failed: {e}")))?;
         }
 
-        local_cache.upsert_active_write_file(inode, &work_rel_path, now_ns)?;
-
-        Ok(Self {
+        let stage = Self {
             inode,
             work_path,
             work_rel_path,
@@ -171,17 +182,44 @@ impl StagedFile {
             mtime_ns: now_ns,
             ctime_ns: now_ns,
             seal_after_ns: None,
-        })
+        };
+        stage.persist_stage_meta(local_cache)?;
+        Ok(stage)
+    }
+
+    /// Persist exact staging metadata to `local.db`'s `active_write_files.stage_meta`.
+    pub fn persist_stage_meta(&self, local_cache: &LocalCache) -> Result<(), VfsError> {
+        let meta = StageMeta {
+            valid_base_len: self.valid_base_len,
+            staged_size: self.staged_size,
+            dirty_ranges: self.dirty_ranges.clone(),
+            mtime_ns: self.mtime_ns,
+            ctime_ns: self.ctime_ns,
+        };
+        let json = serde_json::to_string(&meta)
+            .map_err(|e| VfsError::Io(format!("serialize stage_meta failed: {e}")))?;
+        local_cache.upsert_active_write_file(
+            self.inode,
+            &self.work_rel_path,
+            self.dirty_since_ns,
+            Some(&json),
+        )
     }
 
     /// Open a surviving `work/<inode>.dat` during mount-time crash recovery.
+    ///
+    /// Uses persisted [`StageMeta`] from `local.db` when present (preserving exact sub-block
+    /// `dirty_ranges` and `valid_base_len` across `O_TRUNC` + sparse extensions), falling back
+    /// to `SEEK_DATA`/`SEEK_HOLE` only when no `stage_meta` was recorded.
+    #[allow(clippy::too_many_arguments)]
     pub fn open_for_recovery(
         local_cache: &LocalCache,
         inode: InodeId,
         base_extents: Vec<FileExtent>,
         dirty_since_ns: i64,
-        mtime_ns: i64,
-        ctime_ns: i64,
+        fallback_mtime_ns: i64,
+        fallback_ctime_ns: i64,
+        stage_meta_json: Option<&str>,
     ) -> Result<Self, VfsError> {
         let work_path = local_cache.work_file_path(inode);
         let work_rel_path = LocalCache::work_rel_path(inode);
@@ -196,16 +234,34 @@ impl StagedFile {
                 ))
             })?;
 
-        let staged_size = file
+        let file_len = file
             .metadata()
             .map_err(|e| VfsError::Io(format!("stat work file failed: {e}")))?
             .len();
 
-        let dirty_ranges = detect_data_ranges(&file, staged_size)
-            .map_err(|e| VfsError::Io(format!("SEEK_DATA recovery failed: {e}")))?;
-
-        let base_len = base_extents.last().map_or(0, FileExtent::end);
-        let valid_base_len = base_len.min(staged_size);
+        let (staged_size, valid_base_len, dirty_ranges, mtime_ns, ctime_ns) = if let Some(json) =
+            stage_meta_json
+            && let Ok(meta) = serde_json::from_str::<StageMeta>(json)
+        {
+            (
+                meta.staged_size,
+                meta.valid_base_len,
+                meta.dirty_ranges,
+                meta.mtime_ns,
+                meta.ctime_ns,
+            )
+        } else {
+            let detected = detect_data_ranges(&file, file_len)
+                .map_err(|e| VfsError::Io(format!("SEEK_DATA recovery failed: {e}")))?;
+            let base_len = base_extents.last().map_or(0, FileExtent::end);
+            (
+                file_len,
+                base_len.min(file_len),
+                detected,
+                fallback_mtime_ns,
+                fallback_ctime_ns,
+            )
+        };
 
         Ok(Self {
             inode,
@@ -428,16 +484,20 @@ pub fn compute_sealed_extents(
         }
     }
 
-    // Build effective dirty ranges (including any truncated data tail that needs re-hashing).
+    // Separate `dirty_ranges` (ONLY bytes actually written into `work/<inode>.dat`) from
+    // `rechunk_ranges` (ranges that must be re-chunked on seal, including any mid-chunk
+    // truncated tail whose unwritten bytes MUST still be read from `base_extents`).
     let mut dirty_ranges = stage.dirty_ranges.clone();
     clip_dirty_ranges(&mut dirty_ranges, staged_size);
+
+    let mut rechunk_ranges = dirty_ranges.clone();
     if let Some(tail_start) = truncated_tail_start {
-        insert_dirty_range(&mut dirty_ranges, tail_start, clip_len);
+        insert_dirty_range(&mut rechunk_ranges, tail_start, clip_len);
     }
 
     // Precompute valid FastCDC resynchronization boundaries: the start offset of every
     // base extent (after index 0). If StreamCDC emits a cut landing on `ext.logical_offset`
-    // past the active dirty range, FastCDC's rolling state resets to the exact state of the
+    // past the active rechunk range, FastCDC's rolling state resets to the exact state of the
     // untouched suffix!
     let resync_boundaries: HashSet<u64> = clipped_base
         .iter()
@@ -450,17 +510,25 @@ pub fn compute_sealed_extents(
     let mut out_extents: Vec<FileExtent> = Vec::new();
     let mut new_chunks: Vec<(ChunkId, Vec<u8>)> = Vec::new();
     let mut cursor: u64 = 0;
+    let mut base_idx: usize = 0;
+    let mut rechunk_idx: usize = 0;
 
     while cursor < staged_size {
-        let next_dirty = dirty_ranges.iter().copied().find(|&(_, end)| end > cursor);
+        while rechunk_idx < rechunk_ranges.len() && rechunk_ranges[rechunk_idx].1 <= cursor {
+            rechunk_idx += 1;
+        }
+        let next_rechunk = rechunk_ranges.get(rechunk_idx).copied();
 
-        match next_dirty {
+        match next_rechunk {
             None => {
-                // No more dirty ranges: splice all remaining base extents >= cursor, then trailing hole.
-                for ext in &clipped_base {
-                    if ext.end() <= cursor {
-                        continue;
-                    }
+                // No more rechunk ranges: splice all remaining base extents >= cursor in O(N),
+                // then emit trailing sparse hole if `cursor < staged_size`.
+                if base_idx < clipped_base.len() && clipped_base[base_idx].end() <= cursor {
+                    base_idx += clipped_base[base_idx..].partition_point(|e| e.end() <= cursor);
+                }
+                while base_idx < clipped_base.len() {
+                    let ext = clipped_base[base_idx];
+                    base_idx += 1;
                     if ext.logical_offset > cursor {
                         push_extent(
                             &mut out_extents,
@@ -475,13 +543,18 @@ pub fn compute_sealed_extents(
                     }
                     let start_in_ext = cursor - ext.logical_offset;
                     let len = ext.length - start_in_ext;
+                    let chunk_offset = if ext.chunk_id.is_some() {
+                        ext.chunk_offset + start_in_ext as u32
+                    } else {
+                        0
+                    };
                     push_extent(
                         &mut out_extents,
                         FileExtent {
                             logical_offset: cursor,
                             length: len,
                             chunk_id: ext.chunk_id,
-                            chunk_offset: ext.chunk_offset + start_in_ext as u32,
+                            chunk_offset,
                         },
                     );
                     cursor += len;
@@ -500,13 +573,15 @@ pub fn compute_sealed_extents(
                 }
             }
             Some((d_start, d_end)) => {
-                // Splice any completely untouched base extents strictly before `d_start`.
+                // Splice any completely untouched base extents strictly before `d_start` using
+                // monotonic `base_idx` (`O(log N)` skip + `O(1)` amortized advance).
                 if d_start > cursor {
+                    if base_idx < clipped_base.len() && clipped_base[base_idx].end() <= cursor {
+                        base_idx += clipped_base[base_idx..].partition_point(|e| e.end() <= cursor);
+                    }
                     let mut spliced_any = false;
-                    for (idx, ext) in clipped_base.iter().enumerate() {
-                        if ext.end() <= cursor {
-                            continue;
-                        }
+                    while base_idx < clipped_base.len() {
+                        let ext = clipped_base[base_idx];
                         if ext.logical_offset >= d_start {
                             break;
                         }
@@ -524,26 +599,32 @@ pub fn compute_sealed_extents(
                             spliced_any = true;
                         }
                         if ext.end() < d_start {
-                            // Completely before the dirty range: splice untouched!
+                            // Completely before the rechunk range: splice untouched!
                             let start_in_ext = cursor - ext.logical_offset;
                             let len = ext.length - start_in_ext;
+                            let chunk_offset = if ext.chunk_id.is_some() {
+                                ext.chunk_offset + start_in_ext as u32
+                            } else {
+                                0
+                            };
                             push_extent(
                                 &mut out_extents,
                                 FileExtent {
                                     logical_offset: cursor,
                                     length: len,
                                     chunk_id: ext.chunk_id,
-                                    chunk_offset: ext.chunk_offset + start_in_ext as u32,
+                                    chunk_offset,
                                 },
                             );
                             cursor += len;
+                            base_idx += 1;
                             spliced_any = true;
                         } else if ext.end() == d_start {
                             // Touches `d_start` exactly.
                             // For pure append right after the final non-hole base chunk (< max size),
                             // include that tail chunk in the re-chunking window so it merges cleanly
                             // with the appended bytes without touching earlier prefix chunks!
-                            let is_append_tail = Some(idx) == last_base_idx
+                            let is_append_tail = Some(base_idx) == last_base_idx
                                 && ext.chunk_id.is_some()
                                 && ext.length < u64::from(CHUNK_MAX_BYTES);
                             if is_append_tail {
@@ -551,19 +632,25 @@ pub fn compute_sealed_extents(
                             }
                             let start_in_ext = cursor - ext.logical_offset;
                             let len = ext.length - start_in_ext;
+                            let chunk_offset = if ext.chunk_id.is_some() {
+                                ext.chunk_offset + start_in_ext as u32
+                            } else {
+                                0
+                            };
                             push_extent(
                                 &mut out_extents,
                                 FileExtent {
                                     logical_offset: cursor,
                                     length: len,
                                     chunk_id: ext.chunk_id,
-                                    chunk_offset: ext.chunk_offset + start_in_ext as u32,
+                                    chunk_offset,
                                 },
                             );
                             cursor += len;
+                            base_idx += 1;
                             spliced_any = true;
                         } else {
-                            // `ext.logical_offset < d_start < ext.end()`: dirty range starts mid-extent.
+                            // `ext.logical_offset < d_start < ext.end()`: rechunk starts mid-extent.
                             if ext.chunk_id.is_none() {
                                 // Prefix of a sparse hole can be spliced directly.
                                 push_extent(
@@ -587,7 +674,7 @@ pub fn compute_sealed_extents(
                     // If there is still a sparse gap between `cursor` and `d_start` with no base extent
                     // covering `cursor`, emit a sparse hole extent in O(1)!
                     if cursor < d_start && !has_non_hole_base_at(&clipped_base, cursor) {
-                        let next_base_start = clipped_base
+                        let next_base_start = clipped_base[base_idx..]
                             .iter()
                             .find(|e| e.logical_offset > cursor && e.chunk_id.is_some())
                             .map_or(d_start, |e| e.logical_offset.min(d_start));
@@ -617,7 +704,7 @@ pub fn compute_sealed_extents(
                 // Now run FastCDC starting at `window_start = cursor` until either:
                 // 1. We hit a sparse hole or EOF (`WindowReader` returns 0), OR
                 // 2. A cut boundary `abs_end >= d_end` lands on an existing base extent boundary
-                //    (resynchronization!) and is not inside another dirty range.
+                //    (resynchronization!) and is not inside another rechunk range.
                 let window_start = cursor;
                 let reader = StagedWindowReader {
                     file: &stage.file,
@@ -651,10 +738,10 @@ pub fn compute_sealed_extents(
                     produced_any = true;
 
                     // Resynchronization check: once past `d_end`, if `cursor` matches a base
-                    // extent boundary and is not inside a dirty range, stop FastCDC immediately!
+                    // extent boundary and is not inside a rechunk range, stop FastCDC immediately!
                     if cursor >= d_end
                         && resync_boundaries.contains(&cursor)
-                        && find_dirty_containing(&dirty_ranges, cursor).is_none()
+                        && find_dirty_containing(&rechunk_ranges, cursor).is_none()
                     {
                         break;
                     }

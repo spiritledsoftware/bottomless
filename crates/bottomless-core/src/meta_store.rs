@@ -224,6 +224,8 @@ pub enum WriteOutcome {
     Unit,
     Attr(CachedInode),
     Written(u32),
+    /// Sealing was skipped because the inode was unlinked (`nlink == 0`) or deleted before commit.
+    SkippedUnlinked,
 }
 
 enum CacheMutation {
@@ -382,7 +384,7 @@ impl MetaStore {
         }
         let epoch = self.cache.inode_epoch(inode);
         let conn = self.read_pool.checkout();
-        let entry = query_inode(&conn, inode)?.ok_or(VfsError::NotFound)?;
+        let entry = with_read_tx(&conn, |c| query_inode(c, inode))?.ok_or(VfsError::NotFound)?;
         drop(conn);
         let _ = self
             .cache
@@ -563,25 +565,57 @@ impl MetaStore {
     }
 
     /// Read the active extent list for a regular file (latest `pending_file_extents` if
-    /// `has_pending = 1`, otherwise committed `file_extents`).
+    /// `has_pending = 1`, otherwise committed `file_extents`) inside a single snapshot read
+    /// transaction so a concurrent seal advancing `pending_generation` cannot cause a mismatch.
     pub fn read_extents(&self, inode: InodeId) -> Result<Vec<FileExtent>, VfsError> {
         let conn = self.read_pool.checkout();
-        let row: Option<(i64, i64)> = conn
-            .query_row(
-                "SELECT has_pending, pending_generation FROM inodes WHERE inode = ?1",
-                [inode.0 as i64],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()
-            .map_err(sqlite_err)?;
-        let Some((has_pending, pending_gen)) = row else {
-            return Err(VfsError::NotFound);
-        };
-        if has_pending != 0 {
-            query_pending_extents(&conn, inode, pending_gen, None)
-        } else {
-            query_committed_extents(&conn, inode, None)
+        with_read_tx(&conn, |c| {
+            let row: Option<(i64, i64)> = c
+                .query_row(
+                    "SELECT has_pending, pending_generation FROM inodes WHERE inode = ?1",
+                    [inode.0 as i64],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .map_err(sqlite_err)?;
+            let Some((has_pending, pending_gen)) = row else {
+                return Err(VfsError::NotFound);
+            };
+            if has_pending != 0 {
+                query_pending_extents(c, inode, pending_gen, None)
+            } else {
+                query_committed_extents(c, inode, None)
+            }
+        })
+    }
+
+    /// Filter `chunk_ids` down to those that currently have no row in `meta.db`'s `chunks` table.
+    /// Used when an aborted/skipped seal needs to clean up newly-written local chunk files without
+    /// deleting deduplicated chunks referenced by other live inodes.
+    pub fn filter_unreferenced_chunks(
+        &self,
+        chunk_ids: &[ChunkId],
+    ) -> Result<Vec<ChunkId>, VfsError> {
+        if chunk_ids.is_empty() {
+            return Ok(Vec::new());
         }
+        let conn = self.read_pool.checkout();
+        with_read_tx(&conn, |c| {
+            let mut stmt = c
+                .prepare_cached("SELECT 1 FROM chunks WHERE chunk_id = ?1")
+                .map_err(sqlite_err)?;
+            let mut unreferenced = Vec::new();
+            for &cid in chunk_ids {
+                let exists: Option<i64> = stmt
+                    .query_row([cid.as_bytes().as_slice()], |r| r.get(0))
+                    .optional()
+                    .map_err(sqlite_err)?;
+                if exists.is_none() {
+                    unreferenced.push(cid);
+                }
+            }
+            Ok(unreferenced)
+        })
     }
 
     pub fn read_symlink(&self, inode: InodeId) -> Result<Vec<u8>, VfsError> {
@@ -637,6 +671,23 @@ impl Drop for MetaStore {
         self.tx.take();
         if let Some(handle) = self.writer_handle.take() {
             let _ = handle.join();
+        }
+    }
+}
+
+fn with_read_tx<T>(
+    conn: &Connection,
+    f: impl FnOnce(&Connection) -> Result<T, VfsError>,
+) -> Result<T, VfsError> {
+    conn.execute_batch("BEGIN DEFERRED").map_err(sqlite_err)?;
+    match f(conn) {
+        Ok(val) => {
+            conn.execute_batch("COMMIT").map_err(sqlite_err)?;
+            Ok(val)
+        }
+        Err(err) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(err)
         }
     }
 }
@@ -877,22 +928,21 @@ fn execute_group_commit_batch(
 
     commit_batches.fetch_add(1, Ordering::Relaxed);
 
-    if needs_wal_sync && let Err(err) = fdatasync_wal(wal_path) {
-        for mutation in mutations {
-            match mutation {
-                CacheMutation::UpdateInode(entry) => cache.update_inode(entry),
-                CacheMutation::InvalidateInode(inode) => cache.invalidate_inode(inode),
-                CacheMutation::UpdateDentry(parent, name_folded, val) => {
-                    cache.update_dentry(parent, name_folded, val);
-                }
-            }
-        }
-        for inode in batch_deletes {
-            (handle_hooks.finish_delete)(inode);
-        }
-        if !batch_dead_chunks.is_empty() {
-            (handle_hooks.on_dead_dirty_chunks)(batch_dead_chunks);
-        }
+    let wal_sync_err = if needs_wal_sync {
+        fdatasync_wal(wal_path).err()
+    } else {
+        None
+    };
+
+    apply_post_commit_side_effects(
+        cache,
+        handle_hooks,
+        mutations,
+        batch_deletes,
+        batch_dead_chunks,
+    );
+
+    if let Some(err) = wal_sync_err {
         let msg = err.to_string();
         for (reply, _) in outcomes {
             let _ = reply.send(Err(VfsError::Io(msg.clone())));
@@ -900,9 +950,21 @@ fn execute_group_commit_batch(
         return;
     }
 
-    // Apply post-commit cache mutations (each bumps its shard's seqlock epoch)
-    // BEFORE releasing in-flight deletion guards so concurrent `open()` cannot
-    // observe a stale cache entry for a hard-deleted inode.
+    for (reply, result) in outcomes {
+        let _ = reply.send(result);
+    }
+}
+
+/// Apply post-commit cache mutations (each bumps its shard's seqlock epoch) BEFORE releasing
+/// in-flight deletion guards so concurrent `open()` cannot observe a stale cache entry for a
+/// hard-deleted inode, then notify `LocalCache` of any dead dirty chunks.
+fn apply_post_commit_side_effects(
+    cache: &HotCache,
+    handle_hooks: &HandleHooks,
+    mutations: Vec<CacheMutation>,
+    batch_deletes: Vec<InodeId>,
+    batch_dead_chunks: Vec<ChunkId>,
+) {
     for mutation in mutations {
         match mutation {
             CacheMutation::UpdateInode(entry) => cache.update_inode(entry),
@@ -919,10 +981,6 @@ fn execute_group_commit_batch(
 
     if !batch_dead_chunks.is_empty() {
         (handle_hooks.on_dead_dirty_chunks)(batch_dead_chunks);
-    }
-
-    for (reply, result) in outcomes {
-        let _ = reply.send(result);
     }
 }
 
@@ -2630,11 +2688,11 @@ fn op_seal_chunks(
         .map_err(sqlite_err)?;
 
     let Some((nlink, prev_pending_gen, pin_count, write_gen)) = row else {
-        return Ok((WriteOutcome::Unit, Vec::new(), Vec::new()));
+        return Ok((WriteOutcome::SkippedUnlinked, Vec::new(), Vec::new()));
     };
     // DESIGN.md §5: NEVER seal nlink == 0 open-unlinked inodes!
     if nlink == 0 {
-        return Ok((WriteOutcome::Unit, Vec::new(), Vec::new()));
+        return Ok((WriteOutcome::SkippedUnlinked, Vec::new(), Vec::new()));
     }
 
     let is_pinned = pin_count > 0;
@@ -2642,14 +2700,14 @@ fn op_seal_chunks(
     let new_pending_gen = prev_pending_gen + 1;
     let new_write_gen = write_gen + 1;
 
-    // Collect superseded pending chunk refs before replacing them.
-    let old_pending_refs = collect_inode_chunk_refs(conn, inode, false, true)?;
-
     // Build lookup map for newly produced chunk raw lengths.
     let raw_len_map: std::collections::HashMap<ChunkId, u64> =
         chunk_raw_lens.iter().copied().collect();
 
-    // Increment/insert chunk refcounts FIRST so shared chunks never momentarily dip to 0.
+    // Increment/insert chunk refcounts for the new pending generation.
+    // Per DESIGN.md §3.1 & §5, prior `pending_generation` rows (<= prev_pending_gen) are
+    // preserved intact so the coalescing Packer can promote earlier generations even under
+    // continuous appends.
     for ext in extents {
         if let Some(chunk_id) = ext.chunk_id {
             let raw_len = raw_len_map.get(&chunk_id).copied().unwrap_or(ext.length);
@@ -2666,9 +2724,7 @@ fn op_seal_chunks(
         }
     }
 
-    // Remove superseded pending extents and insert the new pending generation.
-    conn.execute("DELETE FROM pending_file_extents WHERE inode = ?1", [id])
-        .map_err(sqlite_err)?;
+    // Insert the new pending generation without deleting earlier generations.
     {
         let mut stmt = conn
             .prepare_cached(
@@ -2709,13 +2765,11 @@ fn op_seal_chunks(
     )
     .map_err(sqlite_err)?;
 
-    let dead_chunks = release_chunk_refs(conn, &old_pending_refs, is_pinned)?;
-
     let updated = query_inode(conn, inode)?.ok_or(VfsError::NotFound)?;
     Ok((
         WriteOutcome::Attr(updated.clone()),
         vec![CacheMutation::UpdateInode(updated)],
-        dead_chunks,
+        Vec::new(),
     ))
 }
 
@@ -2740,10 +2794,10 @@ fn op_seal_inline(
         .map_err(sqlite_err)?;
 
     let Some((nlink, pin_count, write_gen)) = row else {
-        return Ok((WriteOutcome::Unit, Vec::new(), Vec::new()));
+        return Ok((WriteOutcome::SkippedUnlinked, Vec::new(), Vec::new()));
     };
     if nlink == 0 {
-        return Ok((WriteOutcome::Unit, Vec::new(), Vec::new()));
+        return Ok((WriteOutcome::SkippedUnlinked, Vec::new(), Vec::new()));
     }
 
     let old_refs = collect_inode_chunk_refs(conn, inode, true, true)?;
