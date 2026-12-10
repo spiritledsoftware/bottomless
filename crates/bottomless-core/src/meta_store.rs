@@ -28,10 +28,12 @@ pub const MAX_READ_POOL_SIZE: usize = 8;
 /// open handles/reservations and mark it for sweep on final close if so.
 pub type RetainIfOpen = Arc<dyn Fn(InodeId) -> bool + Send + Sync>;
 
-/// Callbacks synchronizing open-inode reservations between the writer thread and `HandleTable`.
+/// Callbacks synchronizing open-inode reservations and in-flight deletions
+/// between the writer thread and `HandleTable`.
 #[derive(Clone)]
 pub struct HandleHooks {
     pub retain_if_open: RetainIfOpen,
+    pub finish_delete: Arc<dyn Fn(InodeId) + Send + Sync>,
     pub reserve_on_create: Arc<dyn Fn(InodeId) + Send + Sync>,
     pub cancel_reservation: Arc<dyn Fn(InodeId) + Send + Sync>,
 }
@@ -672,6 +674,7 @@ fn execute_group_commit_batch(
     let mut outcomes: Vec<(WriteReply, WriteResult)> = Vec::with_capacity(batch.len());
     let mut mutations: Vec<CacheMutation> = Vec::new();
     let mut create_reservations: Vec<InodeId> = Vec::new();
+    let mut batch_deletes: Vec<InodeId> = Vec::new();
     let mut fatal_abort: Option<String> = None;
 
     let mut iter = batch.drain(..).enumerate();
@@ -688,7 +691,23 @@ fn execute_group_commit_batch(
         }
 
         let is_create = matches!(task.op, WriteOp::Create { .. });
-        match execute_write_op(conn, case_policy, handle_hooks, task.op) {
+        let op_deletes = Arc::new(Mutex::new(Vec::<InodeId>::new()));
+        let base_retain = handle_hooks.retain_if_open.clone();
+        let tracked_deletes = op_deletes.clone();
+        let tracked_hooks = HandleHooks {
+            retain_if_open: Arc::new(move |inode| {
+                let open = base_retain(inode);
+                if !open {
+                    tracked_deletes.lock().push(inode);
+                }
+                open
+            }),
+            finish_delete: handle_hooks.finish_delete.clone(),
+            reserve_on_create: handle_hooks.reserve_on_create.clone(),
+            cancel_reservation: handle_hooks.cancel_reservation.clone(),
+        };
+
+        match execute_write_op(conn, case_policy, &tracked_hooks, task.op) {
             Ok((outcome, mut op_mutations)) => {
                 if let Err(e) = conn.execute_batch(&format!("RELEASE {sp}")) {
                     let msg = e.to_string();
@@ -697,6 +716,9 @@ fn execute_group_commit_batch(
                         .err();
                     if is_create && let WriteOutcome::Attr(ref created) = outcome {
                         (handle_hooks.cancel_reservation)(created.attr.inode);
+                    }
+                    for inode in op_deletes.lock().drain(..) {
+                        (handle_hooks.finish_delete)(inode);
                     }
                     outcomes.push((
                         task.reply,
@@ -710,6 +732,7 @@ fn execute_group_commit_batch(
                     if is_create && let WriteOutcome::Attr(ref created) = outcome {
                         create_reservations.push(created.attr.inode);
                     }
+                    batch_deletes.extend(op_deletes.lock().drain(..));
                     mutations.append(&mut op_mutations);
                     outcomes.push((task.reply, Ok(outcome)));
                 }
@@ -718,6 +741,9 @@ fn execute_group_commit_batch(
                 let rb_err = conn
                     .execute_batch(&format!("ROLLBACK TO {sp}; RELEASE {sp}"))
                     .err();
+                for inode in op_deletes.lock().drain(..) {
+                    (handle_hooks.finish_delete)(inode);
+                }
                 outcomes.push((task.reply, Err(err)));
                 if conn.is_autocommit() || rb_err.is_some() {
                     let msg = rb_err
@@ -737,6 +763,9 @@ fn execute_group_commit_batch(
         for inode in create_reservations {
             (handle_hooks.cancel_reservation)(inode);
         }
+        for inode in batch_deletes {
+            (handle_hooks.finish_delete)(inode);
+        }
         for (reply, _) in outcomes {
             let _ = reply.send(Err(VfsError::Io(reason.clone())));
         }
@@ -753,6 +782,9 @@ fn execute_group_commit_batch(
         for inode in create_reservations {
             (handle_hooks.cancel_reservation)(inode);
         }
+        for inode in batch_deletes {
+            (handle_hooks.finish_delete)(inode);
+        }
         let msg = e.to_string();
         for (reply, _) in outcomes {
             let _ = reply.send(Err(VfsError::Io(msg.clone())));
@@ -762,7 +794,9 @@ fn execute_group_commit_batch(
 
     commit_batches.fetch_add(1, Ordering::Relaxed);
 
-    // Apply post-commit cache mutations (each bumps its shard's seqlock epoch).
+    // Apply post-commit cache mutations (each bumps its shard's seqlock epoch)
+    // BEFORE releasing in-flight deletion guards so concurrent `open()` cannot
+    // observe a stale cache entry for a hard-deleted inode.
     for mutation in mutations {
         match mutation {
             CacheMutation::UpdateInode(entry) => cache.update_inode(entry),
@@ -771,6 +805,10 @@ fn execute_group_commit_batch(
                 cache.update_dentry(parent, name_folded, val);
             }
         }
+    }
+
+    for inode in batch_deletes {
+        (handle_hooks.finish_delete)(inode);
     }
 
     for (reply, result) in outcomes {

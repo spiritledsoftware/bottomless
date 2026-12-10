@@ -31,12 +31,24 @@ struct HandleTable {
     inode_counts: HashMap<InodeId, usize>,
     /// Inodes that reached `nlink == 0` while still open; swept when the final handle closes.
     pending_unlinks: HashSet<InodeId>,
+    /// Inodes currently undergoing hard deletion inside the writer batch until after
+    /// `COMMIT` + `HotCache` invalidation (or `ROLLBACK`).
+    deleting_inodes: HashMap<InodeId, usize>,
 }
 
 impl HandleTable {
-    /// Reserve an open reference on `inode` before reading/committing metadata so a
-    /// concurrent `unlink`/`rename` cannot hard-delete it out from under an in-flight `open`/`create`.
-    fn reserve_inode(&mut self, inode: InodeId) {
+    /// Reserve an open reference on `inode` for `open()`, rejecting inodes that already
+    /// have an in-flight hard deletion in the SQLite writer batch.
+    fn reserve_for_open(&mut self, inode: InodeId) -> Result<(), VfsError> {
+        if self.deleting_inodes.contains_key(&inode) {
+            return Err(VfsError::NotFound);
+        }
+        *self.inode_counts.entry(inode).or_insert(0) += 1;
+        Ok(())
+    }
+
+    /// Reserve an open reference on `inode` from the writer thread during `create`.
+    fn reserve_on_create(&mut self, inode: InodeId) {
         *self.inode_counts.entry(inode).or_insert(0) += 1;
     }
 
@@ -72,13 +84,26 @@ impl HandleTable {
         Some((state.inode, should_sweep))
     }
 
-    /// Atomically checks whether `inode` has open handles/reservations; if so, marks it for sweep on final close.
+    /// Atomically checks whether `inode` has open handles/reservations; if so, marks it for
+    /// sweep on final close. Otherwise marks it as in-flight deleting until the writer batch
+    /// finishes `COMMIT` + `HotCache` invalidation (or `ROLLBACK`).
     fn retain_if_open(&mut self, inode: InodeId) -> bool {
         if self.inode_counts.get(&inode).copied().unwrap_or(0) > 0 {
             self.pending_unlinks.insert(inode);
             true
         } else {
+            *self.deleting_inodes.entry(inode).or_insert(0) += 1;
             false
+        }
+    }
+
+    /// Clear one in-flight hard-deletion guard after `COMMIT` + cache invalidation (or rollback).
+    fn finish_delete(&mut self, inode: InodeId) {
+        if let Some(count) = self.deleting_inodes.get_mut(&inode) {
+            *count -= 1;
+            if *count == 0 {
+                self.deleting_inodes.remove(&inode);
+            }
         }
     }
 }
@@ -107,11 +132,13 @@ impl LocalVfs {
         let handles = Arc::new(RwLock::new(HandleTable::default()));
 
         let h_retain = handles.clone();
+        let h_finish_del = handles.clone();
         let h_reserve = handles.clone();
         let h_cancel = handles.clone();
         let handle_hooks = HandleHooks {
             retain_if_open: Arc::new(move |inode| h_retain.write().retain_if_open(inode)),
-            reserve_on_create: Arc::new(move |inode| h_reserve.write().reserve_inode(inode)),
+            finish_delete: Arc::new(move |inode| h_finish_del.write().finish_delete(inode)),
+            reserve_on_create: Arc::new(move |inode| h_reserve.write().reserve_on_create(inode)),
             cancel_reservation: Arc::new(move |inode| {
                 let _ = h_cancel.write().release_reservation(inode);
             }),
@@ -214,8 +241,9 @@ impl Vfs for LocalVfs {
 
     fn open(&self, inode: InodeId, flags: OpenFlags) -> Result<OpenResult, VfsError> {
         // Reserve an open-ref BEFORE reading metadata so a concurrent `unlink`/`rename`
-        // cannot hard-delete `inode` while `open` is in flight.
-        self.handles.write().reserve_inode(inode);
+        // cannot hard-delete `inode` while `open` is in flight, and fail fast if an
+        // uncommited hard-deletion has already claimed `inode`.
+        self.handles.write().reserve_for_open(inode)?;
 
         let result = (|| {
             let entry = self.meta.get_inode(inode)?;

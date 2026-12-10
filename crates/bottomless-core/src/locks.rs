@@ -23,6 +23,13 @@ struct PosixLockEntry {
     pid: u32,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct PosixWaiter {
+    owner: LockOwner,
+    inode: InodeId,
+    lock: ByteRangeLock,
+}
+
 #[derive(Default)]
 struct LockState {
     /// Active open file handles; used so a concurrent `release(fh)` wakes a blocked
@@ -32,8 +39,10 @@ struct LockState {
     /// Reverse index from `FileHandle` -> `InodeId` for O(1) cleanup on `release(fh)`.
     flock_handles: HashMap<FileHandle, InodeId>,
     posix: HashMap<InodeId, Vec<PosixLockEntry>>,
-    /// Wait-for graph edges (`waiter -> blocking owners`) for POSIX `setlk` `EDEADLK` detection.
-    waiting_on: HashMap<LockOwner, Vec<LockOwner>>,
+    /// Monotonic ID for active POSIX `setlk` waiters (avoids clobbering across threads sharing a `LockOwner`).
+    next_waiter_id: u64,
+    /// Active blocking POSIX `setlk` waiters; `would_deadlock` resolves live blockers from `posix`.
+    posix_waiters: HashMap<u64, PosixWaiter>,
 }
 
 /// Concurrency-safe local advisory lock manager supporting BSD `flock` and
@@ -188,10 +197,14 @@ impl LockManager {
             return Ok(());
         }
 
+        let waiter_id = {
+            state.next_waiter_id = state.next_waiter_id.wrapping_add(1);
+            state.next_waiter_id
+        };
+
         loop {
             let blockers = Self::find_conflicting_owners(&state, inode, owner, lock);
             if blockers.is_empty() {
-                state.waiting_on.remove(&owner);
                 let entries = state.posix.entry(inode).or_default();
                 Self::subtract_range(entries, owner, lock.start, lock.end);
                 entries.push(PosixLockEntry {
@@ -211,14 +224,15 @@ impl LockManager {
                 return Err(VfsError::WouldBlock);
             }
 
-            if Self::would_deadlock(&state.waiting_on, owner, &blockers) {
-                state.waiting_on.remove(&owner);
+            if Self::would_deadlock(&state, owner, &blockers) {
                 return Err(VfsError::Deadlock);
             }
 
-            state.waiting_on.insert(owner, blockers);
+            state
+                .posix_waiters
+                .insert(waiter_id, PosixWaiter { owner, inode, lock });
             self.cvar.wait(&mut state);
-            state.waiting_on.remove(&owner);
+            state.posix_waiters.remove(&waiter_id);
         }
     }
 
@@ -252,6 +266,16 @@ impl LockManager {
         removed
     }
 
+    fn posix_conflicts(entry: &PosixLockEntry, owner: LockOwner, lock: ByteRangeLock) -> bool {
+        if entry.owner == owner {
+            return false;
+        }
+        let overlaps = entry.start <= lock.end && lock.start <= entry.end;
+        let incompatible =
+            entry.kind == ByteRangeLockKind::Exclusive || lock.kind == ByteRangeLockKind::Exclusive;
+        overlaps && incompatible
+    }
+
     fn find_posix_conflict(
         state: &LockState,
         inode: InodeId,
@@ -260,13 +284,7 @@ impl LockManager {
     ) -> Option<ByteRangeLock> {
         let entries = state.posix.get(&inode)?;
         for e in entries {
-            if e.owner == owner {
-                continue;
-            }
-            let overlaps = e.start <= lock.end && lock.start <= e.end;
-            let incompatible =
-                e.kind == ByteRangeLockKind::Exclusive || lock.kind == ByteRangeLockKind::Exclusive;
-            if overlaps && incompatible {
+            if Self::posix_conflicts(e, owner, lock) {
                 return Some(ByteRangeLock {
                     start: e.start,
                     end: e.end,
@@ -289,25 +307,16 @@ impl LockManager {
         };
         let mut blockers = Vec::new();
         for e in entries {
-            if e.owner == owner {
-                continue;
-            }
-            let overlaps = e.start <= lock.end && lock.start <= e.end;
-            let incompatible =
-                e.kind == ByteRangeLockKind::Exclusive || lock.kind == ByteRangeLockKind::Exclusive;
-            if overlaps && incompatible && !blockers.contains(&e.owner) {
+            if Self::posix_conflicts(e, owner, lock) && !blockers.contains(&e.owner) {
                 blockers.push(e.owner);
             }
         }
         blockers
     }
 
-    /// Returns `true` if adding edges `waiter -> blockers` creates a cycle in `waiting_on`.
-    fn would_deadlock(
-        waiting_on: &HashMap<LockOwner, Vec<LockOwner>>,
-        waiter: LockOwner,
-        blockers: &[LockOwner],
-    ) -> bool {
+    /// Returns `true` if `waiter` waiting on `blockers` creates a transitive cycle
+    /// against live lock holders in `state.posix` and active `state.posix_waiters`.
+    fn would_deadlock(state: &LockState, waiter: LockOwner, blockers: &[LockOwner]) -> bool {
         let mut visited = HashSet::new();
         let mut queue = VecDeque::new();
         for &b in blockers {
@@ -319,8 +328,14 @@ impl LockManager {
             }
         }
         while let Some(curr) = queue.pop_front() {
-            if let Some(next_owners) = waiting_on.get(&curr) {
-                for &next in next_owners {
+            for pending in state.posix_waiters.values().filter(|w| w.owner == curr) {
+                let live_blockers = Self::find_conflicting_owners(
+                    state,
+                    pending.inode,
+                    pending.owner,
+                    pending.lock,
+                );
+                for next in live_blockers {
                     if next == waiter {
                         return true;
                     }

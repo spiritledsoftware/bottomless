@@ -1072,4 +1072,21 @@ fn flock_wakeup_on_concurrent_release_and_posix_setlk_deadlock_detection() {
     vfs.release_posix_locks(file_a.inode, owner2).unwrap();
     t_up.join().unwrap().unwrap();
     vfs.release_posix_locks(file_a.inode, owner1).unwrap();
+
+    // 4. Unlocking file_b immediately before blocking on file_a must NOT trigger spurious EDEADLK
+    vfs.setlk(file_a.inode, owner1, excl, false).unwrap();
+    vfs.setlk(file_b.inode, owner2, excl, false).unwrap();
+    let vfs_t1 = vfs.clone();
+    let t1_nondeadlock = thread::spawn(move || {
+        vfs_t1.setlk(fb_inode, owner1, excl, true).unwrap();
+        // Once owner1 acquires file_b, release file_a so owner2 can acquire it cleanly
+        vfs_t1.release_posix_locks(fa_inode, owner1).unwrap();
+        vfs_t1.release_posix_locks(fb_inode, owner1).unwrap();
+    });
+    thread::sleep(Duration::from_millis(25));
+    vfs.release_posix_locks(file_b.inode, owner2).unwrap();
+    // Immediately block on file_a (even if t1 hasn't yet woken from condvar)
+    vfs.setlk(file_a.inode, owner2, excl, true).unwrap();
+    t1_nondeadlock.join().unwrap();
+    vfs.release_posix_locks(file_a.inode, owner2).unwrap();
 }
