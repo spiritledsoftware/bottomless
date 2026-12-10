@@ -439,6 +439,12 @@ mod tests {
     }
 
     #[test]
+    fn static_launchd_plist_template_is_valid_xml() {
+        let static_plist = include_str!("../../../contrib/launchd/com.bottomless.mount.plist");
+        assert_valid_xml_comment_and_plist(static_plist);
+    }
+
+    #[test]
     fn systemd_unit_quotes_spaces_quotes_percents_and_dollars() {
         let opts = ServiceTemplateOptions {
             platform: ServicePlatform::Linux,

@@ -70,6 +70,7 @@ fn create_runtime_dir(base: &Path) -> PathBuf {
 }
 
 fn test_ipc_socket_path(runtime_dir: &Path, volume: &str) -> PathBuf {
+    // SAFETY: `geteuid` is always safe to call and has no preconditions.
     #[cfg(unix)]
     let uid = unsafe { libc::geteuid() };
     #[cfg(not(unix))]

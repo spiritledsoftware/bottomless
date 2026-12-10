@@ -446,7 +446,7 @@ export BOTTOMLESS_RECOVERY_KEY="${RECOVERY_KEY}"
 MOUNTED=1
 
 # Populate datasets inside Bottomless Volume and flush so `bottomless_cached` measures
-# flushed, hydrated Local Cache rather than dirty staging files.
+# flushed, hydrated Local Cache rather than uncommitted Dirty Chunks.
 generate_tree_workload "${MOUNTPOINT}/tree" "${TREE_FILES}"
 generate_single_chunk_files "${MOUNTPOINT}/chunks" "${SINGLE_CHUNK_FILES}"
 generate_seq_file "${MOUNTPOINT}/seq.bin" "${SEQ_MIB}"

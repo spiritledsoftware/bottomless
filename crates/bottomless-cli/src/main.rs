@@ -525,7 +525,7 @@ struct ServiceTemplateArgs {
     #[arg(long, value_name = "PATH")]
     binary: Option<PathBuf>,
 
-    /// Path to the daemon log file (defaults to <volume_data_dir>/daemon.log)
+    /// Path to the daemon log file (defaults to <volume_data_dir>/daemon.log on macOS; journald on Linux)
     #[arg(long, value_name = "PATH")]
     log_file: Option<PathBuf>,
 

@@ -4,9 +4,8 @@
   Bottomless macOS LaunchAgent template
 
   Replace the placeholder values (__VOLUME__, __MOUNTPOINT__, __LOG_FILE__, and binary path)
-  or generate a ready-to-install plist automatically with:
-    bottomless service template --platform macos --volume <name> --mountpoint <path> \
-      --output ~/Library/LaunchAgents/com.bottomless.mount.<name>.plist
+  or generate a ready-to-install plist automatically using:
+    bottomless service template -h
 
   Zero secrets are stored in this file; Volume master keys and provider credentials
   are read at runtime from the configured KeyStore (macOS Keychain by default).
