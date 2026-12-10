@@ -3,14 +3,16 @@
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, OpenOptions};
-use std::io::{self, Seek, SeekFrom, Write};
+use std::fmt;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension, params};
 use thiserror::Error;
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use crate::clock::Clock;
 use crate::config::{
@@ -32,6 +34,8 @@ use crate::replicator::{
 use crate::vfs::{NodeKind, ROOT_INODE};
 
 const LOCAL_DATA_SUBDIRS: [&str; 4] = ["chunks", "tmp", "work", "wal_stage"];
+const BASELINE_UPLOAD_MAX_RETRIES: usize = 3;
+const BASELINE_UPLOAD_RETRY_BACKOFF: Duration = Duration::from_millis(100);
 
 /// Errors returned by [`restore_volume`] and [`restore_reconcile`].
 #[derive(Debug, Error)]
@@ -56,6 +60,8 @@ pub enum RestoreError {
     Sqlite(#[from] rusqlite::Error),
     #[error("i/o error: {0}")]
     Io(#[from] io::Error),
+    #[error("target data directory '{0}' already contains existing meta.db or local.db")]
+    TargetDataDirNotEmpty(PathBuf),
     #[error("no complete authenticated snapshot found under meta/epochs/")]
     NoCompleteSnapshot,
     #[error("snapshot manifest metadata mismatch: {0}")]
@@ -64,6 +70,8 @@ pub enum RestoreError {
         ".bwal sequence gap detected: expected {expected:010}.bwal, found {found:010}.bwal (pass --allow-partial-wal to stop replay at the gap)"
     )]
     WalSequenceGap { expected: u64, found: u64 },
+    #[error("invalid .bwal replay continuity: {0}")]
+    InvalidWalContinuity(String),
     #[error("recovered meta.db failed PRAGMA quick_check: {0}")]
     QuickCheckFailed(String),
     #[error(
@@ -77,15 +85,16 @@ pub enum RestoreError {
 }
 
 /// Options for [`restore_volume`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct RestoreOptions {
     pub name: String,
     pub remote_uri: String,
     pub config_dir: Option<PathBuf>,
     pub data_dir: Option<PathBuf>,
     pub key_store_config: KeyStoreConfig,
-    /// Optional explicit Bech32m `bkey1...` recovery key (falls back to `keystore` / `BOTTOMLESS_RECOVERY_KEY`).
-    pub recovery_key: Option<String>,
+    /// Optional explicit Bech32m `bkey1...` recovery key (zeroized on drop; falls back to
+    /// `keystore` / `BOTTOMLESS_RECOVERY_KEY`).
+    pub recovery_key: Option<Zeroizing<String>>,
     pub s3_endpoint: Option<String>,
     pub s3_region: Option<String>,
     pub gdrive_account: Option<String>,
@@ -93,6 +102,27 @@ pub struct RestoreOptions {
     pub allow_partial_wal: bool,
     /// Settle window for Lease acquisition on backends without conditional PUTs (default `2s`).
     pub settle_window: Duration,
+}
+
+impl fmt::Debug for RestoreOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RestoreOptions")
+            .field("name", &self.name)
+            .field("remote_uri", &self.remote_uri)
+            .field("config_dir", &self.config_dir)
+            .field("data_dir", &self.data_dir)
+            .field("key_store_config", &self.key_store_config)
+            .field(
+                "recovery_key",
+                &self.recovery_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("s3_endpoint", &self.s3_endpoint)
+            .field("s3_region", &self.s3_region)
+            .field("gdrive_account", &self.gdrive_account)
+            .field("allow_partial_wal", &self.allow_partial_wal)
+            .field("settle_window", &self.settle_window)
+            .finish()
+    }
 }
 
 impl RestoreOptions {
@@ -110,6 +140,12 @@ impl RestoreOptions {
             allow_partial_wal: false,
             settle_window: DEFAULT_LEASE_SETTLE_WINDOW,
         }
+    }
+
+    /// Supply an explicit Bech32m `bkey1...` recovery key (wrapped in [`Zeroizing`]).
+    pub fn with_recovery_key(mut self, key: impl Into<String>) -> Self {
+        self.recovery_key = Some(Zeroizing::new(key.into()));
+        self
     }
 }
 
@@ -148,7 +184,8 @@ pub struct RestoreReport {
 ///    leaving `inline_payloads` and `file_extents` intact.
 /// 2. Drop all `pending_file_extents`, decrementing `chunks.refcount` / `pinned_refcount` for
 ///    dropped pending chunk refs, and delete all unpacked chunks (`chunks WHERE pack_id IS NULL`).
-/// 3. Unlink brand-new never-committed files (`ever_committed = 0`) and report their paths.
+/// 3. Unlink brand-new never-committed live files (`ever_committed = 0 AND nlink > 0`) and report
+///    their paths.
 /// 4. Sweep all `nlink = 0` open-unlinked inodes cleanly.
 /// 5. Reconcile `packs.live_chunks` / `packs.live_raw_bytes` and `inodes.nlink` consistency.
 pub fn restore_reconcile(conn: &mut Connection) -> Result<RestoreReconcileReport, RestoreError> {
@@ -190,10 +227,13 @@ pub fn restore_reconcile(conn: &mut Connection) -> Result<RestoreReconcileReport
         report.deleted_unpacked_chunks =
             conn.execute("DELETE FROM chunks WHERE pack_id IS NULL", [])?;
 
-        // 3. Unlink brand-new never-committed files (`ever_committed = 0`) and collect their paths.
+        // 3. Unlink brand-new never-committed live files (`ever_committed = 0 AND nlink > 0`)
+        //    and collect their paths before sweeping `nlink = 0` open-unlinked inodes.
         let uncommitted_inodes: Vec<(i64, i64)> = {
             let mut stmt = conn.prepare(
-                "SELECT inode, pin_count FROM inodes WHERE ever_committed = 0 ORDER BY inode ASC",
+                "SELECT inode, pin_count FROM inodes
+                 WHERE ever_committed = 0 AND nlink > 0
+                 ORDER BY inode ASC",
             )?;
             let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?;
             rows.collect::<Result<Vec<_>, _>>()?
@@ -208,7 +248,7 @@ pub fn restore_reconcile(conn: &mut Connection) -> Result<RestoreReconcileReport
             } else {
                 report.unlinked_uncommitted_paths.extend(paths);
             }
-            purge_inode_rows(conn, inode_id, pin_count)?;
+            delete_inode_rows(conn, inode_id, pin_count)?;
         }
         report.unlinked_uncommitted_paths.sort();
 
@@ -222,7 +262,7 @@ pub fn restore_reconcile(conn: &mut Connection) -> Result<RestoreReconcileReport
         };
 
         for (inode_id, pin_count) in unlinked_inodes {
-            purge_inode_rows(conn, inode_id, pin_count)?;
+            delete_inode_rows(conn, inode_id, pin_count)?;
             report.swept_unlinked_inodes += 1;
         }
 
@@ -289,7 +329,7 @@ fn decrement_chunk_refs(conn: &Connection, refs: &[(Vec<u8>, i64)]) -> Result<()
     Ok(())
 }
 
-fn purge_inode_rows(conn: &Connection, inode_id: i64, pin_count: i64) -> Result<(), RestoreError> {
+fn delete_inode_rows(conn: &Connection, inode_id: i64, pin_count: i64) -> Result<(), RestoreError> {
     let ext_refs: Vec<(Vec<u8>, i64)> = {
         let mut stmt = conn.prepare_cached(
             "SELECT chunk_id FROM file_extents WHERE inode = ?1 AND chunk_id IS NOT NULL",
@@ -327,7 +367,7 @@ fn resolve_inode_paths(conn: &Connection, inode_id: i64) -> Result<Vec<String>, 
 
     let mut out = Vec::with_capacity(direct_parents.len());
     for (mut parent, name) in direct_parents {
-        let mut segments = vec![name];
+        let mut path_components = vec![name];
         let mut depth = 0usize;
         while parent != ROOT_INODE.0 as i64 && depth < 1024 {
             let next: Option<(i64, String)> = parent_stmt
@@ -335,15 +375,15 @@ fn resolve_inode_paths(conn: &Connection, inode_id: i64) -> Result<Vec<String>, 
                 .optional()?;
             match next {
                 Some((gp, pname)) => {
-                    segments.push(pname);
+                    path_components.push(pname);
                     parent = gp;
                 }
                 None => break,
             }
             depth += 1;
         }
-        segments.reverse();
-        out.push(format!("/{}", segments.join("/")));
+        path_components.reverse();
+        out.push(format!("/{}", path_components.join("/")));
     }
     Ok(out)
 }
@@ -370,6 +410,11 @@ pub async fn restore_volume(
     let mut app_config = AppConfig::load(&config_path)?;
     if app_config.volumes.contains_key(&opts.name) {
         return Err(ConfigError::DuplicateVolume(opts.name).into());
+    }
+
+    let data_dir = paths.volume_data_dir(&opts.name, opts.data_dir.as_deref());
+    if data_dir.join("meta.db").exists() || data_dir.join("local.db").exists() {
+        return Err(RestoreError::TargetDataDirNotEmpty(data_dir));
     }
 
     // 1. Load & verify `meta/volume.json`.
@@ -402,25 +447,32 @@ pub async fn restore_volume(
     // 4. Download & verify `.db.zst.enc` against `snap_manifest` (digest + per-frame AEAD + `is_eof == 1`).
     let snap_data_path = snapshot_data_path(source_epoch, source_holder_id, source_snap_gen);
     let bsnap_bytes = with_remote_lane(RemoteLane::Foreground, remote.get(&snap_data_path)).await?;
-    let recovered_db_bytes = decode_bsnap(&bsnap_bytes, &snap_manifest, &keys)?;
 
-    // Prepare local data directory (clean up on error if it did not pre-exist).
-    let data_dir = paths.volume_data_dir(&opts.name, opts.data_dir.as_deref());
     let data_dir_preexisted = data_dir.exists();
-
     let restore_res: Result<RestoreReport, RestoreError> = async {
-        fs::create_dir_all(&data_dir)?;
-        for sub in LOCAL_DATA_SUBDIRS {
-            fs::create_dir_all(data_dir.join(sub))?;
-        }
-
+        // Offload `.bsnap` decode, directory setup, stale sidecar removal, and atomic `meta.db` write.
         let meta_db_path = data_dir.join("meta.db");
-        write_file_atomic(&meta_db_path, &recovered_db_bytes)?;
+        let setup_data_dir = data_dir.clone();
+        let setup_meta_path = meta_db_path.clone();
+        let setup_keys = keys.clone();
+        let setup_manifest = snap_manifest.clone();
+        let db_page_size = spawn_blocking_restore(move || {
+            let recovered_db_bytes = decode_bsnap(&bsnap_bytes, &setup_manifest, &setup_keys)?;
+            fs::create_dir_all(&setup_data_dir)?;
+            for sub in LOCAL_DATA_SUBDIRS {
+                fs::create_dir_all(setup_data_dir.join(sub))?;
+            }
+            remove_stale_db_sidecars(&setup_data_dir);
+            write_file_atomic(&setup_meta_path, &recovered_db_bytes)?;
+            read_sqlite_header_page_size(&setup_meta_path)
+        })
+        .await?;
 
         // 5. List & replay contiguous `.bwal` files under that epoch's `wal/<snap_gen:012>/`.
         let (replayed_bwals, wal_gap_stopped_at) = replay_bwals(
             remote,
             &meta_db_path,
+            db_page_size,
             &keys,
             manifest.volume_id,
             source_epoch,
@@ -430,58 +482,59 @@ pub async fn restore_volume(
         )
         .await?;
 
-        // 6. Open `meta.db` and run `PRAGMA quick_check` asserting `"ok"`.
-        let mut meta_conn = open_meta_db(&meta_db_path)?;
-        verify_quick_check(&meta_conn)?;
-
-        // 7. Execute transactional `restore_reconcile(meta.db)`.
-        let reconcile = restore_reconcile(&mut meta_conn)?;
-
-        // Flush reconciled state into `meta.db` and truncate WAL cleanly before baseline snapshot.
-        let (busy, log, checkpointed): (i64, i64, i64) =
-            meta_conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-            })?;
-        if busy != 0 || log != checkpointed {
-            return Err(RestoreError::CheckpointIncomplete {
-                busy,
-                log,
-                checkpointed,
-            });
-        }
-        drop(meta_conn);
-
-        // 8. Initialize fresh `local.db` (`lease_epoch = new_epoch`, `needs_full_snapshot = 1`),
-        //    upload baseline `<new_epoch>` snapshot, and clear `needs_full_snapshot = 0` ONLY AFTER
-        //    `.manifest.json.enc` is durable remotely.
+        // 6–8. Offload `PRAGMA quick_check`, transactional `restore_reconcile`, clean checkpoint,
+        //      fresh `local.db` initialization, and baseline `<new_epoch>` snapshot encoding.
         let now_ns = clock.now_ns();
         let local_db_path = data_dir.join("local.db");
-        init_restored_local_db(&local_db_path, new_epoch, new_holder_id, now_ns)?;
-
         let baseline_snap_gen = 1u64;
-        let baseline = encode_bsnap_from_file(
-            &meta_db_path,
-            &keys,
-            manifest.volume_id,
-            new_epoch,
-            new_holder_id,
-            baseline_snap_gen,
-            now_ns,
-        )?;
-        with_remote_lane(
-            RemoteLane::Background,
-            remote.put(&baseline.data_path, baseline.bsnap_bytes),
-        )
-        .await?;
-        with_remote_lane(
-            RemoteLane::Background,
-            remote.put(&baseline.manifest_path, baseline.manifest_bytes),
-        )
+        let rec_meta_path = meta_db_path.clone();
+        let rec_local_path = local_db_path.clone();
+        let rec_keys = keys.clone();
+        let rec_volume_id = manifest.volume_id;
+
+        let (reconcile, baseline) = spawn_blocking_restore(move || {
+            let mut meta_conn = open_meta_db(&rec_meta_path)?;
+            verify_quick_check(&meta_conn)?;
+            let reconcile = restore_reconcile(&mut meta_conn)?;
+
+            // Flush reconciled state into `meta.db` and truncate WAL cleanly before baseline snapshot.
+            let (busy, log, checkpointed): (i64, i64, i64) =
+                meta_conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })?;
+            if busy != 0 || log != checkpointed {
+                return Err(RestoreError::CheckpointIncomplete {
+                    busy,
+                    log,
+                    checkpointed,
+                });
+            }
+            drop(meta_conn);
+
+            init_restored_local_db(&rec_local_path, new_epoch, new_holder_id, now_ns)?;
+            let baseline = encode_bsnap_from_file(
+                &rec_meta_path,
+                &rec_keys,
+                rec_volume_id,
+                new_epoch,
+                new_holder_id,
+                baseline_snap_gen,
+                now_ns,
+            )?;
+            Ok((reconcile, baseline))
+        })
         .await?;
 
-        // Mark baseline snapshot complete in `local.db` (`PRAGMA synchronous = FULL`).
-        {
-            let local_conn = open_local_db(&local_db_path)?;
+        // Upload baseline `<new_epoch>` snapshot with immutable-buffer retries on Foreground lane.
+        upload_foreground_with_retries(remote, &baseline.data_path, baseline.bsnap_bytes).await?;
+        upload_foreground_with_retries(remote, &baseline.manifest_path, baseline.manifest_bytes)
+            .await?;
+
+        // Mark baseline snapshot complete in `local.db` (`PRAGMA synchronous = FULL`) ONLY AFTER
+        // `.manifest.json.enc` is durable remotely.
+        let done_local_path = local_db_path.clone();
+        spawn_blocking_restore(move || {
+            let local_conn = open_local_db(&done_local_path)?;
             local_conn.execute(
                 "UPDATE local_state
                  SET needs_full_snapshot = 0,
@@ -493,7 +546,9 @@ pub async fn restore_volume(
                  WHERE id = 1",
                 params![baseline_snap_gen as i64],
             )?;
-        }
+            Ok(())
+        })
+        .await?;
 
         // Persist master key into writable KeyStore (if provided).
         if let Some(ks) = keystore {
@@ -551,7 +606,7 @@ fn resolve_master_key(
     volume_id: &VolumeId,
 ) -> Result<MasterKey, RestoreError> {
     if let Some(ref rk) = opts.recovery_key {
-        return Ok(MasterKey::from_recovery_key(rk)?);
+        return Ok(MasterKey::from_recovery_key(rk.as_str())?);
     }
     if let Some(ks) = keystore {
         match ks.load_master_key(volume_id) {
@@ -629,6 +684,7 @@ async fn discover_latest_complete_snapshot(
 async fn replay_bwals(
     remote: &dyn RemoteStore,
     meta_db_path: &Path,
+    db_page_size: u32,
     keys: &VolumeKeys,
     volume_id: VolumeId,
     source_epoch: u64,
@@ -657,12 +713,10 @@ async fn replay_bwals(
         return Ok((0, None));
     }
 
-    let mut db_file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(meta_db_path)?;
     let mut replayed = 0usize;
     let mut wal_gap_stopped_at = None;
+    let mut prev_last_frame: u32 = 0;
+    let mut expected_salts: Option<(u32, u32)> = None;
 
     for (expected_seq, (seq, path)) in (1u64..).zip(seq_to_path) {
         if seq != expected_seq {
@@ -677,44 +731,167 @@ async fn replay_bwals(
         }
 
         let ciphertext = with_remote_lane(RemoteLane::Foreground, remote.get(&path)).await?;
-        let decoded = decode_bwal(
-            keys,
-            &volume_id,
-            source_epoch,
-            &source_holder_id,
-            source_snap_gen,
-            seq,
-            &ciphertext,
-        )?;
+        let apply_path = meta_db_path.to_path_buf();
+        let apply_keys = keys.clone();
+        let (last_frame, salts) = spawn_blocking_restore(move || {
+            let decoded = decode_bwal(
+                &apply_keys,
+                &volume_id,
+                source_epoch,
+                &source_holder_id,
+                source_snap_gen,
+                seq,
+                &ciphertext,
+            )?;
 
-        let page_size = u64::from(decoded.page_size);
-        for (pgno, page_bytes) in &decoded.pages {
-            let offset = u64::from(pgno - 1).saturating_mul(page_size);
-            db_file.seek(SeekFrom::Start(offset))?;
-            db_file.write_all(page_bytes)?;
-        }
-        let target_len = u64::from(decoded.db_size_after_commit).saturating_mul(page_size);
-        db_file.set_len(target_len)?;
+            if decoded.page_size != db_page_size {
+                return Err(RestoreError::InvalidWalContinuity(format!(
+                    ".bwal seq {seq} page_size {} != meta.db page_size {db_page_size}",
+                    decoded.page_size
+                )));
+            }
+            if decoded.db_size_after_commit == 0 {
+                return Err(RestoreError::InvalidWalContinuity(format!(
+                    ".bwal seq {seq} has db_size_after_commit == 0"
+                )));
+            }
+            if decoded.last_frame < decoded.first_frame {
+                return Err(RestoreError::InvalidWalContinuity(format!(
+                    ".bwal seq {seq} has last_frame {} < first_frame {}",
+                    decoded.last_frame, decoded.first_frame
+                )));
+            }
+            let expected_first = if seq == 1 {
+                1
+            } else {
+                prev_last_frame.saturating_add(1)
+            };
+            if decoded.first_frame != expected_first {
+                return Err(RestoreError::InvalidWalContinuity(format!(
+                    ".bwal seq {seq} expected first_frame {expected_first}, got {}",
+                    decoded.first_frame
+                )));
+            }
+            let salts = (decoded.wal_salt1, decoded.wal_salt2);
+            if let Some(prev_salts) = expected_salts
+                && salts != prev_salts
+            {
+                return Err(RestoreError::InvalidWalContinuity(format!(
+                    ".bwal seq {seq} WAL salt mismatch: expected {prev_salts:?}, got {salts:?}"
+                )));
+            }
 
+            let mut db_file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&apply_path)?;
+            let page_size = u64::from(decoded.page_size);
+            for (pgno, page_bytes) in &decoded.pages {
+                let offset = u64::from(pgno - 1).checked_mul(page_size).ok_or_else(|| {
+                    RestoreError::InvalidWalContinuity(format!(
+                        "page offset overflow for pgno {pgno}"
+                    ))
+                })?;
+                db_file.seek(SeekFrom::Start(offset))?;
+                db_file.write_all(page_bytes)?;
+            }
+            let target_len = u64::from(decoded.db_size_after_commit)
+                .checked_mul(page_size)
+                .ok_or_else(|| {
+                    RestoreError::InvalidWalContinuity(
+                        "target db_size_after_commit overflow".into(),
+                    )
+                })?;
+            db_file.set_len(target_len)?;
+            db_file.sync_data()?;
+            Ok((decoded.last_frame, salts))
+        })
+        .await?;
+
+        prev_last_frame = last_frame;
+        expected_salts = Some(salts);
         replayed += 1;
     }
 
-    db_file.sync_data()?;
     Ok((replayed, wal_gap_stopped_at))
+}
+
+async fn upload_foreground_with_retries(
+    remote: &dyn RemoteStore,
+    path: &str,
+    immutable_bytes: Vec<u8>,
+) -> Result<(), RestoreError> {
+    let mut attempt = 0usize;
+    let mut buf = Some(immutable_bytes);
+
+    loop {
+        let payload = if attempt < BASELINE_UPLOAD_MAX_RETRIES {
+            buf.as_ref().expect("buffer present").clone()
+        } else {
+            buf.take().expect("buffer present on final attempt")
+        };
+
+        match with_remote_lane(RemoteLane::Foreground, remote.put(path, payload)).await {
+            Ok(()) => return Ok(()),
+            Err(RemoteError::Unsupported(msg)) => {
+                return Err(RestoreError::Remote(RemoteError::Unsupported(msg)));
+            }
+            Err(err) => {
+                if attempt >= BASELINE_UPLOAD_MAX_RETRIES {
+                    return Err(RestoreError::Remote(err));
+                }
+                let delay = BASELINE_UPLOAD_RETRY_BACKOFF.saturating_mul(1u32 << attempt.min(10));
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                attempt += 1;
+            }
+        }
+    }
+}
+
+fn read_sqlite_header_page_size(meta_db_path: &Path) -> Result<u32, RestoreError> {
+    let mut f = File::open(meta_db_path)?;
+    let mut hdr = [0u8; 18];
+    f.read_exact(&mut hdr)?;
+    let raw = u16::from_be_bytes([hdr[16], hdr[17]]);
+    let page_size = if raw == 1 { 65536u32 } else { u32::from(raw) };
+    if !page_size.is_power_of_two() || !(512..=65536).contains(&page_size) {
+        return Err(RestoreError::InvalidWalContinuity(format!(
+            "invalid SQLite header page_size {page_size}"
+        )));
+    }
+    Ok(page_size)
+}
+
+fn remove_stale_db_sidecars(data_dir: &Path) {
+    for name in ["meta.db-wal", "meta.db-shm", "local.db-wal", "local.db-shm"] {
+        let _ = fs::remove_file(data_dir.join(name));
+    }
 }
 
 fn write_file_atomic(dst: &Path, bytes: &[u8]) -> Result<(), RestoreError> {
     let parent = dst.parent().unwrap_or_else(|| Path::new("."));
     let tmp = parent.join(format!(".meta.db.restore.{}.tmp", std::process::id()));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(&tmp)?;
-    file.write_all(bytes)?;
-    file.sync_data()?;
-    drop(file);
-    fs::rename(&tmp, dst)?;
+    let write_res: Result<(), io::Error> = (|| {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_data()?;
+        drop(file);
+        fs::rename(&tmp, dst)?;
+        if let Ok(dir) = File::open(parent) {
+            let _ = dir.sync_all();
+        }
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    write_res?;
     Ok(())
 }
 
@@ -757,4 +934,16 @@ fn init_restored_local_db(
         params![new_epoch as i64, new_holder_id.to_string(), now_ns],
     )?;
     Ok(())
+}
+
+async fn spawn_blocking_restore<T, F>(f: F) -> Result<T, RestoreError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, RestoreError> + Send + 'static,
+{
+    tokio::task::spawn_blocking(f).await.map_err(|e| {
+        RestoreError::Io(io::Error::other(format!(
+            "blocking restore task failed: {e}"
+        )))
+    })?
 }

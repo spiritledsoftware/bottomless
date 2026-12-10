@@ -2,9 +2,9 @@
 //! and 1 MiB AEAD-framed `.bsnap` snapshot replication (DESIGN.md §4, §8).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File};
-use std::io::{self, Read};
-use std::path::Path;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,7 +17,7 @@ use uuid::Uuid;
 
 use crate::crypto::{CryptoError, VolumeId, VolumeKeys, decrypt_aead, encrypt_aead};
 use crate::lease::{LeaseError, LeaseManager};
-use crate::local_cache::LocalReplicationState;
+use crate::local_cache::{LocalCache, LocalReplicationState};
 use crate::local_vfs::LocalVfs;
 use crate::manifest::epoch_prefix;
 use crate::remote::{RemoteError, RemoteLane, RemoteStore, with_remote_lane};
@@ -404,6 +404,49 @@ pub fn parse_sqlite_wal(bytes: &[u8]) -> Result<Option<ParsedWal>, ReplicatorErr
     }))
 }
 
+/// Startup WAL divergence check called BEFORE `MetaStore::open` / mount crash recovery writes
+/// anything to `meta.db-wal` (DESIGN.md §8).
+///
+/// If `local.db` records `last_shipped_frame > 0` and `meta.db-wal` is missing/empty, has an
+/// invalid header, has mismatched `(wal_salt1, wal_salt2)`, or has `mx_committed_frame < last_shipped_frame`,
+/// immediately persists `needs_full_snapshot = 1` in `local.db` (`PRAGMA synchronous = FULL`)
+/// and returns `Ok(true)`.
+pub fn check_startup_wal_divergence(
+    data_dir: &Path,
+    local_cache: &LocalCache,
+) -> Result<bool, VfsError> {
+    let state = local_cache.replication_state()?;
+    if state.last_shipped_frame == 0 || state.needs_full_snapshot {
+        return Ok(false);
+    }
+
+    let wal_path = data_dir.join("meta.db-wal");
+    let wal_bytes = match fs::read(&wal_path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => {
+            return Err(VfsError::Io(format!(
+                "startup WAL divergence read({}) failed: {e}",
+                wal_path.display()
+            )));
+        }
+    };
+
+    let diverged = match parse_sqlite_wal(&wal_bytes) {
+        Ok(Some(parsed)) => {
+            parsed.header.salt1 != state.last_shipped_wal_salt1
+                || parsed.header.salt2 != state.last_shipped_wal_salt2
+                || parsed.mx_committed_frame < state.last_shipped_frame
+        }
+        Ok(None) | Err(_) => true,
+    };
+
+    if diverged {
+        local_cache.set_needs_full_snapshot(true)?;
+    }
+    Ok(diverged)
+}
+
 // ---------------------------------------------------------------------------
 // `.bwal` deduplicated batch codec
 // ---------------------------------------------------------------------------
@@ -745,7 +788,9 @@ pub fn decode_bsnap(
         ));
     }
 
-    let mut out = Vec::with_capacity(manifest.db_size_bytes as usize);
+    let expected_cap = usize::try_from(manifest.db_size_bytes)
+        .map_err(|_| ReplicatorError::InvalidBsnap("db_size_bytes exceeds usize".into()))?;
+    let mut out = Vec::with_capacity(expected_cap.min(64 * 1024 * 1024));
     let mut pos = 0usize;
     let mut frame_idx: u32 = 0;
     let mut saw_eof = false;
@@ -924,6 +969,107 @@ impl std::fmt::Debug for Replicator {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BwalStageMeta {
+    snap_gen: u64,
+    bwal_seq: u64,
+    last_frame: u32,
+    wal_salt1: u32,
+    wal_salt2: u32,
+    frames_shipped: u32,
+    dedup_pages: usize,
+}
+
+fn wal_stage_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("wal_stage")
+}
+
+fn bwal_stage_paths(data_dir: &Path, snap_gen: u64, bwal_seq: u64) -> (PathBuf, PathBuf) {
+    let dir = wal_stage_dir(data_dir);
+    (
+        dir.join(format!("{snap_gen:012}_{bwal_seq:010}.bwal")),
+        dir.join(format!("{snap_gen:012}_{bwal_seq:010}.meta.json")),
+    )
+}
+
+fn load_staged_bwal(
+    data_dir: &Path,
+    snap_gen: u64,
+    bwal_seq: u64,
+    salt1: u32,
+    salt2: u32,
+    mx_committed_frame: u32,
+) -> Option<(Vec<u8>, BwalStageMeta)> {
+    let (data_path, meta_path) = bwal_stage_paths(data_dir, snap_gen, bwal_seq);
+    let meta_bytes = fs::read(&meta_path).ok()?;
+    let meta: BwalStageMeta = serde_json::from_slice(&meta_bytes).ok()?;
+    if meta.snap_gen != snap_gen
+        || meta.bwal_seq != bwal_seq
+        || meta.wal_salt1 != salt1
+        || meta.wal_salt2 != salt2
+        || meta.last_frame > mx_committed_frame
+    {
+        return None;
+    }
+    let encrypted = fs::read(&data_path).ok()?;
+    Some((encrypted, meta))
+}
+
+fn save_staged_bwal(
+    data_dir: &Path,
+    encrypted: &[u8],
+    meta: &BwalStageMeta,
+) -> Result<(), ReplicatorError> {
+    let dir = wal_stage_dir(data_dir);
+    fs::create_dir_all(&dir)?;
+    let (data_path, meta_path) = bwal_stage_paths(data_dir, meta.snap_gen, meta.bwal_seq);
+    write_stage_file_atomic(&data_path, encrypted)?;
+    let meta_bytes = serde_json::to_vec(meta)?;
+    write_stage_file_atomic(&meta_path, &meta_bytes)?;
+    Ok(())
+}
+
+fn write_stage_file_atomic(dst: &Path, bytes: &[u8]) -> Result<(), ReplicatorError> {
+    let parent = dst.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = dst.file_name().and_then(|s| s.to_str()).unwrap_or("stage");
+    let tmp = parent.join(format!(".{file_name}.{}.tmp", std::process::id()));
+    let write_res: Result<(), io::Error> = (|| {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_data()?;
+        drop(f);
+        fs::rename(&tmp, dst)?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    write_res?;
+    Ok(())
+}
+
+fn remove_staged_bwal(data_dir: &Path, snap_gen: u64, bwal_seq: u64) {
+    let (data_path, meta_path) = bwal_stage_paths(data_dir, snap_gen, bwal_seq);
+    let _ = fs::remove_file(data_path);
+    let _ = fs::remove_file(meta_path);
+}
+
+fn sweep_wal_stage_dir(data_dir: &Path) {
+    let dir = wal_stage_dir(data_dir);
+    if let Ok(entries) = fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file() {
+                let _ = fs::remove_file(p);
+            }
+        }
+    }
+}
+
 impl Replicator {
     pub fn new(
         vfs: Arc<LocalVfs>,
@@ -931,13 +1077,18 @@ impl Replicator {
         lease_manager: Arc<LeaseManager>,
         config: ReplicatorConfig,
     ) -> Self {
+        let init_now_ns = vfs.clock().now_ns();
         Self {
             vfs,
             remote,
             lease_manager,
             config,
             run_lock: AsyncMutex::new(()),
-            runtime: Mutex::new(ReplicatorRuntimeState::default()),
+            runtime: Mutex::new(ReplicatorRuntimeState {
+                last_ship_ns: None,
+                last_snapshot_ns: Some(init_now_ns),
+                last_shipped_wal_size: 0,
+            }),
             pack_commit_notify: Arc::new(Notify::new()),
         }
     }
@@ -960,20 +1111,21 @@ impl Replicator {
     ///   parse/verify WAL, and ship deduplicated `.bwal` batch.
     pub async fn tick(&self) -> Result<ReplicatorRunSummary, ReplicatorError> {
         let _guard = self.run_lock.lock().await;
-        self.run_pass(false, false).await
+        self.run_pass(false, false, true).await
     }
 
     /// Trigger immediate metadata replication after a `Pack` commit (`DESIGN.md` §8).
     pub async fn on_pack_commit(&self) -> Result<ReplicatorRunSummary, ReplicatorError> {
         let _guard = self.run_lock.lock().await;
-        self.run_pass(true, false).await
+        self.run_pass(true, false, false).await
     }
 
     /// Explicit flush/unmount replication: uncached Lease verification + ships any pending
     /// `.bwal` (or full snapshot if `needs_full_snapshot == 1` or `active_snap_gen == 0`).
+    /// Always returns `Err` on remote failure (never silently succeeds via offline checkpoint).
     pub async fn flush(&self) -> Result<ReplicatorRunSummary, ReplicatorError> {
         let _guard = self.run_lock.lock().await;
-        self.run_pass(true, true).await
+        self.run_pass(true, true, false).await
     }
 
     /// Force an immediate online quiesced checkpoint + full `.bsnap` snapshot upload.
@@ -981,7 +1133,9 @@ impl Replicator {
         let _guard = self.run_lock.lock().await;
         self.ensure_not_fenced().await?;
         let mut summary = ReplicatorRunSummary::default();
-        self.run_online_checkpoint_and_snapshot(&mut summary)
+        let mut checkpointed = false;
+        let mut completed = false;
+        self.run_online_checkpoint_and_snapshot(&mut summary, &mut checkpointed, &mut completed)
             .await?;
         Ok(summary)
     }
@@ -1055,12 +1209,13 @@ impl Replicator {
         &self,
         force_ship: bool,
         uncached_lease: bool,
+        allow_offline_checkpoint: bool,
     ) -> Result<ReplicatorRunSummary, ReplicatorError> {
         self.ensure_not_fenced().await?;
         let mut summary = ReplicatorRunSummary::default();
         let now_ns = self.vfs.clock().now_ns();
         let state = self.read_replication_state().await?;
-        let wal_size = self.current_wal_size();
+        let wal_size = self.current_wal_size().await?;
 
         let (last_ship_ns, last_snapshot_ns, last_shipped_wal_size) = {
             let rt = self.runtime.lock();
@@ -1084,11 +1239,26 @@ impl Replicator {
             || snapshot_interval_due;
 
         if needs_snapshot {
-            match self.run_online_checkpoint_and_snapshot(&mut summary).await {
+            let mut checkpointed = false;
+            let mut completed = false;
+            match self
+                .run_online_checkpoint_and_snapshot(&mut summary, &mut checkpointed, &mut completed)
+                .await
+            {
                 Ok(()) => return Ok(summary),
                 Err(ReplicatorError::Remote(err))
-                    if err.is_transport_or_availability() && offline_wal_threshold_hit =>
+                    if allow_offline_checkpoint
+                        && !completed
+                        && err.is_transport_or_availability()
+                        && offline_wal_threshold_hit =>
                 {
+                    if checkpointed {
+                        // Online pass already persisted `needs_full_snapshot = 1` and truncated
+                        // `meta.db-wal` before the remote upload failed; do not checkpoint twice.
+                        self.runtime.lock().last_shipped_wal_size = 0;
+                        summary.offline_checkpoint_performed = true;
+                        return Ok(summary);
+                    }
                     // Offline `>= 64 MiB` local checkpoint fallback (DESIGN.md §8):
                     // persist `needs_full_snapshot = 1` BEFORE touching `meta.db-wal`,
                     // run quiesced `wal_checkpoint(TRUNCATE)`, and leave `needs_full_snapshot = 1`
@@ -1111,31 +1281,43 @@ impl Replicator {
             return Ok(summary);
         }
 
-        // Mandatory pre-upload durability: `fdatasync(meta.db-wal)` BEFORE reading/shipping `.bwal`
-        // (eliminates power-loss WAL divergence against `local.db`, DESIGN.md §8).
+        // Mandatory pre-upload durability: `fdatasync(meta.db-wal)` on the writer thread returns
+        // the exact `synced_len`, and we read strictly `0..synced_len` so unsynced tail frames
+        // written concurrently after `sync_data()` can NEVER be shipped or recorded in `local.db`.
         let vfs = self.vfs.clone();
-        spawn_blocking_rep(move || {
-            vfs.meta_store().fsync_wal()?;
-            Ok(())
+        let (synced_len, parse_res) = spawn_blocking_rep(move || {
+            let synced_len = vfs.meta_store().fsync_wal()?;
+            if synced_len == 0 {
+                return Ok((0u64, Ok(None)));
+            }
+            let wal_path = vfs.meta_store().wal_path();
+            let wal_bytes = match File::open(&wal_path) {
+                Ok(file) => {
+                    let mut buf = Vec::with_capacity(synced_len.min(64 * 1024 * 1024) as usize);
+                    file.take(synced_len).read_to_end(&mut buf)?;
+                    buf
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+                Err(e) => return Err(ReplicatorError::Io(e)),
+            };
+            Ok((wal_bytes.len() as u64, parse_sqlite_wal(&wal_bytes)))
         })
         .await?;
 
-        let wal_path = self.vfs.meta_store().wal_path();
-        let wal_bytes = spawn_blocking_rep(move || match fs::read(&wal_path) {
-            Ok(b) => Ok(b),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
-            Err(e) => Err(ReplicatorError::Io(e)),
-        })
-        .await?;
-
-        let parsed_opt = match parse_sqlite_wal(&wal_bytes) {
+        let parsed_opt = match parse_res {
             Ok(p) => p,
             Err(_) if state.last_shipped_frame > 0 => {
                 // Corrupt or unexpectedly reset WAL header after shipping frames -> force full snapshot.
                 summary.wal_divergence_detected = true;
                 self.persist_needs_full_snapshot(true).await?;
-                self.run_online_checkpoint_and_snapshot(&mut summary)
-                    .await?;
+                let mut checkpointed = false;
+                let mut completed = false;
+                self.run_online_checkpoint_and_snapshot(
+                    &mut summary,
+                    &mut checkpointed,
+                    &mut completed,
+                )
+                .await?;
                 return Ok(summary);
             }
             Err(e) => return Err(e),
@@ -1146,8 +1328,14 @@ impl Replicator {
                 // WAL vanished or truncated unexpectedly while we had shipped frames -> force full snapshot.
                 summary.wal_divergence_detected = true;
                 self.persist_needs_full_snapshot(true).await?;
-                self.run_online_checkpoint_and_snapshot(&mut summary)
-                    .await?;
+                let mut checkpointed = false;
+                let mut completed = false;
+                self.run_online_checkpoint_and_snapshot(
+                    &mut summary,
+                    &mut checkpointed,
+                    &mut completed,
+                )
+                .await?;
                 return Ok(summary);
             }
             let mut rt = self.runtime.lock();
@@ -1164,53 +1352,90 @@ impl Replicator {
         {
             summary.wal_divergence_detected = true;
             self.persist_needs_full_snapshot(true).await?;
-            self.run_online_checkpoint_and_snapshot(&mut summary)
-                .await?;
+            let mut checkpointed = false;
+            let mut completed = false;
+            self.run_online_checkpoint_and_snapshot(
+                &mut summary,
+                &mut checkpointed,
+                &mut completed,
+            )
+            .await?;
             return Ok(summary);
         }
 
         if parsed.mx_committed_frame <= state.last_shipped_frame {
             let mut rt = self.runtime.lock();
             rt.last_ship_ns = Some(now_ns);
-            rt.last_shipped_wal_size = wal_bytes.len() as u64;
+            rt.last_shipped_wal_size = synced_len;
             return Ok(summary);
         }
 
         // Verify Lease BEFORE shipping `.bwal`.
         self.verify_lease(uncached_lease).await?;
 
-        let start_idx = state.last_shipped_frame as usize;
-        let new_frames = &parsed.committed_frames[start_idx..];
         let bwal_seq = state.last_shipped_bwal_seq.saturating_add(1);
         let epoch = self.lease_manager.local_epoch();
         let holder_id = self.lease_manager.local_holder_id();
         let volume_id = self.vfs.meta_store().volume_id();
         let snap_gen = state.active_snap_gen;
+        let vfs = self.vfs.clone();
 
-        let (encrypted_bwal, dedup_pages) = encode_bwal(
-            self.vfs.keys(),
-            &volume_id,
-            epoch,
-            &holder_id,
-            snap_gen,
-            bwal_seq,
-            &parsed.header,
-            new_frames,
-            parsed.last_commit_db_size,
-        )?;
+        // Offload `.bwal` encoding + `wal_stage/` persistence onto blocking pool, reusing any
+        // previously staged encrypted buffer for `(snap_gen, bwal_seq)` across retries/ticks.
+        let (encrypted_bwal, stage_meta) = spawn_blocking_rep(move || {
+            let data_dir = vfs.local_cache().data_dir();
+            if let Some(reused) = load_staged_bwal(
+                data_dir,
+                snap_gen,
+                bwal_seq,
+                parsed.header.salt1,
+                parsed.header.salt2,
+                parsed.mx_committed_frame,
+            ) {
+                return Ok(reused);
+            }
+
+            let start_idx = state.last_shipped_frame as usize;
+            let new_frames = &parsed.committed_frames[start_idx..];
+            let (encrypted, dedup_pages) = encode_bwal(
+                vfs.keys(),
+                &volume_id,
+                epoch,
+                &holder_id,
+                snap_gen,
+                bwal_seq,
+                &parsed.header,
+                new_frames,
+                parsed.last_commit_db_size,
+            )?;
+            let meta = BwalStageMeta {
+                snap_gen,
+                bwal_seq,
+                last_frame: parsed.mx_committed_frame,
+                wal_salt1: parsed.header.salt1,
+                wal_salt2: parsed.header.salt2,
+                frames_shipped: new_frames.len() as u32,
+                dedup_pages,
+            };
+            save_staged_bwal(data_dir, &encrypted, &meta)?;
+            Ok((encrypted, meta))
+        })
+        .await?;
+
         let remote_path = bwal_remote_path(epoch, holder_id, snap_gen, bwal_seq);
-
         self.upload_with_retries(&remote_path, encrypted_bwal)
             .await?;
 
-        // Durably advance `local.db` (`PRAGMA synchronous = FULL`) AFTER remote PUT succeeds.
+        // Durably advance `local.db` (`PRAGMA synchronous = FULL`) AFTER remote PUT succeeds,
+        // then unlink the staged `.bwal` buffer.
         let vfs = self.vfs.clone();
-        let mx_frame = parsed.mx_committed_frame;
-        let salt1 = parsed.header.salt1;
-        let salt2 = parsed.header.salt2;
+        let mx_frame = stage_meta.last_frame;
+        let salt1 = stage_meta.wal_salt1;
+        let salt2 = stage_meta.wal_salt2;
         spawn_blocking_rep(move || {
             vfs.local_cache()
                 .advance_bwal_progress(bwal_seq, mx_frame, salt1, salt2)?;
+            remove_staged_bwal(vfs.local_cache().data_dir(), snap_gen, bwal_seq);
             Ok(())
         })
         .await?;
@@ -1218,32 +1443,42 @@ impl Replicator {
         {
             let mut rt = self.runtime.lock();
             rt.last_ship_ns = Some(now_ns);
-            rt.last_shipped_wal_size = wal_bytes.len() as u64;
+            rt.last_shipped_wal_size = synced_len;
         }
 
         summary.bwal_uploaded = Some(bwal_seq);
-        summary.bwal_frames_shipped = new_frames.len() as u32;
-        summary.bwal_pages_deduplicated = dedup_pages;
+        summary.bwal_frames_shipped = stage_meta.frames_shipped;
+        summary.bwal_pages_deduplicated = stage_meta.dedup_pages;
         Ok(summary)
     }
 
     /// Strict crash-safe online checkpoint + 1 MiB AEAD-framed `.bsnap` upload sequence (DESIGN.md §8):
     /// 1. Uncached Lease verification.
-    /// 2. Persist `needs_full_snapshot = 1` in `local.db` (`synchronous = FULL`) BEFORE touching WAL.
-    /// 3. Quiesced `PRAGMA wal_checkpoint(TRUNCATE)` asserting `busy == 0 && log == checkpointed`.
-    /// 4. Reset WAL shipping cursor in `local.db` (keeping `needs_full_snapshot = 1`).
-    /// 5. Stream frozen `meta.db` in 1 MiB AEAD frames -> upload `.db.zst.enc`.
-    /// 6. Upload AEAD-encrypted `.manifest.json.enc` ONLY AFTER `.db.zst.enc` lands.
-    /// 7. Clear `needs_full_snapshot = 0` & advance `active_snap_gen` ONLY AFTER manifest lands.
-    /// 8. Prune older snapshot generations beyond `retain_snapshots` (`2`) via `delete_batch_checked`.
+    /// 2. Allocate strictly monotonic `next_snap_gen = max(active_snap_gen, max_remote_snap_gen) + 1`.
+    /// 3. Persist `needs_full_snapshot = 1` in `local.db` (`synchronous = FULL`) BEFORE touching WAL.
+    /// 4. Quiesced `PRAGMA wal_checkpoint(TRUNCATE)` asserting `busy == 0 && log == checkpointed`.
+    /// 5. Reset WAL shipping cursor in `local.db` (keeping `needs_full_snapshot = 1`).
+    /// 6. Stream frozen `meta.db` in 1 MiB AEAD frames -> upload `.db.zst.enc`.
+    /// 7. Upload AEAD-encrypted `.manifest.json.enc` ONLY AFTER `.db.zst.enc` lands.
+    /// 8. Clear `needs_full_snapshot = 0` & advance `active_snap_gen` ONLY AFTER manifest lands.
+    /// 9. Prune older snapshot generations beyond `retain_snapshots` (`2`) via `delete_batch_checked`.
     async fn run_online_checkpoint_and_snapshot(
         &self,
         summary: &mut ReplicatorRunSummary,
+        checkpointed: &mut bool,
+        completed: &mut bool,
     ) -> Result<(), ReplicatorError> {
         self.verify_lease(true).await?;
 
+        let epoch = self.lease_manager.local_epoch();
+        let holder_id = self.lease_manager.local_holder_id();
         let state = self.read_replication_state().await?;
-        let next_snap_gen = state.active_snap_gen.saturating_add(1);
+
+        // Strictly monotonic `snap_gen`: inspect remote `snapshots/` under this epoch so a
+        // crash between `.manifest.json.enc` PUT and `complete_snapshot` can NEVER overwrite a
+        // live complete snapshot generation's `.db.zst.enc` in place.
+        let max_remote_gen = self.max_remote_snap_gen(epoch, holder_id).await?;
+        let next_snap_gen = state.active_snap_gen.max(max_remote_gen).saturating_add(1);
 
         // Step 1: Persist `needs_full_snapshot = 1` BEFORE touching `meta.db-wal`.
         self.persist_needs_full_snapshot(true).await?;
@@ -1254,14 +1489,14 @@ impl Replicator {
         spawn_blocking_rep(move || {
             let _ = vfs.meta_store().checkpoint_truncate_quiesced()?;
             vfs.local_cache().reset_wal_progress_keep_needs_snapshot()?;
+            sweep_wal_stage_dir(vfs.local_cache().data_dir());
             Ok(())
         })
         .await?;
+        *checkpointed = true;
 
         // Step 4: Stream frozen `meta.db` into 1 MiB AEAD frames (`wal_autocheckpoint = 0` + `run_lock`
         // keeps `meta.db` untouched while concurrent writes go into a fresh `meta.db-wal`).
-        let epoch = self.lease_manager.local_epoch();
-        let holder_id = self.lease_manager.local_holder_id();
         let volume_id = self.vfs.meta_store().volume_id();
         let now_ns = self.vfs.clock().now_ns();
         let vfs = self.vfs.clone();
@@ -1291,9 +1526,11 @@ impl Replicator {
         let vfs = self.vfs.clone();
         spawn_blocking_rep(move || {
             vfs.local_cache().complete_snapshot(next_snap_gen)?;
+            sweep_wal_stage_dir(vfs.local_cache().data_dir());
             Ok(())
         })
         .await?;
+        *completed = true;
 
         {
             let mut rt = self.runtime.lock();
@@ -1306,10 +1543,39 @@ impl Replicator {
 
         // Step 8: Retain the latest `retain_snapshots` (`2`) complete generations; prune older ones
         // and their obsolete `.bwal`s via `LeaseManager::delete_batch_checked` (uncached Lease verify).
-        let pruned = self.prune_old_snapshots(epoch, holder_id).await?;
-        summary.snapshots_pruned = pruned;
+        // Non-fenced transient prune failures are non-fatal because the new snapshot is already durable.
+        match self.prune_old_snapshots(epoch, holder_id).await {
+            Ok(pruned) => {
+                summary.snapshots_pruned = pruned;
+            }
+            Err(ReplicatorError::LeaseFenced) => return Err(ReplicatorError::LeaseFenced),
+            Err(_) => {}
+        }
 
         Ok(())
+    }
+
+    async fn max_remote_snap_gen(
+        &self,
+        epoch: u64,
+        holder_id: Uuid,
+    ) -> Result<u64, ReplicatorError> {
+        let snap_prefix = snapshots_prefix(epoch, holder_id);
+        let paths =
+            match with_remote_lane(RemoteLane::Foreground, self.remote.list(&snap_prefix)).await {
+                Ok(p) => p,
+                Err(RemoteError::NotFound(_)) => return Ok(0),
+                Err(e) => return Err(ReplicatorError::Remote(e)),
+            };
+        let mut max_gen = 0u64;
+        for path in &paths {
+            if let Some(g) = parse_snapshot_manifest_gen(epoch, holder_id, path)
+                .or_else(|| parse_snapshot_data_gen(epoch, holder_id, path))
+            {
+                max_gen = max_gen.max(g);
+            }
+        }
+        Ok(max_gen)
     }
 
     async fn run_offline_local_checkpoint(
@@ -1322,6 +1588,7 @@ impl Replicator {
         spawn_blocking_rep(move || {
             let _ = vfs.meta_store().checkpoint_truncate_quiesced()?;
             vfs.local_cache().reset_wal_progress_keep_needs_snapshot()?;
+            sweep_wal_stage_dir(vfs.local_cache().data_dir());
             Ok(())
         })
         .await?;
@@ -1344,15 +1611,21 @@ impl Replicator {
                 Err(e) => return Err(ReplicatorError::Remote(e)),
             };
 
-        let mut complete_gens: BTreeSet<u64> = BTreeSet::new();
+        let mut manifest_gens: BTreeSet<u64> = BTreeSet::new();
         let mut all_data_gens: BTreeSet<u64> = BTreeSet::new();
         for path in &paths {
             if let Some(snap_gen) = parse_snapshot_manifest_gen(epoch, holder_id, path) {
-                complete_gens.insert(snap_gen);
+                manifest_gens.insert(snap_gen);
             } else if let Some(snap_gen) = parse_snapshot_data_gen(epoch, holder_id, path) {
                 all_data_gens.insert(snap_gen);
             }
         }
+
+        // Only count generations that have BOTH `.manifest.json.enc` AND `.db.zst.enc` as complete.
+        let complete_gens: BTreeSet<u64> = manifest_gens
+            .intersection(&all_data_gens)
+            .copied()
+            .collect();
 
         if complete_gens.len() <= retain {
             return Ok(0);
@@ -1364,10 +1637,11 @@ impl Replicator {
         let old_complete: Vec<u64> = complete_vec[..cutoff_idx].to_vec();
 
         let mut gens_to_delete: BTreeSet<u64> = old_complete.iter().copied().collect();
-        // Also sweep any incomplete `.db.zst.enc` older than the oldest retained complete generation.
-        for snap_gen in all_data_gens {
-            if snap_gen < oldest_retained {
-                gens_to_delete.insert(snap_gen);
+        // Also sweep any incomplete `.db.zst.enc` or orphaned `.manifest.json.enc` older than the
+        // oldest retained complete generation.
+        for snap_gen in all_data_gens.union(&manifest_gens) {
+            if *snap_gen < oldest_retained {
+                gens_to_delete.insert(*snap_gen);
             }
         }
 
@@ -1380,8 +1654,9 @@ impl Replicator {
             match with_remote_lane(RemoteLane::Background, self.remote.list(&wal_prefix)).await {
                 Ok(bwal_paths) => {
                     for p in bwal_paths {
-                        let canonical = p.trim_start_matches('/').to_string();
-                        delete_paths.push(canonical);
+                        if let Some(seq) = parse_bwal_seq(epoch, holder_id, snap_gen, &p) {
+                            delete_paths.push(bwal_remote_path(epoch, holder_id, snap_gen, seq));
+                        }
                     }
                 }
                 Err(RemoteError::NotFound(_)) => {}
@@ -1436,12 +1711,13 @@ impl Replicator {
         .await
     }
 
-    fn current_wal_size(&self) -> u64 {
+    async fn current_wal_size(&self) -> Result<u64, ReplicatorError> {
         let wal_path = self.vfs.meta_store().wal_path();
-        fs::metadata(wal_path).map(|m| m.len()).unwrap_or(0)
+        spawn_blocking_rep(move || Ok(fs::metadata(wal_path).map(|m| m.len()).unwrap_or(0))).await
     }
 
-    /// Upload an immutable pre-encrypted buffer, reusing the exact same bytes/nonce on retries.
+    /// Upload an immutable pre-encrypted buffer, reusing the exact same bytes/nonce on retries
+    /// and re-verifying Lease uncached before each retry after a transport failure.
     async fn upload_with_retries(
         &self,
         remote_path: &str,
@@ -1452,6 +1728,9 @@ impl Replicator {
         let mut buf = Some(immutable_bytes);
 
         loop {
+            if attempt > 0 {
+                self.verify_lease(true).await?;
+            }
             let payload = if attempt < max_retries {
                 buf.as_ref().expect("buffer present").clone()
             } else {

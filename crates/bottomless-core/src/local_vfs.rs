@@ -66,6 +66,10 @@ struct HandleTable {
     /// Inodes currently undergoing hard deletion inside the writer batch until after
     /// `COMMIT` + `HotCache` invalidation (or `ROLLBACK`).
     deleting_inodes: HashMap<InodeId, usize>,
+    /// Brand-new regular-file inodes created by `op_create` that have not yet committed an
+    /// inline payload or closed cleanly at 0 bytes; if staged `> 4 KiB`, `ever_committed` is
+    /// set to `0` so crash recovery unlinks them rather than leaving a 0-byte shell.
+    freshly_created: HashSet<InodeId>,
 }
 
 impl HandleTable {
@@ -156,6 +160,18 @@ impl HandleTable {
                 self.deleting_inodes.remove(&inode);
             }
         }
+    }
+
+    fn mark_freshly_created(&mut self, inode: InodeId) {
+        self.freshly_created.insert(inode);
+    }
+
+    fn is_freshly_created(&self, inode: InodeId) -> bool {
+        self.freshly_created.contains(&inode)
+    }
+
+    fn clear_freshly_created(&mut self, inode: InodeId) {
+        self.freshly_created.remove(&inode);
     }
 }
 
@@ -255,6 +271,9 @@ impl LocalVfs {
     ) -> Result<Self, VfsError> {
         let now_ns = clock.now_ns();
         let local_cache = Arc::new(LocalCache::open(data_dir, now_ns)?);
+        // DESIGN.md §8: detect unexpected WAL salt/frame regression BEFORE `MetaStore::open`
+        // or mount-time crash recovery writes anything to `meta.db-wal`.
+        crate::replicator::check_startup_wal_divergence(data_dir, &local_cache)?;
         let cache = Arc::new(HotCache::new());
         let handles = Arc::new(RwLock::new(HandleTable::default()));
         let staging = Arc::new(StagingTable::new());
@@ -706,6 +725,7 @@ fn seal_due_inodes_impl(shared: &SealerShared) -> Result<usize, VfsError> {
 ///
 /// Returns `Ok(true)` if the seal committed, or `Ok(false)` if `meta.db` skipped sealing because
 /// the inode was unlinked (`nlink == 0`) or deleted concurrently.
+#[allow(clippy::too_many_arguments)]
 fn commit_seal_plan(
     meta: &MetaStore,
     local_cache: &LocalCache,
@@ -714,6 +734,7 @@ fn commit_seal_plan(
     plan: SealPlan,
     sync_mode: ChunkSyncMode,
     now_ns: i64,
+    mark_uncommitted: bool,
 ) -> Result<bool, VfsError> {
     let fdatasync_wal = stage.was_fsynced;
     let mtime_ns = stage.mtime_ns;
@@ -764,6 +785,7 @@ fn commit_seal_plan(
                 extents,
                 chunk_raw_lens,
                 fdatasync_wal,
+                mark_uncommitted,
             });
 
             match submit_res {
@@ -863,6 +885,7 @@ fn seal_single_inode(
             })?;
             hydrate_chunks_blocking(&hydrator, &[cid])
         })?;
+    let mark_uncommitted = shared.handles.read().is_freshly_created(inode);
     let committed = commit_seal_plan(
         &shared.meta,
         &shared.local_cache,
@@ -871,12 +894,14 @@ fn seal_single_inode(
         plan,
         effective_sync,
         now_ns,
+        mark_uncommitted,
     )?;
 
     if !committed {
         // Inode was unlinked while sealing: preserve `work/<inode>.dat` until final `release()`.
         return Ok(false);
     }
+    shared.handles.write().clear_freshly_created(inode);
 
     // DESIGN.md §5: unlink work/<inode>.dat ONLY AFTER the sealing commit lands in meta.db-wal!
     if let Some(done_stage) = guard.stage.take() {
@@ -973,6 +998,7 @@ fn recover_surviving_work_files(
             plan,
             ChunkSyncMode::Full,
             stage.mtime_ns,
+            false,
         )?;
         if committed {
             stage.remove_work_file();
@@ -1398,6 +1424,7 @@ impl Vfs for LocalVfs {
                 now_ns,
             })? {
                 WriteOutcome::Written(n) => {
+                    self.handles.write().clear_freshly_created(inode);
                     if let Some(sm) = self.space_manager() {
                         sm.record_inline_write_bytes(u64::from(n));
                     }
@@ -1443,7 +1470,7 @@ impl Vfs for LocalVfs {
         let now_ns = self.clock.now_ns();
         // `op_create` reserves the open-ref on the writer thread before any subsequent
         // `unlink`/`rename` can observe `open_count == 0`.
-        let created = match self.meta.submit(WriteOp::Create {
+        let (created, is_new) = match self.meta.submit(WriteOp::Create {
             parent,
             name: name_str.to_owned(),
             mode,
@@ -1451,9 +1478,14 @@ impl Vfs for LocalVfs {
             owner,
             now_ns,
         })? {
-            WriteOutcome::Attr(entry) => entry,
+            WriteOutcome::Created { entry, is_new } => (entry, is_new),
             _ => return Err(VfsError::Io("unexpected writer outcome for create".into())),
         };
+        if is_new {
+            self.handles
+                .write()
+                .mark_freshly_created(created.attr.inode);
+        }
 
         let mut attr = created.attr.clone();
         if flags.contains(OpenFlags::TRUNCATE) {
@@ -1708,11 +1740,14 @@ impl Vfs for LocalVfs {
                 // fdatasync(meta.db-wal) in O(1).
                 stage.sync_work_file()?;
                 stage.persist_stage_meta(&self.local_cache)?;
+                let mark_uncommitted = stage.staged_size > INLINE_MAX_BYTES as u64
+                    && self.handles.read().is_freshly_created(inode);
                 self.meta.submit(WriteOp::SyncStagedAttr {
                     inode,
                     size: stage.staged_size,
                     mtime_ns: stage.mtime_ns,
                     ctime_ns: stage.ctime_ns,
+                    mark_uncommitted,
                 })?;
             }
         }
@@ -1739,16 +1774,23 @@ impl Vfs for LocalVfs {
         self.locks.release_flock_handle(fh);
 
         if should_sweep {
+            self.handles.write().clear_freshly_created(inode);
             self.discard_stage_for_unlinked(inode);
             self.meta.submit(WriteOp::SweepIfUnlinked { inode })?;
             return Ok(());
         }
 
-        if last_writer_closed && let Some(slot) = self.staging.get_existing_slot(inode) {
-            let mut guard = slot.lock();
-            if let Some(stage) = guard.stage.as_mut() {
-                stage.seal_after_ns =
-                    Some(self.clock.now_ns().saturating_add(self.seal_debounce_ns));
+        if last_writer_closed {
+            if let Some(slot) = self.staging.get_existing_slot(inode) {
+                let mut guard = slot.lock();
+                if let Some(stage) = guard.stage.as_mut() {
+                    stage.seal_after_ns =
+                        Some(self.clock.now_ns().saturating_add(self.seal_debounce_ns));
+                } else {
+                    self.handles.write().clear_freshly_created(inode);
+                }
+            } else {
+                self.handles.write().clear_freshly_created(inode);
             }
         }
 

@@ -605,18 +605,49 @@ async fn mid_snapshot_crash_leaves_needs_full_snapshot_and_retains_only_two_comp
             .needs_full_snapshot
     );
 
-    // Restore from this state MUST ignore incomplete gen 2 and restore cleanly from gen 1 + its `.bwal`!
-    let restore_tmp = tempdir().unwrap();
-    let mut r_opts = RestoreOptions::new("mid-snap-restored", "memory://");
-    r_opts.config_dir = Some(restore_tmp.path().join("cfg"));
-    r_opts.data_dir = Some(restore_tmp.path().join("data"));
-    r_opts.recovery_key = Some(env.recovery_key.clone());
-    r_opts.settle_window = Duration::ZERO;
-    // Use a cloned remote snapshot (separate in-memory store? No, let's test restore after gen 3 completes,
-    // and verify here that completing gen 2 & gen 3 prunes gen 1 + gen 1's `.bwal`!).
+    // Restore from this state (against a cloned remote snapshot so we don't fence the active host)
+    // MUST ignore incomplete gen 2 and restore cleanly from gen 1 + its `.bwal`!
+    {
+        let snap_clone = OpenDalRemoteStore::in_memory().unwrap();
+        for prefix in [
+            "meta/",
+            "meta/leases/",
+            &format!("meta/epochs/000001_{}/snapshots/", env.holder_id),
+            &format!("meta/epochs/000001_{}/wal/000000000001/", env.holder_id),
+        ] {
+            if let Ok(paths) = env.remote.list(prefix).await {
+                for p in paths {
+                    let clean = p.trim_start_matches('/');
+                    let bytes = env.remote.get(clean).await.unwrap();
+                    snap_clone.put(clean, bytes).await.unwrap();
+                }
+            }
+        }
+        let mid_tmp = tempdir().unwrap();
+        let mut mid_opts = RestoreOptions::new("mid-snap-incomplete", "memory://")
+            .with_recovery_key(env.recovery_key.clone());
+        mid_opts.config_dir = Some(mid_tmp.path().join("cfg"));
+        mid_opts.data_dir = Some(mid_tmp.path().join("data"));
+        mid_opts.settle_window = Duration::ZERO;
+        let mid_report = restore_volume(mid_opts, &snap_clone, None, env.clock.as_ref())
+            .await
+            .unwrap();
+        assert_eq!(
+            mid_report.source_snap_gen, 1,
+            "restore must ignore incomplete gen 2 (missing manifest) and use gen 1"
+        );
+        assert_eq!(mid_report.replayed_bwals, 1);
+        let mid_vfs =
+            LocalVfs::open_with_keys(&mid_report.data_dir, env.keys.clone(), env.clock.clone())
+                .unwrap();
+        assert!(mid_vfs.lookup(ROOT_INODE, b"gen1.txt").is_ok());
+        assert!(mid_vfs.lookup(ROOT_INODE, b"gen1-wal.txt").is_ok());
+        assert!(mid_vfs.lookup(ROOT_INODE, b"gen2-incomplete.txt").is_err());
+    }
 
-    // Complete gen 2 cleanly on next run, then gen 3 cleanly -> gen 1 and its `.bwal` MUST be pruned!
-    assert_eq!(replicator.tick().await.unwrap().snapshot_uploaded, Some(2));
+    // Complete next snapshot cleanly on the active host: strictly monotonic `snap_gen` allocates
+    // gen 3 (never overwriting gen 2's remote `.db.zst.enc`), then gen 4 prunes gen 1 + incomplete gen 2!
+    assert_eq!(replicator.tick().await.unwrap().snapshot_uploaded, Some(3));
     assert!(
         !vfs.local_cache()
             .replication_state()
@@ -624,15 +655,15 @@ async fn mid_snapshot_crash_leaves_needs_full_snapshot_and_retains_only_two_comp
             .needs_full_snapshot
     );
 
-    create_and_write_file(&vfs, ROOT_INODE, "gen3.txt", b"gen3-data");
-    let s3 = replicator.force_snapshot().await.unwrap();
-    assert_eq!(s3.snapshot_uploaded, Some(3));
+    create_and_write_file(&vfs, ROOT_INODE, "gen4.txt", b"gen4-data");
+    let s4 = replicator.force_snapshot().await.unwrap();
+    assert_eq!(s4.snapshot_uploaded, Some(4));
     assert_eq!(
-        s3.snapshots_pruned, 1,
-        "gen 1 must be pruned once gen 2 & gen 3 are complete"
+        s4.snapshots_pruned, 1,
+        "gen 1 (plus incomplete gen 2) must be pruned once gen 3 & gen 4 are complete"
     );
 
-    // Gen 1 snapshot + manifest + `.bwal` are gone; gen 2 and gen 3 remain.
+    // Gen 1 snapshot + manifest + `.bwal` and incomplete gen 2 are gone; gen 3 and gen 4 remain.
     assert!(
         !env.remote
             .exists(&snapshot_manifest_path(1, env.holder_id, 1))
@@ -647,13 +678,13 @@ async fn mid_snapshot_crash_leaves_needs_full_snapshot_and_retains_only_two_comp
     );
     assert!(
         !env.remote
-            .exists(&bwal_remote_path(1, env.holder_id, 1, 1))
+            .exists(&snapshot_data_path(1, env.holder_id, 2))
             .await
             .unwrap()
     );
     assert!(
-        env.remote
-            .exists(&snapshot_manifest_path(1, env.holder_id, 2))
+        !env.remote
+            .exists(&bwal_remote_path(1, env.holder_id, 1, 1))
             .await
             .unwrap()
     );
@@ -663,12 +694,24 @@ async fn mid_snapshot_crash_leaves_needs_full_snapshot_and_retains_only_two_comp
             .await
             .unwrap()
     );
+    assert!(
+        env.remote
+            .exists(&snapshot_manifest_path(1, env.holder_id, 4))
+            .await
+            .unwrap()
+    );
 
-    // Restore now picks gen 3!
+    // Restore now picks gen 4!
+    let restore_tmp = tempdir().unwrap();
+    let mut r_opts = RestoreOptions::new("mid-snap-restored", "memory://")
+        .with_recovery_key(env.recovery_key.clone());
+    r_opts.config_dir = Some(restore_tmp.path().join("cfg"));
+    r_opts.data_dir = Some(restore_tmp.path().join("data"));
+    r_opts.settle_window = Duration::ZERO;
     let report = restore_volume(r_opts, env.remote.as_ref(), None, env.clock.as_ref())
         .await
         .unwrap();
-    assert_eq!(report.source_snap_gen, 3);
+    assert_eq!(report.source_snap_gen, 4);
     assert_eq!(report.new_epoch, 2);
 }
 
@@ -746,10 +789,10 @@ async fn restore_reconcile_rolls_back_otrunc_and_inline_to_chunk_crashes_and_unl
     // Restore onto a fresh host!
     let restore_tmp = tempdir().unwrap();
     let restored_data_dir = restore_tmp.path().join("restored_data");
-    let mut r_opts = RestoreOptions::new("reconcile-restored", "memory://");
+    let mut r_opts = RestoreOptions::new("reconcile-restored", "memory://")
+        .with_recovery_key(env.recovery_key.clone());
     r_opts.config_dir = Some(restore_tmp.path().join("cfg"));
     r_opts.data_dir = Some(restored_data_dir.clone());
-    r_opts.recovery_key = Some(env.recovery_key.clone());
     r_opts.settle_window = Duration::ZERO;
 
     let report = restore_volume(r_opts, env.remote.as_ref(), None, env.clock.as_ref())
@@ -827,10 +870,10 @@ async fn bwal_sequence_gap_fails_loud_and_succeeds_with_allow_partial_wal() {
 
     // Default restore MUST fail loud with `WalSequenceGap { expected: 2, found: 3 }`.
     let t1 = tempdir().unwrap();
-    let mut opts_strict = RestoreOptions::new("strict-restore", "memory://");
+    let mut opts_strict = RestoreOptions::new("strict-restore", "memory://")
+        .with_recovery_key(env.recovery_key.clone());
     opts_strict.config_dir = Some(t1.path().join("cfg"));
     opts_strict.data_dir = Some(t1.path().join("data"));
-    opts_strict.recovery_key = Some(env.recovery_key.clone());
     opts_strict.settle_window = Duration::ZERO;
     let err = restore_volume(opts_strict, env.remote.as_ref(), None, env.clock.as_ref())
         .await
@@ -848,10 +891,10 @@ async fn bwal_sequence_gap_fails_loud_and_succeeds_with_allow_partial_wal() {
 
     // With `allow_partial_wal = true`, restore replays seq 1, stops cleanly at gap 2, and succeeds!
     let t2 = tempdir().unwrap();
-    let mut opts_partial = RestoreOptions::new("partial-restore", "memory://");
+    let mut opts_partial = RestoreOptions::new("partial-restore", "memory://")
+        .with_recovery_key(env.recovery_key.clone());
     opts_partial.config_dir = Some(t2.path().join("cfg"));
     opts_partial.data_dir = Some(t2.path().join("data"));
-    opts_partial.recovery_key = Some(env.recovery_key.clone());
     opts_partial.allow_partial_wal = true;
     opts_partial.settle_window = Duration::ZERO;
     let report = restore_volume(opts_partial, env.remote.as_ref(), None, env.clock.as_ref())
@@ -1011,10 +1054,10 @@ async fn full_end_to_end_wipe_and_restore_preserves_all_posix_types_byte_for_byt
     // Restore onto a fresh local directory!
     let restore_tmp = tempdir().unwrap();
     let restored_data = restore_tmp.path().join("restored-data");
-    let mut r_opts = RestoreOptions::new("e2e-restored", "memory://");
+    let mut r_opts = RestoreOptions::new("e2e-restored", "memory://")
+        .with_recovery_key(env.recovery_key.clone());
     r_opts.config_dir = Some(restore_tmp.path().join("cfg"));
     r_opts.data_dir = Some(restored_data.clone());
-    r_opts.recovery_key = Some(env.recovery_key.clone());
     r_opts.settle_window = Duration::ZERO;
 
     let report = restore_volume(r_opts, env.remote.as_ref(), None, env.clock.as_ref())
@@ -1183,4 +1226,449 @@ fn restore_reconcile_is_atomic_and_recomputes_pack_live_counters() {
         .open(tmp.path().join("dummy"))
         .unwrap();
     f.write_all(b"ok").unwrap();
+}
+
+#[tokio::test]
+async fn chunk_to_inline_transition_crash_before_and_after_seal_inline() {
+    let env = setup_volume("chunk-to-inline").await;
+    let cfg = ReplicatorConfig {
+        retry_base_backoff: Duration::ZERO,
+        ..Default::default()
+    };
+    let (vfs, _lm, packer, replicator) = open_vfs_and_services(&env, cfg);
+
+    let orig_a = vec![0x31u8; 12 * 1024];
+    let orig_b = vec![0x32u8; 12 * 1024];
+    let inode_a = create_and_write_file(&vfs, ROOT_INODE, "shrink_unsealed.bin", &orig_a);
+    let inode_b = create_and_write_file(&vfs, ROOT_INODE, "shrink_sealed.bin", &orig_b);
+    packer.flush().await.unwrap();
+    replicator.flush().await.unwrap();
+
+    // File A: shrink `> 4 KiB` -> `<= 4 KiB` and `fsync()` WITHOUT sealing (simulating crash mid-truncate).
+    {
+        vfs.setattr(
+            inode_a,
+            SetAttr {
+                size: Some(0),
+                ..SetAttr::default()
+            },
+        )
+        .unwrap();
+        let h = vfs.open(inode_a, rw_flags()).unwrap();
+        vfs.write(h.fh, 0, b"tiny-unsealed").unwrap();
+        vfs.fsync(h.fh, false).unwrap();
+        // Keep handle open until WAL is shipped so it is NOT sealed.
+        // File B: shrink `> 4 KiB` -> `<= 4 KiB`, close, and seal inline cleanly!
+        vfs.setattr(
+            inode_b,
+            SetAttr {
+                size: Some(0),
+                ..SetAttr::default()
+            },
+        )
+        .unwrap();
+        let hb = vfs.open(inode_b, rw_flags()).unwrap();
+        vfs.write(hb.fh, 0, b"tiny-sealed-inline").unwrap();
+        vfs.release(hb.fh).unwrap();
+        vfs.seal_closed_staged_now().unwrap();
+
+        replicator.flush().await.unwrap();
+        vfs.release(h.fh).unwrap();
+    }
+    drop(vfs);
+
+    let restore_tmp = tempdir().unwrap();
+    let restored_data = restore_tmp.path().join("data");
+    let mut r_opts = RestoreOptions::new("chunk-to-inline-restored", "memory://")
+        .with_recovery_key(env.recovery_key.clone());
+    r_opts.config_dir = Some(restore_tmp.path().join("cfg"));
+    r_opts.data_dir = Some(restored_data.clone());
+    r_opts.settle_window = Duration::ZERO;
+    let _report = restore_volume(r_opts, env.remote.as_ref(), None, env.clock.as_ref())
+        .await
+        .unwrap();
+
+    let restored_meta = restored_data.join("meta.db");
+    // Unsealed shrink rolled back to committed `orig_a` byte-for-byte!
+    let got_a =
+        read_restored_file_bytes(&restored_meta, inode_a, &env.keys, env.remote.as_ref()).await;
+    assert_eq!(got_a, orig_a);
+    // Sealed inline shrink persisted cleanly as inline payload!
+    let got_b =
+        read_restored_file_bytes(&restored_meta, inode_b, &env.keys, env.remote.as_ref()).await;
+    assert_eq!(got_b, b"tiny-sealed-inline");
+}
+
+#[tokio::test]
+async fn unsealed_fsync_crash_ocreat_otrunc_unlink_and_committed_zero_byte_rollback() {
+    let env = setup_volume("ever-committed-semantics").await;
+    let cfg = ReplicatorConfig {
+        retry_base_backoff: Duration::ZERO,
+        ..Default::default()
+    };
+    let (vfs, _lm, packer, replicator) = open_vfs_and_services(&env, cfg);
+    let owner = PrincipalId {
+        uid: 1000,
+        gid: 1000,
+    };
+
+    // 1. Pre-existing committed 0-byte file (`touch .gitkeep`), closed cleanly at 0 bytes.
+    let gitkeep_inode = create_and_write_file(&vfs, ROOT_INODE, ".gitkeep", b"");
+    // 2. Pre-existing committed inline file.
+    let inline_inode = create_and_write_file(&vfs, ROOT_INODE, "notes.txt", b"committed-v1");
+    packer.flush().await.unwrap();
+    replicator.flush().await.unwrap();
+
+    // Grow `.gitkeep` to > 4 KiB and seal (WITHOUT packing) -> must roll back to 0 bytes, NOT unlink!
+    {
+        let h = vfs.open(gitkeep_inode, rw_flags()).unwrap();
+        vfs.write(h.fh, 0, &vec![0xAAu8; 8 * 1024]).unwrap();
+        vfs.release(h.fh).unwrap();
+    }
+    vfs.seal_closed_staged_now().unwrap();
+
+    // Grow `notes.txt` to > 4 KiB and call `fsync()` ONLY (unsealed: `size != committed_size, has_pending == 0`).
+    let h_notes = vfs.open(inline_inode, rw_flags()).unwrap();
+    vfs.write(h_notes.fh, 0, &vec![0xBBu8; 8 * 1024]).unwrap();
+    vfs.fsync(h_notes.fh, false).unwrap();
+
+    // Brand-new `O_CREAT | O_TRUNC` + `> 4 KiB` write + `fsync()` only (unsealed) -> must be unlinked!
+    let (_new_attr, h_new) = vfs
+        .create(
+            ROOT_INODE,
+            b"brand_new_trunc_fsync.bin",
+            0o644,
+            OpenFlags(OpenFlags::READ.0 | OpenFlags::WRITE.0 | OpenFlags::TRUNCATE.0),
+            owner,
+        )
+        .unwrap();
+    vfs.write(h_new.fh, 0, &vec![0xCCu8; 8 * 1024]).unwrap();
+    vfs.fsync(h_new.fh, false).unwrap();
+
+    replicator.flush().await.unwrap();
+    vfs.release(h_notes.fh).unwrap();
+    vfs.release(h_new.fh).unwrap();
+    drop(vfs);
+
+    let restore_tmp = tempdir().unwrap();
+    let restored_data = restore_tmp.path().join("data");
+    let mut r_opts = RestoreOptions::new("semantics-restored", "memory://")
+        .with_recovery_key(env.recovery_key.clone());
+    r_opts.config_dir = Some(restore_tmp.path().join("cfg"));
+    r_opts.data_dir = Some(restored_data.clone());
+    r_opts.settle_window = Duration::ZERO;
+    let report = restore_volume(r_opts, env.remote.as_ref(), None, env.clock.as_ref())
+        .await
+        .unwrap();
+
+    assert_eq!(
+        report.reconcile.unlinked_uncommitted_paths,
+        vec!["/brand_new_trunc_fsync.bin".to_string()],
+        "only the brand-new never-committed >4 KiB file should be unlinked; .gitkeep must be preserved!"
+    );
+
+    let restored_meta = restored_data.join("meta.db");
+    let got_gitkeep = read_restored_file_bytes(
+        &restored_meta,
+        gitkeep_inode,
+        &env.keys,
+        env.remote.as_ref(),
+    )
+    .await;
+    assert_eq!(got_gitkeep, b"");
+
+    let got_notes =
+        read_restored_file_bytes(&restored_meta, inline_inode, &env.keys, env.remote.as_ref())
+            .await;
+    assert_eq!(got_notes, b"committed-v1");
+}
+
+#[tokio::test]
+async fn startup_wal_divergence_detected_before_meta_store_writes_on_reopen() {
+    let env = setup_volume("startup-diverge").await;
+    let cfg = ReplicatorConfig {
+        retry_base_backoff: Duration::ZERO,
+        ..Default::default()
+    };
+    {
+        let (vfs, _lm, _packer, replicator) = open_vfs_and_services(&env, cfg.clone());
+        assert_eq!(replicator.flush().await.unwrap().snapshot_uploaded, Some(1));
+        create_and_write_file(&vfs, ROOT_INODE, "a.txt", b"alpha");
+        assert_eq!(replicator.flush().await.unwrap().bwal_uploaded, Some(1));
+        assert!(
+            !vfs.local_cache()
+                .replication_state()
+                .unwrap()
+                .needs_full_snapshot
+        );
+    }
+
+    // Simulate power-loss WAL truncation/regression while unmounted!
+    let wal_path = env.data_dir.join("meta.db-wal");
+    fs::write(&wal_path, b"").unwrap();
+
+    // Reopen `LocalVfs`: `check_startup_wal_divergence` MUST run BEFORE `MetaStore::open`
+    // and immediately persist `needs_full_snapshot = 1` in `local.db`!
+    let (vfs, _lm, _packer, replicator) = open_vfs_and_services(&env, cfg);
+    assert!(
+        vfs.local_cache()
+            .replication_state()
+            .unwrap()
+            .needs_full_snapshot,
+        "startup WAL divergence check must persist needs_full_snapshot = 1 before any writes"
+    );
+
+    // Next replicator tick ships a fresh full snapshot gen 2 and clears `needs_full_snapshot`.
+    let summary = replicator.tick().await.unwrap();
+    assert_eq!(summary.snapshot_uploaded, Some(2));
+    assert!(
+        !vfs.local_cache()
+            .replication_state()
+            .unwrap()
+            .needs_full_snapshot
+    );
+}
+
+#[tokio::test]
+async fn offline_between_32_and_64mib_does_not_checkpoint_flush_fails_and_6h_interval_snapshots() {
+    let env = setup_volume("thresholds-and-6h").await;
+    let cfg = ReplicatorConfig {
+        retry_base_backoff: Duration::ZERO,
+        online_checkpoint_wal_bytes: 32 * 1024,
+        offline_checkpoint_wal_bytes: 512 * 1024,
+        online_checkpoint_interval_ns: 6 * 3600 * 1_000_000_000,
+        ..Default::default()
+    };
+    let (vfs, _lm, _packer, replicator) = open_vfs_and_services(&env, cfg.clone());
+    assert_eq!(replicator.flush().await.unwrap().snapshot_uploaded, Some(1));
+
+    // Grow WAL into the `32..512 KiB` band (above online threshold, below offline threshold).
+    for i in 0..4 {
+        create_and_write_file(&vfs, ROOT_INODE, &format!("mid-{i:02}.txt"), &[b'm'; 2048]);
+    }
+    let wal_path = vfs.meta_store().wal_path();
+    let wal_len = fs::metadata(&wal_path).unwrap().len();
+    assert!(
+        (32 * 1024..512 * 1024).contains(&wal_len),
+        "expected WAL in 32..512 KiB band, got {wal_len}"
+    );
+
+    let offline_remote = Arc::new(OfflineRemoteStore);
+    let offline_lm = Arc::new(
+        LeaseManager::open(
+            &env.data_dir,
+            offline_remote.clone(),
+            env.volume_id,
+            env.keys.clone(),
+            env.clock.clone(),
+        )
+        .unwrap(),
+    );
+    let offline_rep = Replicator::new(vfs.clone(), offline_remote, offline_lm, cfg);
+
+    // Offline `tick()` below offline threshold MUST return Err and NOT truncate WAL!
+    assert!(offline_rep.tick().await.is_err());
+    assert_eq!(fs::metadata(&wal_path).unwrap().len(), wal_len);
+
+    // Offline `flush()` MUST ALWAYS return Err even when WAL exceeds offline threshold!
+    let offline_flush_rep = Replicator::new(
+        vfs.clone(),
+        Arc::new(OfflineRemoteStore),
+        Arc::new(
+            LeaseManager::open(
+                &env.data_dir,
+                Arc::new(OfflineRemoteStore),
+                env.volume_id,
+                env.keys.clone(),
+                env.clock.clone(),
+            )
+            .unwrap(),
+        ),
+        ReplicatorConfig {
+            online_checkpoint_wal_bytes: 16 * 1024,
+            offline_checkpoint_wal_bytes: 16 * 1024,
+            ..Default::default()
+        },
+    );
+    assert!(
+        offline_flush_rep.flush().await.is_err(),
+        "Replicator::flush() must never silently return Ok on offline remote failure"
+    );
+
+    // Online `tick()` hits the 32 KiB online threshold and uploads gen 2.
+    assert_eq!(replicator.tick().await.unwrap().snapshot_uploaded, Some(2));
+
+    // Advance ManualClock by 6 hours with tiny WAL -> triggers periodic 6h snapshot gen 3!
+    create_and_write_file(&vfs, ROOT_INODE, "tiny.txt", b"hi");
+    env.clock.advance_ns(6 * 3600 * 1_000_000_000);
+    assert_eq!(replicator.tick().await.unwrap().snapshot_uploaded, Some(3));
+
+    // Cross-tick `.bwal` staging in `wal_stage/`: fail all retries on tick 1, then succeed on tick 2
+    // and verify the EXACT SAME encrypted `.bwal` bytes (same nonce) were sent on both ticks!
+    create_and_write_file(&vfs, ROOT_INODE, "staged.txt", b"cross-tick");
+    let no_retry_rep = Replicator::new(
+        vfs.clone(),
+        env.remote.clone(),
+        Arc::new(
+            LeaseManager::open(
+                &env.data_dir,
+                env.remote.clone(),
+                env.volume_id,
+                env.keys.clone(),
+                env.clock.clone(),
+            )
+            .unwrap(),
+        ),
+        ReplicatorConfig {
+            max_upload_retries: 0,
+            retry_base_backoff: Duration::ZERO,
+            ..Default::default()
+        },
+    );
+    env.remote.clear_recorded_puts();
+    env.remote.fail_next_puts(1);
+    assert!(no_retry_rep.flush().await.is_err());
+    assert_eq!(no_retry_rep.flush().await.unwrap().bwal_uploaded, Some(1));
+    let puts = env.remote.recorded_puts();
+    assert_eq!(puts.len(), 2);
+    assert_eq!(puts[0].0, puts[1].0);
+    assert_eq!(
+        puts[0].1, puts[1].1,
+        "wal_stage must reuse the exact encrypted .bwal buffer across separate tick/flush calls"
+    );
+}
+
+#[tokio::test]
+async fn concurrent_read_pool_quiescing_tampered_manifest_and_pinned_shared_chunk_reconcile() {
+    let env = setup_volume("quiesce-and-tamper").await;
+    let cfg = ReplicatorConfig {
+        retry_base_backoff: Duration::ZERO,
+        ..Default::default()
+    };
+    let (vfs, _lm, _packer, replicator) = open_vfs_and_services(&env, cfg);
+
+    // 1. Verify RestoreOptions Debug redacts recovery_key.
+    let dbg_opts = RestoreOptions::new("r", "memory://").with_recovery_key(&env.recovery_key);
+    let dbg_str = format!("{dbg_opts:?}");
+    assert!(dbg_str.contains("[REDACTED]"));
+    assert!(!dbg_str.contains(&env.recovery_key));
+
+    // 2. Concurrent `ReadPool` readers running while `checkpoint_truncate_quiesced()` executes.
+    let inode = create_and_write_file(&vfs, ROOT_INODE, "busy.txt", b"read-me");
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_r = stop.clone();
+    let vfs_r = vfs.clone();
+    let reader = std::thread::spawn(move || {
+        while !stop_r.load(std::sync::atomic::Ordering::Relaxed) {
+            let _ = vfs_r.meta_store().read_inline_payload(inode);
+        }
+    });
+    let cp = vfs.meta_store().checkpoint_truncate_quiesced().unwrap();
+    assert_eq!(cp.busy, 0);
+    assert_eq!(cp.log, cp.checkpointed);
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    reader.join().unwrap();
+
+    // 3. Ship a snapshot, then tamper `meta/volume.json` MAC and verify `restore_volume` rejects it.
+    assert_eq!(replicator.flush().await.unwrap().snapshot_uploaded, Some(1));
+    let mut raw_manifest: serde_json::Value = serde_json::from_slice(
+        &env.remote
+            .get(bottomless_core::manifest::MANIFEST_REMOTE_PATH)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    raw_manifest["key_check_tag"] = serde_json::Value::String("00".repeat(32));
+    env.remote
+        .put(
+            bottomless_core::manifest::MANIFEST_REMOTE_PATH,
+            serde_json::to_vec(&raw_manifest).unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let tamper_tmp = tempdir().unwrap();
+    let mut t_opts =
+        RestoreOptions::new("tampered", "memory://").with_recovery_key(env.recovery_key.clone());
+    t_opts.config_dir = Some(tamper_tmp.path().join("cfg"));
+    t_opts.data_dir = Some(tamper_tmp.path().join("data"));
+    t_opts.settle_window = Duration::ZERO;
+    let err = restore_volume(t_opts, env.remote.as_ref(), None, env.clock.as_ref())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, RestoreError::Manifest(_)));
+
+    // 4. `restore_reconcile` with `pinned_refcount > 0` and shared-chunk `refcount == 2`
+    //    (1 committed extent + 1 pending extent) decrements both counters accurately!
+    let tmp = tempdir().unwrap();
+    let db_path = tmp.path().join("meta.db");
+    let mut conn = bottomless_core::db::init_meta_db(
+        &db_path,
+        VolumeId::new_v4(),
+        CasePolicy::Sensitive,
+        1000,
+        true,
+    )
+    .unwrap();
+    let pack_id = [0x11u8; 16];
+    let shared_chunk = [0x22u8; 32];
+    conn.execute(
+        "INSERT INTO packs (pack_id, created_epoch, total_bytes, payload_raw_bytes, live_raw_bytes, live_chunks, state, created_at_ns)
+         VALUES (?1, 1, 5000, 4096, 4096, 1, 0, 1000)",
+        [pack_id.as_slice()],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO chunks (chunk_id, raw_len, refcount, pinned_refcount, pack_id, pack_offset, pack_enc_len, compression)
+         VALUES (?1, 4096, 2, 2, ?2, 32, 4100, 0)",
+        rusqlite::params![shared_chunk.as_slice(), pack_id.as_slice()],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO inodes (inode, kind, mode, uid, gid, nlink, size, committed_size, committed_mtime_ns,
+                             committed_storage_kind, ever_committed, has_pending, pending_size, pending_mtime_ns,
+                             pending_generation, write_generation, atime_ns, mtime_ns, ctime_ns, crtime_ns,
+                             flags, pin_count, generation)
+         VALUES (20, 1, 420, 0, 0, 1, 8192, 4096, 1000, 1, 1, 1, 8192, 2000, 1, 2, 1000, 2000, 2000, 1000, 0, 1, 1)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO dentries (cookie, parent_inode, name, name_folded, child_inode, child_kind)
+         VALUES (1, 1, 'pinned.bin', 'pinned.bin', 20, 1)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO file_extents (inode, logical_offset, length, chunk_id, chunk_offset)
+         VALUES (20, 0, 4096, ?1, 0)",
+        [shared_chunk.as_slice()],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO pending_file_extents (inode, pending_generation, logical_offset, length, chunk_id, chunk_offset)
+         VALUES (20, 1, 0, 4096, ?1, 0)",
+        [shared_chunk.as_slice()],
+    )
+    .unwrap();
+
+    let rec = restore_reconcile(&mut conn).unwrap();
+    assert_eq!(rec.rolled_back_inodes, 1);
+    assert_eq!(rec.dropped_pending_extents, 1);
+    let (rc, prc): (i64, i64) = conn
+        .query_row(
+            "SELECT refcount, pinned_refcount FROM chunks WHERE chunk_id = ?1",
+            [shared_chunk.as_slice()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((rc, prc), (1, 1));
+    let (live_chunks, live_raw): (i64, i64) = conn
+        .query_row(
+            "SELECT live_chunks, live_raw_bytes FROM packs WHERE pack_id = ?1",
+            [pack_id.as_slice()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((live_chunks, live_raw), (1, 4096));
 }

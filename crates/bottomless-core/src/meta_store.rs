@@ -307,6 +307,7 @@ pub enum WriteOp {
         size: u64,
         mtime_ns: i64,
         ctime_ns: i64,
+        mark_uncommitted: bool,
     },
     SealChunks {
         inode: InodeId,
@@ -317,6 +318,7 @@ pub enum WriteOp {
         extents: Vec<FileExtent>,
         chunk_raw_lens: Vec<(ChunkId, u64)>,
         fdatasync_wal: bool,
+        mark_uncommitted: bool,
     },
     SealInline {
         inode: InodeId,
@@ -347,6 +349,10 @@ pub enum WriteOp {
 pub enum WriteOutcome {
     Unit,
     Attr(CachedInode),
+    Created {
+        entry: CachedInode,
+        is_new: bool,
+    },
     Written(u32),
     /// Sealing was skipped because the inode was unlinked (`nlink == 0`) or deleted before commit.
     SkippedUnlinked,
@@ -358,6 +364,7 @@ pub enum WriteOutcome {
     PinOp(PinOpOutcome),
     PinPropagationBatch(PinPropagationBatchOutcome),
     CheckpointTruncated(CheckpointResult),
+    FsyncWalLen(u64),
 }
 
 enum CacheMutation {
@@ -981,10 +988,15 @@ impl MetaStore {
         Ok(out)
     }
 
-    /// Force `fdatasync(meta.db-wal)` via the dedicated writer thread.
-    pub fn fsync_wal(&self) -> Result<(), VfsError> {
-        let _ = self.submit(WriteOp::FsyncWal)?;
-        Ok(())
+    /// Force `fdatasync(meta.db-wal)` via the dedicated writer thread and return the exact
+    /// synced WAL byte length captured on the writer thread immediately after `sync_data()`.
+    pub fn fsync_wal(&self) -> Result<u64, VfsError> {
+        match self.submit(WriteOp::FsyncWal)? {
+            WriteOutcome::FsyncWalLen(len) => Ok(len),
+            _ => Err(VfsError::Io(
+                "unexpected writer outcome for fsync_wal".into(),
+            )),
+        }
     }
 
     /// Execute the DESIGN.md §8 quiesced `PRAGMA wal_checkpoint(TRUNCATE)` barrier:
@@ -1317,12 +1329,18 @@ fn wal_path_for(meta_db_path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
-fn fdatasync_wal(wal_path: &Path) -> Result<(), VfsError> {
+fn fdatasync_wal(wal_path: &Path) -> Result<u64, VfsError> {
     match OpenOptions::new().read(true).write(true).open(wal_path) {
-        Ok(file) => file
-            .sync_data()
-            .map_err(|e| VfsError::Io(format!("fdatasync(meta.db-wal) failed: {e}"))),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Ok(file) => {
+            file.sync_data()
+                .map_err(|e| VfsError::Io(format!("fdatasync(meta.db-wal) failed: {e}")))?;
+            let len = file
+                .metadata()
+                .map_err(|e| VfsError::Io(format!("stat(meta.db-wal) failed: {e}")))?
+                .len();
+            Ok(len)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
         Err(e) => Err(VfsError::Io(format!("open(meta.db-wal) failed: {e}"))),
     }
 }
@@ -1407,7 +1425,7 @@ fn execute_barrier_task(
     task: WriteTask,
 ) {
     let res = match task.op {
-        WriteOp::FsyncWal => fdatasync_wal(wal_path).map(|()| WriteOutcome::Unit),
+        WriteOp::FsyncWal => fdatasync_wal(wal_path).map(WriteOutcome::FsyncWalLen),
         WriteOp::CheckpointTruncate => {
             let _guard = checkpoint_guard.write();
             conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
@@ -1507,7 +1525,11 @@ fn execute_group_commit_batch(
                     let rb_err = conn
                         .execute_batch(&format!("ROLLBACK TO {sp}; RELEASE {sp}"))
                         .err();
-                    if is_create && let WriteOutcome::Attr(ref created) = op_ok.outcome {
+                    if is_create
+                        && let WriteOutcome::Created {
+                            entry: ref created, ..
+                        } = op_ok.outcome
+                    {
                         (handle_hooks.cancel_reservation)(created.attr.inode);
                     }
                     for inode in op_deletes.lock().drain(..) {
@@ -1522,7 +1544,11 @@ fn execute_group_commit_batch(
                         break;
                     }
                 } else {
-                    if is_create && let WriteOutcome::Attr(ref created) = op_ok.outcome {
+                    if is_create
+                        && let WriteOutcome::Created {
+                            entry: ref created, ..
+                        } = op_ok.outcome
+                    {
                         create_reservations.push(created.attr.inode);
                     }
                     if task_needs_wal_sync {
@@ -1925,7 +1951,15 @@ fn execute_write_op(
             size,
             mtime_ns,
             ctime_ns,
-        } => no_dead(op_sync_staged_attr(conn, inode, size, mtime_ns, ctime_ns)),
+            mark_uncommitted,
+        } => no_dead(op_sync_staged_attr(
+            conn,
+            inode,
+            size,
+            mtime_ns,
+            ctime_ns,
+            mark_uncommitted,
+        )),
         WriteOp::SealChunks {
             inode,
             size,
@@ -1935,6 +1969,7 @@ fn execute_write_op(
             extents,
             chunk_raw_lens,
             fdatasync_wal: _,
+            mark_uncommitted,
         } => op_seal_chunks(
             conn,
             inode,
@@ -1944,6 +1979,7 @@ fn execute_write_op(
             now_ns,
             &extents,
             &chunk_raw_lens,
+            mark_uncommitted,
         ),
         WriteOp::SealInline {
             inode,
@@ -2642,9 +2678,26 @@ fn op_create(
         let existing_entry = query_inode(conn, child_inode)?.ok_or(VfsError::NotFound)?;
         let (outcome, mutations) =
             if flags.contains(OpenFlags::TRUNCATE) && !existing_entry.is_chunked() {
-                op_truncate_on_open(conn, child_inode, now_ns)?
+                let (trunc_out, muts) = op_truncate_on_open(conn, child_inode, now_ns)?;
+                let entry = match trunc_out {
+                    WriteOutcome::Attr(e) => e,
+                    _ => existing_entry,
+                };
+                (
+                    WriteOutcome::Created {
+                        entry,
+                        is_new: false,
+                    },
+                    muts,
+                )
             } else {
-                (WriteOutcome::Attr(existing_entry), Vec::new())
+                (
+                    WriteOutcome::Created {
+                        entry: existing_entry,
+                        is_new: false,
+                    },
+                    Vec::new(),
+                )
             };
         (handle_hooks.reserve_on_create)(child_inode);
         return Ok((outcome, mutations));
@@ -2731,7 +2784,13 @@ fn op_create(
         CacheMutation::UpdateInode(parent_entry),
         CacheMutation::UpdateDentry(parent, folded, Some((inode, NodeKind::RegularFile))),
     ];
-    Ok((WriteOutcome::Attr(created), mutations))
+    Ok((
+        WriteOutcome::Created {
+            entry: created,
+            is_new: true,
+        },
+        mutations,
+    ))
 }
 
 fn op_mkdir(
@@ -3874,14 +3933,23 @@ fn op_sync_staged_attr(
     size: u64,
     mtime_ns: i64,
     ctime_ns: i64,
+    mark_uncommitted: bool,
 ) -> Result<(WriteOutcome, Vec<CacheMutation>), VfsError> {
     let mut entry = query_inode(conn, inode)?.ok_or(VfsError::NotFound)?;
     // DESIGN.md §5: fsync() updates inodes (size, mtime_ns, ctime_ns) WITHOUT mutating committed_*.
-    conn.execute(
-        "UPDATE inodes SET size = ?1, mtime_ns = ?2, ctime_ns = ?3 WHERE inode = ?4",
-        params![size as i64, mtime_ns, ctime_ns, inode.0 as i64],
-    )
-    .map_err(sqlite_err)?;
+    if mark_uncommitted {
+        conn.execute(
+            "UPDATE inodes SET size = ?1, mtime_ns = ?2, ctime_ns = ?3, ever_committed = 0 WHERE inode = ?4",
+            params![size as i64, mtime_ns, ctime_ns, inode.0 as i64],
+        )
+        .map_err(sqlite_err)?;
+    } else {
+        conn.execute(
+            "UPDATE inodes SET size = ?1, mtime_ns = ?2, ctime_ns = ?3 WHERE inode = ?4",
+            params![size as i64, mtime_ns, ctime_ns, inode.0 as i64],
+        )
+        .map_err(sqlite_err)?;
+    }
     entry.attr.size = size;
     entry.attr.mtime_ns = mtime_ns;
     entry.attr.ctime_ns = ctime_ns;
@@ -3901,6 +3969,7 @@ fn op_seal_chunks(
     now_ns: i64,
     extents: &[FileExtent],
     chunk_raw_lens: &[(ChunkId, u64)],
+    mark_uncommitted: bool,
 ) -> ExecOpResult {
     struct SealInodeRow {
         nlink: i64,
@@ -3909,8 +3978,6 @@ fn op_seal_chunks(
         write_gen: i64,
         has_pending: i64,
         prev_pending_size: i64,
-        committed_size: i64,
-        committed_storage_kind: i64,
         ever_committed: i64,
     }
 
@@ -3918,7 +3985,7 @@ fn op_seal_chunks(
     let row: Option<SealInodeRow> = conn
         .query_row(
             "SELECT nlink, pending_generation, pin_count, write_generation, has_pending, pending_size,
-                    committed_size, committed_storage_kind, ever_committed
+                    ever_committed
              FROM inodes WHERE inode = ?1",
             [id],
             |r| {
@@ -3929,9 +3996,7 @@ fn op_seal_chunks(
                     write_gen: r.get(3)?,
                     has_pending: r.get(4)?,
                     prev_pending_size: r.get(5)?,
-                    committed_size: r.get(6)?,
-                    committed_storage_kind: r.get(7)?,
-                    ever_committed: r.get(8)?,
+                    ever_committed: r.get(6)?,
                 })
             },
         )
@@ -3945,8 +4010,6 @@ fn op_seal_chunks(
         write_gen,
         has_pending,
         prev_pending_size,
-        committed_size,
-        committed_storage_kind,
         ever_committed,
     }) = row
     else {
@@ -4106,20 +4169,7 @@ fn op_seal_chunks(
         }
     }
 
-    // A brand-new regular file created empty and written directly `> 4 KiB` without ever
-    // having a committed inline payload or prior packed commit has `ever_committed = 0`
-    // until its first Pack promotes (so `restore_reconcile` unlinks it rather than leaving
-    // a bogus 0-byte shell).
-    let new_ever_committed: i64 = if ever_committed != 0
-        && committed_size == 0
-        && committed_storage_kind == STORAGE_KIND_INLINE
-        && write_gen == 0
-        && has_pending == 0
-    {
-        0
-    } else {
-        ever_committed
-    };
+    let new_ever_committed: i64 = if mark_uncommitted { 0 } else { ever_committed };
 
     // Update inode pending metadata; leave committed_*, file_extents, inline_payloads UNTOUCHED.
     conn.execute(
