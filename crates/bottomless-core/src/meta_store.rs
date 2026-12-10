@@ -24,9 +24,17 @@ pub const MAX_GROUP_COMMIT_BATCH: usize = 64;
 /// Maximum number of read-only SQLite connections in the pool (DESIGN.md §3.3).
 pub const MAX_READ_POOL_SIZE: usize = 8;
 
-/// Callback used by the writer thread to check whether an inode currently has
-/// any open file handles (preventing premature deletion of open-unlinked inodes).
-pub type OpenInodeCheck = Arc<dyn Fn(InodeId) -> bool + Send + Sync>;
+/// Callback used by the writer thread to atomically check whether an inode has
+/// open handles/reservations and mark it for sweep on final close if so.
+pub type RetainIfOpen = Arc<dyn Fn(InodeId) -> bool + Send + Sync>;
+
+/// Callbacks synchronizing open-inode reservations between the writer thread and `HandleTable`.
+#[derive(Clone)]
+pub struct HandleHooks {
+    pub retain_if_open: RetainIfOpen,
+    pub reserve_on_create: Arc<dyn Fn(InodeId) + Send + Sync>,
+    pub cancel_reservation: Arc<dyn Fn(InodeId) + Send + Sync>,
+}
 
 /// Read-only connection pool over `meta.db`.
 pub struct ReadPool {
@@ -234,7 +242,7 @@ impl MetaStore {
     pub fn open(
         data_dir: &Path,
         cache: Arc<HotCache>,
-        is_inode_open: OpenInodeCheck,
+        handle_hooks: HandleHooks,
     ) -> Result<Self, VfsError> {
         let meta_db_path = data_dir.join("meta.db");
         let mut writer_conn =
@@ -267,7 +275,7 @@ impl MetaStore {
                     wal_path,
                     case_policy,
                     writer_cache,
-                    is_inode_open,
+                    handle_hooks,
                     writer_batches,
                     rx,
                 );
@@ -363,6 +371,9 @@ impl MetaStore {
     }
 
     pub fn readdir(&self, parent: InodeId, offset: u64) -> Result<Vec<DirEntry>, VfsError> {
+        if offset >= i64::MAX as u64 {
+            return Ok(Vec::new());
+        }
         let conn = self.read_pool.checkout();
         let mut stmt = conn
             .prepare_cached(
@@ -397,6 +408,9 @@ impl MetaStore {
     }
 
     pub fn readdirplus(&self, parent: InodeId, offset: u64) -> Result<Vec<DirEntryPlus>, VfsError> {
+        if offset >= i64::MAX as u64 {
+            return Ok(Vec::new());
+        }
         let conn = self.read_pool.checkout();
         let mut stmt = conn
             .prepare_cached(
@@ -595,7 +609,7 @@ fn writer_loop(
     wal_path: PathBuf,
     case_policy: CasePolicy,
     cache: Arc<HotCache>,
-    is_inode_open: OpenInodeCheck,
+    handle_hooks: HandleHooks,
     commit_batches: Arc<AtomicU64>,
     rx: Receiver<WriteTask>,
 ) {
@@ -627,7 +641,7 @@ fn writer_loop(
             &conn,
             case_policy,
             &cache,
-            &is_inode_open,
+            &handle_hooks,
             &commit_batches,
             &mut batch,
         );
@@ -643,7 +657,7 @@ fn execute_group_commit_batch(
     conn: &Connection,
     case_policy: CasePolicy,
     cache: &HotCache,
-    is_inode_open: &OpenInodeCheck,
+    handle_hooks: &HandleHooks,
     commit_batches: &AtomicU64,
     batch: &mut Vec<WriteTask>,
 ) {
@@ -657,33 +671,88 @@ fn execute_group_commit_batch(
 
     let mut outcomes: Vec<(WriteReply, WriteResult)> = Vec::with_capacity(batch.len());
     let mut mutations: Vec<CacheMutation> = Vec::new();
+    let mut create_reservations: Vec<InodeId> = Vec::new();
+    let mut fatal_abort: Option<String> = None;
 
-    for (idx, task) in batch.drain(..).enumerate() {
+    let mut iter = batch.drain(..).enumerate();
+    for (idx, task) in iter.by_ref() {
         let sp = format!("sp_{idx}");
         if let Err(e) = conn.execute_batch(&format!("SAVEPOINT {sp}")) {
+            if conn.is_autocommit() {
+                outcomes.push((task.reply, Err(sqlite_err(e))));
+                fatal_abort = Some("outer transaction aborted during savepoint".into());
+                break;
+            }
             outcomes.push((task.reply, Err(sqlite_err(e))));
             continue;
         }
 
-        match execute_write_op(conn, case_policy, is_inode_open, task.op) {
+        let is_create = matches!(task.op, WriteOp::Create { .. });
+        match execute_write_op(conn, case_policy, handle_hooks, task.op) {
             Ok((outcome, mut op_mutations)) => {
                 if let Err(e) = conn.execute_batch(&format!("RELEASE {sp}")) {
-                    let _ = conn.execute_batch(&format!("ROLLBACK TO {sp}; RELEASE {sp}"));
-                    outcomes.push((task.reply, Err(sqlite_err(e))));
+                    let msg = e.to_string();
+                    let rb_err = conn
+                        .execute_batch(&format!("ROLLBACK TO {sp}; RELEASE {sp}"))
+                        .err();
+                    if is_create && let WriteOutcome::Attr(ref created) = outcome {
+                        (handle_hooks.cancel_reservation)(created.attr.inode);
+                    }
+                    outcomes.push((
+                        task.reply,
+                        Err(VfsError::Io(format!("sqlite error: {msg}"))),
+                    ));
+                    if conn.is_autocommit() || rb_err.is_some() {
+                        fatal_abort = Some(format!("savepoint release failed: {msg}"));
+                        break;
+                    }
                 } else {
+                    if is_create && let WriteOutcome::Attr(ref created) = outcome {
+                        create_reservations.push(created.attr.inode);
+                    }
                     mutations.append(&mut op_mutations);
                     outcomes.push((task.reply, Ok(outcome)));
                 }
             }
             Err(err) => {
-                let _ = conn.execute_batch(&format!("ROLLBACK TO {sp}; RELEASE {sp}"));
+                let rb_err = conn
+                    .execute_batch(&format!("ROLLBACK TO {sp}; RELEASE {sp}"))
+                    .err();
                 outcomes.push((task.reply, Err(err)));
+                if conn.is_autocommit() || rb_err.is_some() {
+                    let msg = rb_err
+                        .map(|e| e.to_string())
+                        .unwrap_or_else(|| "outer transaction aborted by sqlite".into());
+                    fatal_abort = Some(msg);
+                    break;
+                }
             }
         }
     }
 
+    if let Some(reason) = fatal_abort {
+        if !conn.is_autocommit() {
+            let _ = conn.execute_batch("ROLLBACK");
+        }
+        for inode in create_reservations {
+            (handle_hooks.cancel_reservation)(inode);
+        }
+        for (reply, _) in outcomes {
+            let _ = reply.send(Err(VfsError::Io(reason.clone())));
+        }
+        for (_, task) in iter {
+            let _ = task.reply.send(Err(VfsError::Io(reason.clone())));
+        }
+        return;
+    }
+
     if let Err(e) = conn.execute_batch("COMMIT") {
-        let _ = conn.execute_batch("ROLLBACK");
+        if !conn.is_autocommit() {
+            let _ = conn.execute_batch("ROLLBACK");
+        }
+        for inode in create_reservations {
+            (handle_hooks.cancel_reservation)(inode);
+        }
         let msg = e.to_string();
         for (reply, _) in outcomes {
             let _ = reply.send(Err(VfsError::Io(msg.clone())));
@@ -712,7 +781,7 @@ fn execute_group_commit_batch(
 fn execute_write_op(
     conn: &Connection,
     case_policy: CasePolicy,
-    is_inode_open: &OpenInodeCheck,
+    handle_hooks: &HandleHooks,
     op: WriteOp,
 ) -> Result<(WriteOutcome, Vec<CacheMutation>), VfsError> {
     match op {
@@ -723,7 +792,17 @@ fn execute_write_op(
             flags,
             owner,
             now_ns,
-        } => op_create(conn, case_policy, parent, &name, mode, flags, owner, now_ns),
+        } => op_create(
+            conn,
+            case_policy,
+            handle_hooks,
+            parent,
+            &name,
+            mode,
+            flags,
+            owner,
+            now_ns,
+        ),
         WriteOp::Mkdir {
             parent,
             name,
@@ -748,12 +827,26 @@ fn execute_write_op(
             parent,
             name,
             now_ns,
-        } => op_unlink(conn, case_policy, is_inode_open, parent, &name, now_ns),
+        } => op_unlink(
+            conn,
+            case_policy,
+            &handle_hooks.retain_if_open,
+            parent,
+            &name,
+            now_ns,
+        ),
         WriteOp::Rmdir {
             parent,
             name,
             now_ns,
-        } => op_rmdir(conn, case_policy, is_inode_open, parent, &name, now_ns),
+        } => op_rmdir(
+            conn,
+            case_policy,
+            &handle_hooks.retain_if_open,
+            parent,
+            &name,
+            now_ns,
+        ),
         WriteOp::Rename {
             parent,
             name,
@@ -763,7 +856,7 @@ fn execute_write_op(
         } => op_rename(
             conn,
             case_policy,
-            is_inode_open,
+            &handle_hooks.retain_if_open,
             parent,
             &name,
             new_parent,
@@ -795,8 +888,10 @@ fn execute_write_op(
             name,
             now_ns,
         } => op_removexattr(conn, inode, &name, now_ns),
-        WriteOp::SweepIfUnlinked { inode } => op_sweep_if_unlinked(conn, is_inode_open, inode),
-        WriteOp::FsyncWal => Ok((WriteOutcome::Unit, Vec::new())),
+        WriteOp::SweepIfUnlinked { inode } => {
+            op_sweep_if_unlinked(conn, &handle_hooks.retain_if_open, inode)
+        }
+        WriteOp::FsyncWal => unreachable!("fsync barriers are handled outside batch execution"),
     }
 }
 
@@ -904,7 +999,20 @@ fn require_dir(conn: &Connection, inode: InodeId) -> Result<CachedInode, VfsErro
     if entry.attr.kind != NodeKind::Directory {
         return Err(VfsError::NotDirectory);
     }
+    if entry.attr.nlink == 0 {
+        return Err(VfsError::NotFound);
+    }
     Ok(entry)
+}
+
+fn require_regular_file(kind: NodeKind, action: &str) -> Result<(), VfsError> {
+    match kind {
+        NodeKind::RegularFile => Ok(()),
+        NodeKind::Directory => Err(VfsError::IsDirectory),
+        NodeKind::Symlink => Err(VfsError::InvalidArgument(format!(
+            "cannot {action} a symlink"
+        ))),
+    }
 }
 
 fn delete_inode_completely(conn: &Connection, inode: InodeId) -> Result<(), VfsError> {
@@ -924,6 +1032,7 @@ fn delete_inode_completely(conn: &Connection, inode: InodeId) -> Result<(), VfsE
 fn op_create(
     conn: &Connection,
     case_policy: CasePolicy,
+    handle_hooks: &HandleHooks,
     parent: InodeId,
     name: &str,
     mode: u32,
@@ -948,15 +1057,16 @@ fn op_create(
             return Err(VfsError::AlreadyExists);
         }
         let kind = NodeKind::try_from_db_i64(child_kind)?;
-        if kind == NodeKind::Directory {
-            return Err(VfsError::IsDirectory);
-        }
+        require_regular_file(kind, "open for file I/O")?;
         let child_inode = InodeId(child_id as u64);
-        if flags.contains(OpenFlags::TRUNCATE) {
-            return op_truncate_on_open(conn, child_inode, now_ns);
-        }
-        let entry = query_inode(conn, child_inode)?.ok_or(VfsError::NotFound)?;
-        return Ok((WriteOutcome::Attr(entry), Vec::new()));
+        let (outcome, mutations) = if flags.contains(OpenFlags::TRUNCATE) {
+            op_truncate_on_open(conn, child_inode, now_ns)?
+        } else {
+            let entry = query_inode(conn, child_inode)?.ok_or(VfsError::NotFound)?;
+            (WriteOutcome::Attr(entry), Vec::new())
+        };
+        (handle_hooks.reserve_on_create)(child_inode);
+        return Ok((outcome, mutations));
     }
 
     let (inode, cookie) = alloc_inode_and_cookie(conn)?;
@@ -1030,6 +1140,8 @@ fn op_create(
         },
         write_generation: 0,
     };
+
+    (handle_hooks.reserve_on_create)(inode);
 
     let mutations = vec![
         CacheMutation::UpdateInode(created.clone()),
@@ -1146,16 +1258,9 @@ fn op_setattr(
 ) -> Result<(WriteOutcome, Vec<CacheMutation>), VfsError> {
     let mut entry = query_inode(conn, inode)?.ok_or(VfsError::NotFound)?;
 
+    let mut size_changed = false;
     if let Some(new_size) = set.size {
-        match entry.attr.kind {
-            NodeKind::Directory => return Err(VfsError::IsDirectory),
-            NodeKind::Symlink => {
-                return Err(VfsError::InvalidArgument(
-                    "cannot truncate a symlink".into(),
-                ));
-            }
-            NodeKind::RegularFile => {}
-        }
+        require_regular_file(entry.attr.kind, "truncate")?;
         if new_size > INLINE_MAX_BYTES as u64 {
             return Err(VfsError::FileTooLarge);
         }
@@ -1178,8 +1283,8 @@ fn op_setattr(
 
         entry.attr.size = new_size;
         entry.write_generation += 1;
-        let mtime = set.mtime_ns.unwrap_or(now_ns);
-        entry.attr.mtime_ns = mtime;
+        entry.attr.mtime_ns = set.mtime_ns.unwrap_or(now_ns);
+        size_changed = true;
     } else if let Some(mtime) = set.mtime_ns {
         entry.attr.mtime_ns = mtime;
     }
@@ -1187,11 +1292,13 @@ fn op_setattr(
     if let Some(mode) = set.mode {
         entry.attr.mode = mode & 0o7777;
     }
-    if let Some(uid) = set.uid {
-        entry.attr.owner.uid = uid;
-    }
-    if let Some(gid) = set.gid {
-        entry.attr.owner.gid = gid;
+    if let Some(owner_update) = set.owner {
+        if let Some(uid) = owner_update.uid {
+            entry.attr.owner.uid = uid;
+        }
+        if let Some(gid) = owner_update.gid {
+            entry.attr.owner.gid = gid;
+        }
     }
     if let Some(atime) = set.atime_ns {
         entry.attr.atime_ns = atime;
@@ -1204,30 +1311,53 @@ fn op_setattr(
     }
     entry.attr.ctime_ns = set.ctime_ns.unwrap_or(now_ns);
 
-    conn.execute(
-        "UPDATE inodes
-         SET mode = ?1, uid = ?2, gid = ?3, size = ?4,
-             committed_size = ?4, committed_mtime_ns = ?5,
-             committed_storage_kind = ?6, ever_committed = 1,
-             write_generation = ?7,
-             atime_ns = ?8, mtime_ns = ?5, ctime_ns = ?9, crtime_ns = ?10, flags = ?11
-         WHERE inode = ?12",
-        params![
-            i64::from(entry.attr.mode),
-            i64::from(entry.attr.owner.uid),
-            i64::from(entry.attr.owner.gid),
-            entry.attr.size as i64,
-            entry.attr.mtime_ns,
-            STORAGE_KIND_INLINE,
-            entry.write_generation as i64,
-            entry.attr.atime_ns,
-            entry.attr.ctime_ns,
-            entry.attr.crtime_ns,
-            i64::from(entry.attr.flags.bits()),
-            inode.0 as i64,
-        ],
-    )
-    .map_err(sqlite_err)?;
+    if size_changed {
+        conn.execute(
+            "UPDATE inodes
+             SET mode = ?1, uid = ?2, gid = ?3, size = ?4,
+                 committed_size = ?4, committed_mtime_ns = ?5,
+                 committed_storage_kind = ?6, ever_committed = 1,
+                 write_generation = ?7,
+                 atime_ns = ?8, mtime_ns = ?5, ctime_ns = ?9, crtime_ns = ?10, flags = ?11
+             WHERE inode = ?12",
+            params![
+                i64::from(entry.attr.mode),
+                i64::from(entry.attr.owner.uid),
+                i64::from(entry.attr.owner.gid),
+                entry.attr.size as i64,
+                entry.attr.mtime_ns,
+                STORAGE_KIND_INLINE,
+                entry.write_generation as i64,
+                entry.attr.atime_ns,
+                entry.attr.ctime_ns,
+                entry.attr.crtime_ns,
+                i64::from(entry.attr.flags.bits()),
+                inode.0 as i64,
+            ],
+        )
+        .map_err(sqlite_err)?;
+    } else {
+        // DESIGN.md §3.1 & §8: non-size metadata updates (chmod/chown/utimens/flags)
+        // must preserve `committed_*`, `ever_committed`, and `write_generation`.
+        conn.execute(
+            "UPDATE inodes
+             SET mode = ?1, uid = ?2, gid = ?3,
+                 atime_ns = ?4, mtime_ns = ?5, ctime_ns = ?6, crtime_ns = ?7, flags = ?8
+             WHERE inode = ?9",
+            params![
+                i64::from(entry.attr.mode),
+                i64::from(entry.attr.owner.uid),
+                i64::from(entry.attr.owner.gid),
+                entry.attr.atime_ns,
+                entry.attr.mtime_ns,
+                entry.attr.ctime_ns,
+                entry.attr.crtime_ns,
+                i64::from(entry.attr.flags.bits()),
+                inode.0 as i64,
+            ],
+        )
+        .map_err(sqlite_err)?;
+    }
 
     Ok((
         WriteOutcome::Attr(entry.clone()),
@@ -1241,9 +1371,7 @@ fn op_truncate_on_open(
     now_ns: i64,
 ) -> Result<(WriteOutcome, Vec<CacheMutation>), VfsError> {
     let mut entry = query_inode(conn, inode)?.ok_or(VfsError::NotFound)?;
-    if entry.attr.kind == NodeKind::Directory {
-        return Err(VfsError::IsDirectory);
-    }
+    require_regular_file(entry.attr.kind, "truncate")?;
     conn.execute(
         "INSERT OR REPLACE INTO inline_payloads (inode, data) VALUES (?1, ?2)",
         params![inode.0 as i64, &[] as &[u8]],
@@ -1283,8 +1411,9 @@ fn op_write_inline(
     now_ns: i64,
 ) -> Result<(WriteOutcome, Vec<CacheMutation>), VfsError> {
     let mut entry = query_inode(conn, inode)?.ok_or(VfsError::NotFound)?;
-    if entry.attr.kind == NodeKind::Directory {
-        return Err(VfsError::IsDirectory);
+    require_regular_file(entry.attr.kind, "write to")?;
+    if data.is_empty() {
+        return Ok((WriteOutcome::Written(0), Vec::new()));
     }
 
     let mut payload: Vec<u8> = conn
@@ -1349,7 +1478,7 @@ fn op_write_inline(
 fn op_unlink(
     conn: &Connection,
     case_policy: CasePolicy,
-    is_inode_open: &OpenInodeCheck,
+    retain_if_open: &RetainIfOpen,
     parent: InodeId,
     name: &str,
     now_ns: i64,
@@ -1396,7 +1525,7 @@ fn op_unlink(
         child.attr.nlink = new_nlink;
         child.attr.ctime_ns = now_ns;
 
-        if new_nlink == 0 && !is_inode_open(child_inode) {
+        if new_nlink == 0 && !retain_if_open(child_inode) {
             delete_inode_completely(conn, child_inode)?;
             mutations.push(CacheMutation::InvalidateInode(child_inode));
         } else {
@@ -1415,7 +1544,7 @@ fn op_unlink(
 fn op_rmdir(
     conn: &Connection,
     case_policy: CasePolicy,
-    is_inode_open: &OpenInodeCheck,
+    retain_if_open: &RetainIfOpen,
     parent: InodeId,
     name: &str,
     now_ns: i64,
@@ -1470,7 +1599,7 @@ fn op_rmdir(
         CacheMutation::UpdateDentry(parent, folded, None),
     ];
 
-    if is_inode_open(child_inode) {
+    if retain_if_open(child_inode) {
         conn.execute(
             "UPDATE inodes SET nlink = 0, ctime_ns = ?1 WHERE inode = ?2",
             params![now_ns, child_inode.0 as i64],
@@ -1516,7 +1645,7 @@ fn is_ancestor_of(
 fn op_rename(
     conn: &Connection,
     case_policy: CasePolicy,
-    is_inode_open: &OpenInodeCheck,
+    retain_if_open: &RetainIfOpen,
     parent: InodeId,
     name: &str,
     new_parent: InodeId,
@@ -1628,7 +1757,7 @@ fn op_rename(
                 if new_parent == parent {
                     src_parent_entry.attr.nlink = dst_parent_entry.attr.nlink;
                 }
-                if is_inode_open(dst_inode) {
+                if retain_if_open(dst_inode) {
                     conn.execute(
                         "UPDATE inodes SET nlink = 0, ctime_ns = ?1 WHERE inode = ?2",
                         params![now_ns, dst_inode.0 as i64],
@@ -1651,7 +1780,7 @@ fn op_rename(
                     let new_nlink = dst_entry.attr.nlink.saturating_sub(1);
                     dst_entry.attr.nlink = new_nlink;
                     dst_entry.attr.ctime_ns = now_ns;
-                    if new_nlink == 0 && !is_inode_open(dst_inode) {
+                    if new_nlink == 0 && !retain_if_open(dst_inode) {
                         delete_inode_completely(conn, dst_inode)?;
                         mutations.push(CacheMutation::InvalidateInode(dst_inode));
                     } else {
@@ -1990,10 +2119,10 @@ fn op_removexattr(
 
 fn op_sweep_if_unlinked(
     conn: &Connection,
-    is_inode_open: &OpenInodeCheck,
+    retain_if_open: &RetainIfOpen,
     inode: InodeId,
 ) -> Result<(WriteOutcome, Vec<CacheMutation>), VfsError> {
-    if is_inode_open(inode) {
+    if retain_if_open(inode) {
         return Ok((WriteOutcome::Unit, Vec::new()));
     }
     let Some(entry) = query_inode(conn, inode)? else {

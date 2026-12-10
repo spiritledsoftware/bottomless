@@ -1,6 +1,6 @@
 //! Local advisory lock tables (`flock` and POSIX byte-range `fcntl` locks).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use parking_lot::{Condvar, Mutex};
 
@@ -25,10 +25,15 @@ struct PosixLockEntry {
 
 #[derive(Default)]
 struct LockState {
+    /// Active open file handles; used so a concurrent `release(fh)` wakes a blocked
+    /// `flock(fh, ...)` waiter with `BadFileHandle` instead of acquiring an unreleasable lock.
+    open_handles: HashSet<FileHandle>,
     flocks: HashMap<InodeId, Vec<FlockEntry>>,
     /// Reverse index from `FileHandle` -> `InodeId` for O(1) cleanup on `release(fh)`.
     flock_handles: HashMap<FileHandle, InodeId>,
     posix: HashMap<InodeId, Vec<PosixLockEntry>>,
+    /// Wait-for graph edges (`waiter -> blocking owners`) for POSIX `setlk` `EDEADLK` detection.
+    waiting_on: HashMap<LockOwner, Vec<LockOwner>>,
 }
 
 /// Concurrency-safe local advisory lock manager supporting BSD `flock` and
@@ -58,9 +63,17 @@ impl LockManager {
         }
     }
 
+    /// Record a newly opened [`FileHandle`] so `flock` can detect concurrent `release(fh)`.
+    pub fn register_handle(&self, fh: FileHandle) {
+        self.state.lock().open_handles.insert(fh);
+    }
+
     /// Acquire, upgrade/downgrade, or release a BSD `flock` lock on `inode` for `fh`.
     pub fn flock(&self, inode: InodeId, fh: FileHandle, op: FlockOp) -> Result<(), VfsError> {
         let mut state = self.state.lock();
+        if !state.open_handles.contains(&fh) {
+            return Err(VfsError::BadFileHandle);
+        }
 
         if op.kind == FlockKind::Unlock {
             if Self::remove_flock_locked(&mut state, inode, fh) {
@@ -70,6 +83,10 @@ impl LockManager {
         }
 
         loop {
+            if !state.open_handles.contains(&fh) {
+                return Err(VfsError::BadFileHandle);
+            }
+
             let conflict = state.flocks.get(&inode).is_some_and(|entries| {
                 entries.iter().any(|e| {
                     e.fh != fh
@@ -106,16 +123,16 @@ impl LockManager {
         }
     }
 
-    /// Release any `flock` held by `fh` (called automatically on `Vfs::release`).
+    /// Unregister `fh`, release any `flock` held by it, and wake blocked waiters.
     pub fn release_flock_handle(&self, fh: FileHandle) {
         let mut state = self.state.lock();
-        if let Some(inode) = state.flock_handles.remove(&fh) {
-            if let Some(entries) = state.flocks.get_mut(&inode) {
-                entries.retain(|e| e.fh != fh);
-                if entries.is_empty() {
-                    state.flocks.remove(&inode);
-                }
-            }
+        let was_open = state.open_handles.remove(&fh);
+        let removed_lock = if let Some(inode) = state.flock_handles.get(&fh).copied() {
+            Self::remove_flock_locked(&mut state, inode, fh)
+        } else {
+            false
+        };
+        if was_open || removed_lock {
             self.cvar.notify_all();
         }
     }
@@ -141,6 +158,8 @@ impl LockManager {
     }
 
     /// Set or clear a POSIX byte-range lock (`F_SETLK` / `F_SETLKW`).
+    ///
+    /// Blocking calls detect transitive wait-for cycles and return [`VfsError::Deadlock`] (`EDEADLK`).
     pub fn setlk(
         &self,
         inode: InodeId,
@@ -170,7 +189,9 @@ impl LockManager {
         }
 
         loop {
-            if Self::find_posix_conflict(&state, inode, owner, lock).is_none() {
+            let blockers = Self::find_conflicting_owners(&state, inode, owner, lock);
+            if blockers.is_empty() {
+                state.waiting_on.remove(&owner);
                 let entries = state.posix.entry(inode).or_default();
                 Self::subtract_range(entries, owner, lock.start, lock.end);
                 entries.push(PosixLockEntry {
@@ -189,7 +210,15 @@ impl LockManager {
             if !blocking {
                 return Err(VfsError::WouldBlock);
             }
+
+            if Self::would_deadlock(&state.waiting_on, owner, &blockers) {
+                state.waiting_on.remove(&owner);
+                return Err(VfsError::Deadlock);
+            }
+
+            state.waiting_on.insert(owner, blockers);
             self.cvar.wait(&mut state);
+            state.waiting_on.remove(&owner);
         }
     }
 
@@ -247,6 +276,61 @@ impl LockManager {
             }
         }
         None
+    }
+
+    fn find_conflicting_owners(
+        state: &LockState,
+        inode: InodeId,
+        owner: LockOwner,
+        lock: ByteRangeLock,
+    ) -> Vec<LockOwner> {
+        let Some(entries) = state.posix.get(&inode) else {
+            return Vec::new();
+        };
+        let mut blockers = Vec::new();
+        for e in entries {
+            if e.owner == owner {
+                continue;
+            }
+            let overlaps = e.start <= lock.end && lock.start <= e.end;
+            let incompatible =
+                e.kind == ByteRangeLockKind::Exclusive || lock.kind == ByteRangeLockKind::Exclusive;
+            if overlaps && incompatible && !blockers.contains(&e.owner) {
+                blockers.push(e.owner);
+            }
+        }
+        blockers
+    }
+
+    /// Returns `true` if adding edges `waiter -> blockers` creates a cycle in `waiting_on`.
+    fn would_deadlock(
+        waiting_on: &HashMap<LockOwner, Vec<LockOwner>>,
+        waiter: LockOwner,
+        blockers: &[LockOwner],
+    ) -> bool {
+        let mut visited = HashSet::new();
+        let mut queue = VecDeque::new();
+        for &b in blockers {
+            if b == waiter {
+                return true;
+            }
+            if visited.insert(b) {
+                queue.push_back(b);
+            }
+        }
+        while let Some(curr) = queue.pop_front() {
+            if let Some(next_owners) = waiting_on.get(&curr) {
+                for &next in next_owners {
+                    if next == waiter {
+                        return true;
+                    }
+                    if visited.insert(next) {
+                        queue.push_back(next);
+                    }
+                }
+            }
+        }
+        false
     }
 
     /// Remove or split all ranges owned by `owner` that overlap `[start, end]`.

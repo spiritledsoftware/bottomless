@@ -99,9 +99,13 @@ impl Default for HotCache {
 
 impl HotCache {
     pub fn new() -> Self {
-        let inode_cap = NonZeroUsize::new(INODE_CACHE_PER_SHARD).expect("non-zero shard capacity");
-        let dentry_cap =
-            NonZeroUsize::new(DENTRY_CACHE_PER_SHARD).expect("non-zero shard capacity");
+        Self::with_shard_capacities(INODE_CACHE_PER_SHARD, DENTRY_CACHE_PER_SHARD)
+    }
+
+    /// Construct a `HotCache` with custom per-shard LRU capacities (clamped to `>= 1`).
+    pub fn with_shard_capacities(inode_per_shard: usize, dentry_per_shard: usize) -> Self {
+        let inode_cap = NonZeroUsize::new(inode_per_shard.max(1)).expect("clamped >= 1");
+        let dentry_cap = NonZeroUsize::new(dentry_per_shard.max(1)).expect("clamped >= 1");
 
         let inode_shards = (0..CACHE_SHARDS)
             .map(|_| RwLock::new(LruCache::new(inode_cap)))
@@ -134,12 +138,15 @@ impl HotCache {
         self.inode_epochs[inode_shard(inode)].load(Ordering::Acquire)
     }
 
-    /// Look up `inode` in `inode_cache` (promotes LRU position on hit).
+    /// Look up `inode` in `inode_cache`, promoting its LRU recency when the shard is
+    /// uncontended (`try_write`) and falling back to a shared `peek` under contention.
     pub fn get_inode(&self, inode: InodeId) -> Option<CachedInode> {
-        let shard = inode_shard(inode);
-        // `LruCache::peek` only needs a shared read lock; use `peek` to avoid
-        // write-lock contention on hot read paths.
-        self.inode_shards[shard].read().peek(&inode).cloned()
+        let shard = &self.inode_shards[inode_shard(inode)];
+        if let Some(mut guard) = shard.try_write() {
+            guard.get(&inode).cloned()
+        } else {
+            shard.read().peek(&inode).cloned()
+        }
     }
 
     /// Insert `entry` into `inode_cache` only if `inode`'s shard epoch still equals `expected_epoch`.
@@ -182,18 +189,21 @@ impl HotCache {
         self.dentry_epochs[dentry_shard(parent, name_folded)].load(Ordering::Acquire)
     }
 
-    /// Look up `(parent, name_folded)` in `dentry_cache`.
+    /// Look up `(parent, name_folded)` in `dentry_cache`, promoting LRU recency when
+    /// uncontended (`try_write`) and falling back to a shared `peek` under contention.
     ///
     /// Returns:
     /// - `None`: cache miss
     /// - `Some(None)`: cached negative (`ENOENT`) hit
     /// - `Some(Some((child_inode, child_kind)))`: cached positive hit
     pub fn get_dentry(&self, parent: InodeId, name_folded: &str) -> Option<CachedDentry> {
-        let shard = dentry_shard(parent, name_folded);
-        // Avoid allocating a String on lookup by searching with a borrowed tuple?
-        // `LruCache::peek` requires `&K`, so allocate only when checking; for short names this is tiny.
+        let shard = &self.dentry_shards[dentry_shard(parent, name_folded)];
         let key = (parent, name_folded.to_owned());
-        self.dentry_shards[shard].read().peek(&key).copied()
+        if let Some(mut guard) = shard.try_write() {
+            guard.get(&key).copied()
+        } else {
+            shard.read().peek(&key).copied()
+        }
     }
 
     /// Insert a positive or negative dentry into `dentry_cache` only if its shard epoch matches.
@@ -219,14 +229,5 @@ impl HotCache {
         let mut guard = self.dentry_shards[shard].write();
         self.dentry_epochs[shard].fetch_add(1, Ordering::Release);
         guard.put((parent, name_folded), value);
-    }
-
-    /// Writer-side post-commit dentry invalidation: bumps shard epoch and evicts the key.
-    pub fn invalidate_dentry(&self, parent: InodeId, name_folded: &str) {
-        let shard = dentry_shard(parent, name_folded);
-        let key = (parent, name_folded.to_owned());
-        let mut guard = self.dentry_shards[shard].write();
-        self.dentry_epochs[shard].fetch_add(1, Ordering::Release);
-        guard.pop(&key);
     }
 }

@@ -10,7 +10,7 @@ use parking_lot::RwLock;
 use crate::clock::Clock;
 use crate::hot_cache::HotCache;
 use crate::locks::LockManager;
-use crate::meta_store::{MetaStore, OpenInodeCheck, WriteOp, WriteOutcome};
+use crate::meta_store::{HandleHooks, MetaStore, WriteOp, WriteOutcome};
 use crate::vfs::{
     ByteRangeLock, CasePolicy, DEFAULT_VIRTUAL_CAPACITY_BYTES, DirEntry, DirEntryPlus, FileAttr,
     FileHandle, FlockOp, INLINE_MAX_BYTES, InodeId, LockOwner, NodeKind, OpenFlags, OpenResult,
@@ -34,12 +34,32 @@ struct HandleTable {
 }
 
 impl HandleTable {
-    fn open(&mut self, inode: InodeId, flags: OpenFlags) -> FileHandle {
+    /// Reserve an open reference on `inode` before reading/committing metadata so a
+    /// concurrent `unlink`/`rename` cannot hard-delete it out from under an in-flight `open`/`create`.
+    fn reserve_inode(&mut self, inode: InodeId) {
+        *self.inode_counts.entry(inode).or_insert(0) += 1;
+    }
+
+    /// Promote an existing reservation on `inode` into a concrete [`FileHandle`].
+    fn promote_reservation(&mut self, inode: InodeId, flags: OpenFlags) -> FileHandle {
         self.next_fh = self.next_fh.wrapping_add(1).max(1);
         let fh = FileHandle(self.next_fh);
         self.handles.insert(fh, OpenHandleState { inode, flags });
-        *self.inode_counts.entry(inode).or_insert(0) += 1;
         fh
+    }
+
+    /// Release an unpromoted reservation; returns `true` if the inode must now be swept.
+    fn release_reservation(&mut self, inode: InodeId) -> bool {
+        if let Some(count) = self.inode_counts.get_mut(&inode) {
+            *count -= 1;
+            if *count == 0 {
+                self.inode_counts.remove(&inode);
+                return self.pending_unlinks.remove(&inode);
+            }
+            false
+        } else {
+            self.pending_unlinks.remove(&inode)
+        }
     }
 
     fn get(&self, fh: FileHandle) -> Option<OpenHandleState> {
@@ -48,22 +68,12 @@ impl HandleTable {
 
     fn release(&mut self, fh: FileHandle) -> Option<(InodeId, bool)> {
         let state = self.handles.remove(&fh)?;
-        let should_sweep = if let Some(count) = self.inode_counts.get_mut(&state.inode) {
-            *count -= 1;
-            if *count == 0 {
-                self.inode_counts.remove(&state.inode);
-                self.pending_unlinks.remove(&state.inode)
-            } else {
-                false
-            }
-        } else {
-            self.pending_unlinks.remove(&state.inode)
-        };
+        let should_sweep = self.release_reservation(state.inode);
         Some((state.inode, should_sweep))
     }
 
-    /// Atomically checks whether `inode` has open handles; if so, marks it for sweep on final close.
-    fn check_open_and_mark_unlinked(&mut self, inode: InodeId) -> bool {
+    /// Atomically checks whether `inode` has open handles/reservations; if so, marks it for sweep on final close.
+    fn retain_if_open(&mut self, inode: InodeId) -> bool {
         if self.inode_counts.get(&inode).copied().unwrap_or(0) > 0 {
             self.pending_unlinks.insert(inode);
             true
@@ -95,14 +105,19 @@ impl LocalVfs {
     pub fn open(data_dir: &Path, clock: Arc<dyn Clock>) -> Result<Self, VfsError> {
         let cache = Arc::new(HotCache::new());
         let handles = Arc::new(RwLock::new(HandleTable::default()));
-        let handles_for_writer = handles.clone();
-        let is_inode_open: OpenInodeCheck = Arc::new(move |inode| {
-            handles_for_writer
-                .write()
-                .check_open_and_mark_unlinked(inode)
-        });
 
-        let meta = MetaStore::open(data_dir, cache, is_inode_open)?;
+        let h_retain = handles.clone();
+        let h_reserve = handles.clone();
+        let h_cancel = handles.clone();
+        let handle_hooks = HandleHooks {
+            retain_if_open: Arc::new(move |inode| h_retain.write().retain_if_open(inode)),
+            reserve_on_create: Arc::new(move |inode| h_reserve.write().reserve_inode(inode)),
+            cancel_reservation: Arc::new(move |inode| {
+                let _ = h_cancel.write().release_reservation(inode);
+            }),
+        };
+
+        let meta = MetaStore::open(data_dir, cache, handle_hooks)?;
         Ok(Self {
             meta,
             locks: LockManager::new(),
@@ -122,6 +137,13 @@ impl LocalVfs {
 
     pub fn commit_batches(&self) -> u64 {
         self.meta.commit_batches()
+    }
+
+    fn release_open_reservation(&self, inode: InodeId) {
+        let should_sweep = self.handles.write().release_reservation(inode);
+        if should_sweep {
+            let _ = self.meta.submit(WriteOp::SweepIfUnlinked { inode });
+        }
     }
 }
 
@@ -191,43 +213,74 @@ impl Vfs for LocalVfs {
     }
 
     fn open(&self, inode: InodeId, flags: OpenFlags) -> Result<OpenResult, VfsError> {
-        let entry = self.meta.get_inode(inode)?;
-        if entry.attr.kind == NodeKind::Directory
-            && (flags.contains(OpenFlags::WRITE) || flags.contains(OpenFlags::TRUNCATE))
-        {
-            return Err(VfsError::IsDirectory);
-        }
+        // Reserve an open-ref BEFORE reading metadata so a concurrent `unlink`/`rename`
+        // cannot hard-delete `inode` while `open` is in flight.
+        self.handles.write().reserve_inode(inode);
 
-        let write_generation =
-            if entry.attr.kind == NodeKind::RegularFile && flags.contains(OpenFlags::TRUNCATE) {
-                let now_ns = self.clock.now_ns();
-                match self
-                    .meta
-                    .submit(WriteOp::TruncateOnOpen { inode, now_ns })?
-                {
-                    WriteOutcome::Attr(updated) => updated.write_generation,
-                    _ => {
-                        return Err(VfsError::Io(
-                            "unexpected writer outcome for truncate_on_open".into(),
+        let result = (|| {
+            let entry = self.meta.get_inode(inode)?;
+            if entry.attr.nlink == 0 {
+                return Err(VfsError::NotFound);
+            }
+            match entry.attr.kind {
+                NodeKind::Directory => {
+                    if flags.contains(OpenFlags::WRITE) || flags.contains(OpenFlags::TRUNCATE) {
+                        return Err(VfsError::IsDirectory);
+                    }
+                    Ok(entry.write_generation)
+                }
+                NodeKind::Symlink => {
+                    if flags.contains(OpenFlags::TRUNCATE) {
+                        return Err(VfsError::InvalidArgument(
+                            "cannot truncate a symlink".into(),
                         ));
                     }
+                    Ok(entry.write_generation)
                 }
-            } else {
-                entry.write_generation
-            };
+                NodeKind::RegularFile => {
+                    if flags.contains(OpenFlags::TRUNCATE) {
+                        let now_ns = self.clock.now_ns();
+                        match self
+                            .meta
+                            .submit(WriteOp::TruncateOnOpen { inode, now_ns })?
+                        {
+                            WriteOutcome::Attr(updated) => Ok(updated.write_generation),
+                            _ => Err(VfsError::Io(
+                                "unexpected writer outcome for truncate_on_open".into(),
+                            )),
+                        }
+                    } else {
+                        Ok(entry.write_generation)
+                    }
+                }
+            }
+        })();
 
-        let fh = self.handles.write().open(inode, flags);
-        Ok(OpenResult {
-            fh,
-            write_generation,
-        })
+        match result {
+            Ok(write_generation) => {
+                let fh = self.handles.write().promote_reservation(inode, flags);
+                self.locks.register_handle(fh);
+                Ok(OpenResult {
+                    fh,
+                    write_generation,
+                })
+            }
+            Err(err) => {
+                self.release_open_reservation(inode);
+                Err(err)
+            }
+        }
     }
 
     fn read(&self, fh: FileHandle, offset: u64, size: u32) -> Result<Vec<u8>, VfsError> {
         let state = self.handles.read().get(fh).ok_or(VfsError::BadFileHandle)?;
         let entry = self.meta.get_inode(state.inode)?;
-        if entry.attr.kind == NodeKind::Directory {
-            return Err(VfsError::IsDirectory);
+        match entry.attr.kind {
+            NodeKind::RegularFile => {}
+            NodeKind::Directory => return Err(VfsError::IsDirectory),
+            NodeKind::Symlink => {
+                return Err(VfsError::InvalidArgument("cannot read a symlink".into()));
+            }
         }
 
         // DESIGN.md §9: allow reads on any valid open regular-file handle (including O_WRONLY)
@@ -245,6 +298,17 @@ impl Vfs for LocalVfs {
         let state = self.handles.read().get(fh).ok_or(VfsError::BadFileHandle)?;
         if !state.flags.contains(OpenFlags::WRITE) && !state.flags.contains(OpenFlags::APPEND) {
             return Err(VfsError::BadFileHandle);
+        }
+
+        if data.is_empty() {
+            let entry = self.meta.get_inode(state.inode)?;
+            return match entry.attr.kind {
+                NodeKind::RegularFile => Ok(0),
+                NodeKind::Directory => Err(VfsError::IsDirectory),
+                NodeKind::Symlink => Err(VfsError::InvalidArgument(
+                    "cannot write to a symlink".into(),
+                )),
+            };
         }
 
         let append = state.flags.contains(OpenFlags::APPEND);
@@ -280,6 +344,8 @@ impl Vfs for LocalVfs {
     ) -> Result<(FileAttr, OpenResult), VfsError> {
         let name_str = validate_filename_bytes(name)?;
         let now_ns = self.clock.now_ns();
+        // `op_create` reserves the open-ref on the writer thread before any subsequent
+        // `unlink`/`rename` can observe `open_count == 0`.
         let created = match self.meta.submit(WriteOp::Create {
             parent,
             name: name_str.to_owned(),
@@ -292,7 +358,11 @@ impl Vfs for LocalVfs {
             _ => return Err(VfsError::Io("unexpected writer outcome for create".into())),
         };
 
-        let fh = self.handles.write().open(created.attr.inode, flags);
+        let fh = self
+            .handles
+            .write()
+            .promote_reservation(created.attr.inode, flags);
+        self.locks.register_handle(fh);
         Ok((
             created.attr,
             OpenResult {

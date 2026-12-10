@@ -175,12 +175,41 @@ pub struct FileAttr {
     pub generation: u64,
 }
 
+/// Platform-neutral owner update passed inside [`SetAttr`], decoupled from raw OS fields.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct OwnerUpdate {
+    pub uid: Option<u32>,
+    pub gid: Option<u32>,
+}
+
+impl OwnerUpdate {
+    pub const fn from_principal(principal: PrincipalId) -> Self {
+        Self {
+            uid: Some(principal.uid),
+            gid: Some(principal.gid),
+        }
+    }
+
+    pub const fn uid(uid: u32) -> Self {
+        Self {
+            uid: Some(uid),
+            gid: None,
+        }
+    }
+
+    pub const fn gid(gid: u32) -> Self {
+        Self {
+            uid: None,
+            gid: Some(gid),
+        }
+    }
+}
+
 /// Partial attribute update passed to [`Vfs::setattr`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SetAttr {
     pub mode: Option<u32>,
-    pub uid: Option<u32>,
-    pub gid: Option<u32>,
+    pub owner: Option<OwnerUpdate>,
     pub size: Option<u64>,
     pub atime_ns: Option<i64>,
     pub mtime_ns: Option<i64>,
@@ -332,15 +361,15 @@ pub enum VfsError {
     /// Non-blocking operation would block (maps to `EAGAIN`/`EWOULDBLOCK`).
     #[error("operation would block")]
     WouldBlock,
+    /// Blocking lock acquisition would cause a deadlock (maps to `EDEADLK`).
+    #[error("resource deadlock avoided")]
+    Deadlock,
     /// Requested extended attribute does not exist (maps to `ENODATA`/`ENOATTR`).
     #[error("no data available")]
     NoData,
     /// Write or truncate exceeds supported file size (maps to `EFBIG`).
     #[error("file too large")]
     FileTooLarge,
-    /// Operation not supported (maps to `ENOTSUP`).
-    #[error("operation not supported: {0}")]
-    NotSupported(String),
     #[error("permission denied")]
     PermissionDenied,
     #[error("no space left on device")]
