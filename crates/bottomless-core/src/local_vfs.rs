@@ -454,11 +454,11 @@ fn commit_seal_plan(
                 .collect();
             if let Err(err) = local_cache.write_dirty_chunks_batch(&batch_slices, sync_mode, now_ns)
             {
-                let unreferenced = meta
-                    .filter_unreferenced_chunks(&chunk_ids)
-                    .unwrap_or_default();
-                let _ = local_cache
-                    .release_guard_and_delete_unreferenced(in_flight_guard, &unreferenced);
+                let _ = local_cache.release_guard_and_delete_unreferenced(
+                    in_flight_guard,
+                    &chunk_ids,
+                    |cands| meta.filter_unreferenced_chunks(cands),
+                );
                 return Err(err);
             }
 
@@ -481,11 +481,11 @@ fn commit_seal_plan(
                     // Clean up any newly written dirty chunks not referenced by live inodes while
                     // atomically releasing `in_flight_guard`; caller must NOT unlink
                     // `work/<inode>.dat` while open-unlinked handles remain.
-                    let unreferenced = meta
-                        .filter_unreferenced_chunks(&chunk_ids)
-                        .unwrap_or_default();
-                    let _ = local_cache
-                        .release_guard_and_delete_unreferenced(in_flight_guard, &unreferenced);
+                    let _ = local_cache.release_guard_and_delete_unreferenced(
+                        in_flight_guard,
+                        &chunk_ids,
+                        |cands| meta.filter_unreferenced_chunks(cands),
+                    );
                     Ok(false)
                 }
                 Ok(_) => {
@@ -493,11 +493,11 @@ fn commit_seal_plan(
                     Ok(true)
                 }
                 Err(err) => {
-                    let unreferenced = meta
-                        .filter_unreferenced_chunks(&chunk_ids)
-                        .unwrap_or_default();
-                    let _ = local_cache
-                        .release_guard_and_delete_unreferenced(in_flight_guard, &unreferenced);
+                    let _ = local_cache.release_guard_and_delete_unreferenced(
+                        in_flight_guard,
+                        &chunk_ids,
+                        |cands| meta.filter_unreferenced_chunks(cands),
+                    );
                     Err(err)
                 }
             }

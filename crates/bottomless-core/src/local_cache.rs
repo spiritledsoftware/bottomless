@@ -269,20 +269,33 @@ impl LocalCache {
         }
     }
 
-    /// Atomically release `guard` and delete any `unreferenced` chunks that have no remaining
-    /// in-flight writers while holding `in_flight_writes.lock()`, eliminating any TOCTOU window
-    /// with concurrent seals checking `dst_path.exists()`.
-    pub fn release_guard_and_delete_unreferenced(
+    /// Atomically release `guard`, filter `candidates` with `filter_unreferenced` for chunks
+    /// with no remaining in-flight writers, and delete any unreferenced chunks while holding
+    /// `in_flight_writes.lock()`, eliminating any TOCTOU window with concurrent seals.
+    pub fn release_guard_and_delete_unreferenced<F>(
         &self,
         mut guard: InFlightChunkGuard,
-        unreferenced: &[ChunkId],
-    ) -> Result<(), VfsError> {
+        candidates: &[ChunkId],
+        filter_unreferenced: F,
+    ) -> Result<(), VfsError>
+    where
+        F: FnOnce(&[ChunkId]) -> Result<Vec<ChunkId>, VfsError>,
+    {
         let mut in_flight = self.in_flight_writes.lock();
         if !guard.released {
             InFlightChunkGuard::release_locked(&mut in_flight, &guard.chunk_ids);
             guard.released = true;
         }
-        self.delete_chunks_locked(&in_flight, unreferenced)
+        let not_in_flight: Vec<ChunkId> = candidates
+            .iter()
+            .copied()
+            .filter(|cid| !in_flight.contains_key(cid))
+            .collect();
+        if not_in_flight.is_empty() {
+            return Ok(());
+        }
+        let unreferenced = filter_unreferenced(&not_in_flight)?;
+        self.delete_chunks_locked(&in_flight, &unreferenced)
     }
 
     pub fn data_dir(&self) -> &Path {
