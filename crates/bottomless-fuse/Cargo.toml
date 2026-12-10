@@ -6,3 +6,11 @@ license.workspace = true
 
 [dependencies]
 bottomless-core = { path = "../bottomless-core" }
+fuser.workspace = true
+libc.workspace = true
+parking_lot.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

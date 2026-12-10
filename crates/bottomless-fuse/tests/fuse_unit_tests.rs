@@ -1,0 +1,298 @@
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use bottomless_core::clock::SystemClock;
+use bottomless_core::init::{InitOptions, init_volume};
+use bottomless_core::local_vfs::LocalVfs;
+use bottomless_core::remote::OpenDalRemoteStore;
+use bottomless_core::vfs::{
+    CasePolicy, DEFAULT_VIRTUAL_CAPACITY_BYTES, InodeId, StatFs, VFS_BLOCK_SIZE, Vfs, VfsError,
+};
+use bottomless_fuse::error::vfs_error_to_errno;
+use bottomless_fuse::fs::{
+    BottomlessFs, DEFAULT_LINUX_WRITEBACK_HEADROOM_BYTES, SpaceBudget, WriteGenTracker,
+};
+use bottomless_fuse::platform::{
+    MacFuseVersion, SpotlightStatus, build_linux_mount_options, build_macos_mount_options,
+    parse_info_plist_version, parse_mdutil_status, preflight_macos_at, spotlight_guidance,
+};
+use bottomless_fuse::{MountConfig, build_fuser_config, effective_worker_threads};
+use fuser::{Errno, MountOption};
+use tempfile::tempdir;
+
+fn option_strings(opts: &[MountOption]) -> Vec<String> {
+    opts.iter()
+        .map(|o| match o {
+            MountOption::FSName(s) => format!("fsname={s}"),
+            MountOption::Subtype(s) => format!("subtype={s}"),
+            MountOption::CUSTOM(s) => s.clone(),
+            MountOption::AutoUnmount => "auto_unmount".to_string(),
+            MountOption::DefaultPermissions => "default_permissions".to_string(),
+            MountOption::Dev => "dev".to_string(),
+            MountOption::NoDev => "nodev".to_string(),
+            MountOption::Suid => "suid".to_string(),
+            MountOption::NoSuid => "nosuid".to_string(),
+            MountOption::RO => "ro".to_string(),
+            MountOption::RW => "rw".to_string(),
+            MountOption::Exec => "exec".to_string(),
+            MountOption::NoExec => "noexec".to_string(),
+            MountOption::Atime => "atime".to_string(),
+            MountOption::NoAtime => "noatime".to_string(),
+            MountOption::DirSync => "dirsync".to_string(),
+            MountOption::Sync => "sync".to_string(),
+            MountOption::Async => "async".to_string(),
+        })
+        .collect()
+}
+
+#[test]
+fn linux_mount_options_include_expected_defaults() {
+    let rw = option_strings(&build_linux_mount_options("work", false));
+    assert!(rw.contains(&"fsname=bottomless:work".to_string()));
+    assert!(rw.contains(&"subtype=bottomless".to_string()));
+    assert!(rw.contains(&"default_permissions".to_string()));
+    assert!(rw.contains(&"nodev".to_string()));
+    assert!(rw.contains(&"nosuid".to_string()));
+    assert!(rw.contains(&"rw".to_string()));
+    assert!(!rw.contains(&"ro".to_string()));
+
+    let ro = option_strings(&build_linux_mount_options("work", true));
+    assert!(ro.contains(&"ro".to_string()));
+    assert!(!ro.contains(&"rw".to_string()));
+}
+
+#[test]
+fn macos_mount_options_gate_noappledouble_on_5_6_and_never_pass_forbidden_opts() {
+    let v55 = MacFuseVersion::new(5, 5, 0);
+    let opts_55 = option_strings(&build_macos_mount_options("dev", false, v55));
+    assert!(opts_55.contains(&"backend=fskit".to_string()));
+    assert!(opts_55.contains(&"fsname=bottomless:dev".to_string()));
+    assert!(opts_55.contains(&"volname=dev".to_string()));
+    assert!(opts_55.contains(&"local".to_string()));
+    assert!(opts_55.contains(&"daemon_timeout=60".to_string()));
+    assert!(opts_55.contains(&"rw".to_string()));
+    assert!(!opts_55.contains(&"noappledouble".to_string()));
+    assert!(!opts_55.contains(&"owners".to_string()));
+    assert!(!opts_55.contains(&"sync_read".to_string()));
+
+    let v56 = MacFuseVersion::new(5, 6, 0);
+    let opts_56 = option_strings(&build_macos_mount_options("dev", true, v56));
+    assert!(opts_56.contains(&"backend=fskit".to_string()));
+    assert!(opts_56.contains(&"noappledouble".to_string()));
+    assert!(opts_56.contains(&"ro".to_string()));
+    assert!(!opts_56.contains(&"rw".to_string()));
+    assert!(!opts_56.contains(&"owners".to_string()));
+    assert!(!opts_56.contains(&"sync_read".to_string()));
+}
+
+#[test]
+fn macfuse_plist_version_parsing_and_preflight_checks() {
+    let sample_plist = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key>
+    <string>io.macfuse.filesystems.macfuse</string>
+    <key>CFBundleShortVersionString</key>
+    <string>5.5.2</string>
+</dict>
+</plist>"#;
+
+    let parsed = parse_info_plist_version(sample_plist).expect("valid plist version");
+    assert_eq!(parsed, MacFuseVersion::new(5, 5, 2));
+    assert!(parsed >= MacFuseVersion::new(5, 5, 0));
+    assert!(parsed < MacFuseVersion::new(5, 6, 0));
+
+    // Missing framework returns actionable guidance
+    let tmp = tempdir().unwrap();
+    let missing_fw = tmp.path().join("MFMount.framework");
+    let missing_plist = tmp.path().join("Info.plist");
+    let err = preflight_macos_at(&[missing_fw.as_path()], &[missing_plist.as_path()])
+        .expect_err("missing framework must fail preflight");
+    let msg = err.to_string();
+    assert!(msg.contains("brew install --cask macfuse"), "msg: {msg}");
+    assert!(msg.contains("File System Extensions"), "msg: {msg}");
+
+    // Outdated version (< 5.5.0) fails preflight with upgrade guidance
+    std::fs::create_dir_all(&missing_fw).unwrap();
+    let old_plist = sample_plist.replace("5.5.2", "5.4.1");
+    std::fs::write(&missing_plist, &old_plist).unwrap();
+    let err = preflight_macos_at(&[missing_fw.as_path()], &[missing_plist.as_path()])
+        .expect_err("old macFUSE must fail preflight");
+    let msg = err.to_string();
+    assert!(msg.contains("5.4.1"), "msg: {msg}");
+    assert!(msg.contains("5.5.0"), "msg: {msg}");
+
+    // Valid version >= 5.5.0 passes preflight
+    std::fs::write(&missing_plist, sample_plist).unwrap();
+    let ok = preflight_macos_at(&[missing_fw.as_path()], &[missing_plist.as_path()])
+        .expect("5.5.2 should pass preflight");
+    assert_eq!(ok, MacFuseVersion::new(5, 5, 2));
+}
+
+#[test]
+fn spotlight_mdutil_status_parsing_and_guidance() {
+    assert_eq!(
+        parse_mdutil_status("/Volumes/dev:\n\tIndexing enabled.\n"),
+        SpotlightStatus::Enabled
+    );
+    assert_eq!(
+        parse_mdutil_status("/Volumes/dev:\n\tIndexing disabled.\n"),
+        SpotlightStatus::Disabled
+    );
+    let guidance = spotlight_guidance(Path::new("/Volumes/dev"));
+    assert!(guidance.contains("mdutil -i off"));
+    assert!(guidance.contains("/Volumes/dev"));
+}
+
+#[test]
+fn vfs_error_to_errno_maps_all_variants() {
+    assert_eq!(vfs_error_to_errno(&VfsError::NotFound), Errno::ENOENT);
+    assert_eq!(vfs_error_to_errno(&VfsError::AlreadyExists), Errno::EEXIST);
+    assert_eq!(vfs_error_to_errno(&VfsError::NotEmpty), Errno::ENOTEMPTY);
+    assert_eq!(vfs_error_to_errno(&VfsError::NotDirectory), Errno::ENOTDIR);
+    assert_eq!(vfs_error_to_errno(&VfsError::IsDirectory), Errno::EISDIR);
+    assert_eq!(vfs_error_to_errno(&VfsError::InvalidUtf8), Errno::EILSEQ);
+    assert_eq!(
+        vfs_error_to_errno(&VfsError::InvalidName("bad".into())),
+        Errno::EINVAL
+    );
+    assert_eq!(
+        vfs_error_to_errno(&VfsError::NameTooLong),
+        Errno::ENAMETOOLONG
+    );
+    assert_eq!(
+        vfs_error_to_errno(&VfsError::InvalidArgument("bad".into())),
+        Errno::EINVAL
+    );
+    assert_eq!(vfs_error_to_errno(&VfsError::BadFileHandle), Errno::EBADF);
+    assert_eq!(vfs_error_to_errno(&VfsError::WouldBlock), Errno::EAGAIN);
+    assert_eq!(vfs_error_to_errno(&VfsError::Deadlock), Errno::EDEADLK);
+    assert_eq!(vfs_error_to_errno(&VfsError::NoData), Errno::NO_XATTR);
+    assert_eq!(vfs_error_to_errno(&VfsError::FileTooLarge), Errno::EFBIG);
+    assert_eq!(
+        vfs_error_to_errno(&VfsError::PermissionDenied),
+        Errno::EACCES
+    );
+    assert_eq!(vfs_error_to_errno(&VfsError::NoSpace), Errno::ENOSPC);
+    assert_eq!(vfs_error_to_errno(&VfsError::ReadOnly), Errno::EROFS);
+    assert_eq!(vfs_error_to_errno(&VfsError::Io("disk".into())), Errno::EIO);
+}
+
+#[test]
+fn fopen_keep_cache_gated_on_write_generation() {
+    let tracker = WriteGenTracker::new();
+    let ino = InodeId(42);
+
+    // First open: unknown generation -> do not keep cache, records gen 1
+    assert!(!tracker.should_keep_cache(ino, 1));
+    // Subsequent open at same generation -> keep cache!
+    assert!(tracker.should_keep_cache(ino, 1));
+    // File was modified (gen bumped to 2) -> invalidate cache, records gen 2
+    assert!(!tracker.should_keep_cache(ino, 2));
+    // Next open at gen 2 -> keep cache again
+    assert!(tracker.should_keep_cache(ino, 2));
+    // After forget, next open does not keep cache
+    tracker.forget(ino);
+    assert!(!tracker.should_keep_cache(ino, 2));
+}
+
+#[test]
+fn statfs_reports_1_pib_and_drops_bavail_to_zero_at_enospc_floor_with_headroom() {
+    let free_bytes = Arc::new(AtomicU64::new(20 * 1024 * 1024 * 1024)); // 20 GiB free
+    let floor = 5 * 1024 * 1024 * 1024; // 5 GiB floor
+    let headroom = DEFAULT_LINUX_WRITEBACK_HEADROOM_BYTES; // 1 GiB writeback reserve
+    let free_ref = free_bytes.clone();
+
+    let budget = SpaceBudget::new(
+        DEFAULT_VIRTUAL_CAPACITY_BYTES,
+        floor,
+        headroom,
+        Arc::new(move || free_ref.load(Ordering::Relaxed)),
+    );
+
+    let base = StatFs {
+        blocks: 100,
+        bfree: 100,
+        bavail: 100,
+        files: 1_000_000,
+        ffree: 999_990,
+        bsize: VFS_BLOCK_SIZE,
+        namelen: 255,
+        frsize: VFS_BLOCK_SIZE,
+    };
+
+    let expected_blocks = DEFAULT_VIRTUAL_CAPACITY_BYTES / u64::from(VFS_BLOCK_SIZE);
+    let healthy = budget.adjust_statfs(base);
+    assert_eq!(healthy.blocks, expected_blocks);
+    assert_eq!(healthy.bavail, expected_blocks);
+    assert!(!budget.is_at_enospc_floor());
+
+    // Drop local free space to floor + headroom (exact boundary): bavail must drop to 0
+    free_bytes.store(floor + headroom, Ordering::Relaxed);
+    let at_reserve = budget.adjust_statfs(base);
+    assert_eq!(at_reserve.blocks, expected_blocks);
+    assert_eq!(at_reserve.bavail, 0);
+    assert!(budget.is_at_enospc_floor());
+
+    // Just above floor + headroom: bavail is non-zero again
+    free_bytes.store(floor + headroom + 1, Ordering::Relaxed);
+    let above_reserve = budget.adjust_statfs(base);
+    assert_eq!(above_reserve.bavail, expected_blocks);
+    assert!(!budget.is_at_enospc_floor());
+}
+
+#[test]
+fn worker_thread_clamping_and_fuser_config_defaults() {
+    assert_eq!(effective_worker_threads(1), 4);
+    assert_eq!(effective_worker_threads(4), 4);
+    assert_eq!(effective_worker_threads(8), 8);
+    assert_eq!(effective_worker_threads(64), 16);
+
+    let cfg = MountConfig::new("work");
+    let fuser_cfg = build_fuser_config(&cfg, Some(MacFuseVersion::new(5, 5, 0)));
+    let n_threads = fuser_cfg.n_threads.expect("n_threads must be set");
+    assert!((4..=16).contains(&n_threads));
+    assert_eq!(fuser_cfg.clone_fd, cfg!(target_os = "linux"));
+}
+
+#[test]
+fn remote_rt_accepts_send_static_async_work() {
+    let tmp = tempdir().unwrap();
+    let config_dir = tmp.path().join("cfg");
+    let data_dir = tmp.path().join("data");
+    let remote = OpenDalRemoteStore::from_uri("memory://").unwrap();
+    let clock = Arc::new(SystemClock::new());
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        init_volume(
+            InitOptions {
+                name: "unit".into(),
+                remote_uri: "memory://".into(),
+                config_dir: Some(config_dir),
+                data_dir: Some(data_dir.clone()),
+                case_policy: CasePolicy::Sensitive,
+                allow_spotlight: true,
+                key_store_config: bottomless_core::config::KeyStoreConfig::Env,
+            },
+            &remote,
+            None,
+            clock.as_ref(),
+        )
+        .await
+        .unwrap();
+    });
+
+    let vfs: Arc<dyn Vfs> = Arc::new(LocalVfs::open(&data_dir, clock.clone()).unwrap());
+    let fs = BottomlessFs::new(vfs, clock, MountConfig::new("unit")).unwrap();
+
+    // Verify dedicated remote_rt can execute Send + 'static futures (matching Reply* dispatch)
+    let handle = fs.spawn_remote(async move { 40usize + 2 });
+    let result = fs.remote_runtime().block_on(handle).unwrap();
+    assert_eq!(result, 42);
+}

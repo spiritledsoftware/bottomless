@@ -149,3 +149,47 @@ fn cli_init_allow_spotlight_and_env_keystore() {
         .unwrap();
     assert_eq!(marker_count, 0);
 }
+
+#[test]
+fn cli_mount_unknown_volume_returns_clear_error() {
+    let tmp = tempdir().unwrap();
+    let config_dir = tmp.path().join("config");
+    let mountpoint = tmp.path().join("mnt");
+
+    let output = Command::new(bottomless_bin())
+        .args([
+            "mount",
+            "nonexistent",
+            mountpoint.to_str().unwrap(),
+            "--config-dir",
+            config_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("failed to execute bottomless binary");
+
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("volume 'nonexistent' not found"),
+        "unexpected stderr: {stderr}"
+    );
+}
+
+#[test]
+fn cli_unmount_non_mountpoint_returns_error() {
+    let tmp = tempdir().unwrap();
+    let not_mounted = tmp.path().join("not-a-mount");
+    std::fs::create_dir_all(&not_mounted).unwrap();
+
+    let output = Command::new(bottomless_bin())
+        .args(["unmount", not_mounted.to_str().unwrap()])
+        .output()
+        .expect("failed to execute bottomless binary");
+
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("failed to unmount"),
+        "unexpected stderr: {stderr}"
+    );
+}

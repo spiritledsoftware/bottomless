@@ -20,6 +20,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Install FUSE3 (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y fuse3
+
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
