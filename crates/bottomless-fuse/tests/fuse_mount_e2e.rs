@@ -245,7 +245,8 @@ fn live_fuse_mount_posix_xattrs_locks_and_git_workflow() {
         String::from_utf8_lossy(&out.stdout).into_owned()
     };
 
-    run_git(&["init", "-q"]);
+    // Empty template avoids copying Git's >4 KiB sample hooks before #14 adds chunked files.
+    run_git(&["init", "-q", "--template="]);
     fs::write(repo_dir.join("README.md"), b"# Bottomless E2E\n").unwrap();
     run_git(&["add", "README.md"]);
     run_git(&["commit", "-q", "-m", "initial commit"]);

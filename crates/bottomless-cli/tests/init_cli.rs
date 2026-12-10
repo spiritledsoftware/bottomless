@@ -238,8 +238,24 @@ fn cli_mount_and_unmount_e2e() {
         String::from_utf8_lossy(&init_out.stderr)
     );
 
-    // 2. Spawn foreground `bottomless mount`
-    let mut mount_child = Command::new(bottomless_bin())
+    // 2. Spawn foreground `bottomless mount` with a Drop guard so panics never leak the child
+    struct MountChildGuard {
+        child: Option<std::process::Child>,
+        mountpoint: std::path::PathBuf,
+    }
+    impl Drop for MountChildGuard {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.child.take() {
+                let _ = Command::new(bottomless_bin())
+                    .args(["unmount", self.mountpoint.to_str().unwrap()])
+                    .output();
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    let mount_child = Command::new(bottomless_bin())
         .args([
             "mount",
             "cli-e2e",
@@ -251,13 +267,17 @@ fn cli_mount_and_unmount_e2e() {
         .stderr(Stdio::piped())
         .spawn()
         .expect("failed to spawn bottomless mount");
+    let mut guard = MountChildGuard {
+        child: Some(mount_child),
+        mountpoint: mountpoint.clone(),
+    };
 
     // Wait until `.metadata_never_index` seeded by `init` becomes visible inside the mount
     let marker = mountpoint.join(".metadata_never_index");
     let deadline = Instant::now() + Duration::from_secs(10);
     while !marker.exists() {
-        if let Some(status) = mount_child.try_wait().unwrap() {
-            let out = mount_child.wait_with_output().unwrap();
+        if let Some(status) = guard.child.as_mut().unwrap().try_wait().unwrap() {
+            let out = guard.child.take().unwrap().wait_with_output().unwrap();
             panic!(
                 "bottomless mount exited early ({status}): stdout={}, stderr={}",
                 String::from_utf8_lossy(&out.stdout),
@@ -324,7 +344,8 @@ fn cli_mount_and_unmount_e2e() {
         );
         String::from_utf8_lossy(&out.stdout).into_owned()
     };
-    run_git(&["init", "-q"]);
+    // Empty template avoids copying Git's >4 KiB sample hooks before #14 adds chunked files.
+    run_git(&["init", "-q", "--template="]);
     fs::write(repo_dir.join("a.txt"), b"v1\n").unwrap();
     run_git(&["add", "a.txt"]);
     run_git(&["commit", "-q", "-m", "first"]);
@@ -345,7 +366,10 @@ fn cli_mount_and_unmount_e2e() {
         String::from_utf8_lossy(&unmount_out.stderr)
     );
 
-    let mount_out = mount_child
+    let mount_out = guard
+        .child
+        .take()
+        .unwrap()
         .wait_with_output()
         .expect("failed waiting for bottomless mount exit");
     assert!(
