@@ -5,7 +5,7 @@ use bottomless_core::clock::SystemClock;
 use bottomless_core::config::{KeyStoreConfig, PlatformPaths};
 use bottomless_core::init::{InitOptions, init_volume};
 use bottomless_core::keystore::{
-    EnvKeyStore, KeyStore, KeyfileKeyStore, OsKeychainKeyStore, RECOVERY_KEY_ENV_VAR,
+    KeyStore, KeyfileKeyStore, OsKeychainKeyStore, RECOVERY_KEY_ENV_VAR,
 };
 use bottomless_core::remote::OpenDalRemoteStore;
 use bottomless_core::vfs::CasePolicy;
@@ -113,12 +113,11 @@ async fn run_init(args: InitArgs) -> Result<(), String> {
     let remote = OpenDalRemoteStore::from_uri(&args.remote).map_err(|e| e.to_string())?;
     let clock = SystemClock::new();
 
-    let (keystore, key_store_config, persist_key): (Box<dyn KeyStore>, KeyStoreConfig, bool) =
+    let (keystore, key_store_config): (Option<Box<dyn KeyStore>>, KeyStoreConfig) =
         match args.key_store {
             KeyStoreArg::Keychain => (
-                Box::new(OsKeychainKeyStore::new()),
+                Some(Box::new(OsKeychainKeyStore::new())),
                 KeyStoreConfig::Keychain,
-                true,
             ),
             KeyStoreArg::Keyfile => {
                 let paths = PlatformPaths::resolve(args.config_dir.clone(), None)
@@ -139,18 +138,17 @@ async fn run_init(args: InitArgs) -> Result<(), String> {
                     ));
                 }
                 (
-                    Box::new(KeyfileKeyStore::new(keyfile_path.clone(), passphrase)),
+                    Some(Box::new(KeyfileKeyStore::new(
+                        keyfile_path.clone(),
+                        passphrase,
+                    ))),
                     KeyStoreConfig::Keyfile { path: keyfile_path },
-                    true,
                 )
             }
-            KeyStoreArg::Env => (
-                Box::new(EnvKeyStore::from_env()),
-                KeyStoreConfig::Env,
-                false,
-            ),
+            KeyStoreArg::Env => (None, KeyStoreConfig::Env),
         };
 
+    let persist_key = keystore.is_some();
     let result = init_volume(
         InitOptions {
             name: args.name,
@@ -160,10 +158,9 @@ async fn run_init(args: InitArgs) -> Result<(), String> {
             case_policy: args.case_policy.into(),
             allow_spotlight: args.allow_spotlight,
             key_store_config,
-            persist_key,
         },
         &remote,
-        keystore.as_ref(),
+        keystore.as_deref(),
         &clock,
     )
     .await

@@ -237,7 +237,8 @@ pub fn query_persist_wal(conn: &Connection) -> Result<bool, DbError> {
     Ok(value == 1)
 }
 
-/// Open `meta.db` with the required WAL, autocheckpoint, foreign-key, and `PERSIST_WAL` settings.
+/// Open `meta.db` with the required WAL, autocheckpoint, cache/mmap, foreign-key,
+/// and `SQLITE_FCNTL_PERSIST_WAL` settings per DESIGN.md §3.3.
 pub fn open_meta_db(path: &Path) -> Result<Connection, DbError> {
     let conn = Connection::open(path)?;
     conn.execute_batch(
@@ -245,9 +246,11 @@ pub fn open_meta_db(path: &Path) -> Result<Connection, DbError> {
          PRAGMA journal_mode = WAL;
          PRAGMA wal_autocheckpoint = 0;
          PRAGMA synchronous = NORMAL;
+         PRAGMA cache_size = -65536;
+         PRAGMA mmap_size = 268435456;
          PRAGMA temp_store = MEMORY;
          PRAGMA busy_timeout = 5000;
-         PRAGMA foreign_keys = ON;",
+         PRAGMA foreign_keys = OFF;",
     )?;
     enable_persist_wal(&conn)?;
     Ok(conn)
@@ -382,7 +385,7 @@ pub fn init_local_db(path: &Path, holder_id: Uuid, now_ns: i64) -> Result<Connec
             id, lease_epoch, lease_holder_id, lease_verified_at_ns, lease_fenced,
             needs_full_snapshot, active_snap_gen, last_shipped_bwal_seq,
             last_shipped_frame, last_shipped_wal_salt1, last_shipped_wal_salt2, pin_sync_gen
-        ) VALUES (1, 1, ?1, ?2, 0, 0, 0, 0, 0, 0, 0, 0)",
+        ) VALUES (1, 1, ?1, ?2, 0, 1, 0, 0, 0, 0, 0, 0)",
         params![holder_id.to_string(), now_ns],
     )?;
     tx.commit()?;

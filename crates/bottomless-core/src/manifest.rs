@@ -16,6 +16,8 @@ pub const MANIFEST_REMOTE_PATH: &str = "meta/volume.json";
 /// Remote prefixes pre-created at `bottomless init`.
 pub const REMOTE_PREFIXES: [&str; 4] = ["meta/", "meta/leases/", "meta/epochs/", "packs/"];
 
+const MANIFEST_MAC_DOMAIN: &[u8] = b"bottomless-manifest-v1\0";
+
 /// Errors verifying or decoding manifests and leases.
 #[derive(Debug, Error)]
 pub enum ManifestError {
@@ -52,7 +54,8 @@ impl VolumeManifest {
         created_at_ns: i64,
         keys: &VolumeKeys,
     ) -> Self {
-        let mac = keys.compute_manifest_mac(
+        let mac = Self::compute_mac(
+            keys.manifest_mac_key(),
             &volume_id,
             FORMAT_VERSION,
             CIPHER_SUITE_XCHACHA20_POLY1305,
@@ -68,6 +71,24 @@ impl VolumeManifest {
         }
     }
 
+    /// Compute the keyed BLAKE3 `key_check_tag` MAC over canonical
+    /// `(volume_id, format_version, cipher_suite, case_policy)`.
+    fn compute_mac(
+        manifest_mac_key: &[u8; 32],
+        volume_id: &VolumeId,
+        format_version: u32,
+        cipher_suite: u32,
+        case_policy: CasePolicy,
+    ) -> blake3::Hash {
+        let mut hasher = blake3::Hasher::new_keyed(manifest_mac_key);
+        hasher.update(MANIFEST_MAC_DOMAIN);
+        hasher.update(volume_id.as_bytes());
+        hasher.update(&format_version.to_le_bytes());
+        hasher.update(&cipher_suite.to_le_bytes());
+        hasher.update(case_policy.as_str().as_bytes());
+        hasher.finalize()
+    }
+
     /// Verify format/cipher compatibility and constant-time `key_check_tag` MAC.
     pub fn verify(&self, keys: &VolumeKeys) -> Result<(), ManifestError> {
         if self.format_version != FORMAT_VERSION {
@@ -76,14 +97,22 @@ impl VolumeManifest {
         if self.cipher_suite != CIPHER_SUITE_XCHACHA20_POLY1305 {
             return Err(ManifestError::UnsupportedCipherSuite(self.cipher_suite));
         }
-        let valid = keys.verify_manifest_mac(
+
+        let raw =
+            hex::decode(&self.key_check_tag).map_err(|e| CryptoError::InvalidMac(e.to_string()))?;
+        let expected_bytes: [u8; 32] = raw.try_into().map_err(|v: Vec<u8>| {
+            CryptoError::InvalidMac(format!("expected 32-byte MAC, got {} bytes", v.len()))
+        })?;
+        let expected = blake3::Hash::from_bytes(expected_bytes);
+        let computed = Self::compute_mac(
+            keys.manifest_mac_key(),
             &self.volume_id,
             self.format_version,
             self.cipher_suite,
             self.case_policy,
-            &self.key_check_tag,
-        )?;
-        if !valid {
+        );
+        // `blake3::Hash::eq` performs constant-time comparison.
+        if expected != computed {
             return Err(ManifestError::MacMismatch);
         }
         Ok(())

@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use argon2::{Algorithm, Argon2, Params, Version};
@@ -10,6 +10,7 @@ use rand::RngCore;
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use uuid::Uuid;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::crypto::{CryptoError, MasterKey, VolumeId, decrypt_aead, encrypt_aead};
@@ -53,9 +54,15 @@ pub trait KeyStore: Send + Sync {
 }
 
 /// OS keychain adapter backed by `keyring` (macOS Keychain, Linux Secret Service, Windows Credential Manager).
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
 pub struct OsKeychainKeyStore {
     service: String,
+}
+
+impl Default for OsKeychainKeyStore {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl OsKeychainKeyStore {
@@ -118,18 +125,13 @@ struct Argon2ParamsJson {
     p_cost: u32,
 }
 
-/// Passphrase-protected JSON keyfile encrypted with Argon2id + XChaCha20-Poly1305 (`0600`).
+/// Passphrase-protected JSON keyfile encrypted with Argon2id (`m=64 MiB, t=3, p=4`)
+/// + XChaCha20-Poly1305 (`0600`).
 #[derive(Zeroize, ZeroizeOnDrop)]
 pub struct KeyfileKeyStore {
     #[zeroize(skip)]
     path: PathBuf,
     passphrase: String,
-    #[zeroize(skip)]
-    m_cost_kib: u32,
-    #[zeroize(skip)]
-    t_cost: u32,
-    #[zeroize(skip)]
-    p_cost: u32,
 }
 
 impl KeyfileKeyStore {
@@ -138,9 +140,6 @@ impl KeyfileKeyStore {
         Self {
             path,
             passphrase: passphrase.into(),
-            m_cost_kib: ARGON2_M_COST_KIB,
-            t_cost: ARGON2_T_COST,
-            p_cost: ARGON2_P_COST,
         }
     }
 
@@ -161,21 +160,36 @@ impl KeyfileKeyStore {
         Ok(kek)
     }
 
-    fn aad_for(volume_id: &VolumeId) -> Vec<u8> {
-        let mut aad = Vec::with_capacity(KEYFILE_AAD_PREFIX.len() + 16);
+    /// Construct canonical AAD binding `version`, `volume_id`, KDF parameters, and `salt`
+    /// so tampering with any JSON KDF metadata fails AEAD authentication.
+    fn aad_for(
+        version: u32,
+        volume_id: &VolumeId,
+        m_cost_kib: u32,
+        t_cost: u32,
+        p_cost: u32,
+        salt: &[u8],
+    ) -> Vec<u8> {
+        let mut aad = Vec::with_capacity(KEYFILE_AAD_PREFIX.len() + 4 + 16 + 12 + salt.len());
         aad.extend_from_slice(KEYFILE_AAD_PREFIX);
+        aad.extend_from_slice(&version.to_le_bytes());
         aad.extend_from_slice(volume_id.as_bytes());
+        aad.extend_from_slice(&m_cost_kib.to_le_bytes());
+        aad.extend_from_slice(&t_cost.to_le_bytes());
+        aad.extend_from_slice(&p_cost.to_le_bytes());
+        aad.extend_from_slice(salt);
         aad
     }
 }
 
 impl KeyStore for KeyfileKeyStore {
     fn store_master_key(&self, volume_id: &VolumeId, key: &MasterKey) -> Result<(), KeyStoreError> {
-        if let Some(parent) = self.path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)?;
-        }
+        let parent = self
+            .path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent)?;
 
         let mut salt = [0u8; 16];
         OsRng.fill_bytes(&mut salt);
@@ -183,11 +197,18 @@ impl KeyStore for KeyfileKeyStore {
         let mut kek = Self::derive_kek(
             &self.passphrase,
             &salt,
-            self.m_cost_kib,
-            self.t_cost,
-            self.p_cost,
+            ARGON2_M_COST_KIB,
+            ARGON2_T_COST,
+            ARGON2_P_COST,
         )?;
-        let aad = Self::aad_for(volume_id);
+        let aad = Self::aad_for(
+            KEYFILE_FORMAT_VERSION,
+            volume_id,
+            ARGON2_M_COST_KIB,
+            ARGON2_T_COST,
+            ARGON2_P_COST,
+            &salt,
+        );
         let ct = encrypt_aead(&kek, &aad, key.as_bytes());
         kek.zeroize();
         let ciphertext = ct?;
@@ -197,9 +218,9 @@ impl KeyStore for KeyfileKeyStore {
             volume_id: *volume_id,
             kdf: Argon2ParamsJson {
                 algorithm: "argon2id".to_string(),
-                m_cost_kib: self.m_cost_kib,
-                t_cost: self.t_cost,
-                p_cost: self.p_cost,
+                m_cost_kib: ARGON2_M_COST_KIB,
+                t_cost: ARGON2_T_COST,
+                p_cost: ARGON2_P_COST,
             },
             salt_hex: hex::encode(salt),
             ciphertext_hex: hex::encode(ciphertext),
@@ -207,10 +228,16 @@ impl KeyStore for KeyfileKeyStore {
         let json = serde_json::to_vec_pretty(&payload)
             .map_err(|e| KeyStoreError::Keyfile(e.to_string()))?;
 
-        // Write atomically via sibling temp file with 0600 permissions before rename.
-        let tmp_path = self.path.with_extension("key.tmp");
-        write_restricted_file(&tmp_path, &json)?;
-        fs::rename(&tmp_path, &self.path)?;
+        // Write atomically via a brand-new uniquely named 0600 temp file (`create_new(true)`).
+        let tmp_path = parent.join(format!(".bottomless-key-{}.tmp", Uuid::new_v4()));
+        if let Err(err) = write_new_restricted_file(&tmp_path, &json) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err.into());
+        }
+        if let Err(err) = fs::rename(&tmp_path, &self.path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err.into());
+        }
         Ok(())
     }
 
@@ -253,7 +280,14 @@ impl KeyStore for KeyfileKeyStore {
             file.kdf.t_cost,
             file.kdf.p_cost,
         )?;
-        let aad = Self::aad_for(volume_id);
+        let aad = Self::aad_for(
+            file.version,
+            volume_id,
+            file.kdf.m_cost_kib,
+            file.kdf.t_cost,
+            file.kdf.p_cost,
+            &salt,
+        );
         let pt = decrypt_aead(&kek, &aad, &ciphertext);
         kek.zeroize();
         let mut plaintext = pt?;
@@ -279,7 +313,7 @@ impl KeyStore for KeyfileKeyStore {
     }
 }
 
-fn write_restricted_file(path: &PathBuf, data: &[u8]) -> Result<(), std::io::Error> {
+fn write_new_restricted_file(path: &Path, data: &[u8]) -> Result<(), std::io::Error> {
     use std::io::Write;
 
     #[cfg(unix)]
@@ -287,23 +321,18 @@ fn write_restricted_file(path: &PathBuf, data: &[u8]) -> Result<(), std::io::Err
         use std::os::unix::fs::OpenOptionsExt;
         let mut file = fs::OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .mode(0o600)
             .open(path)?;
         file.write_all(data)?;
         file.sync_all()?;
-        // Ensure mode is 0600 even if the file already existed.
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
     }
 
     #[cfg(not(unix))]
     {
         let mut file = fs::OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .open(path)?;
         file.write_all(data)?;
         file.sync_all()?;

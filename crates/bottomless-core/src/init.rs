@@ -7,7 +7,9 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use crate::clock::Clock;
-use crate::config::{AppConfig, ConfigError, KeyStoreConfig, PlatformPaths, VolumeConfig};
+use crate::config::{
+    AppConfig, ConfigError, KeyStoreConfig, PlatformPaths, VolumeConfig, validate_volume_name,
+};
 use crate::crypto::{MasterKey, VolumeId, VolumeKeys};
 use crate::db::{DbError, init_local_db, init_meta_db};
 use crate::keystore::{KeyStore, KeyStoreError};
@@ -30,9 +32,6 @@ pub struct InitOptions {
     pub case_policy: CasePolicy,
     pub allow_spotlight: bool,
     pub key_store_config: KeyStoreConfig,
-    /// When `false` (e.g., `--key-store env`), skip persisting the key to `keystore`
-    /// and rely on the user saving the printed `BOTTOMLESS_RECOVERY_KEY`.
-    pub persist_key: bool,
 }
 
 /// Result returned by [`init_volume`].
@@ -67,10 +66,16 @@ pub enum InitError {
 }
 
 /// Initialize a brand-new encrypted Bottomless Volume end-to-end.
+///
+/// Pass `keystore = None` for read-only environment-key setups (`--key-store env`)
+/// where the caller prints the recovery key for the user to save manually.
+///
+/// Local state (keystore + `meta.db` + `local.db`) is initialized *before* writing
+/// remote objects so a local keychain or disk failure never leaves the remote half-initialized.
 pub async fn init_volume(
     opts: InitOptions,
     remote: &dyn RemoteStore,
-    keystore: &dyn KeyStore,
+    keystore: Option<&dyn KeyStore>,
     clock: &dyn Clock,
 ) -> Result<InitResult, InitError> {
     validate_volume_name(&opts.name)?;
@@ -93,51 +98,77 @@ pub async fn init_volume(
     let keys = VolumeKeys::derive(&master_key, &volume_id);
     let recovery_key = master_key.to_recovery_key();
 
-    // 1. Pre-create remote prefixes (`meta/`, `meta/leases/`, `meta/epochs/`, `packs/`).
-    for prefix in REMOTE_PREFIXES {
-        remote.create_dir(prefix).await?;
+    // 1. Persist master key via KeyStore first so a keychain/keyfile failure
+    //    cannot leave remote storage half-initialized.
+    if let Some(ks) = keystore {
+        ks.store_master_key(&volume_id, &master_key)?;
     }
 
-    // 2. Write MAC-authenticated `meta/volume.json`.
+    // 2. Create local data directory layout and initialize `meta.db` and `local.db`.
+    let data_dir = paths.volume_data_dir(&opts.name, opts.data_dir.as_deref());
+    let data_dir_preexisted = data_dir.exists();
+    let local_init_res: Result<(), InitError> = (|| {
+        fs::create_dir_all(&data_dir)?;
+        for sub in LOCAL_DATA_SUBDIRS {
+            fs::create_dir_all(data_dir.join(sub))?;
+        }
+        let meta_conn = init_meta_db(
+            &data_dir.join("meta.db"),
+            volume_id,
+            opts.case_policy,
+            now_ns,
+            opts.allow_spotlight,
+        )?;
+        drop(meta_conn);
+
+        let local_conn = init_local_db(&data_dir.join("local.db"), holder_id, now_ns)?;
+        drop(local_conn);
+        Ok(())
+    })();
+
+    if let Err(err) = local_init_res {
+        if let Some(ks) = keystore {
+            let _ = ks.delete_master_key(&volume_id);
+        }
+        if !data_dir_preexisted {
+            let _ = fs::remove_dir_all(&data_dir);
+        }
+        return Err(err);
+    }
+
+    // 3. Pre-create remote prefixes, write `meta/volume.json`, and write epoch-1 `Lease`.
     let manifest = VolumeManifest::new(volume_id, opts.case_policy, now_ns, &keys);
-    let manifest_bytes = serde_json::to_vec_pretty(&manifest).map_err(ManifestError::from)?;
-    remote.put(MANIFEST_REMOTE_PATH, manifest_bytes).await?;
+    let remote_init_res: Result<(), InitError> = async {
+        for prefix in REMOTE_PREFIXES {
+            remote.create_dir(prefix).await?;
+        }
 
-    // 3. Write AEAD-encrypted epoch-1 Lease (`meta/leases/000001_<holder_id>.json.enc`).
-    let lease = LeaseRecord {
-        volume_id,
-        epoch: 1,
-        holder_id,
-        acquired_at_ns: now_ns,
-    };
-    let (lease_remote_path, lease_bytes) = lease.encrypt(&keys)?;
-    remote.put(&lease_remote_path, lease_bytes).await?;
+        let manifest_bytes = serde_json::to_vec_pretty(&manifest).map_err(ManifestError::from)?;
+        remote.put(MANIFEST_REMOTE_PATH, manifest_bytes).await?;
 
-    // 4. Persist master key via KeyStore when requested.
-    if opts.persist_key {
-        keystore.store_master_key(&volume_id, &master_key)?;
+        let lease = LeaseRecord {
+            volume_id,
+            epoch: 1,
+            holder_id,
+            acquired_at_ns: now_ns,
+        };
+        let (lease_remote_path, lease_bytes) = lease.encrypt(&keys)?;
+        remote.put(&lease_remote_path, lease_bytes).await?;
+        Ok(())
+    }
+    .await;
+
+    if let Err(err) = remote_init_res {
+        if let Some(ks) = keystore {
+            let _ = ks.delete_master_key(&volume_id);
+        }
+        if !data_dir_preexisted {
+            let _ = fs::remove_dir_all(&data_dir);
+        }
+        return Err(err);
     }
 
-    // 5. Create local data directory layout and initialize `meta.db` and `local.db`.
-    let data_dir = paths.volume_data_dir(&volume_id, opts.data_dir.as_deref());
-    fs::create_dir_all(&data_dir)?;
-    for sub in LOCAL_DATA_SUBDIRS {
-        fs::create_dir_all(data_dir.join(sub))?;
-    }
-
-    let meta_conn = init_meta_db(
-        &data_dir.join("meta.db"),
-        volume_id,
-        opts.case_policy,
-        now_ns,
-        opts.allow_spotlight,
-    )?;
-    drop(meta_conn);
-
-    let local_conn = init_local_db(&data_dir.join("local.db"), holder_id, now_ns)?;
-    drop(local_conn);
-
-    // 6. Save secret-free entry in `config.toml`.
+    // 4. Save secret-free entry in `config.toml`.
     app_config.volumes.insert(
         opts.name.clone(),
         VolumeConfig {
@@ -159,18 +190,4 @@ pub async fn init_volume(
         config_path,
         manifest,
     })
-}
-
-fn validate_volume_name(name: &str) -> Result<(), ConfigError> {
-    if name.trim().is_empty() {
-        return Err(ConfigError::InvalidVolumeName(
-            "volume name must not be empty".into(),
-        ));
-    }
-    if name.contains('/') || name.contains('\\') || name.contains('\0') {
-        return Err(ConfigError::InvalidVolumeName(format!(
-            "volume name '{name}' contains invalid path characters"
-        )));
-    }
-    Ok(())
 }

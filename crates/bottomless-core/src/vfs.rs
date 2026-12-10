@@ -1,5 +1,6 @@
 //! Platform-neutral VFS seam, identity types, and filename normalization.
 
+use icu_casemap::CaseMapper;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use unicode_normalization::UnicodeNormalization;
@@ -48,6 +49,32 @@ impl InodeFlags {
 
     pub const fn contains(self, other: Self) -> bool {
         (self.0 & other.0) == other.0
+    }
+}
+
+/// Platform-neutral file open flags decoupled from OS `O_*` constants.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct OpenFlags(pub u32);
+
+impl OpenFlags {
+    pub const NONE: Self = Self(0);
+    pub const READ: Self = Self(1 << 0);
+    pub const WRITE: Self = Self(1 << 1);
+    pub const APPEND: Self = Self(1 << 2);
+    pub const CREATE: Self = Self(1 << 3);
+    pub const TRUNCATE: Self = Self(1 << 4);
+    pub const EXCLUSIVE: Self = Self(1 << 5);
+
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
     }
 }
 
@@ -134,6 +161,10 @@ pub enum VfsError {
     NotDirectory,
     #[error("is a directory")]
     IsDirectory,
+    /// Invalid UTF-8 byte sequence in a filename (maps to `EILSEQ`).
+    #[error("filename is not valid UTF-8")]
+    InvalidUtf8,
+    /// Structurally invalid filename component (maps to `EINVAL`).
     #[error("invalid filename: {0}")]
     InvalidName(String),
     #[error("permission denied")]
@@ -144,6 +175,14 @@ pub enum VfsError {
     ReadOnly,
     #[error("i/o error: {0}")]
     Io(String),
+}
+
+/// Validate raw filename bytes per ADR-0006: rejects non-UTF-8 with
+/// [`VfsError::InvalidUtf8`] (`EILSEQ`), then delegates to [`validate_filename`] (`EINVAL`).
+pub fn validate_filename_bytes(raw: &[u8]) -> Result<&str, VfsError> {
+    let name = std::str::from_utf8(raw).map_err(|_| VfsError::InvalidUtf8)?;
+    validate_filename(name)?;
+    Ok(name)
 }
 
 /// Validate a single UTF-8 filename component per ADR-0006.
@@ -169,13 +208,16 @@ pub fn validate_filename(name: &str) -> Result<(), VfsError> {
     Ok(())
 }
 
-/// Compute `dentries.name_folded`: NFC normalization, plus Unicode case folding
-/// when `case_policy == CasePolicy::Insensitive`.
+/// Compute `dentries.name_folded`: NFC normalization, plus Unicode simple
+/// case-folding (`CaseFolding.txt` status `C` + `S`) when
+/// `case_policy == CasePolicy::Insensitive`, followed by NFC normalization.
 pub fn fold_filename(name: &str, policy: CasePolicy) -> String {
-    let nfc: String = name.nfc().collect();
     match policy {
-        CasePolicy::Sensitive => nfc,
-        CasePolicy::Insensitive => nfc.to_lowercase(),
+        CasePolicy::Sensitive => name.nfc().collect(),
+        CasePolicy::Insensitive => {
+            let mapper = CaseMapper::new();
+            name.nfc().map(|c| mapper.simple_fold(c)).nfc().collect()
+        }
     }
 }
 
@@ -186,7 +228,7 @@ pub trait Vfs: Send + Sync {
     fn lookup(&self, parent: InodeId, name: &str) -> Result<FileAttr, VfsError>;
     fn getattr(&self, inode: InodeId) -> Result<FileAttr, VfsError>;
     fn readdir(&self, inode: InodeId, offset: u64) -> Result<Vec<DirEntry>, VfsError>;
-    fn open(&self, inode: InodeId, flags: u32) -> Result<FileHandle, VfsError>;
+    fn open(&self, inode: InodeId, flags: OpenFlags) -> Result<FileHandle, VfsError>;
     fn read(&self, fh: FileHandle, offset: u64, size: u32) -> Result<Vec<u8>, VfsError>;
     fn write(&self, fh: FileHandle, offset: u64, data: &[u8]) -> Result<u32, VfsError>;
     fn create(

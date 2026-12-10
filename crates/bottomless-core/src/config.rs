@@ -30,14 +30,47 @@ pub enum ConfigError {
     Io(#[from] std::io::Error),
 }
 
+/// Validate a local Volume name used in `config.toml` and `<data_root>/volumes/<name>/`.
+///
+/// Rejects empty/whitespace-only names, `.`, `..`, path separators (`/` and `\`),
+/// control characters (including `\0`), and leading/trailing whitespace.
+pub fn validate_volume_name(name: &str) -> Result<(), ConfigError> {
+    if name.is_empty() || name.trim().is_empty() {
+        return Err(ConfigError::InvalidVolumeName(
+            "volume name must not be empty".into(),
+        ));
+    }
+    if name != name.trim() {
+        return Err(ConfigError::InvalidVolumeName(format!(
+            "volume name '{name}' must not have leading or trailing whitespace"
+        )));
+    }
+    if name == "." || name == ".." {
+        return Err(ConfigError::InvalidVolumeName(format!(
+            "volume name '{name}' is a reserved path component"
+        )));
+    }
+    if name.contains('/') || name.contains('\\') {
+        return Err(ConfigError::InvalidVolumeName(format!(
+            "volume name '{name}' contains path separator characters"
+        )));
+    }
+    if name.chars().any(char::is_control) {
+        return Err(ConfigError::InvalidVolumeName(
+            "volume name must not contain control characters".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Resolved platform-specific base directories for Bottomless.
 ///
 /// - macOS:
 ///   - config: `$XDG_CONFIG_HOME/bottomless` if set, else `~/Library/Application Support/bottomless`
-///   - data: `~/Library/Application Support/bottomless/<volume_id>/` (never `~/Library/Caches`)
+///   - data: `~/Library/Application Support/bottomless/volumes/<name>/` (never `~/Library/Caches`)
 /// - Linux / other Unix:
 ///   - config: `${XDG_CONFIG_HOME:-~/.config}/bottomless`
-///   - data: `${XDG_DATA_HOME:-~/.local/share}/bottomless/<volume_id>/`
+///   - data: `${XDG_DATA_HOME:-~/.local/share}/bottomless/volumes/<name>/`
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlatformPaths {
     pub config_dir: PathBuf,
@@ -70,15 +103,12 @@ impl PlatformPaths {
     }
 
     /// Resolve a Volume's local data directory (`meta.db`, `local.db`, `chunks/`, etc.),
-    /// honoring a per-Volume override when provided.
-    pub fn volume_data_dir(
-        &self,
-        volume_id: &VolumeId,
-        per_volume_override: Option<&Path>,
-    ) -> PathBuf {
+    /// honoring a per-Volume override when provided and otherwise placing it under
+    /// `<data_root>/volumes/<name>/` per DESIGN.md §10.
+    pub fn volume_data_dir(&self, name: &str, per_volume_override: Option<&Path>) -> PathBuf {
         match per_volume_override {
             Some(custom) => custom.to_path_buf(),
-            None => self.data_root_dir.join(volume_id.to_string()),
+            None => self.data_root_dir.join("volumes").join(name),
         }
     }
 }

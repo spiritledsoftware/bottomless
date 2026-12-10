@@ -13,8 +13,6 @@ use thiserror::Error;
 use uuid::Uuid;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-use crate::vfs::CasePolicy;
-
 /// Current on-disk and remote format version.
 pub const FORMAT_VERSION: u32 = 1;
 
@@ -38,7 +36,6 @@ const KDF_CHUNK_ID_CTX: &str = "bottomless v1 chunk-id";
 const KDF_PACK_ENC_CTX: &str = "bottomless v1 pack-enc";
 const KDF_META_ENC_CTX: &str = "bottomless v1 meta-enc";
 const KDF_MANIFEST_MAC_CTX: &str = "bottomless v1 manifest-mac";
-const MANIFEST_MAC_DOMAIN: &[u8] = b"bottomless-manifest-v1\0";
 
 /// Unique identifier for a Bottomless Volume (UUIDv4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -74,6 +71,37 @@ impl FromStr for VolumeId {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         Ok(Self(Uuid::parse_str(s)?))
+    }
+}
+
+/// Content-addressed 32-byte keyed BLAKE3 digest identifying an immutable Chunk.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ChunkId([u8; 32]);
+
+impl ChunkId {
+    pub const fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    pub fn to_hex(&self) -> String {
+        hex::encode(self.0)
+    }
+}
+
+impl fmt::Display for ChunkId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.to_hex())
+    }
+}
+
+impl fmt::Debug for ChunkId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ChunkId({})", self.to_hex())
     }
 }
 
@@ -122,16 +150,20 @@ impl MasterKey {
         encoded
     }
 
-    /// Decode and validate a Bech32m `bkey1...` recovery key.
+    /// Decode and validate a Bech32m `bkey1...` (or uppercase `BKEY1...`) recovery key.
     ///
-    /// Strictly enforces Bech32m checksums (rejecting legacy Bech32), HRP `bkey`,
-    /// 33-byte payload length, and version byte `0x01`.
+    /// Strictly enforces Bech32m checksums (rejecting legacy Bech32), HRP `bkey`
+    /// (case-insensitive per BIP-350), 33-byte payload length, and version byte `0x01`.
     pub fn from_recovery_key(encoded: &str) -> Result<Self, CryptoError> {
         let trimmed = encoded.trim();
         let checked = bech32::primitives::decode::CheckedHrpstring::new::<Bech32m>(trimmed)
             .map_err(|e| CryptoError::InvalidRecoveryKey(e.to_string()))?;
 
-        if checked.hrp().as_str() != RECOVERY_KEY_HRP {
+        if !checked
+            .hrp()
+            .as_str()
+            .eq_ignore_ascii_case(RECOVERY_KEY_HRP)
+        {
             return Err(CryptoError::InvalidRecoveryKey(format!(
                 "unexpected HRP '{}', expected '{RECOVERY_KEY_HRP}'",
                 checked.hrp()
@@ -219,47 +251,9 @@ impl VolumeKeys {
         &self.manifest_mac_key
     }
 
-    /// Derive a keyed BLAKE3 Chunk ID from plaintext chunk bytes.
-    pub fn chunk_id(&self, plaintext: &[u8]) -> [u8; 32] {
-        *blake3::keyed_hash(&self.chunk_id_key, plaintext).as_bytes()
-    }
-
-    /// Compute the keyed BLAKE3 `key_check_tag` MAC over canonical
-    /// `(volume_id, format_version, cipher_suite, case_policy)`.
-    pub fn compute_manifest_mac(
-        &self,
-        volume_id: &VolumeId,
-        format_version: u32,
-        cipher_suite: u32,
-        case_policy: CasePolicy,
-    ) -> blake3::Hash {
-        let mut hasher = blake3::Hasher::new_keyed(&self.manifest_mac_key);
-        hasher.update(MANIFEST_MAC_DOMAIN);
-        hasher.update(volume_id.as_bytes());
-        hasher.update(&format_version.to_le_bytes());
-        hasher.update(&cipher_suite.to_le_bytes());
-        hasher.update(case_policy.as_str().as_bytes());
-        hasher.finalize()
-    }
-
-    /// Constant-time verification of a hex-encoded `key_check_tag`.
-    pub fn verify_manifest_mac(
-        &self,
-        volume_id: &VolumeId,
-        format_version: u32,
-        cipher_suite: u32,
-        case_policy: CasePolicy,
-        tag_hex: &str,
-    ) -> Result<bool, CryptoError> {
-        let raw = hex::decode(tag_hex).map_err(|e| CryptoError::InvalidMac(e.to_string()))?;
-        let expected_bytes: [u8; 32] = raw.try_into().map_err(|v: Vec<u8>| {
-            CryptoError::InvalidMac(format!("expected 32-byte MAC, got {} bytes", v.len()))
-        })?;
-        let expected = blake3::Hash::from_bytes(expected_bytes);
-        let computed =
-            self.compute_manifest_mac(volume_id, format_version, cipher_suite, case_policy);
-        // `blake3::Hash::eq` performs constant-time comparison.
-        Ok(expected == computed)
+    /// Derive a keyed BLAKE3 [`ChunkId`] from plaintext chunk bytes.
+    pub fn chunk_id(&self, plaintext: &[u8]) -> ChunkId {
+        ChunkId::from_bytes(*blake3::keyed_hash(&self.chunk_id_key, plaintext).as_bytes())
     }
 }
 

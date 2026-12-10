@@ -55,6 +55,17 @@ fn keyfile_keystore_argon2id_round_trip_and_permissions() {
     // Wrong volume_id (AAD mismatch) fails
     assert!(store.load_master_key(&other_vid).is_err());
 
+    // Tampering with KDF metadata in JSON fails AEAD verification
+    let mut parsed: serde_json::Value = serde_json::from_str(&raw_contents).unwrap();
+    parsed["kdf"]["t_cost"] = serde_json::json!(1);
+    let tampered_path = dir.path().join("tampered.key.json");
+    std::fs::write(&tampered_path, serde_json::to_vec_pretty(&parsed).unwrap()).unwrap();
+    let tampered_store = KeyfileKeyStore::new(tampered_path, "correct horse battery staple");
+    assert!(
+        tampered_store.load_master_key(&vid).is_err(),
+        "tampering with keyfile KDF params must fail AEAD authentication"
+    );
+
     // Delete removes keyfile
     store.delete_master_key(&vid).unwrap();
     assert!(!keyfile_path.exists());

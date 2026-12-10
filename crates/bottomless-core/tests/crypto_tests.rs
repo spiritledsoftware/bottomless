@@ -30,6 +30,13 @@ fn recovery_key_bech32m_round_trip_and_error_detection() {
     let decoded = MasterKey::from_recovery_key(&encoded).expect("valid recovery key must decode");
     assert_eq!(decoded.as_bytes(), key.as_bytes());
 
+    // Valid uppercase BIP-350 BKEY1... recovery key must also decode
+    let upper = encoded.to_ascii_uppercase();
+    assert!(upper.starts_with("BKEY1"));
+    let decoded_upper =
+        MasterKey::from_recovery_key(&upper).expect("uppercase BKEY1... key must decode");
+    assert_eq!(decoded_upper.as_bytes(), key.as_bytes());
+
     // Flip one character in the data/checksum portion -> checksum error
     let mut corrupted = encoded.clone().into_bytes();
     let last_idx = corrupted.len() - 1;
