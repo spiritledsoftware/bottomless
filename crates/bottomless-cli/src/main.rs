@@ -923,7 +923,7 @@ async fn run_mount(args: MountArgs) -> Result<(), String> {
     // half-mounted daemon.
     let (ipc_unmount_tx, ipc_unmount_rx) = tokio::sync::mpsc::unbounded_channel();
     let socket_path = paths.ipc_socket_path(&args.volume);
-    let ipc_handler = Arc::new(VolumeIpcHandler::new(
+    let mut ipc_handler = VolumeIpcHandler::new(
         args.volume.clone(),
         Some(args.mountpoint.clone()),
         effective_readonly,
@@ -932,7 +932,11 @@ async fn run_mount(args: MountArgs) -> Result<(), String> {
         bg_services.as_ref().map(|(p, _, _, _)| Arc::clone(p)),
         Some(Arc::clone(&lease_manager)),
         Some(ipc_unmount_tx),
-    ));
+    );
+    if let Some((_, _, ref replicator, _)) = bg_services {
+        ipc_handler = ipc_handler.with_replicator(Arc::clone(replicator));
+    }
+    let ipc_handler = Arc::new(ipc_handler);
     let ipc_handle = match IpcServer::bind(&socket_path, ipc_handler) {
         Ok(h) => h,
         Err(err) => {

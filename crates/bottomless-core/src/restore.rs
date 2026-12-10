@@ -345,6 +345,10 @@ fn delete_inode_rows(conn: &Connection, inode_id: i64, pin_count: i64) -> Result
     conn.execute("DELETE FROM symlinks WHERE inode = ?1", [inode_id])?;
     conn.execute("DELETE FROM file_extents WHERE inode = ?1", [inode_id])?;
     conn.execute("DELETE FROM pins WHERE inode = ?1", [inode_id])?;
+    conn.execute(
+        "DELETE FROM pending_pin_propagations WHERE root_inode = ?1",
+        [inode_id],
+    )?;
     conn.execute("DELETE FROM inodes WHERE inode = ?1", [inode_id])?;
     Ok(())
 }
