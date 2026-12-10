@@ -1,0 +1,19 @@
+[package]
+name = "bottomless-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "bottomless"
+path = "src/main.rs"
+
+[dependencies]
+bottomless-core = { path = "../bottomless-core" }
+clap.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+rusqlite.workspace = true
+tempfile.workspace = true
+toml.workspace = true

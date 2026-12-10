@@ -1,0 +1,424 @@
+//! Cross-platform `KeyStore` seam: OS keychain, Argon2id keyfile, env fallback, and in-memory test store.
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use argon2::{Algorithm, Argon2, Params, Version};
+use rand::RngCore;
+use rand::rngs::OsRng;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use uuid::Uuid;
+use zeroize::{Zeroize, ZeroizeOnDrop};
+
+use crate::crypto::{CryptoError, MasterKey, VolumeId, decrypt_aead, encrypt_aead};
+
+/// Environment variable for headless recovery-key loading.
+pub const RECOVERY_KEY_ENV_VAR: &str = "BOTTOMLESS_RECOVERY_KEY";
+
+/// Service name used for OS keychain entries.
+pub const KEYCHAIN_SERVICE_NAME: &str = "bottomless";
+
+const KEYFILE_FORMAT_VERSION: u32 = 1;
+const KEYFILE_AAD_PREFIX: &[u8] = b"bottomless-keyfile-v1\0";
+
+/// Argon2id parameters per DESIGN.md §4: `m = 64 MiB (65536 KiB), t = 3, p = 4`.
+pub const ARGON2_M_COST_KIB: u32 = 65_536;
+pub const ARGON2_T_COST: u32 = 3;
+pub const ARGON2_P_COST: u32 = 4;
+
+/// Errors returned by [`KeyStore`] implementations.
+#[derive(Debug, Error)]
+pub enum KeyStoreError {
+    #[error("master key not found for volume {0}")]
+    NotFound(VolumeId),
+    #[error("keystore is read-only and cannot persist keys")]
+    ReadOnly,
+    #[error("OS keychain error: {0}")]
+    Keychain(String),
+    #[error("keyfile error: {0}")]
+    Keyfile(String),
+    #[error("cryptographic error: {0}")]
+    Crypto(#[from] CryptoError),
+    #[error("i/o error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+/// Explicit seam for persisting and loading a Volume's 32-byte [`MasterKey`].
+pub trait KeyStore: Send + Sync {
+    fn store_master_key(&self, volume_id: &VolumeId, key: &MasterKey) -> Result<(), KeyStoreError>;
+    fn load_master_key(&self, volume_id: &VolumeId) -> Result<MasterKey, KeyStoreError>;
+    fn delete_master_key(&self, volume_id: &VolumeId) -> Result<(), KeyStoreError>;
+}
+
+/// OS keychain adapter backed by `keyring` (macOS Keychain, Linux Secret Service, Windows Credential Manager).
+#[derive(Debug, Clone)]
+pub struct OsKeychainKeyStore {
+    service: String,
+}
+
+impl Default for OsKeychainKeyStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl OsKeychainKeyStore {
+    pub fn new() -> Self {
+        Self {
+            service: KEYCHAIN_SERVICE_NAME.to_string(),
+        }
+    }
+
+    fn entry(&self, volume_id: &VolumeId) -> Result<keyring::Entry, KeyStoreError> {
+        keyring::Entry::new(&self.service, &volume_id.to_string())
+            .map_err(|e| KeyStoreError::Keychain(e.to_string()))
+    }
+}
+
+impl KeyStore for OsKeychainKeyStore {
+    fn store_master_key(&self, volume_id: &VolumeId, key: &MasterKey) -> Result<(), KeyStoreError> {
+        let mut recovery = key.to_recovery_key();
+        let res = self
+            .entry(volume_id)?
+            .set_password(&recovery)
+            .map_err(|e| KeyStoreError::Keychain(e.to_string()));
+        recovery.zeroize();
+        res
+    }
+
+    fn load_master_key(&self, volume_id: &VolumeId) -> Result<MasterKey, KeyStoreError> {
+        let mut recovery = match self.entry(volume_id)?.get_password() {
+            Ok(pw) => pw,
+            Err(keyring::Error::NoEntry) => return Err(KeyStoreError::NotFound(*volume_id)),
+            Err(e) => return Err(KeyStoreError::Keychain(e.to_string())),
+        };
+        let key = MasterKey::from_recovery_key(&recovery);
+        recovery.zeroize();
+        Ok(key?)
+    }
+
+    fn delete_master_key(&self, volume_id: &VolumeId) -> Result<(), KeyStoreError> {
+        match self.entry(volume_id)?.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(e) => Err(KeyStoreError::Keychain(e.to_string())),
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct EncryptedKeyfile {
+    version: u32,
+    volume_id: VolumeId,
+    kdf: Argon2ParamsJson,
+    salt_hex: String,
+    ciphertext_hex: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Argon2ParamsJson {
+    algorithm: String,
+    m_cost_kib: u32,
+    t_cost: u32,
+    p_cost: u32,
+}
+
+/// Passphrase-protected JSON keyfile encrypted with Argon2id (`m=64 MiB, t=3, p=4`)
+/// + XChaCha20-Poly1305 (`0600`).
+#[derive(Zeroize, ZeroizeOnDrop)]
+pub struct KeyfileKeyStore {
+    #[zeroize(skip)]
+    path: PathBuf,
+    passphrase: String,
+}
+
+impl KeyfileKeyStore {
+    /// Create a keyfile store using the spec Argon2id parameters (`m=64 MiB, t=3, p=4`).
+    pub fn new(path: PathBuf, passphrase: impl Into<String>) -> Self {
+        Self {
+            path,
+            passphrase: passphrase.into(),
+        }
+    }
+
+    fn derive_kek(
+        passphrase: &str,
+        salt: &[u8],
+        m_cost_kib: u32,
+        t_cost: u32,
+        p_cost: u32,
+    ) -> Result<[u8; 32], KeyStoreError> {
+        let params = Params::new(m_cost_kib, t_cost, p_cost, Some(32))
+            .map_err(|e| KeyStoreError::Keyfile(format!("invalid Argon2id params: {e}")))?;
+        let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+        let mut kek = [0u8; 32];
+        argon2
+            .hash_password_into(passphrase.as_bytes(), salt, &mut kek)
+            .map_err(|e| KeyStoreError::Keyfile(format!("Argon2id derivation failed: {e}")))?;
+        Ok(kek)
+    }
+
+    /// Construct canonical AAD binding `version`, `volume_id`, KDF parameters, and `salt`
+    /// so tampering with any JSON KDF metadata fails AEAD authentication.
+    fn aad_for(
+        version: u32,
+        volume_id: &VolumeId,
+        m_cost_kib: u32,
+        t_cost: u32,
+        p_cost: u32,
+        salt: &[u8],
+    ) -> Vec<u8> {
+        let mut aad = Vec::with_capacity(KEYFILE_AAD_PREFIX.len() + 4 + 16 + 12 + salt.len());
+        aad.extend_from_slice(KEYFILE_AAD_PREFIX);
+        aad.extend_from_slice(&version.to_le_bytes());
+        aad.extend_from_slice(volume_id.as_bytes());
+        aad.extend_from_slice(&m_cost_kib.to_le_bytes());
+        aad.extend_from_slice(&t_cost.to_le_bytes());
+        aad.extend_from_slice(&p_cost.to_le_bytes());
+        aad.extend_from_slice(salt);
+        aad
+    }
+}
+
+impl KeyStore for KeyfileKeyStore {
+    fn store_master_key(&self, volume_id: &VolumeId, key: &MasterKey) -> Result<(), KeyStoreError> {
+        let parent = self
+            .path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent)?;
+
+        let mut salt = [0u8; 16];
+        OsRng.fill_bytes(&mut salt);
+
+        let mut kek = Self::derive_kek(
+            &self.passphrase,
+            &salt,
+            ARGON2_M_COST_KIB,
+            ARGON2_T_COST,
+            ARGON2_P_COST,
+        )?;
+        let aad = Self::aad_for(
+            KEYFILE_FORMAT_VERSION,
+            volume_id,
+            ARGON2_M_COST_KIB,
+            ARGON2_T_COST,
+            ARGON2_P_COST,
+            &salt,
+        );
+        let ct = encrypt_aead(&kek, &aad, key.as_bytes());
+        kek.zeroize();
+        let ciphertext = ct?;
+
+        let payload = EncryptedKeyfile {
+            version: KEYFILE_FORMAT_VERSION,
+            volume_id: *volume_id,
+            kdf: Argon2ParamsJson {
+                algorithm: "argon2id".to_string(),
+                m_cost_kib: ARGON2_M_COST_KIB,
+                t_cost: ARGON2_T_COST,
+                p_cost: ARGON2_P_COST,
+            },
+            salt_hex: hex::encode(salt),
+            ciphertext_hex: hex::encode(ciphertext),
+        };
+        let json = serde_json::to_vec_pretty(&payload)
+            .map_err(|e| KeyStoreError::Keyfile(e.to_string()))?;
+
+        // Write atomically via a brand-new uniquely named 0600 temp file (`create_new(true)`).
+        let tmp_path = parent.join(format!(".bottomless-key-{}.tmp", Uuid::new_v4()));
+        if let Err(err) = write_new_restricted_file(&tmp_path, &json) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err.into());
+        }
+        if let Err(err) = fs::rename(&tmp_path, &self.path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err.into());
+        }
+        Ok(())
+    }
+
+    fn load_master_key(&self, volume_id: &VolumeId) -> Result<MasterKey, KeyStoreError> {
+        if !self.path.exists() {
+            return Err(KeyStoreError::NotFound(*volume_id));
+        }
+        let raw = fs::read(&self.path)?;
+        let file: EncryptedKeyfile =
+            serde_json::from_slice(&raw).map_err(|e| KeyStoreError::Keyfile(e.to_string()))?;
+
+        if file.version != KEYFILE_FORMAT_VERSION {
+            return Err(KeyStoreError::Keyfile(format!(
+                "unsupported keyfile version {}",
+                file.version
+            )));
+        }
+        if file.volume_id != *volume_id {
+            return Err(KeyStoreError::Keyfile(format!(
+                "keyfile volume_id {} does not match requested {}",
+                file.volume_id, volume_id
+            )));
+        }
+        if file.kdf.algorithm != "argon2id" {
+            return Err(KeyStoreError::Keyfile(format!(
+                "unsupported keyfile kdf '{}'",
+                file.kdf.algorithm
+            )));
+        }
+
+        let salt =
+            hex::decode(&file.salt_hex).map_err(|e| KeyStoreError::Keyfile(e.to_string()))?;
+        let ciphertext =
+            hex::decode(&file.ciphertext_hex).map_err(|e| KeyStoreError::Keyfile(e.to_string()))?;
+
+        let mut kek = Self::derive_kek(
+            &self.passphrase,
+            &salt,
+            file.kdf.m_cost_kib,
+            file.kdf.t_cost,
+            file.kdf.p_cost,
+        )?;
+        let aad = Self::aad_for(
+            file.version,
+            volume_id,
+            file.kdf.m_cost_kib,
+            file.kdf.t_cost,
+            file.kdf.p_cost,
+            &salt,
+        );
+        let pt = decrypt_aead(&kek, &aad, &ciphertext);
+        kek.zeroize();
+        let mut plaintext = pt?;
+
+        if plaintext.len() != 32 {
+            plaintext.zeroize();
+            return Err(KeyStoreError::Keyfile(
+                "decrypted key material has invalid length".into(),
+            ));
+        }
+        let mut key_bytes = [0u8; 32];
+        key_bytes.copy_from_slice(&plaintext);
+        plaintext.zeroize();
+        Ok(MasterKey::from_bytes(key_bytes))
+    }
+
+    fn delete_master_key(&self, _volume_id: &VolumeId) -> Result<(), KeyStoreError> {
+        match fs::remove_file(&self.path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(KeyStoreError::Io(e)),
+        }
+    }
+}
+
+fn write_new_restricted_file(path: &Path, data: &[u8]) -> Result<(), std::io::Error> {
+    use std::io::Write;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)?;
+        file.write_all(data)?;
+        file.sync_all()?;
+    }
+
+    #[cfg(not(unix))]
+    {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)?;
+        file.write_all(data)?;
+        file.sync_all()?;
+    }
+
+    Ok(())
+}
+
+/// Environment-variable fallback (`BOTTOMLESS_RECOVERY_KEY`) for headless setups.
+#[derive(Debug, Default)]
+pub struct EnvKeyStore {
+    override_value: Option<Option<String>>,
+}
+
+impl EnvKeyStore {
+    /// Read from the process environment variable `BOTTOMLESS_RECOVERY_KEY`.
+    pub const fn from_env() -> Self {
+        Self {
+            override_value: None,
+        }
+    }
+
+    /// Construct with an explicit value (for deterministic tests without mutating process env).
+    pub const fn from_value(value: Option<String>) -> Self {
+        Self {
+            override_value: Some(value),
+        }
+    }
+}
+
+impl KeyStore for EnvKeyStore {
+    fn store_master_key(
+        &self,
+        _volume_id: &VolumeId,
+        _key: &MasterKey,
+    ) -> Result<(), KeyStoreError> {
+        Err(KeyStoreError::ReadOnly)
+    }
+
+    fn load_master_key(&self, volume_id: &VolumeId) -> Result<MasterKey, KeyStoreError> {
+        let mut raw = match &self.override_value {
+            Some(Some(val)) => val.clone(),
+            Some(None) => return Err(KeyStoreError::NotFound(*volume_id)),
+            None => std::env::var(RECOVERY_KEY_ENV_VAR)
+                .map_err(|_| KeyStoreError::NotFound(*volume_id))?,
+        };
+        let key = MasterKey::from_recovery_key(&raw);
+        raw.zeroize();
+        Ok(key?)
+    }
+
+    fn delete_master_key(&self, _volume_id: &VolumeId) -> Result<(), KeyStoreError> {
+        Err(KeyStoreError::ReadOnly)
+    }
+}
+
+/// In-memory `KeyStore` adapter for unit and integration tests.
+#[derive(Debug, Default)]
+pub struct InMemoryKeyStore {
+    keys: Mutex<HashMap<VolumeId, MasterKey>>,
+}
+
+impl InMemoryKeyStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl KeyStore for InMemoryKeyStore {
+    fn store_master_key(&self, volume_id: &VolumeId, key: &MasterKey) -> Result<(), KeyStoreError> {
+        let mut guard = self.keys.lock().expect("InMemoryKeyStore mutex poisoned");
+        guard.insert(*volume_id, key.clone());
+        Ok(())
+    }
+
+    fn load_master_key(&self, volume_id: &VolumeId) -> Result<MasterKey, KeyStoreError> {
+        let guard = self.keys.lock().expect("InMemoryKeyStore mutex poisoned");
+        guard
+            .get(volume_id)
+            .cloned()
+            .ok_or(KeyStoreError::NotFound(*volume_id))
+    }
+
+    fn delete_master_key(&self, volume_id: &VolumeId) -> Result<(), KeyStoreError> {
+        let mut guard = self.keys.lock().expect("InMemoryKeyStore mutex poisoned");
+        guard.remove(volume_id);
+        Ok(())
+    }
+}
