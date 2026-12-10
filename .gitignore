@@ -1,6 +1,10 @@
 /target
+**/*.rs.bk
 .DS_Store
 .worktrees/
 *.sqlite
 *.sqlite-wal
 *.sqlite-shm
+*.db
+*.db-wal
+*.db-shm
