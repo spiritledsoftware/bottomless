@@ -209,6 +209,34 @@ impl SpaceBudget {
     }
 }
 
+/// Owned Tokio runtime wrapper that avoids panicking if dropped inside an async context
+/// (for example when `mount_volume` fails inside an `async fn` and drops `BottomlessFs`).
+struct RemoteRuntime(Option<tokio::runtime::Runtime>);
+
+impl RemoteRuntime {
+    fn new(rt: tokio::runtime::Runtime) -> Self {
+        Self(Some(rt))
+    }
+
+    fn as_runtime(&self) -> &tokio::runtime::Runtime {
+        self.0
+            .as_ref()
+            .expect("RemoteRuntime is always populated until Drop")
+    }
+}
+
+impl Drop for RemoteRuntime {
+    fn drop(&mut self) {
+        if let Some(rt) = self.0.take() {
+            if tokio::runtime::Handle::try_current().is_ok() {
+                rt.shutdown_background();
+            } else {
+                drop(rt);
+            }
+        }
+    }
+}
+
 /// FUSE filesystem adapter mapping `fuser` callbacks onto [`Vfs`].
 ///
 /// Inline local operations run directly on `fuser`'s OS worker pool (`Config::n_threads`),
@@ -217,7 +245,7 @@ impl SpaceBudget {
 pub struct BottomlessFs {
     vfs: Arc<dyn Vfs>,
     clock: Arc<dyn Clock>,
-    remote_rt: Arc<tokio::runtime::Runtime>,
+    remote_rt: Arc<RemoteRuntime>,
     write_gen_tracker: WriteGenTracker,
     /// 64-shard per-inode lock serializing `FUSE_WRITE_CACHE` mtime preservation against
     /// concurrent `FUSE_SETATTR(mtime)` under Linux `FUSE_WRITEBACK_CACHE`.
@@ -283,7 +311,7 @@ impl BottomlessFs {
         Ok(Self {
             vfs,
             clock,
-            remote_rt: Arc::new(remote_rt),
+            remote_rt: Arc::new(RemoteRuntime::new(remote_rt)),
             write_gen_tracker: WriteGenTracker::new(),
             mtime_locks: std::array::from_fn(|_| Mutex::new(())),
             parent_map: Mutex::new(parents),
@@ -300,7 +328,7 @@ impl BottomlessFs {
 
     /// Reference to the dedicated Tokio `remote_rt`.
     pub fn remote_runtime(&self) -> &tokio::runtime::Runtime {
-        &self.remote_rt
+        self.remote_rt.as_runtime()
     }
 
     /// Spawn a non-blocking remote operation onto the dedicated Tokio `remote_rt`.
@@ -311,7 +339,7 @@ impl BottomlessFs {
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
-        self.remote_rt.spawn(fut)
+        self.remote_rt.as_runtime().spawn(fut)
     }
 
     /// Toggle writeback-cache mode (set automatically during `Filesystem::init` on Linux;
@@ -971,10 +999,20 @@ impl Filesystem for BottomlessFs {
             reply.error(errno);
             return;
         }
-        if !flags.is_empty() {
+        #[cfg(target_os = "macos")]
+        let allowed_noreplace = RenameFlags::RENAME_EXCL;
+        #[cfg(target_os = "linux")]
+        let allowed_noreplace = RenameFlags::RENAME_NOREPLACE;
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let allowed_noreplace = RenameFlags::empty();
+
+        let unsupported_flags = flags.difference(allowed_noreplace);
+        if !unsupported_flags.is_empty() {
             reply.error(Errno::EINVAL);
             return;
         }
+        let no_replace = !allowed_noreplace.is_empty() && flags.contains(allowed_noreplace);
+
         let old_parent = InodeId(parent.0);
         let new_parent = InodeId(newparent.0);
         let moved_inode = self
@@ -983,10 +1021,14 @@ impl Filesystem for BottomlessFs {
             .ok()
             .map(|a| a.inode);
 
-        match self
-            .vfs
-            .rename(old_parent, name.as_bytes(), new_parent, newname.as_bytes())
-        {
+        let rename_res = if no_replace {
+            self.vfs
+                .rename_noreplace(old_parent, name.as_bytes(), new_parent, newname.as_bytes())
+        } else {
+            self.vfs
+                .rename(old_parent, name.as_bytes(), new_parent, newname.as_bytes())
+        };
+        match rename_res {
             Ok(()) => {
                 if let Some(child) = moved_inode {
                     self.record_parent(child, new_parent);

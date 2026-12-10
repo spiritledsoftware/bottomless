@@ -311,26 +311,54 @@ pub fn check_spotlight_status(mountpoint: &Path) -> Option<String> {
     }
 }
 
-/// Best-effort Time Machine exclusion (`tmutil addexclusion <path>`) on macOS.
+/// Canonical macOS Time Machine exclusion extended attribute name.
+#[cfg(target_os = "macos")]
+const TIME_MACHINE_EXCLUDE_XATTR: &str = "com.apple.metadata:com_apple_backup_excludeItem";
+
+/// Canonical binary plist (`bplist00`) value encoding `"com.apple.backupd"`,
+/// matching what `CSBackupSetItemExcluded` and `tmutil addexclusion` write.
+#[cfg(target_os = "macos")]
+const TIME_MACHINE_EXCLUDE_BPLIST: &[u8] = &[
+    0x62, 0x70, 0x6c, 0x69, 0x73, 0x74, 0x30, 0x30, 0x5f, 0x10, 0x11, 0x63, 0x6f, 0x6d, 0x2e, 0x61,
+    0x70, 0x70, 0x6c, 0x65, 0x2e, 0x62, 0x61, 0x63, 0x6b, 0x75, 0x70, 0x64, 0x08, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1c,
+];
+
+/// Best-effort Time Machine exclusion on macOS via `com.apple.metadata:com_apple_backup_excludeItem`.
+///
+/// Writes the same extended attribute as `CSBackupSetItemExcluded` / `tmutil addexclusion` directly
+/// with `setxattr` so mount startup does not block on `tmutil`'s `backupd` XPC timeout (~11s on
+/// macOS 27 when Time Machine is unconfigured).
 ///
 /// No-op on non-macOS hosts. Callers should log warnings rather than fail mounts.
 pub fn apply_time_machine_exclusion(path: &Path) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
-        let output = Command::new("tmutil")
-            .arg("addexclusion")
-            .arg(path)
-            .output()
-            .map_err(|e| format!("failed to invoke tmutil: {e}"))?;
-        if output.status.success() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let c_path = CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| format!("path '{}' contains interior NUL byte", path.display()))?;
+        let c_name = CString::new(TIME_MACHINE_EXCLUDE_XATTR)
+            .expect("static Time Machine xattr name contains no NUL bytes");
+        let rc = unsafe {
+            libc::setxattr(
+                c_path.as_ptr(),
+                c_name.as_ptr(),
+                TIME_MACHINE_EXCLUDE_BPLIST.as_ptr().cast(),
+                TIME_MACHINE_EXCLUDE_BPLIST.len(),
+                0,
+                0,
+            )
+        };
+        if rc == 0 {
             Ok(())
         } else {
-            let stderr = String::from_utf8_lossy(&output.stderr);
+            let err = std::io::Error::last_os_error();
             Err(format!(
-                "tmutil addexclusion '{}' exited with {}: {}",
-                path.display(),
-                output.status,
-                stderr.trim()
+                "failed to set Time Machine exclusion xattr on '{}': {err}",
+                path.display()
             ))
         }
     }

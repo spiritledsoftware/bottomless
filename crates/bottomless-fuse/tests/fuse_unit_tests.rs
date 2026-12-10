@@ -531,3 +531,181 @@ fn plist_parser_rejects_non_string_value_without_stealing_later_key() {
 </plist>"#;
     assert_eq!(parse_info_plist_version(malformed), None);
 }
+
+#[test]
+fn bottomless_fs_drop_inside_tokio_runtime_does_not_panic() {
+    let tmp = tempdir().unwrap();
+    let config_dir = tmp.path().join("cfg");
+    let data_dir = tmp.path().join("data");
+    let remote = OpenDalRemoteStore::from_uri("memory://").unwrap();
+    let clock = Arc::new(SystemClock::new());
+
+    let outer_rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    outer_rt.block_on(async {
+        init_volume(
+            InitOptions {
+                name: "drop-in-async".into(),
+                remote_uri: "memory://".into(),
+                config_dir: Some(config_dir),
+                data_dir: Some(data_dir.clone()),
+                case_policy: CasePolicy::Sensitive,
+                allow_spotlight: true,
+                key_store_config: bottomless_core::config::KeyStoreConfig::Env,
+                s3_endpoint: None,
+                s3_region: None,
+                gdrive_account: None,
+            },
+            &remote,
+            None,
+            clock.as_ref(),
+        )
+        .await
+        .unwrap();
+
+        let vfs: Arc<dyn Vfs> = Arc::new(LocalVfs::open(&data_dir, clock.clone()).unwrap());
+        let fs = BottomlessFs::new(vfs, clock.clone(), MountConfig::new("drop-in-async")).unwrap();
+        // Dropping `BottomlessFs` inside an active Tokio runtime must shut down `remote_rt`
+        // cleanly in the background instead of panicking on blocking runtime drop.
+        drop(fs);
+    });
+}
+
+#[test]
+fn apply_time_machine_exclusion_is_fast_and_sets_xattr_on_macos() {
+    let tmp = tempdir().unwrap();
+    let started = std::time::Instant::now();
+    bottomless_fuse::platform::apply_time_machine_exclusion(tmp.path()).unwrap();
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(1),
+        "apply_time_machine_exclusion must not block on slow tmutil XPC calls"
+    );
+
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let c_path = CString::new(tmp.path().as_os_str().as_bytes()).unwrap();
+        let c_name = CString::new("com.apple.metadata:com_apple_backup_excludeItem").unwrap();
+        let mut buf = [0u8; 128];
+        let n = unsafe {
+            libc::getxattr(
+                c_path.as_ptr(),
+                c_name.as_ptr(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                0,
+                0,
+            )
+        };
+        assert_eq!(
+            n, 61,
+            "expected 61-byte com.apple.backupd binary plist xattr"
+        );
+        assert!(buf[..61].starts_with(b"bplist00"));
+
+        let missing = tmp.path().join("does-not-exist");
+        assert!(bottomless_fuse::platform::apply_time_machine_exclusion(&missing).is_err());
+    }
+}
+
+#[test]
+fn rename_noreplace_handles_new_existing_self_and_hardlink_targets() {
+    let tmp = tempdir().unwrap();
+    let config_dir = tmp.path().join("cfg");
+    let data_dir = tmp.path().join("data");
+    let remote = OpenDalRemoteStore::from_uri("memory://").unwrap();
+    let clock = Arc::new(SystemClock::new());
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        init_volume(
+            InitOptions {
+                name: "rename-excl".into(),
+                remote_uri: "memory://".into(),
+                config_dir: Some(config_dir),
+                data_dir: Some(data_dir.clone()),
+                case_policy: CasePolicy::Sensitive,
+                allow_spotlight: true,
+                key_store_config: bottomless_core::config::KeyStoreConfig::Env,
+                s3_endpoint: None,
+                s3_region: None,
+                gdrive_account: None,
+            },
+            &remote,
+            None,
+            clock.as_ref(),
+        )
+        .await
+        .unwrap();
+    });
+
+    let vfs = LocalVfs::open(&data_dir, clock).unwrap();
+    let owner = bottomless_core::vfs::PrincipalId { uid: 0, gid: 0 };
+    let (a_attr, a_open) = vfs
+        .create(
+            ROOT_INODE,
+            b"a.txt",
+            0o644,
+            OpenFlags::WRITE.union(OpenFlags::CREATE),
+            owner,
+        )
+        .unwrap();
+    vfs.release(a_open.fh).unwrap();
+
+    // 1. Rename to a non-existent destination succeeds.
+    vfs.rename_noreplace(ROOT_INODE, b"a.txt", ROOT_INODE, b"b.txt")
+        .unwrap();
+    assert!(matches!(
+        vfs.lookup(ROOT_INODE, b"a.txt"),
+        Err(VfsError::NotFound)
+    ));
+    assert_eq!(
+        vfs.lookup(ROOT_INODE, b"b.txt").unwrap().inode,
+        a_attr.inode
+    );
+
+    // 2. Rename onto self fails with AlreadyExists under noreplace.
+    assert!(matches!(
+        vfs.rename_noreplace(ROOT_INODE, b"b.txt", ROOT_INODE, b"b.txt"),
+        Err(VfsError::AlreadyExists)
+    ));
+
+    // 3. Rename onto another existing file fails with AlreadyExists without overwriting it.
+    let (c_attr, c_open) = vfs
+        .create(
+            ROOT_INODE,
+            b"c.txt",
+            0o644,
+            OpenFlags::WRITE.union(OpenFlags::CREATE),
+            owner,
+        )
+        .unwrap();
+    vfs.release(c_open.fh).unwrap();
+    assert!(matches!(
+        vfs.rename_noreplace(ROOT_INODE, b"b.txt", ROOT_INODE, b"c.txt"),
+        Err(VfsError::AlreadyExists)
+    ));
+    assert_eq!(
+        vfs.lookup(ROOT_INODE, b"b.txt").unwrap().inode,
+        a_attr.inode
+    );
+    assert_eq!(
+        vfs.lookup(ROOT_INODE, b"c.txt").unwrap().inode,
+        c_attr.inode
+    );
+
+    // 4. Rename onto another hardlink of the same inode also fails with AlreadyExists.
+    vfs.link(a_attr.inode, ROOT_INODE, b"b-link.txt").unwrap();
+    assert!(matches!(
+        vfs.rename_noreplace(ROOT_INODE, b"b.txt", ROOT_INODE, b"b-link.txt"),
+        Err(VfsError::AlreadyExists)
+    ));
+}

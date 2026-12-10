@@ -536,6 +536,19 @@ pub trait Vfs: Send + Sync {
         new_parent: InodeId,
         new_name: &[u8],
     ) -> Result<(), VfsError>;
+    /// Atomically rename without replacing an existing destination entry (`RENAME_EXCL` on macOS,
+    /// `RENAME_NOREPLACE` on Linux), returning [`VfsError::AlreadyExists`] if the target exists.
+    fn rename_noreplace(
+        &self,
+        _parent: InodeId,
+        _name: &[u8],
+        _new_parent: InodeId,
+        _new_name: &[u8],
+    ) -> Result<(), VfsError> {
+        Err(VfsError::InvalidArgument(
+            "rename_noreplace is not supported".into(),
+        ))
+    }
     fn link(
         &self,
         inode: InodeId,

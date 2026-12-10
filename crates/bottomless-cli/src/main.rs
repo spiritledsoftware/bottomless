@@ -1079,7 +1079,13 @@ async fn run_mount(args: MountArgs) -> Result<(), String> {
     mount_cfg.read_only = effective_readonly;
     mount_cfg.fenced_flag = Some(lease_manager.fenced_flag());
 
-    let mounted = match mount_volume(vfs, clock, &mountpoint, mount_cfg) {
+    let mp_for_mount = mountpoint.clone();
+    let mount_res =
+        tokio::task::spawn_blocking(move || mount_volume(vfs, clock, &mp_for_mount, mount_cfg))
+            .await
+            .map_err(|e| format!("mount task failed: {e}"))
+            .and_then(|res| res.map_err(|e| e.to_string()));
+    let mounted = match mount_res {
         Ok(m) => m,
         Err(err) => {
             pin_handle.shutdown().await;
@@ -1094,7 +1100,7 @@ async fn run_mount(args: MountArgs) -> Result<(), String> {
             if let Some(p_handle) = probe_handle {
                 p_handle.shutdown().await;
             }
-            return Err(err.to_string());
+            return Err(err);
         }
     };
 

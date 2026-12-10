@@ -248,6 +248,12 @@ pub fn mount_volume(
     {
         time_machine_warnings.push(warn);
     }
+    // Exclude the host mountpoint directory BEFORE mounting so the local APFS directory is marked
+    // excluded without writing a host-specific macOS xattr into the Volume's replicated `meta.db`
+    // (or failing with `EROFS`/`EINVAL` on the mounted FSKit filesystem).
+    if let Err(warn) = apply_time_machine_exclusion(&mountpoint) {
+        time_machine_warnings.push(warn);
+    }
 
     let fuser_cfg = build_fuser_config(&config, macfuse_version);
     let fs = BottomlessFs::new(vfs, clock, config)?;
@@ -258,9 +264,6 @@ pub fn mount_volume(
             source,
         })?;
 
-    if let Err(warn) = apply_time_machine_exclusion(&mountpoint) {
-        time_machine_warnings.push(warn);
-    }
     let spotlight_warning = check_spotlight_status(&mountpoint);
 
     Ok(MountedVolume {
