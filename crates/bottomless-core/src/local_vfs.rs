@@ -1036,6 +1036,37 @@ fn recover_surviving_work_files(
     Ok(())
 }
 
+impl LocalVfs {
+    fn rename_inner(
+        &self,
+        parent: InodeId,
+        name: &[u8],
+        new_parent: InodeId,
+        new_name: &[u8],
+        no_replace: bool,
+    ) -> Result<(), VfsError> {
+        let name_str = validate_filename_bytes(name)?;
+        let new_name_str = validate_filename_bytes(new_name)?;
+        let now_ns = self.clock.now_ns();
+        let outcome = self.meta.submit(WriteOp::Rename {
+            parent,
+            name: name_str.to_owned(),
+            new_parent,
+            new_name: new_name_str.to_owned(),
+            no_replace,
+            now_ns,
+        })?;
+        if let WriteOutcome::DeletedInode(Some(deleted)) = outcome {
+            self.handles.write().clear_freshly_created(deleted);
+            self.discard_stage_for_unlinked(deleted);
+            if let Some(h) = self.hydrator() {
+                h.read_ahead().reset(deleted);
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Vfs for LocalVfs {
     fn statfs(&self) -> Result<StatFs, VfsError> {
         let bsize = u64::from(VFS_BLOCK_SIZE);
@@ -1617,24 +1648,17 @@ impl Vfs for LocalVfs {
         new_parent: InodeId,
         new_name: &[u8],
     ) -> Result<(), VfsError> {
-        let name_str = validate_filename_bytes(name)?;
-        let new_name_str = validate_filename_bytes(new_name)?;
-        let now_ns = self.clock.now_ns();
-        let outcome = self.meta.submit(WriteOp::Rename {
-            parent,
-            name: name_str.to_owned(),
-            new_parent,
-            new_name: new_name_str.to_owned(),
-            now_ns,
-        })?;
-        if let WriteOutcome::DeletedInode(Some(deleted)) = outcome {
-            self.handles.write().clear_freshly_created(deleted);
-            self.discard_stage_for_unlinked(deleted);
-            if let Some(h) = self.hydrator() {
-                h.read_ahead().reset(deleted);
-            }
-        }
-        Ok(())
+        self.rename_inner(parent, name, new_parent, new_name, false)
+    }
+
+    fn rename_noreplace(
+        &self,
+        parent: InodeId,
+        name: &[u8],
+        new_parent: InodeId,
+        new_name: &[u8],
+    ) -> Result<(), VfsError> {
+        self.rename_inner(parent, name, new_parent, new_name, true)
     }
 
     fn link(

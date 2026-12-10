@@ -327,6 +327,7 @@ pub enum WriteOp {
         name: String,
         new_parent: InodeId,
         new_name: String,
+        no_replace: bool,
         now_ns: i64,
     },
     Link {
@@ -2216,6 +2217,7 @@ fn execute_write_op(
             name,
             new_parent,
             new_name,
+            no_replace,
             now_ns,
         } => op_rename(
             conn,
@@ -2225,6 +2227,7 @@ fn execute_write_op(
             &name,
             new_parent,
             &new_name,
+            no_replace,
             now_ns,
         ),
         WriteOp::Link {
@@ -3660,6 +3663,7 @@ fn op_rename(
     name: &str,
     new_parent: InodeId,
     new_name: &str,
+    no_replace: bool,
     now_ns: i64,
 ) -> ExecOpResult {
     let mut src_parent_entry = require_dir(conn, parent)?;
@@ -3694,6 +3698,9 @@ fn op_rename(
 
     // Same-entry or case-only / spelling-only rename within the same directory
     if parent == new_parent && src_folded == dst_folded {
+        if no_replace {
+            return Err(VfsError::AlreadyExists);
+        }
         if src_stored_name == new_name {
             return Ok(OpSuccess {
                 outcome: WriteOutcome::Unit,
@@ -3758,6 +3765,9 @@ fn op_rename(
 
     let mut deleted_inode = None;
     if let Some((dst_cookie, dst_id, dst_kind_raw)) = dst_existing {
+        if no_replace {
+            return Err(VfsError::AlreadyExists);
+        }
         let dst_inode = InodeId(dst_id as u64);
         let dst_kind = NodeKind::try_from_db_i64(dst_kind_raw)?;
 
