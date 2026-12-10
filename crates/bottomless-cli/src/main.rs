@@ -264,30 +264,10 @@ async fn run_mount(args: MountArgs) -> Result<(), String> {
         args.mountpoint.display()
     );
 
-    let (mut unmounter, join_fn) = mounted.into_unmounter_and_join();
-    let mut join_handle = tokio::task::spawn_blocking(join_fn);
-
-    tokio::select! {
-        res = &mut join_handle => {
-            res.map_err(|e| format!("mount session task failed: {e}"))?
-                .map_err(|e| format!("mount session exited with error: {e}"))?;
-        }
-        sig = wait_for_shutdown_signal() => {
-            sig?;
-            eprintln!("Unmounting {}...", args.mountpoint.display());
-            let unmount_res = tokio::task::spawn_blocking(move || unmounter.unmount())
-                .await
-                .map_err(|e| format!("unmount task failed: {e}"))?;
-            if let Err(err) = unmount_res {
-                eprintln!("warning: session unmount reported: {err}; falling back to platform unmount");
-                let _ = unmount_path(&args.mountpoint);
-            }
-            join_handle
-                .await
-                .map_err(|e| format!("mount session task failed: {e}"))?
-                .map_err(|e| format!("mount session exited with error: {e}"))?;
-        }
-    }
+    mounted
+        .wait_or_shutdown(wait_for_shutdown_signal())
+        .await
+        .map_err(|e| e.to_string())?;
 
     Ok(())
 }

@@ -5,7 +5,7 @@ use std::fmt;
 use std::path::Path;
 use std::process::Command;
 
-use fuser::MountOption;
+use fuser::{MountOption, SessionACL};
 
 use crate::error::MountError;
 
@@ -83,6 +83,53 @@ impl fmt::Display for MacFuseVersion {
     }
 }
 
+/// Choose the `fuser::SessionACL` for macOS based on the macOS major version.
+///
+/// Pinned `fuser`'s `mfmount.rs` rejects `SessionACL::Owner` on macOS `< 27` (`26.4+`)
+/// because FSKit did not forward caller uid/gid until macOS 27; use `SessionACL::All` on
+/// macOS `< 27` and `SessionACL::Owner` on macOS `>= 27`.
+pub const fn macos_session_acl(macos_major: u32) -> SessionACL {
+    if macos_major >= 27 {
+        SessionACL::Owner
+    } else {
+        SessionACL::All
+    }
+}
+
+/// Detect the host macOS major version (e.g. `26` or `27`) via `sw_vers -productVersion`,
+/// falling back to `uname -r` Darwin major (`darwin_major + 1`).
+pub fn detect_macos_major_version() -> Option<u32> {
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = Command::new("sw_vers").arg("-productVersion").output()
+            && out.status.success()
+            && let Some(major) = String::from_utf8_lossy(&out.stdout)
+                .trim()
+                .split('.')
+                .next()
+                .and_then(|s| s.parse::<u32>().ok())
+        {
+            return Some(major);
+        }
+        if let Ok(out) = Command::new("uname").arg("-r").output()
+            && out.status.success()
+            && let Some(darwin_major) = String::from_utf8_lossy(&out.stdout)
+                .trim()
+                .split('.')
+                .next()
+                .and_then(|s| s.parse::<u32>().ok())
+        {
+            // macOS 26 = Darwin 25, macOS 27 = Darwin 26.
+            return Some(darwin_major.saturating_add(1));
+        }
+        None
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
 /// Extract `<key>CFBundleShortVersionString</key>` (falling back to `CFBundleVersion`)
 /// from an XML `Info.plist`.
 pub fn parse_info_plist_version(plist_xml: &str) -> Option<MacFuseVersion> {
@@ -91,13 +138,15 @@ pub fn parse_info_plist_version(plist_xml: &str) -> Option<MacFuseVersion> {
         .and_then(|v| MacFuseVersion::parse(&v))
 }
 
+/// Extract the `<string>...</string>` value immediately following `<key>{key}</key>`.
+///
+/// Only whitespace is permitted between `</key>` and `<string>`, so a non-string value
+/// (such as `<integer>`, `<dict>`, or a subsequent `<key>`) is never mistaken for this key's value.
 fn extract_plist_string_value(plist_xml: &str, key: &str) -> Option<String> {
     let key_tag = format!("<key>{key}</key>");
     let key_pos = plist_xml.find(&key_tag)?;
-    let after_key = &plist_xml[key_pos + key_tag.len()..];
-    let start_tag = "<string>";
-    let start_pos = after_key.find(start_tag)?;
-    let after_start = &after_key[start_pos + start_tag.len()..];
+    let after_key = plist_xml[key_pos + key_tag.len()..].trim_start();
+    let after_start = after_key.strip_prefix("<string>")?;
     let end_pos = after_start.find("</string>")?;
     Some(after_start[..end_pos].trim().to_string())
 }
@@ -329,8 +378,15 @@ pub fn unmount_path(mountpoint: &Path) -> Result<(), MountError> {
     })
 }
 
-/// Query available local bytes for an unprivileged user on the filesystem hosting `path`.
-pub fn local_available_bytes(path: &Path) -> Option<u64> {
+/// Capacity statistics for the host filesystem backing the local cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocalFsStats {
+    pub total_bytes: u64,
+    pub available_bytes: u64,
+}
+
+/// Query total and unprivileged-available local bytes on the filesystem hosting `path`.
+pub fn local_fs_stats(path: &Path) -> Option<LocalFsStats> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
 
@@ -345,7 +401,15 @@ pub fn local_available_bytes(path: &Path) -> Option<u64> {
     } else {
         stat.f_bsize as u64
     };
-    Some((stat.f_bavail as u64).saturating_mul(frsize))
+    Some(LocalFsStats {
+        total_bytes: (stat.f_blocks as u64).saturating_mul(frsize),
+        available_bytes: (stat.f_bavail as u64).saturating_mul(frsize),
+    })
+}
+
+/// Query available local bytes for an unprivileged user on the filesystem hosting `path`.
+pub fn local_available_bytes(path: &Path) -> Option<u64> {
+    local_fs_stats(path).map(|s| s.available_bytes)
 }
 
 /// Check whether the current host satisfies prerequisites for live FUSE mounting.

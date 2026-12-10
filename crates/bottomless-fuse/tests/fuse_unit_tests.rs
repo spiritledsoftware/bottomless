@@ -2,23 +2,26 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use bottomless_core::clock::SystemClock;
+use bottomless_core::clock::{ManualClock, SystemClock};
 use bottomless_core::init::{InitOptions, init_volume};
 use bottomless_core::local_vfs::LocalVfs;
 use bottomless_core::remote::OpenDalRemoteStore;
 use bottomless_core::vfs::{
-    CasePolicy, DEFAULT_VIRTUAL_CAPACITY_BYTES, InodeId, StatFs, VFS_BLOCK_SIZE, Vfs, VfsError,
+    CasePolicy, DEFAULT_VIRTUAL_CAPACITY_BYTES, FileAttr, InodeFlags, InodeId, NodeKind, OpenFlags,
+    PrincipalId, ROOT_INODE, SetAttr, StatFs, VFS_BLOCK_SIZE, Vfs, VfsError, XattrFlags,
 };
 use bottomless_fuse::error::vfs_error_to_errno;
 use bottomless_fuse::fs::{
     BottomlessFs, DEFAULT_LINUX_WRITEBACK_HEADROOM_BYTES, SpaceBudget, WriteGenTracker,
+    compute_host_free_floor_bytes, translate_open_flags, vfs_attr_to_fuse_for_mount,
 };
 use bottomless_fuse::platform::{
     MacFuseVersion, SpotlightStatus, build_linux_mount_options, build_macos_mount_options,
-    parse_info_plist_version, parse_mdutil_status, preflight_macos_at, spotlight_guidance,
+    macos_session_acl, parse_info_plist_version, parse_mdutil_status, preflight_macos_at,
+    spotlight_guidance,
 };
 use bottomless_fuse::{MountConfig, build_fuser_config, effective_worker_threads};
-use fuser::{Errno, MountOption};
+use fuser::{Errno, MountOption, SessionACL};
 use tempfile::tempdir;
 
 fn option_strings(opts: &[MountOption]) -> Vec<String> {
@@ -295,4 +298,227 @@ fn remote_rt_accepts_send_static_async_work() {
     let handle = fs.spawn_remote(async move { 40usize + 2 });
     let result = fs.remote_runtime().block_on(handle).unwrap();
     assert_eq!(result, 42);
+}
+
+#[test]
+fn non_root_mount_remaps_seeded_root_owner_to_mounting_user() {
+    let root_attr = FileAttr {
+        inode: ROOT_INODE,
+        kind: NodeKind::Directory,
+        size: 0,
+        mode: 0o755,
+        nlink: 2,
+        owner: PrincipalId { uid: 0, gid: 0 },
+        atime_ns: 0,
+        mtime_ns: 0,
+        ctime_ns: 0,
+        crtime_ns: 0,
+        flags: InodeFlags::NONE,
+        generation: 1,
+    };
+
+    // Unprivileged user (uid=1000, gid=1000) remaps seeded (0, 0) to (1000, 1000)
+    let remapped = vfs_attr_to_fuse_for_mount(&root_attr, 1000, 1000);
+    assert_eq!(remapped.uid, 1000);
+    assert_eq!(remapped.gid, 1000);
+
+    // Root mount (uid=0) keeps (0, 0)
+    let as_root = vfs_attr_to_fuse_for_mount(&root_attr, 0, 0);
+    assert_eq!(as_root.uid, 0);
+    assert_eq!(as_root.gid, 0);
+
+    // Non-root stored owner is never overwritten
+    let mut user_attr = root_attr.clone();
+    user_attr.owner = PrincipalId { uid: 501, gid: 20 };
+    let preserved = vfs_attr_to_fuse_for_mount(&user_attr, 1000, 1000);
+    assert_eq!(preserved.uid, 501);
+    assert_eq!(preserved.gid, 20);
+}
+
+#[test]
+fn open_flags_strip_append_only_under_writeback_cache() {
+    let raw = libc::O_WRONLY | libc::O_APPEND;
+
+    let without_wb = translate_open_flags(raw, false);
+    assert!(without_wb.contains(OpenFlags::WRITE));
+    assert!(without_wb.contains(OpenFlags::APPEND));
+
+    let with_wb = translate_open_flags(raw, true);
+    assert!(with_wb.contains(OpenFlags::WRITE));
+    assert!(!with_wb.contains(OpenFlags::APPEND));
+}
+
+#[test]
+fn writeback_flush_preserves_kernel_driven_mtime() {
+    let tmp = tempdir().unwrap();
+    let config_dir = tmp.path().join("cfg");
+    let data_dir = tmp.path().join("data");
+    let remote = OpenDalRemoteStore::from_uri("memory://").unwrap();
+    let clock = Arc::new(ManualClock::new(1_000_000_000));
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        init_volume(
+            InitOptions {
+                name: "wb".into(),
+                remote_uri: "memory://".into(),
+                config_dir: Some(config_dir),
+                data_dir: Some(data_dir.clone()),
+                case_policy: CasePolicy::Sensitive,
+                allow_spotlight: true,
+                key_store_config: bottomless_core::config::KeyStoreConfig::Env,
+            },
+            &remote,
+            None,
+            clock.as_ref(),
+        )
+        .await
+        .unwrap();
+    });
+
+    let vfs: Arc<dyn Vfs> = Arc::new(LocalVfs::open(&data_dir, clock.clone()).unwrap());
+    let fs = BottomlessFs::new(vfs.clone(), clock.clone(), MountConfig::new("wb")).unwrap();
+    fs.set_writeback_cache_enabled(true);
+
+    let (attr, opened) = vfs
+        .create(
+            ROOT_INODE,
+            b"file.txt",
+            0o644,
+            OpenFlags::READ.union(OpenFlags::WRITE),
+            PrincipalId {
+                uid: 1000,
+                gid: 1000,
+            },
+        )
+        .unwrap();
+
+    // Kernel sets authoritative mtime via setattr
+    let kernel_mtime_ns = 1_500_000_000;
+    vfs.setattr(
+        attr.inode,
+        SetAttr {
+            mtime_ns: Some(kernel_mtime_ns),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Clock advances significantly before the delayed page-cache flush arrives
+    clock.set_ns(9_000_000_000);
+    fs.write_preserving_mtime(attr.inode, opened.fh, 0, b"cached-page", true)
+        .unwrap();
+
+    let after = vfs.getattr(attr.inode).unwrap();
+    assert_eq!(after.mtime_ns, kernel_mtime_ns);
+    assert_eq!(after.size, b"cached-page".len() as u64);
+
+    // Non-writeback write (e.g. direct I/O) still advances mtime normally
+    fs.write_preserving_mtime(attr.inode, opened.fh, 0, b"direct-page", false)
+        .unwrap();
+    let after_direct = vfs.getattr(attr.inode).unwrap();
+    assert_eq!(after_direct.mtime_ns, 9_000_000_000);
+
+    vfs.release(opened.fh).unwrap();
+}
+
+#[test]
+fn clear_killpriv_strips_suid_sgid_and_security_capability() {
+    let tmp = tempdir().unwrap();
+    let config_dir = tmp.path().join("cfg");
+    let data_dir = tmp.path().join("data");
+    let remote = OpenDalRemoteStore::from_uri("memory://").unwrap();
+    let clock = Arc::new(SystemClock::new());
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        init_volume(
+            InitOptions {
+                name: "kp".into(),
+                remote_uri: "memory://".into(),
+                config_dir: Some(config_dir),
+                data_dir: Some(data_dir.clone()),
+                case_policy: CasePolicy::Sensitive,
+                allow_spotlight: true,
+                key_store_config: bottomless_core::config::KeyStoreConfig::Env,
+            },
+            &remote,
+            None,
+            clock.as_ref(),
+        )
+        .await
+        .unwrap();
+    });
+
+    let vfs: Arc<dyn Vfs> = Arc::new(LocalVfs::open(&data_dir, clock.clone()).unwrap());
+    let fs = BottomlessFs::new(vfs.clone(), clock, MountConfig::new("kp")).unwrap();
+
+    let (attr, opened) = vfs
+        .create(
+            ROOT_INODE,
+            b"bin",
+            0o6755,
+            OpenFlags::READ.union(OpenFlags::WRITE),
+            PrincipalId {
+                uid: 1000,
+                gid: 1000,
+            },
+        )
+        .unwrap();
+    vfs.setxattr(
+        attr.inode,
+        b"security.capability",
+        b"cap-blob",
+        XattrFlags::CreateOrReplace,
+    )
+    .unwrap();
+
+    fs.clear_killpriv(attr.inode).unwrap();
+
+    let updated = vfs.getattr(attr.inode).unwrap();
+    assert_eq!(updated.mode & 0o7777, 0o0755);
+    assert!(matches!(
+        vfs.getxattr(attr.inode, b"security.capability"),
+        Err(VfsError::NoData)
+    ));
+
+    // Calling clear_killpriv again when xattr is already absent succeeds cleanly
+    fs.clear_killpriv(attr.inode).unwrap();
+    vfs.release(opened.fh).unwrap();
+}
+
+#[test]
+fn host_free_floor_is_max_of_5_gib_and_5_percent() {
+    let gib = 1024 * 1024 * 1024u64;
+    // 50 GiB disk -> 5% is 2.5 GiB -> clamped up to 5 GiB
+    assert_eq!(compute_host_free_floor_bytes(50 * gib), 5 * gib);
+    // 500 GiB disk -> 5% is 25 GiB -> 25 GiB
+    assert_eq!(compute_host_free_floor_bytes(500 * gib), 25 * gib);
+}
+
+#[test]
+fn macos_session_acl_supports_macos_26_and_27() {
+    assert_eq!(macos_session_acl(26), SessionACL::All);
+    assert_eq!(macos_session_acl(27), SessionACL::Owner);
+    assert_eq!(macos_session_acl(28), SessionACL::Owner);
+}
+
+#[test]
+fn plist_parser_rejects_non_string_value_without_stealing_later_key() {
+    let malformed = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+    <key>CFBundleShortVersionString</key>
+    <integer>5</integer>
+    <key>OtherStringKey</key>
+    <string>9.9.9</string>
+</dict>
+</plist>"#;
+    assert_eq!(parse_info_plist_version(malformed), None);
 }

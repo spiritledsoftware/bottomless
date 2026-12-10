@@ -136,13 +136,8 @@ fn live_fuse_mount_posix_xattrs_locks_and_git_workflow() {
     let mut cfg = MountConfig::new("e2e");
     cfg.data_dir = Some(data_dir.clone());
 
-    let mounted = match mount_volume(vfs, clock, &mountpoint, cfg) {
-        Ok(m) => m,
-        Err(err) => {
-            eprintln!("skipping live FUSE mount E2E test (mount unavailable on host): {err}");
-            return;
-        }
-    };
+    let mounted = mount_volume(vfs, clock, &mountpoint, cfg)
+        .expect("mount_volume failed despite satisfied host FUSE prerequisites");
 
     // 1. POSIX file CRUD + mkdir + rename + unlink
     let sub = mountpoint.join("sub");
@@ -254,11 +249,21 @@ fn live_fuse_mount_posix_xattrs_locks_and_git_workflow() {
     fs::write(repo_dir.join("README.md"), b"# Bottomless E2E\n").unwrap();
     run_git(&["add", "README.md"]);
     run_git(&["commit", "-q", "-m", "initial commit"]);
+    // Second commit exercises O_APPEND on .git/logs/HEAD under FUSE_WRITEBACK_CACHE
+    fs::write(
+        repo_dir.join("README.md"),
+        b"# Bottomless E2E\nsecond line\n",
+    )
+    .unwrap();
+    run_git(&["add", "README.md"]);
+    run_git(&["commit", "-q", "-m", "second commit"]);
     let status = run_git(&["status", "--porcelain"]);
     assert!(
         status.trim().is_empty(),
         "expected clean git status, got: {status}"
     );
+    let log = run_git(&["log", "--oneline"]);
+    assert_eq!(log.lines().count(), 2, "expected 2 git commits, got: {log}");
 
     // Clean unmount
     mounted.unmount().unwrap();

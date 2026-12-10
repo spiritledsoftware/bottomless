@@ -7,6 +7,7 @@ use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bottomless_core::clock::Clock;
@@ -27,7 +28,7 @@ use parking_lot::Mutex;
 
 use crate::MountConfig;
 use crate::error::{MountError, vfs_error_to_errno};
-use crate::platform::local_available_bytes;
+use crate::platform::{local_available_bytes, local_fs_stats};
 
 /// Default entry and attribute cache TTL (`60s` per `DESIGN.md` §9).
 pub const DEFAULT_TTL: Duration = Duration::from_secs(60);
@@ -35,7 +36,7 @@ pub const DEFAULT_TTL: Duration = Duration::from_secs(60);
 /// Default Linux dirty-page writeback headroom reserved before hard `ENOSPC` (`1 GiB`).
 pub const DEFAULT_LINUX_WRITEBACK_HEADROOM_BYTES: u64 = 1024 * 1024 * 1024;
 
-/// Default host free-space safety floor (`5 GiB` per `DESIGN.md` §6).
+/// Minimum host free-space safety floor (`5 GiB` per `DESIGN.md` §6).
 pub const DEFAULT_ENOSPC_FLOOR_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 
 /// Requested `max_readahead` and `max_write` (`1 MiB` per `DESIGN.md` §9).
@@ -48,6 +49,17 @@ pub const DEFAULT_MAX_BACKGROUND: u16 = 64;
 pub const DEFAULT_CONGESTION_THRESHOLD: u16 = 48;
 
 const WRITE_GEN_SHARDS: usize = 64;
+const SECURITY_CAPABILITY_XATTR: &[u8] = b"security.capability";
+
+/// Compute `host_free_floor_bytes = max(5 GiB, 5% host fs)` per `DESIGN.md` §6.
+pub const fn compute_host_free_floor_bytes(host_total_bytes: u64) -> u64 {
+    let five_percent = host_total_bytes / 20;
+    if five_percent > DEFAULT_ENOSPC_FLOOR_BYTES {
+        five_percent
+    } else {
+        DEFAULT_ENOSPC_FLOOR_BYTES
+    }
+}
 
 /// 64-way sharded tracker of last-seen `inodes.write_generation` per inode, used to
 /// conditionally set [`FopenFlags::FOPEN_KEEP_CACHE`] on `open()`.
@@ -133,26 +145,38 @@ impl SpaceBudget {
         }
     }
 
-    /// Construct a default `SpaceBudget` probing `data_dir` via `statvfs` (or unlimited if unset).
+    /// Construct a default `SpaceBudget` probing `data_dir` via `statvfs` with
+    /// `host_free_floor_bytes = max(5 GiB, 5% host fs)` (or unlimited if `data_dir` is unset).
     pub fn for_data_dir(data_dir: Option<&Path>) -> Self {
         let writeback_headroom = if cfg!(target_os = "linux") {
             DEFAULT_LINUX_WRITEBACK_HEADROOM_BYTES
         } else {
             0
         };
-        let free_fn: LocalFreeBytesFn = match data_dir {
+        let (floor, free_fn): (u64, LocalFreeBytesFn) = match data_dir {
             Some(dir) => {
+                let floor = local_fs_stats(dir)
+                    .map(|s| compute_host_free_floor_bytes(s.total_bytes))
+                    .unwrap_or(DEFAULT_ENOSPC_FLOOR_BYTES);
                 let path = dir.to_path_buf();
-                Arc::new(move || local_available_bytes(&path).unwrap_or(u64::MAX))
+                (
+                    floor,
+                    Arc::new(move || local_available_bytes(&path).unwrap_or(u64::MAX)),
+                )
             }
-            None => Arc::new(|| u64::MAX),
+            None => (DEFAULT_ENOSPC_FLOOR_BYTES, Arc::new(|| u64::MAX)),
         };
         Self::new(
             DEFAULT_VIRTUAL_CAPACITY_BYTES,
-            DEFAULT_ENOSPC_FLOOR_BYTES,
+            floor,
             writeback_headroom,
             free_fn,
         )
+    }
+
+    /// Configured local `ENOSPC` safety floor in bytes.
+    pub const fn enospc_floor_bytes(&self) -> u64 {
+        self.enospc_floor_bytes
     }
 
     /// Returns `true` when the local cache filesystem is at or below
@@ -195,7 +219,11 @@ pub struct BottomlessFs {
     clock: Arc<dyn Clock>,
     remote_rt: Arc<tokio::runtime::Runtime>,
     write_gen_tracker: WriteGenTracker,
+    parent_map: Mutex<HashMap<InodeId, InodeId>>,
     space_budget: SpaceBudget,
+    mount_uid: u32,
+    mount_gid: u32,
+    writeback_cache_enabled: AtomicBool,
     read_only: bool,
     entry_ttl: Duration,
     attr_ttl: Duration,
@@ -205,6 +233,12 @@ impl std::fmt::Debug for BottomlessFs {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BottomlessFs")
             .field("read_only", &self.read_only)
+            .field("mount_uid", &self.mount_uid)
+            .field("mount_gid", &self.mount_gid)
+            .field(
+                "writeback_cache_enabled",
+                &self.writeback_cache_enabled.load(Ordering::Relaxed),
+            )
             .field("entry_ttl", &self.entry_ttl)
             .field("attr_ttl", &self.attr_ttl)
             .field("space_budget", &self.space_budget)
@@ -232,12 +266,22 @@ impl BottomlessFs {
             None => SpaceBudget::for_data_dir(config.data_dir.as_deref()),
         };
 
+        let mount_uid = unsafe { libc::geteuid() };
+        let mount_gid = unsafe { libc::getegid() };
+
+        let mut parents = HashMap::new();
+        parents.insert(ROOT_INODE, ROOT_INODE);
+
         Ok(Self {
             vfs,
             clock,
             remote_rt: Arc::new(remote_rt),
             write_gen_tracker: WriteGenTracker::new(),
+            parent_map: Mutex::new(parents),
             space_budget,
+            mount_uid,
+            mount_gid,
+            writeback_cache_enabled: AtomicBool::new(false),
             read_only: config.read_only,
             entry_ttl: config.entry_ttl,
             attr_ttl: config.attr_ttl,
@@ -260,8 +304,97 @@ impl BottomlessFs {
         self.remote_rt.spawn(fut)
     }
 
-    fn to_fuse_attr(&self, attr: &VfsFileAttr) -> FuseFileAttr {
-        vfs_attr_to_fuse(attr)
+    /// Toggle writeback-cache mode (set automatically during `Filesystem::init` on Linux;
+    /// exposed for cross-platform unit testing).
+    pub fn set_writeback_cache_enabled(&self, enabled: bool) {
+        self.writeback_cache_enabled
+            .store(enabled, Ordering::Release);
+    }
+
+    /// Whether `FUSE_WRITEBACK_CACHE` is active on this mount.
+    pub fn is_writeback_cache_enabled(&self) -> bool {
+        self.writeback_cache_enabled.load(Ordering::Acquire)
+    }
+
+    /// Execute a `Vfs::write`, preserving kernel-driven `mtime_ns` when `FUSE_WRITEBACK_CACHE`
+    /// is active and the write is a delayed page-cache flush (`FUSE_WRITE_CACHE`).
+    pub fn write_preserving_mtime(
+        &self,
+        inode: InodeId,
+        fh: VfsFileHandle,
+        offset: u64,
+        data: &[u8],
+        is_writeback_flush: bool,
+    ) -> Result<u32, VfsError> {
+        let preserve_mtime = is_writeback_flush && self.is_writeback_cache_enabled();
+        let prev_mtime_ns = if preserve_mtime {
+            self.vfs.getattr(inode).ok().map(|a| a.mtime_ns)
+        } else {
+            None
+        };
+
+        let written = self.vfs.write(fh, offset, data)?;
+
+        if let Some(prev_mtime) = prev_mtime_ns {
+            let _ = self.vfs.setattr(
+                inode,
+                SetAttr {
+                    mtime_ns: Some(prev_mtime),
+                    ..Default::default()
+                },
+            );
+        }
+
+        Ok(written)
+    }
+
+    /// Honor `FUSE_HANDLE_KILLPRIV_V2`: strip suid/sgid (`0o6000`) and clear
+    /// `security.capability` xattr (ignoring `VfsError::NoData`).
+    pub fn clear_killpriv(&self, inode: InodeId) -> Result<(), VfsError> {
+        let cur = self.vfs.getattr(inode)?;
+        if (cur.mode & 0o6000) != 0 {
+            self.vfs.setattr(
+                inode,
+                SetAttr {
+                    mode: Some((cur.mode & 0o7777) & !0o6000),
+                    ..Default::default()
+                },
+            )?;
+        }
+        self.clear_security_capability(inode)
+    }
+
+    fn clear_security_capability(&self, inode: InodeId) -> Result<(), VfsError> {
+        match self.vfs.removexattr(inode, SECURITY_CAPABILITY_XATTR) {
+            Ok(()) | Err(VfsError::NoData) => Ok(()),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn record_parent(&self, child: InodeId, parent: InodeId) {
+        self.parent_map.lock().insert(child, parent);
+    }
+
+    fn parent_of(&self, inode: InodeId) -> InodeId {
+        self.parent_map
+            .lock()
+            .get(&inode)
+            .copied()
+            .unwrap_or(ROOT_INODE)
+    }
+
+    fn fuse_attr(&self, attr: &VfsFileAttr) -> FuseFileAttr {
+        vfs_attr_to_fuse_for_mount(attr, self.mount_uid, self.mount_gid)
+    }
+
+    fn reply_entry(&self, attr: &VfsFileAttr, reply: ReplyEntry) {
+        let fuse_attr = self.fuse_attr(attr);
+        reply.entry_with_ttls(
+            &self.attr_ttl,
+            &self.entry_ttl,
+            &fuse_attr,
+            Generation(attr.generation),
+        );
     }
 
     fn check_writable(&self) -> Result<(), Errno> {
@@ -298,8 +431,11 @@ impl Filesystem for BottomlessFs {
             | InitFlags::FUSE_ATOMIC_O_TRUNC;
 
         let to_add = offered & desired;
-        if !to_add.is_empty() {
-            let _ = config.add_capabilities(to_add);
+        if !to_add.is_empty() && config.add_capabilities(to_add).is_ok() {
+            #[cfg(not(target_os = "macos"))]
+            if to_add.contains(InitFlags::FUSE_WRITEBACK_CACHE) {
+                self.writeback_cache_enabled.store(true, Ordering::Release);
+            }
         }
 
         if let Err(nearest) = config.set_max_readahead(DEFAULT_MAX_IO_BYTES) {
@@ -315,7 +451,11 @@ impl Filesystem for BottomlessFs {
     }
 
     fn forget(&self, _req: &Request, ino: INodeNo, _nlookup: u64) {
-        self.write_gen_tracker.forget(InodeId(ino.0));
+        let inode = InodeId(ino.0);
+        self.write_gen_tracker.forget(inode);
+        if inode != ROOT_INODE {
+            self.parent_map.lock().remove(&inode);
+        }
     }
 
     fn statfs(&self, _req: &Request, _ino: INodeNo, reply: ReplyStatfs) {
@@ -338,15 +478,11 @@ impl Filesystem for BottomlessFs {
     }
 
     fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
-        match self.vfs.lookup(InodeId(parent.0), name.as_bytes()) {
+        let parent_id = InodeId(parent.0);
+        match self.vfs.lookup(parent_id, name.as_bytes()) {
             Ok(attr) => {
-                let fuse_attr = self.to_fuse_attr(&attr);
-                reply.entry_with_ttls(
-                    &self.attr_ttl,
-                    &self.entry_ttl,
-                    &fuse_attr,
-                    Generation(attr.generation),
-                );
+                self.record_parent(attr.inode, parent_id);
+                self.reply_entry(&attr, reply);
             }
             Err(err) => reply.error(vfs_error_to_errno(&err)),
         }
@@ -354,7 +490,7 @@ impl Filesystem for BottomlessFs {
 
     fn getattr(&self, _req: &Request, ino: INodeNo, _fh: Option<FuseFileHandle>, reply: ReplyAttr) {
         match self.vfs.getattr(InodeId(ino.0)) {
-            Ok(attr) => reply.attr(&self.attr_ttl, &self.to_fuse_attr(&attr)),
+            Ok(attr) => reply.attr(&self.attr_ttl, &self.fuse_attr(&attr)),
             Err(err) => reply.error(vfs_error_to_errno(&err)),
         }
     }
@@ -407,6 +543,8 @@ impl Filesystem for BottomlessFs {
             None
         };
 
+        let should_clear_cap = kill_suid_gid || owner.is_some() || size.is_some();
+
         let update = SetAttr {
             mode: effective_mode,
             owner,
@@ -419,7 +557,12 @@ impl Filesystem for BottomlessFs {
         };
 
         match self.vfs.setattr(inode, update) {
-            Ok(attr) => reply.attr(&self.attr_ttl, &self.to_fuse_attr(&attr)),
+            Ok(attr) => {
+                if should_clear_cap {
+                    let _ = self.clear_security_capability(inode);
+                }
+                reply.attr(&self.attr_ttl, &self.fuse_attr(&attr));
+            }
             Err(err) => reply.error(vfs_error_to_errno(&err)),
         }
     }
@@ -453,19 +596,23 @@ impl Filesystem for BottomlessFs {
         offset: u64,
         mut reply: ReplyDirectory,
     ) {
+        let dir_inode = InodeId(ino.0);
+        let parent_inode = self.parent_of(dir_inode);
+
         if offset == 0 && reply.add(ino, 1, FileType::Directory, ".") {
             reply.ok();
             return;
         }
-        if offset <= 1 && reply.add(INodeNo(ROOT_INODE.0), 2, FileType::Directory, "..") {
+        if offset <= 1 && reply.add(INodeNo(parent_inode.0), 2, FileType::Directory, "..") {
             reply.ok();
             return;
         }
 
         let vfs_offset = offset.saturating_sub(2);
-        match self.vfs.readdir(InodeId(ino.0), vfs_offset) {
+        match self.vfs.readdir(dir_inode, vfs_offset) {
             Ok(entries) => {
                 for entry in entries {
+                    self.record_parent(entry.inode, dir_inode);
                     let next_offset = entry.cookie.saturating_add(2);
                     if reply.add(
                         INodeNo(entry.inode.0),
@@ -490,38 +637,45 @@ impl Filesystem for BottomlessFs {
         offset: u64,
         mut reply: ReplyDirectoryPlus,
     ) {
+        let dir_inode = InodeId(ino.0);
         if offset <= 1 {
-            let dir_attr = match self.vfs.getattr(InodeId(ino.0)) {
+            let dir_attr = match self.vfs.getattr(dir_inode) {
                 Ok(a) => a,
                 Err(err) => {
                     reply.error(vfs_error_to_errno(&err));
                     return;
                 }
             };
-            let fuse_dir_attr = self.to_fuse_attr(&dir_attr);
-            let dir_gen = Generation(dir_attr.generation);
-            if offset == 0
-                && reply.add_with_ttls(
+            if offset == 0 {
+                let fuse_dir_attr = self.fuse_attr(&dir_attr);
+                if reply.add_with_ttls(
                     ino,
                     1,
                     ".",
                     &self.attr_ttl,
                     &self.entry_ttl,
                     &fuse_dir_attr,
-                    dir_gen,
-                )
-            {
-                reply.ok();
-                return;
+                    Generation(dir_attr.generation),
+                ) {
+                    reply.ok();
+                    return;
+                }
             }
+            let parent_inode = self.parent_of(dir_inode);
+            let parent_attr = if parent_inode == dir_inode {
+                dir_attr
+            } else {
+                self.vfs.getattr(parent_inode).unwrap_or(dir_attr)
+            };
+            let fuse_parent_attr = self.fuse_attr(&parent_attr);
             if reply.add_with_ttls(
-                INodeNo(ROOT_INODE.0),
+                INodeNo(parent_inode.0),
                 2,
                 "..",
                 &self.attr_ttl,
                 &self.entry_ttl,
-                &fuse_dir_attr,
-                dir_gen,
+                &fuse_parent_attr,
+                Generation(parent_attr.generation),
             ) {
                 reply.ok();
                 return;
@@ -529,11 +683,12 @@ impl Filesystem for BottomlessFs {
         }
 
         let vfs_offset = offset.saturating_sub(2);
-        match self.vfs.readdirplus(InodeId(ino.0), vfs_offset) {
+        match self.vfs.readdirplus(dir_inode, vfs_offset) {
             Ok(entries) => {
                 for item in entries {
+                    self.record_parent(item.entry.inode, dir_inode);
                     let next_offset = item.entry.cookie.saturating_add(2);
-                    let fuse_attr = self.to_fuse_attr(&item.attr);
+                    let fuse_attr = self.fuse_attr(&item.attr);
                     if reply.add_with_ttls(
                         INodeNo(item.entry.inode.0),
                         next_offset,
@@ -560,7 +715,8 @@ impl Filesystem for BottomlessFs {
         kill_suid_gid: bool,
         reply: ReplyOpen,
     ) {
-        let vfs_flags = fuse_open_flags_to_vfs(flags);
+        let strip_append = self.is_writeback_cache_enabled();
+        let vfs_flags = translate_open_flags(flags.0, strip_append);
         if self.read_only
             && (vfs_flags.contains(VfsOpenFlags::WRITE)
                 || vfs_flags.contains(VfsOpenFlags::APPEND)
@@ -571,17 +727,10 @@ impl Filesystem for BottomlessFs {
         }
 
         let inode = InodeId(ino.0);
-        if kill_suid_gid
-            && let Ok(cur) = self.vfs.getattr(inode)
-            && (cur.mode & 0o6000) != 0
-        {
-            let _ = self.vfs.setattr(
-                inode,
-                SetAttr {
-                    mode: Some((cur.mode & 0o7777) & !0o6000),
-                    ..Default::default()
-                },
-            );
+        if kill_suid_gid {
+            let _ = self.clear_killpriv(inode);
+        } else if vfs_flags.contains(VfsOpenFlags::TRUNCATE) {
+            let _ = self.clear_security_capability(inode);
         }
 
         match self.vfs.open(inode, vfs_flags) {
@@ -635,23 +784,21 @@ impl Filesystem for BottomlessFs {
             return;
         }
 
-        #[cfg(not(target_os = "macos"))]
-        if write_flags.contains(WriteFlags::FUSE_WRITE_KILL_SUIDGID)
-            && let Ok(cur) = self.vfs.getattr(InodeId(ino.0))
-            && (cur.mode & 0o6000) != 0
-        {
-            let _ = self.vfs.setattr(
-                InodeId(ino.0),
-                SetAttr {
-                    mode: Some((cur.mode & 0o7777) & !0o6000),
-                    ..Default::default()
-                },
-            );
+        let inode = InodeId(ino.0);
+        if write_flags.contains(WriteFlags::FUSE_WRITE_KILL_SUIDGID) {
+            let _ = self.clear_killpriv(inode);
+        } else {
+            let _ = self.clear_security_capability(inode);
         }
-        #[cfg(target_os = "macos")]
-        let _ = (ino, write_flags);
 
-        match self.vfs.write(VfsFileHandle(fh.0), offset, data) {
+        let is_writeback_flush = write_flags.contains(WriteFlags::FUSE_WRITE_CACHE);
+        match self.write_preserving_mtime(
+            inode,
+            VfsFileHandle(fh.0),
+            offset,
+            data,
+            is_writeback_flush,
+        ) {
             Ok(written) => reply.written(written),
             Err(err) => reply.error(vfs_error_to_errno(&err)),
         }
@@ -665,7 +812,7 @@ impl Filesystem for BottomlessFs {
         mode: u32,
         umask: u32,
         flags: i32,
-        _kill_suid_gid: bool,
+        kill_suid_gid: bool,
         owner: Owner,
         reply: ReplyCreate,
     ) {
@@ -674,7 +821,8 @@ impl Filesystem for BottomlessFs {
             return;
         }
 
-        let mut vfs_flags = raw_open_flags_to_vfs(flags).union(VfsOpenFlags::CREATE);
+        let strip_append = self.is_writeback_cache_enabled();
+        let mut vfs_flags = translate_open_flags(flags, strip_append).union(VfsOpenFlags::CREATE);
         if !vfs_flags.contains(VfsOpenFlags::READ) && !vfs_flags.contains(VfsOpenFlags::WRITE) {
             vfs_flags = vfs_flags
                 .union(VfsOpenFlags::READ)
@@ -685,18 +833,23 @@ impl Filesystem for BottomlessFs {
             uid: owner.uid,
             gid: owner.gid,
         };
+        let parent_id = InodeId(parent.0);
 
-        match self.vfs.create(
-            InodeId(parent.0),
-            name.as_bytes(),
-            perm,
-            vfs_flags,
-            principal,
-        ) {
-            Ok((attr, opened)) => {
+        match self
+            .vfs
+            .create(parent_id, name.as_bytes(), perm, vfs_flags, principal)
+        {
+            Ok((mut attr, opened)) => {
+                if kill_suid_gid {
+                    let _ = self.clear_killpriv(attr.inode);
+                    if let Ok(refreshed) = self.vfs.getattr(attr.inode) {
+                        attr = refreshed;
+                    }
+                }
+                self.record_parent(attr.inode, parent_id);
                 self.write_gen_tracker
                     .record(attr.inode, opened.write_generation);
-                let fuse_attr = self.to_fuse_attr(&attr);
+                let fuse_attr = self.fuse_attr(&attr);
                 reply.created_with_ttls(
                     &self.attr_ttl,
                     &self.entry_ttl,
@@ -729,18 +882,11 @@ impl Filesystem for BottomlessFs {
             uid: owner.uid,
             gid: owner.gid,
         };
-        match self
-            .vfs
-            .mkdir(InodeId(parent.0), name.as_bytes(), perm, principal)
-        {
+        let parent_id = InodeId(parent.0);
+        match self.vfs.mkdir(parent_id, name.as_bytes(), perm, principal) {
             Ok(attr) => {
-                let fuse_attr = self.to_fuse_attr(&attr);
-                reply.entry_with_ttls(
-                    &self.attr_ttl,
-                    &self.entry_ttl,
-                    &fuse_attr,
-                    Generation(attr.generation),
-                );
+                self.record_parent(attr.inode, parent_id);
+                self.reply_entry(&attr, reply);
             }
             Err(err) => reply.error(vfs_error_to_errno(&err)),
         }
@@ -787,13 +933,24 @@ impl Filesystem for BottomlessFs {
             reply.error(Errno::EINVAL);
             return;
         }
-        match self.vfs.rename(
-            InodeId(parent.0),
-            name.as_bytes(),
-            InodeId(newparent.0),
-            newname.as_bytes(),
-        ) {
-            Ok(()) => reply.ok(),
+        let old_parent = InodeId(parent.0);
+        let new_parent = InodeId(newparent.0);
+        let moved_inode = self
+            .vfs
+            .lookup(old_parent, name.as_bytes())
+            .ok()
+            .map(|a| a.inode);
+
+        match self
+            .vfs
+            .rename(old_parent, name.as_bytes(), new_parent, newname.as_bytes())
+        {
+            Ok(()) => {
+                if let Some(child) = moved_inode {
+                    self.record_parent(child, new_parent);
+                }
+                reply.ok();
+            }
             Err(err) => reply.error(vfs_error_to_errno(&err)),
         }
     }
@@ -810,18 +967,14 @@ impl Filesystem for BottomlessFs {
             reply.error(errno);
             return;
         }
+        let new_parent = InodeId(newparent.0);
         match self
             .vfs
-            .link(InodeId(ino.0), InodeId(newparent.0), newname.as_bytes())
+            .link(InodeId(ino.0), new_parent, newname.as_bytes())
         {
             Ok(attr) => {
-                let fuse_attr = self.to_fuse_attr(&attr);
-                reply.entry_with_ttls(
-                    &self.attr_ttl,
-                    &self.entry_ttl,
-                    &fuse_attr,
-                    Generation(attr.generation),
-                );
+                self.record_parent(attr.inode, new_parent);
+                self.reply_entry(&attr, reply);
             }
             Err(err) => reply.error(vfs_error_to_errno(&err)),
         }
@@ -844,20 +997,16 @@ impl Filesystem for BottomlessFs {
             uid: owner.uid,
             gid: owner.gid,
         };
+        let parent_id = InodeId(parent.0);
         match self.vfs.symlink(
-            InodeId(parent.0),
+            parent_id,
             link_name.as_bytes(),
             target.as_os_str().as_bytes(),
             principal,
         ) {
             Ok(attr) => {
-                let fuse_attr = self.to_fuse_attr(&attr);
-                reply.entry_with_ttls(
-                    &self.attr_ttl,
-                    &self.entry_ttl,
-                    &fuse_attr,
-                    Generation(attr.generation),
-                );
+                self.record_parent(attr.inode, parent_id);
+                self.reply_entry(&attr, reply);
             }
             Err(err) => reply.error(vfs_error_to_errno(&err)),
         }
@@ -906,18 +1055,7 @@ impl Filesystem for BottomlessFs {
 
     fn getxattr(&self, _req: &Request, ino: INodeNo, name: &OsStr, size: u32, reply: ReplyXattr) {
         match self.vfs.getxattr(InodeId(ino.0), name.as_bytes()) {
-            Ok(val) => {
-                if size == 0 {
-                    match u32::try_from(val.len()) {
-                        Ok(len) => reply.size(len),
-                        Err(_) => reply.error(Errno::EOVERFLOW),
-                    }
-                } else if val.len() > size as usize {
-                    reply.error(Errno::ERANGE);
-                } else {
-                    reply.data(&val);
-                }
-            }
+            Ok(val) => reply_xattr_bytes(&val, size, reply),
             Err(err) => reply.error(vfs_error_to_errno(&err)),
         }
     }
@@ -930,16 +1068,7 @@ impl Filesystem for BottomlessFs {
                     buf.extend_from_slice(name.as_bytes());
                     buf.push(0);
                 }
-                if size == 0 {
-                    match u32::try_from(buf.len()) {
-                        Ok(len) => reply.size(len),
-                        Err(_) => reply.error(Errno::EOVERFLOW),
-                    }
-                } else if buf.len() > size as usize {
-                    reply.error(Errno::ERANGE);
-                } else {
-                    reply.data(&buf);
-                }
+                reply_xattr_bytes(&buf, size, reply);
             }
             Err(err) => reply.error(vfs_error_to_errno(&err)),
         }
@@ -1125,11 +1254,30 @@ impl Filesystem for BottomlessFs {
         }
     }
 
-    fn access(&self, _req: &Request, ino: INodeNo, _mask: AccessFlags, reply: ReplyEmpty) {
+    fn access(&self, _req: &Request, ino: INodeNo, mask: AccessFlags, reply: ReplyEmpty) {
         match self.vfs.getattr(InodeId(ino.0)) {
-            Ok(_) => reply.ok(),
+            Ok(_) => {
+                if self.read_only && mask.contains(AccessFlags::W_OK) {
+                    reply.error(Errno::EROFS);
+                } else {
+                    reply.ok();
+                }
+            }
             Err(err) => reply.error(vfs_error_to_errno(&err)),
         }
+    }
+}
+
+fn reply_xattr_bytes(bytes: &[u8], size: u32, reply: ReplyXattr) {
+    if size == 0 {
+        match u32::try_from(bytes.len()) {
+            Ok(len) => reply.size(len),
+            Err(_) => reply.error(Errno::EOVERFLOW),
+        }
+    } else if bytes.len() > size as usize {
+        reply.error(Errno::ERANGE);
+    } else {
+        reply.data(bytes);
     }
 }
 
@@ -1168,7 +1316,19 @@ fn time_or_now_to_ns(t: TimeOrNow, now_ns: i64) -> i64 {
     }
 }
 
-fn vfs_attr_to_fuse(attr: &VfsFileAttr) -> FuseFileAttr {
+/// Convert [`VfsFileAttr`] to [`FuseFileAttr`], remapping seeded root-owned `(uid=0, gid=0)`
+/// inodes to `(mount_uid, mount_gid)` when mounted by a non-root user so `DefaultPermissions`
+/// does not reject unprivileged access to `/`.
+pub fn vfs_attr_to_fuse_for_mount(
+    attr: &VfsFileAttr,
+    mount_uid: u32,
+    mount_gid: u32,
+) -> FuseFileAttr {
+    let (uid, gid) = if mount_uid != 0 && attr.owner.uid == 0 && attr.owner.gid == 0 {
+        (mount_uid, mount_gid)
+    } else {
+        (attr.owner.uid, attr.owner.gid)
+    };
     let blocks = attr.size.div_ceil(512);
     FuseFileAttr {
         ino: INodeNo(attr.inode.0),
@@ -1181,8 +1341,8 @@ fn vfs_attr_to_fuse(attr: &VfsFileAttr) -> FuseFileAttr {
         kind: node_kind_to_file_type(attr.kind),
         perm: (attr.mode & 0o7777) as u16,
         nlink: attr.nlink,
-        uid: attr.owner.uid,
-        gid: attr.owner.gid,
+        uid,
+        gid,
         rdev: 0,
         blksize: VFS_BLOCK_SIZE,
         flags: inode_flags_to_bsd_bits(attr.flags),
@@ -1229,14 +1389,19 @@ fn bsd_flags_to_inode_flags(_flags: BsdFileFlags) -> InodeFlags {
     InodeFlags::NONE
 }
 
-fn fuse_open_flags_to_vfs(flags: FuseOpenFlags) -> VfsOpenFlags {
+/// Translate raw OS `O_*` flags to [`VfsOpenFlags`].
+///
+/// When `strip_append` is `true` (Linux `FUSE_WRITEBACK_CACHE`), `O_APPEND` is stripped because
+/// the kernel already computes explicit EOF write offsets and flushes dirty pages starting at
+/// page-aligned offsets.
+pub fn translate_open_flags(raw: i32, strip_append: bool) -> VfsOpenFlags {
+    let flags = FuseOpenFlags(raw);
     let mut out = match flags.acc_mode() {
         OpenAccMode::O_RDONLY => VfsOpenFlags::READ,
         OpenAccMode::O_WRONLY => VfsOpenFlags::WRITE,
         OpenAccMode::O_RDWR => VfsOpenFlags::READ.union(VfsOpenFlags::WRITE),
     };
-    let raw = flags.0;
-    if (raw & libc::O_APPEND) != 0 {
+    if !strip_append && (raw & libc::O_APPEND) != 0 {
         out = out.union(VfsOpenFlags::APPEND);
     }
     if (raw & libc::O_CREAT) != 0 {
@@ -1249,10 +1414,6 @@ fn fuse_open_flags_to_vfs(flags: FuseOpenFlags) -> VfsOpenFlags {
         out = out.union(VfsOpenFlags::EXCLUSIVE);
     }
     out
-}
-
-fn raw_open_flags_to_vfs(raw: i32) -> VfsOpenFlags {
-    fuse_open_flags_to_vfs(FuseOpenFlags(raw))
 }
 
 fn parse_xattr_flags(flags: i32) -> Result<XattrFlags, Errno> {

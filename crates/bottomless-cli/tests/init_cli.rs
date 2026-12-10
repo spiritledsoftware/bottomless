@@ -193,3 +193,164 @@ fn cli_unmount_non_mountpoint_returns_error() {
         "unexpected stderr: {stderr}"
     );
 }
+
+#[test]
+fn cli_mount_and_unmount_e2e() {
+    if let Err(reason) = bottomless_fuse::platform::check_mount_prerequisites() {
+        eprintln!("skipping CLI mount/unmount E2E test: {reason}");
+        return;
+    }
+
+    use std::fs::{self, OpenOptions};
+    use std::os::unix::fs::symlink;
+    use std::os::unix::io::AsRawFd;
+    use std::path::Path;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let tmp = tempdir().unwrap();
+    let remote_dir = tmp.path().join("remote");
+    let config_dir = tmp.path().join("config");
+    let data_dir = tmp.path().join("data");
+    let mountpoint = tmp.path().join("mnt");
+    fs::create_dir_all(&mountpoint).unwrap();
+
+    // 1. Initialize Volume via CLI
+    let init_out = Command::new(bottomless_bin())
+        .args([
+            "init",
+            "--name",
+            "cli-e2e",
+            "--remote",
+            &format!("file://{}", remote_dir.display()),
+            "--config-dir",
+            config_dir.to_str().unwrap(),
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--key-store",
+            "env",
+        ])
+        .output()
+        .expect("failed to run bottomless init");
+    assert!(
+        init_out.status.success(),
+        "bottomless init failed: {}",
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+
+    // 2. Spawn foreground `bottomless mount`
+    let mut mount_child = Command::new(bottomless_bin())
+        .args([
+            "mount",
+            "cli-e2e",
+            mountpoint.to_str().unwrap(),
+            "--config-dir",
+            config_dir.to_str().unwrap(),
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("failed to spawn bottomless mount");
+
+    // Wait until `.metadata_never_index` seeded by `init` becomes visible inside the mount
+    let marker = mountpoint.join(".metadata_never_index");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !marker.exists() {
+        if let Some(status) = mount_child.try_wait().unwrap() {
+            let out = mount_child.wait_with_output().unwrap();
+            panic!(
+                "bottomless mount exited early ({status}): stdout={}, stderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for bottomless mount at {}",
+            mountpoint.display()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // 3. POSIX ops, symlink, hardlink, flock
+    let file = mountpoint.join("hello.txt");
+    fs::write(&file, b"cli-e2e-data").unwrap();
+    assert_eq!(fs::read_to_string(&file).unwrap(), "cli-e2e-data");
+    let hard = mountpoint.join("hello-hard.txt");
+    fs::hard_link(&file, &hard).unwrap();
+    let sym = mountpoint.join("hello-sym.txt");
+    symlink("hello.txt", &sym).unwrap();
+    assert_eq!(fs::read_link(&sym).unwrap(), Path::new("hello.txt"));
+
+    let f1 = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&file)
+        .unwrap();
+    let f2 = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&file)
+        .unwrap();
+    assert_eq!(
+        unsafe { libc::flock(f1.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+        0
+    );
+    assert_eq!(
+        unsafe { libc::flock(f2.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+        -1
+    );
+    drop(f2);
+    drop(f1);
+
+    // 4. Git init + 2 commits (exercising O_APPEND on .git/logs/HEAD) + status
+    let repo_dir = mountpoint.join("repo");
+    fs::create_dir(&repo_dir).unwrap();
+    let run_git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&repo_dir)
+            .env("GIT_AUTHOR_NAME", "Bottomless Test")
+            .env("GIT_AUTHOR_EMAIL", "test@bottomless.local")
+            .env("GIT_COMMITTER_NAME", "Bottomless Test")
+            .env("GIT_COMMITTER_EMAIL", "test@bottomless.local")
+            .output()
+            .expect("git failed to spawn");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    run_git(&["init", "-q"]);
+    fs::write(repo_dir.join("a.txt"), b"v1\n").unwrap();
+    run_git(&["add", "a.txt"]);
+    run_git(&["commit", "-q", "-m", "first"]);
+    fs::write(repo_dir.join("a.txt"), b"v2\n").unwrap();
+    run_git(&["add", "a.txt"]);
+    run_git(&["commit", "-q", "-m", "second"]);
+    assert!(run_git(&["status", "--porcelain"]).trim().is_empty());
+    assert_eq!(run_git(&["log", "--oneline"]).lines().count(), 2);
+
+    // 5. Unmount via `bottomless unmount` and confirm foreground `bottomless mount` exits 0
+    let unmount_out = Command::new(bottomless_bin())
+        .args(["unmount", mountpoint.to_str().unwrap()])
+        .output()
+        .expect("failed to execute bottomless unmount");
+    assert!(
+        unmount_out.status.success(),
+        "bottomless unmount failed: {}",
+        String::from_utf8_lossy(&unmount_out.stderr)
+    );
+
+    let mount_out = mount_child
+        .wait_with_output()
+        .expect("failed waiting for bottomless mount exit");
+    assert!(
+        mount_out.status.success(),
+        "bottomless mount did not exit cleanly: {}",
+        String::from_utf8_lossy(&mount_out.stderr)
+    );
+}
