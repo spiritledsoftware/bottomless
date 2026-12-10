@@ -160,18 +160,28 @@ impl ChunkFdCache {
 pub struct InFlightChunkGuard {
     in_flight: Arc<Mutex<HashMap<ChunkId, usize>>>,
     chunk_ids: Vec<ChunkId>,
+    released: bool,
 }
 
-impl Drop for InFlightChunkGuard {
-    fn drop(&mut self) {
-        let mut map = self.in_flight.lock();
-        for cid in &self.chunk_ids {
+impl InFlightChunkGuard {
+    fn release_locked(map: &mut HashMap<ChunkId, usize>, chunk_ids: &[ChunkId]) {
+        for cid in chunk_ids {
             if let Some(count) = map.get_mut(cid) {
                 *count -= 1;
                 if *count == 0 {
                     map.remove(cid);
                 }
             }
+        }
+    }
+}
+
+impl Drop for InFlightChunkGuard {
+    fn drop(&mut self) {
+        if !self.released {
+            let mut map = self.in_flight.lock();
+            Self::release_locked(&mut map, &self.chunk_ids);
+            self.released = true;
         }
     }
 }
@@ -255,7 +265,24 @@ impl LocalCache {
         InFlightChunkGuard {
             in_flight: self.in_flight_writes.clone(),
             chunk_ids: unique,
+            released: false,
         }
+    }
+
+    /// Atomically release `guard` and delete any `unreferenced` chunks that have no remaining
+    /// in-flight writers while holding `in_flight_writes.lock()`, eliminating any TOCTOU window
+    /// with concurrent seals checking `dst_path.exists()`.
+    pub fn release_guard_and_delete_unreferenced(
+        &self,
+        mut guard: InFlightChunkGuard,
+        unreferenced: &[ChunkId],
+    ) -> Result<(), VfsError> {
+        let mut in_flight = self.in_flight_writes.lock();
+        if !guard.released {
+            InFlightChunkGuard::release_locked(&mut in_flight, &guard.chunk_ids);
+            guard.released = true;
+        }
+        self.delete_chunks_locked(&in_flight, unreferenced)
     }
 
     pub fn data_dir(&self) -> &Path {
@@ -448,21 +475,31 @@ impl LocalCache {
     }
 
     /// Evict `chunk_id` from the FD cache **before** unlinking its file and removing its
-    /// `local_chunks` row. Any `ChunkId` currently pinned in `in_flight_writes` is skipped so a
-    /// concurrent seal referencing the same deduplicated chunk never loses its file.
+    /// `local_chunks` row. Holds `in_flight_writes.lock()` across check + evict + unlink +
+    /// `local_chunks` delete so no concurrent seal can observe `dst_path.exists() == true`
+    /// for a chunk being unlinked.
     pub fn delete_chunks(&self, chunk_ids: &[ChunkId]) -> Result<(), VfsError> {
         if chunk_ids.is_empty() {
             return Ok(());
         }
+        let in_flight = self.in_flight_writes.lock();
+        self.delete_chunks_locked(&in_flight, chunk_ids)
+    }
 
-        let to_delete: Vec<ChunkId> = {
-            let in_flight = self.in_flight_writes.lock();
-            chunk_ids
-                .iter()
-                .copied()
-                .filter(|cid| !in_flight.contains_key(cid))
-                .collect()
-        };
+    fn delete_chunks_locked(
+        &self,
+        in_flight: &HashMap<ChunkId, usize>,
+        chunk_ids: &[ChunkId],
+    ) -> Result<(), VfsError> {
+        if chunk_ids.is_empty() {
+            return Ok(());
+        }
+
+        let to_delete: Vec<ChunkId> = chunk_ids
+            .iter()
+            .copied()
+            .filter(|cid| !in_flight.contains_key(cid))
+            .collect();
         if to_delete.is_empty() {
             return Ok(());
         }

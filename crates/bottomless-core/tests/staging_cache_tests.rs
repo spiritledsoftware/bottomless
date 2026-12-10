@@ -660,6 +660,7 @@ fn crash_recovery_preserves_subblock_patch_and_o_trunc_sparse_extend() {
     let rw_a = vfs.open(attr_a.inode, OpenFlags::WRITE).unwrap();
     let patch = b"SUBBLOCK-17-BYTES";
     vfs.write(rw_a.fh, 1234, patch).unwrap();
+    vfs.fsync(rw_a.fh, true).unwrap();
     data_a[1234..1234 + patch.len()].copy_from_slice(patch);
 
     // (b) O_TRUNC + sparse extend + crash on a previously non-zero 1 MiB file
@@ -812,4 +813,76 @@ fn setattr_mtime_on_staged_file_is_preserved_across_seal() {
     vfs.release(fh.fh).unwrap();
     vfs.seal_all_now().unwrap();
     assert_eq!(vfs.getattr(attr.inode).unwrap().mtime_ns, explicit_mtime);
+}
+
+#[test]
+fn crash_recovery_clamps_stale_stage_meta_dirty_ranges_after_truncate_crash() {
+    let (dir, clock, keys, vfs) = setup_volume();
+    let owner = PrincipalId { uid: 501, gid: 20 };
+    let data = deterministic_bytes(0xC001, 512 * 1024);
+
+    let (attr, fh) = vfs
+        .create(
+            ROOT_INODE,
+            b"stale_meta.bin",
+            0o644,
+            OpenFlags::WRITE,
+            owner,
+        )
+        .unwrap();
+    vfs.write(fh.fh, 0, &data).unwrap();
+    vfs.fsync(fh.fh, true).unwrap();
+    drop(vfs);
+
+    // Simulate crash right after `work/<inode>.dat` was truncated to 64 KiB BEFORE `stage_meta`
+    // in `local.db` was updated (leaving `dirty_ranges = [(0, 512 KiB)]` > actual 64 KiB file).
+    let work_file = dir
+        .path()
+        .join("work")
+        .join(format!("{}.dat", attr.inode.0));
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&work_file)
+        .unwrap()
+        .set_len(64 * 1024)
+        .unwrap();
+
+    // Recovery must clamp dirty_ranges to 64 KiB and succeed instead of hitting UnexpectedEof!
+    let recovered = LocalVfs::open_with_keys(dir.path(), keys, clock).unwrap();
+    assert!(!work_file.exists());
+    let ro = recovered.open(attr.inode, OpenFlags::READ).unwrap();
+    let first_64k = recovered.read(ro.fh, 0, 64 * 1024).unwrap();
+    assert_eq!(first_64k, data[..64 * 1024]);
+    recovered.release(ro.fh).unwrap();
+}
+
+#[test]
+fn crash_recovery_unlinks_empty_orphan_work_file_without_wiping_committed_file() {
+    let (dir, clock, keys, vfs) = setup_volume();
+    let owner = PrincipalId { uid: 501, gid: 20 };
+    let data = deterministic_bytes(0xC002, 1024 * 1024);
+
+    let (attr, fh) = vfs
+        .create(ROOT_INODE, b"committed.bin", 0o644, OpenFlags::WRITE, owner)
+        .unwrap();
+    vfs.write(fh.fh, 0, &data).unwrap();
+    vfs.release(fh.fh).unwrap();
+    vfs.seal_all_now().unwrap();
+    drop(vfs);
+
+    // Simulate crash right after creating an empty 0-byte `work/<inode>.dat` BEFORE registering
+    // an `active_write_files` row in `local.db`.
+    let orphan_work = dir
+        .path()
+        .join("work")
+        .join(format!("{}.dat", attr.inode.0));
+    fs::File::create(&orphan_work).unwrap();
+    assert_eq!(fs::metadata(&orphan_work).unwrap().len(), 0);
+
+    // Recovery must unlink the empty orphan and leave the 1 MiB committed file completely intact!
+    let recovered = LocalVfs::open_with_keys(dir.path(), keys, clock).unwrap();
+    assert!(!orphan_work.exists());
+    let ro = recovered.open(attr.inode, OpenFlags::READ).unwrap();
+    assert_eq!(read_all(&recovered, ro.fh, data.len()), data);
+    recovered.release(ro.fh).unwrap();
 }

@@ -454,10 +454,11 @@ fn commit_seal_plan(
                 .collect();
             if let Err(err) = local_cache.write_dirty_chunks_batch(&batch_slices, sync_mode, now_ns)
             {
-                drop(in_flight_guard);
-                if let Ok(unreferenced) = meta.filter_unreferenced_chunks(&chunk_ids) {
-                    let _ = local_cache.delete_chunks(&unreferenced);
-                }
+                let unreferenced = meta
+                    .filter_unreferenced_chunks(&chunk_ids)
+                    .unwrap_or_default();
+                let _ = local_cache
+                    .release_guard_and_delete_unreferenced(in_flight_guard, &unreferenced);
                 return Err(err);
             }
 
@@ -474,22 +475,29 @@ fn commit_seal_plan(
                 chunk_raw_lens,
                 fdatasync_wal,
             });
-            drop(in_flight_guard);
 
             match submit_res {
                 Ok(WriteOutcome::SkippedUnlinked) => {
-                    // Clean up any newly written dirty chunks not referenced by live inodes;
-                    // caller must NOT unlink `work/<inode>.dat` while open-unlinked handles remain.
-                    if let Ok(unreferenced) = meta.filter_unreferenced_chunks(&chunk_ids) {
-                        let _ = local_cache.delete_chunks(&unreferenced);
-                    }
+                    // Clean up any newly written dirty chunks not referenced by live inodes while
+                    // atomically releasing `in_flight_guard`; caller must NOT unlink
+                    // `work/<inode>.dat` while open-unlinked handles remain.
+                    let unreferenced = meta
+                        .filter_unreferenced_chunks(&chunk_ids)
+                        .unwrap_or_default();
+                    let _ = local_cache
+                        .release_guard_and_delete_unreferenced(in_flight_guard, &unreferenced);
                     Ok(false)
                 }
-                Ok(_) => Ok(true),
+                Ok(_) => {
+                    drop(in_flight_guard);
+                    Ok(true)
+                }
                 Err(err) => {
-                    if let Ok(unreferenced) = meta.filter_unreferenced_chunks(&chunk_ids) {
-                        let _ = local_cache.delete_chunks(&unreferenced);
-                    }
+                    let unreferenced = meta
+                        .filter_unreferenced_chunks(&chunk_ids)
+                        .unwrap_or_default();
+                    let _ = local_cache
+                        .release_guard_and_delete_unreferenced(in_flight_guard, &unreferenced);
                     Err(err)
                 }
             }
@@ -581,9 +589,10 @@ fn recover_surviving_work_files(
     local_cache: &LocalCache,
     keys: &VolumeKeys,
 ) -> Result<(), VfsError> {
-    let mut candidates: HashMap<InodeId, (i64, Option<String>)> = HashMap::new();
+    // `(dirty_since_ns, stage_meta, has_active_row)`
+    let mut candidates: HashMap<InodeId, (i64, Option<String>, bool)> = HashMap::new();
     for row in local_cache.list_active_write_files()? {
-        candidates.insert(row.inode, (row.dirty_since_ns, row.stage_meta));
+        candidates.insert(row.inode, (row.dirty_since_ns, row.stage_meta, true));
     }
 
     if let Ok(entries) = fs::read_dir(local_cache.work_dir()) {
@@ -595,12 +604,14 @@ fn recover_surviving_work_files(
             if let Some(stem) = name_str.strip_suffix(".dat")
                 && let Ok(raw_id) = stem.parse::<u64>()
             {
-                candidates.entry(InodeId(raw_id)).or_insert((0, None));
+                candidates
+                    .entry(InodeId(raw_id))
+                    .or_insert((0, None, false));
             }
         }
     }
 
-    for (inode, (dirty_since_ns, stage_meta)) in candidates {
+    for (inode, (dirty_since_ns, stage_meta, has_active_row)) in candidates {
         let work_path = local_cache.work_file_path(inode);
         let entry = match meta.get_inode(inode) {
             Ok(e) if e.attr.nlink > 0 && e.attr.kind == NodeKind::RegularFile => e,
@@ -614,6 +625,17 @@ fn recover_surviving_work_files(
         if !work_path.exists() {
             let _ = local_cache.remove_active_write_file(inode);
             continue;
+        }
+
+        // Crash safety: if an orphan 0-byte `work/<inode>.dat` exists with NO `active_write_files`
+        // row (crash right after creating the file before registering stage_meta), unlink the
+        // empty orphan without wiping the committed inode!
+        if !has_active_row {
+            let file_len = fs::metadata(&work_path).map(|m| m.len()).unwrap_or(0);
+            if file_len == 0 {
+                let _ = fs::remove_file(&work_path);
+                continue;
+            }
         }
 
         let base_extents = if entry.is_chunked() {
@@ -986,7 +1008,6 @@ impl Vfs for LocalVfs {
         if let Some(stage) = guard.stage.as_mut() {
             let effective_offset = if append { stage.staged_size } else { offset };
             stage.write_at(effective_offset, data, now_ns)?;
-            stage.persist_stage_meta(&self.local_cache)?;
             return Ok(data.len() as u32);
         }
 
@@ -1029,10 +1050,11 @@ impl Vfs for LocalVfs {
         }
 
         // Transition to staged working file (`work/<inode>.dat`).
+        // Do NOT call `persist_stage_meta` per buffered `write()` (avoids `PRAGMA synchronous = FULL`
+        // `F_FULLFSYNC` storms per DESIGN.md §5; `fsync()`, `O_TRUNC`, and `setattr(size)` persist it).
         let stage = self.ensure_stage(&mut guard, inode, now_ns)?;
         let staged_off = if append { stage.staged_size } else { offset };
         stage.write_at(staged_off, data, now_ns)?;
-        stage.persist_stage_meta(&self.local_cache)?;
         Ok(data.len() as u32)
     }
 

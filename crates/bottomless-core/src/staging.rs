@@ -241,8 +241,13 @@ impl StagedFile {
 
         let (staged_size, valid_base_len, dirty_ranges, mtime_ns, ctime_ns) = if let Some(json) =
             stage_meta_json
-            && let Ok(meta) = serde_json::from_str::<StageMeta>(json)
+            && let Ok(mut meta) = serde_json::from_str::<StageMeta>(json)
         {
+            // Crash safety: if a crash occurred after `file.set_len(smaller)` and before
+            // `persist_stage_meta`, clamp `dirty_ranges` to actual `file_len` so `read_exact_at`
+            // can never hit `UnexpectedEof` and brick mount. Unwritten bytes beyond `file_len`
+            // (e.g. sparse extension) remain readable as zeros.
+            clip_dirty_ranges(&mut meta.dirty_ranges, file_len);
             (
                 meta.staged_size,
                 meta.valid_base_len,
