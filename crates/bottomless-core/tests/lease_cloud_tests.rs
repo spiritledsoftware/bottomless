@@ -1241,6 +1241,7 @@ fn keystore_gdrive_credentials_roundtrip_and_zero_secrets_in_config_toml() {
             s3_endpoint: None,
             s3_region: None,
             gdrive_account: Some(account.clone()),
+            default_backend: None,
         },
     );
     app_cfg.save(&config_path).unwrap();

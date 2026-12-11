@@ -470,11 +470,32 @@ pub enum ReadOutcome {
     NeedsHydrate(Vec<ChunkId>),
 }
 
+/// Outcome of an inline zero-copy `Local Cache` read attempt on [`Vfs::try_read_inline_into`].
+#[derive(Debug, PartialEq, Eq)]
+pub enum ReadIntoOutcome {
+    /// All requested bytes were written directly into the caller buffer (`0..n`).
+    Ready(usize),
+    /// One or more `Chunks` are evicted from `Local Cache` and must be hydrated asynchronously.
+    NeedsHydrate(Vec<ChunkId>),
+}
+
 /// Explicit platform-neutral VFS seam implemented by `bottomless-core` and
 /// consumed by mount adapters (`bottomless-fuse`, future FSKit / WinFsp).
 pub trait Vfs: Send + Sync {
     fn statfs(&self) -> Result<StatFs, VfsError>;
     fn lookup(&self, parent: InodeId, name: &[u8]) -> Result<FileAttr, VfsError>;
+    /// Look up `(parent, name)` and return both its [`FileAttr`] and canonical stored UTF-8 name.
+    fn lookup_with_name(
+        &self,
+        parent: InodeId,
+        name: &[u8],
+    ) -> Result<(FileAttr, String), VfsError> {
+        let attr = self.lookup(parent, name)?;
+        let canonical = std::str::from_utf8(name)
+            .map_err(|_| VfsError::InvalidUtf8)?
+            .to_owned();
+        Ok((attr, canonical))
+    }
     fn getattr(&self, inode: InodeId) -> Result<FileAttr, VfsError>;
     fn setattr(&self, inode: InodeId, attr: SetAttr) -> Result<FileAttr, VfsError>;
     fn readdir(&self, inode: InodeId, offset: u64) -> Result<Vec<DirEntry>, VfsError>;
@@ -493,6 +514,25 @@ pub trait Vfs: Send + Sync {
         size: u32,
     ) -> Result<ReadOutcome, VfsError> {
         self.read(fh, offset, size).map(ReadOutcome::Ready)
+    }
+
+    /// Attempt an inline `Local Cache` read directly into `buf` without allocating an intermediate
+    /// `Vec<u8>` on warm cache hits.
+    fn try_read_inline_into(
+        &self,
+        fh: FileHandle,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<ReadIntoOutcome, VfsError> {
+        let size = u32::try_from(buf.len()).unwrap_or(u32::MAX);
+        match self.try_read_inline(fh, offset, size)? {
+            ReadOutcome::Ready(data) => {
+                let n = data.len().min(buf.len());
+                buf[..n].copy_from_slice(&data[..n]);
+                Ok(ReadIntoOutcome::Ready(n))
+            }
+            ReadOutcome::NeedsHydrate(missing) => Ok(ReadIntoOutcome::NeedsHydrate(missing)),
+        }
     }
 
     /// Asynchronously `Hydrate` any missing `Chunks` for `(fh, offset, size)` and read the bytes.

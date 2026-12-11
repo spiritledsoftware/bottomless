@@ -1,0 +1,525 @@
+import CBottomlessFSKit
+import Darwin
+import Foundation
+import os
+
+/// Pure-Swift mirror of `FSVolume.DataCacheMode` so `BottomlessFSKitCore`
+/// remains testable without linking the live FSKit kernel runtime.
+public enum DataCacheMode: Equatable, Sendable {
+    case none
+    case readWithCache
+    case readWriteWithCache
+}
+
+/// Pure-Swift mirror of `FSVolume.KernelCacheCoherencyType`.
+public enum CacheCoherencyType: Equatable, Sendable {
+    case noCache
+    case readCache
+    case writeThrough
+    case writeBack
+}
+
+/// Pure-Swift mirror of `FSVolume.KernelCacheCoherencyAction`.
+public enum CacheCoherencyAction: Equatable, Sendable {
+    case push
+    case pushInvalidate
+    case invalidate
+    case update
+    case revoke
+}
+
+/// 4-state per-item handle machine for FSKit V3 `WriteBack` deferred close (ADR-0010).
+public enum FSItemHandleState: Equatable, Sendable {
+    case closed
+    case openRead(fh: UInt64)
+    case openReadWrite(fh: UInt64)
+    case drainingFence(fh: UInt64)
+
+    public var fileHandle: UInt64? {
+        switch self {
+        case .closed:
+            return nil
+        case .openRead(let fh), .openReadWrite(let fh), .drainingFence(let fh):
+            return fh
+        }
+    }
+}
+
+/// Result of a write operation through `VolumeBackend`.
+public struct WriteResult: Equatable, Sendable {
+    public let bytesWritten: UInt32
+    public let attr: BottomlessFileAttr
+
+    public init(bytesWritten: UInt32, attr: BottomlessFileAttr) {
+        self.bytesWritten = bytesWritten
+        self.attr = attr
+    }
+
+    public static func == (lhs: WriteResult, rhs: WriteResult) -> Bool {
+        lhs.bytesWritten == rhs.bytesWritten
+            && lhs.attr.inode == rhs.attr.inode
+            && lhs.attr.size == rhs.attr.size
+            && lhs.attr.mtime_ns == rhs.attr.mtime_ns
+            && lhs.attr.generation == rhs.attr.generation
+            && lhs.attr.mode == rhs.attr.mode
+            && lhs.attr.nlink == rhs.attr.nlink
+    }
+}
+
+/// Result of an open operation through `VolumeBackend`.
+public struct OpenHandleResult: Equatable, Sendable {
+    public let fh: UInt64
+    public let writeGeneration: UInt64
+
+    public init(fh: UInt64, writeGeneration: UInt64) {
+        self.fh = fh
+        self.writeGeneration = writeGeneration
+    }
+}
+
+/// Typed POSIX `errno` wrapper conforming to `Error` for `Result` and FSKit `NSError` bridging.
+public struct PosixErrno: Error, Equatable, Hashable, Sendable {
+    public let code: Int32
+
+    public init(_ code: Int32) {
+        self.code = code
+    }
+
+    public var nsError: NSError {
+        NSError(domain: NSPOSIXErrorDomain, code: Int(code), userInfo: nil)
+    }
+}
+
+/// Seam over the Rust VFS handle and write calls so `WriteBackCoordinator`
+/// is 100% unit-testable with a mock backend.
+public protocol VolumeBackend: AnyObject {
+    func open(inode: UInt64, openFlags: UInt32) -> Result<OpenHandleResult, PosixErrno>
+    func release(fh: UInt64) -> Int32
+    func downgradeReadonly(fh: UInt64) -> Int32
+    func write(
+        fh: UInt64,
+        offset: UInt64,
+        data: Data,
+        preserveMtime: Bool
+    ) -> Result<WriteResult, PosixErrno>
+}
+
+/// Seam over `FSVolume.setCacheState(for:cacheMode:coherencyType:action:)`.
+/// Implementations MUST be called strictly outside all module-internal locks.
+public protocol KernelCacheController: AnyObject {
+    func setCacheState(
+        inode: UInt64,
+        cacheMode: DataCacheMode,
+        coherencyType: CacheCoherencyType,
+        action: CacheCoherencyAction
+    ) -> Int32
+}
+
+/// Per-inode record stored in `WriteBackCoordinator`.
+public struct ItemRecord<ItemRef: Sendable>: Sendable {
+    public let inode: UInt64
+    public let item: ItemRef
+    public var state: FSItemHandleState
+    public var writeGeneration: UInt64
+
+    public init(
+        inode: UInt64,
+        item: ItemRef,
+        state: FSItemHandleState = .closed,
+        writeGeneration: UInt64 = 0
+    ) {
+        self.inode = inode
+        self.item = item
+        self.state = state
+        self.writeGeneration = writeGeneration
+    }
+}
+
+/// Coordinates active items, the 4-state `WriteBack` handle machine, `tryReclaim`
+/// lookup exclusion, and lock-free kernel cache push/invalidation/fencing sweeps.
+public final class WriteBackCoordinator<ItemRef: Sendable>: @unchecked Sendable {
+    private let tableLock: OSAllocatedUnfairLock<[UInt64: ItemRecord<ItemRef>]>
+    private let backend: any VolumeBackend
+    private weak var cacheController: (any KernelCacheController)?
+
+    public init(
+        backend: any VolumeBackend,
+        cacheController: (any KernelCacheController)? = nil
+    ) {
+        self.tableLock = OSAllocatedUnfairLock(initialState: [:])
+        self.backend = backend
+        self.cacheController = cacheController
+    }
+
+    /// Attaches or replaces the kernel cache controller after `FSVolume` initialization.
+    public func attachCacheController(_ controller: any KernelCacheController) {
+        self.cacheController = controller
+    }
+
+    /// Returns `true` if the internal item-table lock is currently held.
+    /// Used in tests to assert `setCacheState` is never invoked while holding locks.
+    public var isTableLockHeld: Bool {
+        tableLock.withLockIfAvailable { _ in false } ?? true
+    }
+
+    /// Inserts a new item or returns the already-tracked item for `inode`.
+    public func getOrInsertItem(
+        inode: UInt64,
+        makeItem: () -> ItemRef
+    ) -> ItemRef {
+        tableLock.withLockUnchecked { table in
+            if let existing = table[inode] {
+                return existing.item
+            }
+            let item = makeItem()
+            table[inode] = ItemRecord(inode: inode, item: item)
+            return item
+        }
+    }
+
+    /// Returns the currently tracked item for `inode`, if any.
+    public func item(for inode: UInt64) -> ItemRef? {
+        tableLock.withLock { $0[inode]?.item }
+    }
+
+    /// Returns the current handle state for `inode`, or `nil` if not tracked.
+    public func state(for inode: UInt64) -> FSItemHandleState? {
+        tableLock.withLock { $0[inode]?.state }
+    }
+
+    /// Returns the currently open file handle for `inode`, if any.
+    public func activeHandle(for inode: UInt64) -> UInt64? {
+        tableLock.withLock { $0[inode]?.state.fileHandle }
+    }
+
+    /// Atomically runs `tryReclaim` under the item-table lock so concurrent `getOrInsertItem`
+    /// lookups cannot return an item that is being reclaimed (ADR-0010).
+    ///
+    /// If `tryReclaim` returns `false`, the item remains intact in the table.
+    /// If `tryReclaim` returns `true`, the item is removed and any lingering handle is released
+    /// outside the table lock.
+    @discardableResult
+    public func reclaim(
+        inode: UInt64,
+        tryReclaim: (ItemRef) -> Bool
+    ) -> Bool {
+        var lingeringHandle: UInt64? = nil
+        let reclaimed: Bool = tableLock.withLockUnchecked { table in
+            guard let record = table[inode] else {
+                return false
+            }
+            let didReclaim = tryReclaim(record.item)
+            if didReclaim {
+                lingeringHandle = record.state.fileHandle
+                table.removeValue(forKey: inode)
+            }
+            return didReclaim
+        }
+        if let fh = lingeringHandle {
+            _ = backend.release(fh: fh)
+        }
+        return reclaimed
+    }
+
+    /// Opens an item with 1:1 per-item handle tracking under FSKit V3 `FSVolumeDataCacheHandler`.
+    ///
+    /// - Rejects write opens with `EROFS` when `isFenced` is `true`.
+    /// - Strips `BOTTOMLESS_OPEN_APPEND` on `WriteBack` opens (kernel flushes dirty pages at exact offsets).
+    /// - Never opens duplicate handles on repeated opens of an already-open item.
+    /// - When promoting `.openRead` to `.openReadWrite`, opens the new RW handle BEFORE releasing
+    ///   the old read handle so open-unlinked inodes never transiently drop to zero handles.
+    public func openItem(
+        inode: UInt64,
+        wantWrite: Bool,
+        requestedCacheMode: DataCacheMode = .readWriteWithCache,
+        isFenced: Bool
+    ) -> Result<CacheCoherencyType, PosixErrno> {
+        if wantWrite && isFenced {
+            return .failure(PosixErrno(EROFS))
+        }
+
+        let currentState: FSItemHandleState? = tableLock.withLock { $0[inode]?.state }
+        guard let state = currentState else {
+            return .failure(PosixErrno(ENOENT))
+        }
+
+        switch state {
+        case .closed:
+            let openFlags: UInt32 = wantWrite
+                ? (BOTTOMLESS_OPEN_READ | BOTTOMLESS_OPEN_WRITE)
+                : BOTTOMLESS_OPEN_READ
+            switch backend.open(inode: inode, openFlags: openFlags) {
+            case .failure(let errno):
+                return .failure(errno)
+            case .success(let opened):
+                let staleHandle: UInt64? = tableLock.withLock { table in
+                    guard var record = table[inode] else {
+                        return opened.fh
+                    }
+                    if record.state == .closed {
+                        record.state = wantWrite
+                            ? .openReadWrite(fh: opened.fh)
+                            : .openRead(fh: opened.fh)
+                        record.writeGeneration = opened.writeGeneration
+                        table[inode] = record
+                        return nil
+                    }
+                    // Another thread opened concurrently; release our redundant handle.
+                    return opened.fh
+                }
+                if let stale = staleHandle {
+                    _ = backend.release(fh: stale)
+                }
+                return .success(grantedCoherency(wantWrite: wantWrite, requestedCacheMode: requestedCacheMode, isFenced: isFenced))
+
+            }
+
+        case .openRead(let oldFh):
+            if !wantWrite {
+                return .success(grantedCoherency(wantWrite: false, requestedCacheMode: requestedCacheMode, isFenced: isFenced))
+            }
+            return promoteReadToReadWrite(
+                inode: inode,
+                expectedOldFh: oldFh,
+                requestedCacheMode: requestedCacheMode,
+                isFenced: isFenced
+            )
+
+        case .openReadWrite:
+            return .success(grantedCoherency(wantWrite: true, requestedCacheMode: requestedCacheMode, isFenced: isFenced))
+
+        case .drainingFence:
+            if wantWrite {
+                return .failure(PosixErrno(EROFS))
+            }
+            return .success(grantedCoherency(wantWrite: false, requestedCacheMode: requestedCacheMode, isFenced: true))
+        }
+    }
+
+    /// Upgrades an item's cache mode (e.g. `.openRead` -> `.openReadWrite`).
+    /// Opens the new RW handle before releasing the old read handle so open-unlinked files stay alive.
+    public func upgradeItem(
+        inode: UInt64,
+        wantWrite: Bool,
+        requestedCacheMode: DataCacheMode = .readWriteWithCache,
+        isFenced: Bool
+    ) -> Result<CacheCoherencyType, PosixErrno> {
+        if wantWrite && isFenced {
+            return .failure(PosixErrno(EROFS))
+        }
+        return openItem(
+            inode: inode,
+            wantWrite: wantWrite,
+            requestedCacheMode: requestedCacheMode,
+            isFenced: isFenced
+        )
+    }
+
+    /// Closes an item once after deferred kernel closing completes, transitioning any open state
+    /// to `.closed` and releasing its single handle outside the table lock.
+    public func closeItem(inode: UInt64) {
+        let handleToRelease: UInt64? = tableLock.withLock { table in
+            guard var record = table[inode] else {
+                return nil
+            }
+            let fh = record.state.fileHandle
+            record.state = .closed
+            table[inode] = record
+            return fh
+        }
+        if let fh = handleToRelease {
+            _ = backend.release(fh: fh)
+        }
+    }
+
+    /// Writes bytes for `inode`, permitting writes ONLY in `.openReadWrite` or `.drainingFence`
+    /// and returning `EROFS` in `.openRead` or `.closed`.
+    /// Always passes `preserveMtime = true` under `WriteBack` so deferred page flushes never
+    /// clobber explicit `setAttributes(modifyTime)`.
+    public func write(
+        inode: UInt64,
+        offset: UInt64,
+        data: Data,
+        isFenced: Bool
+    ) -> Result<WriteResult, PosixErrno> {
+        let fhOrErr: Result<UInt64, PosixErrno> = tableLock.withLock { table in
+            guard let record = table[inode] else {
+                return .failure(PosixErrno(EROFS))
+            }
+            switch record.state {
+            case .openReadWrite(let fh):
+                return .success(fh)
+            case .drainingFence(let fh):
+                // Permit in-flight kernel dirty-page flushes during fence drain.
+                return .success(fh)
+            case .openRead, .closed:
+                return .failure(PosixErrno(EROFS))
+            }
+        }
+        switch fhOrErr {
+        case .failure(let errno):
+            return .failure(errno)
+        case .success(let fh):
+            return backend.write(fh: fh, offset: offset, data: data, preserveMtime: true)
+        }
+    }
+
+    /// Snapshots all `.openReadWrite` items under lock, releases the lock, and pushes dirty pages
+    /// to storage via `setCacheState(..., .readWriteWithCache, .writeBack, .push)` outside all locks.
+    @discardableResult
+    public func pushAllDirtyCaches() -> Int32 {
+        let writableInodes: [UInt64] = tableLock.withLock { table in
+            table.values.compactMap { record in
+                if case .openReadWrite = record.state {
+                    return record.inode
+                }
+                return nil
+            }
+        }
+        guard let controller = cacheController else {
+            return 0
+        }
+        var firstError: Int32 = 0
+        for inode in writableInodes {
+            let rc = controller.setCacheState(
+                inode: inode,
+                cacheMode: .readWriteWithCache,
+                coherencyType: .writeBack,
+                action: .push
+            )
+            if rc != 0 && firstError == 0 {
+                firstError = rc
+            }
+        }
+        return firstError
+    }
+
+    /// Invalidates kernel page caches for explicitly evicted inodes using `.pushInvalidate`
+    /// strictly outside all locks (never `.invalidate` on writable items).
+    @discardableResult
+    public func invalidateEvictedInodes(_ inodes: [UInt64]) -> Int32 {
+        let targets: [(inode: UInt64, mode: DataCacheMode, coherency: CacheCoherencyType)] = tableLock.withLock { table in
+            inodes.compactMap { inode in
+                guard let record = table[inode] else {
+                    return nil
+                }
+                switch record.state {
+                case .openReadWrite:
+                    return (inode, .readWriteWithCache, .writeBack)
+                case .openRead, .drainingFence, .closed:
+                    return (inode, .readWithCache, .readCache)
+                }
+            }
+        }
+        guard let controller = cacheController else {
+            return 0
+        }
+        var firstError: Int32 = 0
+        for target in targets {
+            let rc = controller.setCacheState(
+                inode: target.inode,
+                cacheMode: target.mode,
+                coherencyType: target.coherency,
+                action: .pushInvalidate
+            )
+            if rc != 0 && firstError == 0 {
+                firstError = rc
+            }
+        }
+        return firstError
+    }
+
+    /// Handles `Lease` fencing (ADR-0010):
+    /// 1. Under lock, snapshots all `.openReadWrite(fh)` items and atomically transitions each to `.drainingFence(fh)`.
+    /// 2. Releases all locks and calls `setCacheState(inode, .readWithCache, .readCache, .pushInvalidate)`
+    ///    so the kernel flushes dirty pages and downgrades coherency without revoking local readability.
+    /// 3. Re-acquires lock: if still `.drainingFence(fh)`, calls `backend.downgradeReadonly(fh)` and
+    ///    transitions the item to `.openRead(fh)`.
+    public func handleLeaseFenced() {
+        let draining: [(inode: UInt64, fh: UInt64)] = tableLock.withLock { table in
+            var result: [(UInt64, UInt64)] = []
+            for (inode, var record) in table {
+                if case .openReadWrite(let fh) = record.state {
+                    record.state = .drainingFence(fh: fh)
+                    table[inode] = record
+                    result.append((inode, fh))
+                }
+            }
+            return result
+        }
+
+        if let controller = cacheController {
+            for entry in draining {
+                _ = controller.setCacheState(
+                    inode: entry.inode,
+                    cacheMode: .readWithCache,
+                    coherencyType: .readCache,
+                    action: .pushInvalidate
+                )
+            }
+        }
+
+        tableLock.withLock { table in
+            for entry in draining {
+                guard var record = table[entry.inode],
+                      record.state == .drainingFence(fh: entry.fh) else {
+                    continue
+                }
+                _ = backend.downgradeReadonly(fh: entry.fh)
+                record.state = .openRead(fh: entry.fh)
+                table[entry.inode] = record
+            }
+        }
+    }
+
+    // MARK: - Private helpers
+
+    private func promoteReadToReadWrite(
+        inode: UInt64,
+        expectedOldFh: UInt64,
+        requestedCacheMode: DataCacheMode,
+        isFenced: Bool
+    ) -> Result<CacheCoherencyType, PosixErrno> {
+        let rwFlags: UInt32 = BOTTOMLESS_OPEN_READ | BOTTOMLESS_OPEN_WRITE
+        switch backend.open(inode: inode, openFlags: rwFlags) {
+        case .failure(let errno):
+            return .failure(errno)
+        case .success(let opened):
+            let handleToRelease: UInt64? = tableLock.withLock { table in
+                guard var record = table[inode] else {
+                    return opened.fh
+                }
+                if record.state == .openRead(fh: expectedOldFh) {
+                    record.state = .openReadWrite(fh: opened.fh)
+                    record.writeGeneration = opened.writeGeneration
+                    table[inode] = record
+                    return expectedOldFh
+                }
+                // State changed concurrently (e.g. closed or already upgraded); release the new handle.
+                return opened.fh
+            }
+            if let fh = handleToRelease {
+                _ = backend.release(fh: fh)
+            }
+            return .success(grantedCoherency(wantWrite: true, requestedCacheMode: requestedCacheMode, isFenced: isFenced))
+        }
+    }
+
+    private func grantedCoherency(
+        wantWrite: Bool,
+        requestedCacheMode: DataCacheMode,
+        isFenced: Bool
+    ) -> CacheCoherencyType {
+        switch requestedCacheMode {
+        case .none:
+            return .noCache
+        case .readWithCache:
+            return .readCache
+        case .readWriteWithCache:
+            if wantWrite && !isFenced {
+                return .writeBack
+            }
+            return .readCache
+        }
+    }
+}

@@ -20,6 +20,7 @@ pub mod lease;
 pub mod local_cache;
 pub mod local_vfs;
 pub mod locks;
+pub mod macos_sandbox;
 pub mod manifest;
 pub mod meta_store;
 pub mod packer;

@@ -4,6 +4,7 @@ members = [
     "crates/bottomless-core",
     "crates/bottomless-fuse",
     "crates/bottomless-cli",
+    "crates/bottomless-fskit-ffi",
 ]
 
 [workspace.package]

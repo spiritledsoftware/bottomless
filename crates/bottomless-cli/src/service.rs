@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 
+use bottomless_core::config::MountBackend;
 use clap::ValueEnum;
 
 /// Target service manager platform for `bottomless service template`.
@@ -24,6 +25,7 @@ pub struct ServiceTemplateOptions {
     pub log_file: Option<PathBuf>,
     pub config_dir: Option<PathBuf>,
     pub readonly: bool,
+    pub backend: Option<MountBackend>,
 }
 
 /// Render a ready-to-install `launchd` plist or `systemd --user` unit file.
@@ -184,6 +186,14 @@ fn escape_systemd_specifiers(value: &str) -> String {
     value.replace('%', "%%")
 }
 
+fn backend_cli_value(backend: MountBackend) -> &'static str {
+    match backend {
+        MountBackend::Auto => "auto",
+        MountBackend::Fskit => "fskit",
+        MountBackend::Fuse => "fuse",
+    }
+}
+
 fn render_launchd_plist(opts: &ServiceTemplateOptions) -> String {
     let label = format!(
         "com.bottomless.mount.{}",
@@ -199,6 +209,10 @@ fn render_launchd_plist(opts: &ServiceTemplateOptions) -> String {
     if let Some(ref cfg) = opts.config_dir {
         args.push("--config-dir".to_string());
         args.push(cfg.to_string_lossy().into_owned());
+    }
+    if let Some(backend) = opts.backend {
+        args.push("--backend".to_string());
+        args.push(backend_cli_value(backend).to_string());
     }
     if opts.readonly {
         args.push("--readonly".to_string());
@@ -273,6 +287,9 @@ fn render_systemd_unit(opts: &ServiceTemplateOptions) -> String {
         let cfg_q = quote_systemd_arg(&cfg.to_string_lossy());
         exec_start.push_str(&format!(" --config-dir {cfg_q}"));
         exec_stop.push_str(&format!(" --config-dir {cfg_q}"));
+    }
+    if let Some(backend) = opts.backend {
+        exec_start.push_str(&format!(" --backend {}", backend_cli_value(backend)));
     }
     if opts.readonly {
         exec_start.push_str(" --readonly");
@@ -394,6 +411,7 @@ mod tests {
             )),
             config_dir: Some(PathBuf::from("/Users/alice/.config/bottomless's")),
             readonly: true,
+            backend: None,
         };
 
         let rendered = render_service_template(&opts).unwrap();
@@ -428,6 +446,7 @@ mod tests {
             log_file: Some(PathBuf::from("/Users/alice/Library/Logs/dev.log")),
             config_dir: None,
             readonly: false,
+            backend: None,
         };
 
         let rendered = render_service_template(&opts).unwrap();
@@ -456,6 +475,7 @@ mod tests {
             )),
             config_dir: Some(PathBuf::from("/home/alice/.config/bottomless dir")),
             readonly: false,
+            backend: None,
         };
 
         let rendered = render_service_template(&opts).unwrap();
@@ -492,6 +512,7 @@ mod tests {
             log_file: None,
             config_dir: None,
             readonly: false,
+            backend: None,
         };
 
         let rendered = render_service_template(&opts).unwrap();
@@ -511,6 +532,7 @@ mod tests {
             log_file: Some(PathBuf::from("/tmp/dev.log")),
             config_dir: None,
             readonly: false,
+            backend: None,
         };
 
         // Control chars (newline, tab, NUL)

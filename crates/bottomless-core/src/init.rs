@@ -183,6 +183,7 @@ pub async fn init_volume(
             s3_endpoint: opts.s3_endpoint,
             s3_region: opts.s3_region,
             gdrive_account: opts.gdrive_account,
+            default_backend: None,
         },
     );
     app_config.save(&config_path)?;

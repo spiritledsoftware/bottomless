@@ -16,6 +16,73 @@ pub const CONFIG_FILE_NAME: &str = "config.toml";
 /// Strict byte-length ceiling for Unix domain socket paths (below macOS's `104 B` `sun_path` limit).
 pub const MAX_IPC_SOCKET_PATH_BYTES: usize = 100;
 
+/// Strict byte-length ceiling for macOS FSKit App Group Unix domain socket paths
+/// (`<= 103` bytes, leaving 1 byte for the NUL terminator in `sockaddr_un.sun_path[104]`).
+pub const MAX_FSKIT_SOCKET_PATH_BYTES: usize = 103;
+
+/// Default compact App Group ID suffix (`<TeamID>.bottomless`) per ADR-0011.
+pub const DEFAULT_APP_GROUP_SUFFIX: &str = "bottomless";
+
+/// Environment variable overriding the macOS App Group ID (e.g., `TEAMID.bottomless`).
+pub const APP_GROUP_ID_ENV_VAR: &str = "BOTTOMLESS_APP_GROUP_ID";
+
+/// Resolve the configured macOS App Group ID from `BOTTOMLESS_APP_GROUP_ID` or an optional
+/// Apple Developer Team ID (`<TeamID>.bottomless`).
+pub fn resolve_app_group_id(team_id: Option<&str>) -> Option<String> {
+    if let Ok(env_val) = std::env::var(APP_GROUP_ID_ENV_VAR) {
+        let trimmed = env_val.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_owned());
+        }
+    }
+    team_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|tid| format!("{tid}.{DEFAULT_APP_GROUP_SUFFIX}"))
+}
+
+/// Compute the deterministic macOS App Group Unix domain socket path for a Volume (ADR-0011):
+/// `<home_dir>/Library/Group Containers/<app_group_id>/<8-hex-blake3(volume_name)>.s`
+///
+/// Validates that `app_group_id` is a single safe path component and that the resulting path
+/// fits within macOS's `103`-byte `sun_path` ceiling.
+pub fn fskit_app_group_socket_path(
+    home_dir: &Path,
+    app_group_id: &str,
+    volume_name: &str,
+) -> Result<PathBuf, ConfigError> {
+    if app_group_id.is_empty()
+        || app_group_id == "."
+        || app_group_id == ".."
+        || app_group_id.contains('/')
+        || app_group_id.contains('\\')
+        || app_group_id.contains('\0')
+    {
+        return Err(ConfigError::InvalidAppGroupId(app_group_id.to_owned()));
+    }
+    let hash = blake3::hash(volume_name.as_bytes()).to_hex();
+    let short_hex = &hash.as_str()[..8];
+    let candidate = home_dir
+        .join("Library")
+        .join("Group Containers")
+        .join(app_group_id)
+        .join(format!("{short_hex}.s"));
+    let Some(utf8) = candidate.to_str() else {
+        return Err(ConfigError::InvalidAppGroupId(
+            "App Group socket path is not valid UTF-8".into(),
+        ));
+    };
+    let len = utf8.len();
+    if len > MAX_FSKIT_SOCKET_PATH_BYTES {
+        return Err(ConfigError::SocketPathTooLong {
+            path: candidate,
+            len,
+            max: MAX_FSKIT_SOCKET_PATH_BYTES,
+        });
+    }
+    Ok(candidate)
+}
+
 /// Derive a deterministic, lowercase, filesystem-safe short identifier `<vol_short>` from a
 /// Volume name for Unix domain socket filenames (guaranteed `<= 24` ASCII bytes, immune to
 /// macOS APFS case collisions).
@@ -57,6 +124,14 @@ pub enum ConfigError {
     DuplicateVolume(String),
     #[error("invalid volume name: {0}")]
     InvalidVolumeName(String),
+    #[error("invalid macOS App Group identifier: '{0}'")]
+    InvalidAppGroupId(String),
+    #[error("Unix socket path '{}' is {len} bytes (exceeds {max}-byte sun_path limit)", path.display())]
+    SocketPathTooLong {
+        path: PathBuf,
+        len: usize,
+        max: usize,
+    },
     #[error("failed to parse config.toml: {0}")]
     TomlDeserialize(#[from] toml::de::Error),
     #[error("failed to serialize config.toml: {0}")]
@@ -248,6 +323,16 @@ fn default_data_root_dir() -> Result<PathBuf, ConfigError> {
     }
 }
 
+/// Preferred local filesystem adapter backend for mounting a Volume (ADR-0010).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MountBackend {
+    #[default]
+    Auto,
+    Fskit,
+    Fuse,
+}
+
 /// Non-secret metadata describing where a Volume's master key is stored.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
@@ -275,11 +360,17 @@ pub struct VolumeConfig {
     /// (stores only the account lookup key, NEVER `refresh_token`, `client_id`, or `client_secret`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gdrive_account: Option<String>,
+    /// Optional per-Volume mount backend override (`auto`, `fskit`, or `fuse`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_backend: Option<MountBackend>,
 }
 
 /// Top-level `config.toml` document.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppConfig {
+    /// Optional global default mount backend (`auto`, `fskit`, or `fuse`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_backend: Option<MountBackend>,
     #[serde(default)]
     pub volumes: BTreeMap<String, VolumeConfig>,
 }

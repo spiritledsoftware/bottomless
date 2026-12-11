@@ -1,3 +1,4 @@
+mod fskit;
 mod service;
 
 use std::fmt;
@@ -9,7 +10,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bottomless_core::clock::SystemClock;
-use bottomless_core::config::{AppConfig, KeyStoreConfig, PlatformPaths, VolumeConfig};
+use bottomless_core::config::{
+    AppConfig, KeyStoreConfig, MountBackend, PlatformPaths, VolumeConfig, resolve_app_group_id,
+};
 use bottomless_core::crypto::VolumeKeys;
 use bottomless_core::gc::{GcConfig, GcReport, PackGc};
 use bottomless_core::gdrive_auth::{
@@ -28,6 +31,7 @@ use bottomless_core::keystore::{
 };
 use bottomless_core::lease::{DEFAULT_LEASE_SETTLE_WINDOW, LeaseError, LeaseManager};
 use bottomless_core::local_vfs::{DEFAULT_SEAL_DEBOUNCE_NS, LocalVfs};
+use bottomless_core::macos_sandbox::has_fskit_cli_entitlements;
 use bottomless_core::manifest::{MANIFEST_REMOTE_PATH, VolumeManifest};
 use bottomless_core::packer::{Packer, PackerConfig};
 use bottomless_core::remote::{OpenDalRemoteStore, RemoteStore};
@@ -39,6 +43,12 @@ use bottomless_core::vfs::{CasePolicy, Vfs};
 use bottomless_fuse::platform::unmount_path;
 use bottomless_fuse::{MountConfig, mount_volume};
 use clap::{Parser, Subcommand, ValueEnum};
+use fskit::{
+    ExtensionStatus, FSKIT_EXTENSION_BUNDLE_ID_SUFFIX, HostPlatform, IpcSocketKind, LiveIpcSocket,
+    SelectedBackend, detect_host_platform, maybe_handle_macos_app_launch, probe_live_ipc_socket,
+    query_fskit_extension_status, resolve_requested_backend, run_doctor, run_mount_fskit,
+    select_mount_backend, unmount_fskit_volume,
+};
 use service::{ServicePlatform, ServiceTemplateOptions, render_service_template};
 use zeroize::Zeroize;
 
@@ -88,6 +98,15 @@ enum Commands {
     Verify(VerifyArgs),
     /// Generate ready-to-install launchd (macOS) and systemd --user (Linux) service definitions
     Service(ServiceArgs),
+    /// Diagnose OS support, signing entitlements, FSKit extension status, and FUSE fallback
+    Doctor(DoctorArgs),
+}
+
+#[derive(Debug, Parser)]
+struct DoctorArgs {
+    /// Open macOS System Settings -> File System Extensions
+    #[arg(long, default_value_t = false)]
+    open_settings: bool,
 }
 
 #[derive(Debug, Parser)]
@@ -188,6 +207,23 @@ enum KeyStoreArg {
     Env,
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum MountBackendArg {
+    Auto,
+    Fskit,
+    Fuse,
+}
+
+impl From<MountBackendArg> for MountBackend {
+    fn from(value: MountBackendArg) -> Self {
+        match value {
+            MountBackendArg::Auto => Self::Auto,
+            MountBackendArg::Fskit => Self::Fskit,
+            MountBackendArg::Fuse => Self::Fuse,
+        }
+    }
+}
+
 #[derive(Debug, Parser)]
 struct InitArgs {
     /// Local Volume name in config.toml
@@ -262,6 +298,10 @@ struct MountArgs {
     /// Mount the Volume read-only
     #[arg(long, default_value_t = false)]
     readonly: bool,
+
+    /// Filesystem adapter backend (`auto`, `fskit`, or `fuse`)
+    #[arg(long, value_enum)]
+    backend: Option<MountBackendArg>,
 
     /// Environment variable holding the keyfile passphrase (used with keyfile KeyStore)
     #[arg(long, default_value = DEFAULT_PASSPHRASE_ENV)]
@@ -537,15 +577,33 @@ struct ServiceTemplateArgs {
     #[arg(long, default_value_t = false)]
     readonly: bool,
 
+    /// Filesystem adapter backend (`auto`, `fskit`, or `fuse`)
+    #[arg(long, value_enum)]
+    backend: Option<MountBackendArg>,
+
     /// Write rendered template to this path instead of stdout
     #[arg(long, value_name = "PATH")]
     output: Option<PathBuf>,
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
+    if let Some(code) = maybe_handle_macos_app_launch() {
+        return code;
+    }
+
     let cli = Cli::parse();
-    match run(cli).await {
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            eprintln!("error: failed to start async runtime: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    match rt.block_on(run(cli)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("error: {err}");
@@ -574,6 +632,7 @@ async fn run(cli: Cli) -> Result<(), String> {
         Commands::Service(args) => match args.action {
             ServiceCommands::Template(t) => run_service_template(t),
         },
+        Commands::Doctor(args) => run_doctor(args.open_settings),
     }
 }
 
@@ -884,10 +943,6 @@ async fn run_init(args: InitArgs) -> Result<(), String> {
 
 async fn run_mount(args: MountArgs) -> Result<(), String> {
     let mountpoint = absolutize_path(&args.resolved_mountpoint()?)?;
-    if args.daemon && !args.daemon_child {
-        return run_mount_daemon(args, mountpoint).await;
-    }
-
     let config_dir = args
         .config_dir
         .as_deref()
@@ -908,6 +963,49 @@ async fn run_mount(args: MountArgs) -> Result<(), String> {
             config_path.display()
         )
     })?;
+
+    if !args.daemon_child {
+        let requested = resolve_requested_backend(
+            args.backend.map(Into::into),
+            vol_cfg.default_backend,
+            app_cfg.default_backend,
+        );
+        let platform = detect_host_platform();
+        let entitlements = has_fskit_cli_entitlements(resolve_app_group_id(None).as_deref());
+        let extension = match platform {
+            HostPlatform::Macos { major_version }
+                if major_version >= 27 && requested != MountBackend::Fuse =>
+            {
+                query_fskit_extension_status(FSKIT_EXTENSION_BUNDLE_ID_SUFFIX)
+            }
+            _ => ExtensionStatus::Unavailable("skipped".to_string()),
+        };
+
+        let selection = select_mount_backend(requested, platform, &entitlements, &extension)?;
+        if let Some(reason) = selection.fallback_reason {
+            eprintln!("note: {reason}");
+        }
+
+        if selection.backend == SelectedBackend::Fskit {
+            return run_mount_fskit(
+                &args.volume,
+                vol_cfg,
+                &config_path,
+                &mountpoint,
+                args.readonly,
+                args.daemon,
+                &args.passphrase_env,
+                DAEMON_STARTUP_TIMEOUT,
+                &entitlements,
+                wait_for_shutdown_signal(),
+            )
+            .await;
+        }
+
+        if args.daemon {
+            return run_mount_daemon(args, mountpoint).await;
+        }
+    }
 
     if !mountpoint.exists() {
         std::fs::create_dir_all(&mountpoint).map_err(|e| {
@@ -1264,25 +1362,40 @@ fn emit_progress_stderr(progress: ProgressInfo, suppress: bool) {
     }
 }
 
-fn resolve_ipc_socket_path(config_dir: Option<PathBuf>, volume: &str) -> Result<PathBuf, String> {
+async fn resolve_live_ipc_socket_or_fallback(
+    config_dir: Option<PathBuf>,
+    volume: &str,
+) -> Result<LiveIpcSocket, String> {
+    if let Some(live) = probe_live_ipc_socket(config_dir.clone(), volume).await? {
+        return Ok(live);
+    }
     let paths = PlatformPaths::resolve(config_dir, None).map_err(|e| e.to_string())?;
-    Ok(paths.ipc_socket_path(volume))
+    Ok(LiveIpcSocket {
+        path: paths.ipc_socket_path(volume),
+        kind: IpcSocketKind::FuseDaemon,
+    })
 }
 
 async fn run_unmount(args: UnmountArgs) -> Result<(), String> {
     // Prefer live Volume IPC when `target` is a bare Volume name (no path separators) with a
-    // running daemon, even if a local directory with the same name happens to exist in CWD.
+    // running daemon or FSKit extension, even if a local directory with the same name exists in CWD.
     let looks_like_path = args.target.contains('/') || args.target.contains('\\');
-    if !looks_like_path {
-        let socket_path = resolve_ipc_socket_path(args.config_dir.clone(), &args.target)?;
-        if IpcClient::is_daemon_running(&socket_path).await {
-            let client = IpcClient::new(&socket_path);
-            client
-                .request(&IpcRequest::Unmount, |p| emit_progress_stderr(p, false))
-                .await
-                .map_err(|e| e.to_string())?;
-            println!("Unmounted Bottomless Volume '{}'", args.target);
-            return Ok(());
+    if !looks_like_path
+        && let Some(live) = probe_live_ipc_socket(args.config_dir.clone(), &args.target).await?
+    {
+        match live.kind {
+            IpcSocketKind::FskitAppGroup => {
+                return unmount_fskit_volume(&args.target, &live.path).await;
+            }
+            IpcSocketKind::FuseDaemon => {
+                let client = IpcClient::new(&live.path);
+                client
+                    .request(&IpcRequest::Unmount, |p| emit_progress_stderr(p, false))
+                    .await
+                    .map_err(|e| e.to_string())?;
+                println!("Unmounted Bottomless Volume '{}'", args.target);
+                return Ok(());
+            }
         }
     }
 
@@ -1297,8 +1410,8 @@ async fn run_unmount(args: UnmountArgs) -> Result<(), String> {
 }
 
 async fn run_status(args: StatusArgs) -> Result<(), String> {
-    let socket_path = resolve_ipc_socket_path(args.config_dir, &args.volume)?;
-    let client = IpcClient::new(&socket_path);
+    let live = resolve_live_ipc_socket_or_fallback(args.config_dir, &args.volume).await?;
+    let client = IpcClient::new(&live.path);
     let data = client
         .request(&IpcRequest::Status, |_| {})
         .await
@@ -1306,7 +1419,7 @@ async fn run_status(args: StatusArgs) -> Result<(), String> {
             format!(
                 "failed to query live daemon for Volume '{}' ({}): {e}",
                 args.volume,
-                socket_path.display()
+                live.path.display()
             )
         })?;
 
@@ -1365,8 +1478,8 @@ async fn run_status(args: StatusArgs) -> Result<(), String> {
 }
 
 async fn run_pin(args: PinArgs) -> Result<(), String> {
-    let socket_path = resolve_ipc_socket_path(args.config_dir, &args.volume)?;
-    let client = IpcClient::new(&socket_path);
+    let live = resolve_live_ipc_socket_or_fallback(args.config_dir, &args.volume).await?;
+    let client = IpcClient::new(&live.path);
     let suppress_progress = args.json;
     let data = client
         .request(&IpcRequest::Pin { path: args.path }, |p| {
@@ -1404,8 +1517,8 @@ async fn run_pin(args: PinArgs) -> Result<(), String> {
 }
 
 async fn run_unpin(args: UnpinArgs) -> Result<(), String> {
-    let socket_path = resolve_ipc_socket_path(args.config_dir, &args.volume)?;
-    let client = IpcClient::new(&socket_path);
+    let live = resolve_live_ipc_socket_or_fallback(args.config_dir, &args.volume).await?;
+    let client = IpcClient::new(&live.path);
     let suppress_progress = args.json;
     let data = client
         .request(&IpcRequest::Unpin { path: args.path }, |p| {
@@ -1443,8 +1556,8 @@ async fn run_unpin(args: UnpinArgs) -> Result<(), String> {
 }
 
 async fn run_hydrate(args: HydrateArgs) -> Result<(), String> {
-    let socket_path = resolve_ipc_socket_path(args.config_dir, &args.volume)?;
-    let client = IpcClient::new(&socket_path);
+    let live = resolve_live_ipc_socket_or_fallback(args.config_dir, &args.volume).await?;
+    let client = IpcClient::new(&live.path);
     let suppress_progress = args.json;
     let data = client
         .request(&IpcRequest::Hydrate { path: args.path }, |p| {
@@ -1478,8 +1591,8 @@ async fn run_evict(args: EvictArgs) -> Result<(), String> {
     if args.path.is_none() && args.target_bytes.is_none() {
         return Err("evict requires either a <path> or --target-bytes <bytes>".into());
     }
-    let socket_path = resolve_ipc_socket_path(args.config_dir, &args.volume)?;
-    let client = IpcClient::new(&socket_path);
+    let live = resolve_live_ipc_socket_or_fallback(args.config_dir, &args.volume).await?;
+    let client = IpcClient::new(&live.path);
     let suppress_progress = args.json;
     let data = client
         .request(
@@ -1509,12 +1622,11 @@ async fn run_evict(args: EvictArgs) -> Result<(), String> {
 }
 
 async fn run_flush(args: FlushArgs) -> Result<(), String> {
-    let paths = PlatformPaths::resolve(args.config_dir, None).map_err(|e| e.to_string())?;
+    let paths = PlatformPaths::resolve(args.config_dir.clone(), None).map_err(|e| e.to_string())?;
 
-    // Route over live daemon IPC when mounted; fall back to standalone offline flush otherwise.
-    let socket_path = paths.ipc_socket_path(&args.volume);
-    if IpcClient::is_daemon_running(&socket_path).await {
-        let client = IpcClient::new(&socket_path);
+    // Route over live daemon/FSKit IPC when mounted; fall back to standalone offline flush otherwise.
+    if let Some(live) = probe_live_ipc_socket(args.config_dir, &args.volume).await? {
+        let client = IpcClient::new(&live.path);
         let suppress_progress = args.json;
         let data = client
             .request(&IpcRequest::Flush, |p| {
@@ -1731,12 +1843,11 @@ async fn run_restore(args: RestoreArgs) -> Result<(), String> {
 }
 
 async fn run_gc(args: GcArgs) -> Result<(), String> {
-    let paths = PlatformPaths::resolve(args.config_dir, None).map_err(|e| e.to_string())?;
+    let paths = PlatformPaths::resolve(args.config_dir.clone(), None).map_err(|e| e.to_string())?;
 
-    // Route over live daemon IPC when mounted; fall back to standalone direct GC otherwise.
-    let socket_path = paths.ipc_socket_path(&args.volume);
-    if IpcClient::is_daemon_running(&socket_path).await {
-        let client = IpcClient::new(&socket_path);
+    // Route over live daemon/FSKit IPC when mounted; fall back to standalone direct GC otherwise.
+    if let Some(live) = probe_live_ipc_socket(args.config_dir, &args.volume).await? {
+        let client = IpcClient::new(&live.path);
         let suppress_progress = args.json;
         let data = client
             .request(
@@ -1946,14 +2057,14 @@ async fn run_mount_daemon(args: MountArgs, abs_mountpoint: PathBuf) -> Result<()
         )
     })?;
 
-    let socket_path = paths.ipc_socket_path(&args.volume);
-    if IpcClient::is_daemon_running(&socket_path).await {
+    if let Some(live) = probe_live_ipc_socket(abs_config_dir.clone(), &args.volume).await? {
         return Err(format!(
             "Volume '{}' is already mounted and listening on {}",
             args.volume,
-            socket_path.display()
+            live.path.display()
         ));
     }
+    let socket_path = paths.ipc_socket_path(&args.volume);
 
     let log_path = match args.log_file.as_deref() {
         Some(p) => absolutize_path(p)?,
@@ -1972,6 +2083,8 @@ async fn run_mount_daemon(args: MountArgs, abs_mountpoint: PathBuf) -> Result<()
         .arg(&args.volume)
         .arg("--mountpoint")
         .arg(&abs_mountpoint)
+        .arg("--backend")
+        .arg("fuse")
         .arg("--daemon-child");
     if let Some(ref cfg_dir) = abs_config_dir {
         cmd.arg("--config-dir").arg(cfg_dir);
@@ -2302,7 +2415,16 @@ fn run_service_template(args: ServiceTemplateArgs) -> Result<(), String> {
 
     let binary = args
         .binary
-        .or_else(|| std::env::current_exe().ok())
+        .or_else(|| {
+            #[cfg(target_os = "macos")]
+            {
+                let app_cli = PathBuf::from(fskit::MACOS_APP_CLI_PATH);
+                if app_cli.exists() {
+                    return Some(app_cli);
+                }
+            }
+            std::env::current_exe().ok()
+        })
         .unwrap_or_else(|| PathBuf::from("/usr/local/bin/bottomless"));
 
     let log_file = match args.log_file {
@@ -2321,6 +2443,7 @@ fn run_service_template(args: ServiceTemplateArgs) -> Result<(), String> {
         log_file,
         config_dir: args.config_dir,
         readonly: args.readonly,
+        backend: args.backend.map(Into::into),
     })?;
 
     if let Some(output_path) = args.output {
