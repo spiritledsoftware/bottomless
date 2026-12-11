@@ -1,0 +1,10 @@
+allowBuilds:
+  core-js: false
+  esbuild: true
+  sharp: true
+  workerd: true
+minimumReleaseAgeExclude:
+  - '@astrojs/internal-helpers@0.13.3'
+  - '@astrojs/runtime@0.13.3'
+  - '@astrojs/vite-plugin-astro@0.1.4'
+  - astro@7.4.14

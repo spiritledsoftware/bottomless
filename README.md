@@ -1,3 +1,127 @@
 # bottomless
 
-Local-first, S3-backed virtual filesystem for macOS written in Rust—designed for bottomless developer storage with local NVMe metadata speed, content-addressed packfiles, and bounded LRU disk caching.
+Local-first, object-storage-backed virtual filesystem for developer workstations.
+
+Mount an encrypted, POSIX-compliant **Volume** backed by S3, Cloudflare R2, Backblaze B2, MinIO, or Google Drive. Metadata and small files live locally in SQLite for NVMe-speed `git`, `cargo`, and IDE operations, while larger files are split with FastCDC, compressed with Zstd, encrypted client-side with XChaCha20-Poly1305, and packed into immutable `.bpack` **Packs** under a bounded **Local Cache**.
+
+Documentation: **[bottomless.spiritledsoftware.com](https://bottomless.spiritledsoftware.com)**
+
+---
+
+## Install
+
+### Shell installer (macOS & Linux)
+
+```sh
+curl -fsSL https://bottomless.spiritledsoftware.com/install.sh | bash
+```
+
+### Homebrew (macOS & Linux)
+
+```sh
+brew install spiritledsoftware/tap/bottomless
+```
+
+### From source (Rust 2024)
+
+```sh
+cargo install --git https://github.com/spiritledsoftware/bottomless bottomless-cli
+```
+
+### Platform prerequisites
+
+- **macOS (`26.4+` / `27+`):** Install [macFUSE](https://macfuse.github.io/) `5.5+` (`brew install --cask macfuse`) and enable its File System Extension in **System Settings → General → Login Items & Extensions → File System Extensions**. *(A native macOS 27.0+ FSKit V3 `.appex` host app is also in-tree under `macos/` and `scripts/build-macos-app.sh` for signed Apple Developer builds.)*
+- **Linux:** Install FUSE3 (`sudo apt-get install fuse3` on Debian/Ubuntu, `fuse3` on Fedora/Arch) for unprivileged mounts via `fusermount3`.
+
+Verify your host setup:
+
+```sh
+bottomless doctor
+```
+
+---
+
+## Quickstart
+
+Initialize a **Volume** backed by any S3-compatible prefix (or `b2://`, `gdrive://`, `file://`):
+
+```sh
+export AWS_ACCESS_KEY_ID="..."
+export AWS_SECRET_ACCESS_KEY="..."
+
+bottomless init \
+  --name work \
+  --remote s3://my-bottomless-storage/work \
+  --s3-endpoint https://<account-id>.r2.cloudflarestorage.com \
+  --s3-region auto
+```
+
+Save the printed `bkey1...` recovery key in your password manager — it is the only way to recover the **Volume** on a new machine.
+
+Mount it as a background daemon:
+
+```sh
+mkdir -p ~/work
+bottomless mount work ~/work --daemon
+```
+
+Check live cache and replication state, **Pin** active trees, **Evict** cold data, or force a durable flush:
+
+```sh
+bottomless status work
+bottomless pin work /projects/active
+bottomless evict work /datasets/cold
+bottomless hydrate work /datasets/cold/sample.parquet
+bottomless flush work
+bottomless unmount work
+```
+
+Restore the same **Volume** onto another workstation (acquiring the next monotonic **Lease** epoch):
+
+```sh
+BOTTOMLESS_RECOVERY_KEY="bkey1..." bottomless restore \
+  --name work \
+  --remote s3://my-bottomless-storage/work \
+  --s3-endpoint https://<account-id>.r2.cloudflarestorage.com \
+  --s3-region auto
+```
+
+---
+
+## How it works
+
+| Layer | Design |
+| --- | --- |
+| **Local metadata** | Split SQLite WAL databases (`meta.db` replicated, `local.db` host-local) fronted by a 64-shard in-memory hot cache and group-commit writer. |
+| **Hybrid storage** | Files `<= 4 KiB` live as **Inline Payloads** in `meta.db`; larger files are content-addressed with FastCDC (`128 KiB–2 MiB`), compressed with Zstd, and coalesced into `.bpack` **Packs**. |
+| **Client-side encryption** | Day-one `XChaCha20-Poly1305` with contextual AAD and keyed BLAKE3 `ChunkId` derivation. Remote storage never sees plaintext bytes, filenames, or directory trees. |
+| **Bounded Local Cache** | Dual-guard budget (cache cap + host free-space floor) with 64-shard `128 MiB` RAM `Chunk` cache, FD cache, LRU **Evict**, and inode-anchored **Pin** refcounting. |
+| **Single-writer Lease** | Monotonic fencing epochs (`meta/leases/`) prevent split-brain writes and guard every remote `DELETE` during 6-step **Pack** compaction and orphan sweeps. |
+| **Offline-first** | Local reads/writes and `fsync` stay fast while offline; a transport-only circuit breaker fails uncached remote **Hydrate** misses immediately and resumes `.bwal`/`.bsnap` replication on reconnect. |
+| **Daemon & services** | `bottomless mount --daemon` plus `bottomless service template` generating ready-to-install `launchd` (macOS) and `systemd --user` (Linux) definitions. |
+
+---
+
+## Storage providers
+
+- **S3-compatible (`s3://`):** AWS S3, Cloudflare R2, MinIO, Tigris, Wasabi (`--s3-endpoint`, `--s3-region`)
+- **Backblaze B2 (`b2://`):** S3-compatible endpoint auto-synthesis with `if_not_exists` disabled
+- **Google Drive (`gdrive://`):** Direct Drive v3 client with OAuth2 PKCE (`bottomless auth gdrive`), persistent ID caching, and two-lane AIMD rate limiting
+- **Local filesystem (`file://`):** Direct POSIX `pread` + Pack FD caching for local testing, NAS targets, or CI
+
+---
+
+## Documentation & architecture
+
+- **User docs:** [bottomless.spiritledsoftware.com/docs/](https://bottomless.spiritledsoftware.com/docs/)
+- **System design:** [docs/DESIGN.md](docs/DESIGN.md)
+- **Canonical glossary:** [GLOSSARY.md](GLOSSARY.md)
+- **Architecture Decision Records:** [docs/adr/](docs/adr/) (`0001`–`0011`)
+- **Primary-source OS/API research:** [docs/research/](docs/research/)
+
+---
+
+## Security & license
+
+- Report vulnerabilities privately via [SECURITY.md](SECURITY.md).
+- Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.

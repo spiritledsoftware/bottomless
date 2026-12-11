@@ -1,0 +1,116 @@
+name: release-please
+
+# Every push to main updates the release PR: the next version, from the Conventional Commits since the last release, in
+# Cargo.toml, Cargo.lock and CHANGELOG.md. Merging it tags the version and makes its GitHub release, a draft, then calls
+# release.yml, which uploads the release tarballs, publishes the release, and updates the Homebrew tap.
+# release.yml is called here, not started by the tag, so it runs once whoever made the tag.
+#
+# release-please acts as the GitHub App whose client id and private key are the RELEASE_APP_* secrets: a PR opened with
+# GITHUB_TOKEN starts no workflow, and main's checks must run on the release PR before merging.
+on:
+  push:
+    branches: [main]
+    # Keep in sync with packages["."]["exclude-paths"] in release-please-config.json
+    # (.github is excluded there too, but left un-ignored here so workflow edits still run).
+    paths-ignore:
+      - "site/**"
+      - "docs/**"
+      - "scripts/**"
+
+permissions: {}
+
+concurrency:
+  group: release-please
+  cancel-in-progress: false
+
+jobs:
+  release-please:
+    # Forks have no business releasing.
+    if: github.repository_owner == 'spiritledsoftware'
+    runs-on: ubuntu-latest
+    # The app's token does the writing; GITHUB_TOKEN needs nothing.
+    permissions: {}
+    outputs:
+      release_created: ${{ steps.release.outputs.release_created }}
+      tag_name: ${{ steps.release.outputs.tag_name }}
+    steps:
+      - uses: actions/create-github-app-token@v3
+        id: app-token
+        with:
+          client-id: ${{ secrets.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          # This repository only, with only what release-please needs, whatever else the app may do.
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write
+          permission-issues: write # the "autorelease: pending" labels
+          permission-pull-requests: write
+
+      - uses: googleapis/release-please-action@v5
+        id: release
+        with:
+          token: ${{ steps.app-token.outputs.token }}
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+
+      # Virtual Cargo workspaces with [workspace.package] use release-type "simple" + TOML
+      # extra-files for Cargo.toml; sync Cargo.lock with Cargo itself (`cargo update --workspace`
+      # updates only workspace members) so `--locked` checks match.
+      - name: Resolve release PR branch
+        id: release-pr
+        run: |
+          set -euo pipefail
+          branch=""
+          if [ -n "${PR_JSON}" ]; then
+            branch="$(jq -r '.headBranchName // ""' <<< "${PR_JSON}")"
+          fi
+          if [ -z "${branch}" ]; then
+            branch="$(gh pr list --repo "${GITHUB_REPOSITORY}" --label "autorelease: pending" --state open --json headRefName --jq '.[0].headRefName // ""')"
+          fi
+          echo "branch=${branch}" >> "${GITHUB_OUTPUT}"
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          PR_JSON: ${{ steps.release.outputs.pr }}
+
+      - uses: actions/checkout@v7
+        if: steps.release-pr.outputs.branch != ''
+        with:
+          ref: ${{ steps.release-pr.outputs.branch }}
+          token: ${{ steps.app-token.outputs.token }}
+
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.release-pr.outputs.branch != ''
+
+      - name: Sync Cargo.lock on release PR
+        if: steps.release-pr.outputs.branch != ''
+        run: |
+          set -euo pipefail
+          cargo update --workspace
+          if git diff --quiet Cargo.lock; then
+            echo "Cargo.lock is already in sync"
+            exit 0
+          fi
+          bot="${APP_SLUG}[bot]"
+          user_id="$(gh api "/users/${APP_SLUG}%5Bbot%5D" --jq .id)"
+          git config user.name "${bot}"
+          git config user.email "${user_id}+${bot}@users.noreply.github.com"
+          git add Cargo.lock
+          git commit -m "chore: sync Cargo.lock"
+          git push origin "HEAD:${BRANCH}"
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+          BRANCH: ${{ steps.release-pr.outputs.branch }}
+
+  release:
+    needs: release-please
+    if: needs.release-please.outputs.release_created == 'true'
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/release.yml
+    with:
+      tag: ${{ needs.release-please.outputs.tag_name }}
+    secrets:
+      RELEASE_APP_CLIENT_ID: ${{ secrets.RELEASE_APP_CLIENT_ID }}
+      RELEASE_APP_PRIVATE_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}

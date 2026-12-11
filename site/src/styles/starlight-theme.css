@@ -1,0 +1,90 @@
+:root {
+  --sl-font: var(--font-sans);
+  --sl-font-mono: var(--font-mono);
+  --sl-content-width: 48rem;
+  --sl-shadow-sm: none;
+  --sl-shadow-md: none;
+  --sl-shadow-lg: none;
+}
+
+:root[data-theme="light"] {
+  --sl-color-bg: var(--bt-paper);
+  --sl-color-bg-nav: var(--bt-paper);
+  --sl-color-bg-sidebar: #f1efe9;
+  --sl-color-bg-inline-code: #eae8e1;
+  --sl-color-bg-accent: var(--bt-teal-ink);
+  --sl-color-hairline-light: var(--bt-rule);
+  --sl-color-hairline: var(--bt-rule);
+  --sl-color-white: var(--bt-ink);
+  --sl-color-gray-1: #1a2126;
+  --sl-color-gray-2: #344048;
+  --sl-color-gray-3: #515e67;
+  --sl-color-gray-4: #818d95;
+  --sl-color-gray-5: #d2d6d2;
+  --sl-color-gray-6: #e8e6df;
+  --sl-color-gray-7: #f2f0ea;
+  --sl-color-black: #ffffff;
+  --sl-color-accent-low: var(--bt-teal-soft);
+  --sl-color-accent: var(--bt-teal-ink);
+  --sl-color-accent-high: #063540;
+}
+
+:root[data-theme="dark"] {
+  --sl-color-bg: var(--bt-paper);
+  --sl-color-bg-nav: var(--bt-paper);
+  --sl-color-bg-sidebar: #0f161b;
+  --sl-color-bg-inline-code: #182229;
+  --sl-color-bg-accent: var(--bt-teal-ink);
+  --sl-color-hairline-light: var(--bt-rule);
+  --sl-color-hairline: var(--bt-rule);
+  --sl-color-white: var(--bt-ink);
+  --sl-color-gray-1: #e4ecee;
+  --sl-color-gray-2: #bcc9d0;
+  --sl-color-gray-3: #8a9ba5;
+  --sl-color-gray-4: #566873;
+  --sl-color-gray-5: #26343e;
+  --sl-color-gray-6: #172128;
+  --sl-color-gray-7: #11191f;
+  --sl-color-black: #0a0f12;
+  --sl-color-accent-low: var(--bt-teal-soft);
+  --sl-color-accent: var(--bt-teal-ink);
+  --sl-color-accent-high: #b8eef5;
+}
+
+.sl-markdown-content {
+  font-size: 1rem;
+  line-height: 1.68;
+}
+
+.sl-markdown-content h1,
+.sl-markdown-content h2,
+.sl-markdown-content h3 {
+  letter-spacing: -0.02em;
+}
+
+.sl-markdown-content table {
+  display: block;
+  overflow-x: auto;
+  border-collapse: collapse;
+  font-variant-numeric: tabular-nums;
+}
+
+.sl-markdown-content :not(pre) > code {
+  border-radius: 4px;
+  border: 1px solid var(--sl-color-hairline-light);
+  font-size: 0.875em;
+}
+
+.starlight-aside--note,
+.starlight-aside--tip {
+  --sl-color-asides-text-accent: var(--bt-teal-ink);
+  border-color: var(--bt-teal-ink);
+  background-color: var(--bt-teal-soft);
+}
+
+.starlight-aside--caution,
+.starlight-aside--danger {
+  --sl-color-asides-text-accent: var(--bt-copper);
+  border-color: var(--bt-copper);
+  background-color: var(--bt-copper-soft);
+}

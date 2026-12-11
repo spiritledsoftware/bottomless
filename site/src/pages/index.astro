@@ -1,0 +1,1123 @@
+---
+import "../styles/fonts.css";
+import "../styles/tokens.css";
+import BrandMark from "../components/BrandMark.astro";
+import { isProdSite, PROD_URL, REPO_URL } from "../lib/site";
+
+const isProd = isProdSite(Astro.site);
+const title = "bottomless — Local-first encrypted virtual filesystem for object storage";
+const description =
+  "Mount an encrypted POSIX Volume backed by S3, Cloudflare R2, Backblaze B2, or Google Drive with local NVMe SQLite metadata, FastCDC Packs, and a bounded LRU Local Cache.";
+
+const installTabs = [
+  {
+    id: "curl",
+    label: "install.sh",
+    command: `curl -fsSL ${PROD_URL}/install.sh | bash`,
+    note: "Verifies SHA-256 checksums and installs into ~/.local/bin/bottomless (macOS & Linux).",
+  },
+  {
+    id: "homebrew",
+    label: "Homebrew",
+    command: "brew install spiritledsoftware/tap/bottomless",
+    note: "Prebuilt binaries for macOS (Apple Silicon & Intel) and Linux (arm64 & x86_64).",
+  },
+  {
+    id: "cargo",
+    label: "Cargo (source)",
+    command: `cargo install --git ${REPO_URL} bottomless-cli`,
+    note: "Builds from source with Rust 2024 toolchain.",
+  },
+];
+
+const faqs = [
+  {
+    q: "What does my object storage provider see?",
+    a: "Only opaque encrypted objects under meta/ and packs/. File bytes, filenames, directory trees, xattrs, and SQLite metadata are encrypted client-side with XChaCha20-Poly1305 and keyed BLAKE3 digests before upload. Your master key never leaves your KeyStore.",
+  },
+  {
+    q: "Does a mounted Volume work offline?",
+    a: "Yes. Metadata reads, Inline Payloads, and cached Chunks serve straight from local NVMe storage, and new writes stage locally with durable fsync. A transport-only circuit breaker fails uncached remote Hydrate misses immediately with EIO and resumes .bwal and Pack replication automatically once connectivity returns.",
+  },
+  {
+    q: "Can I mount the same Volume on two machines at the same time?",
+    a: "Bottomless is single-writer by design to avoid conflict files and distributed metadata latency. Each machine holds a monotonic Lease epoch; running bottomless restore on a second workstation advances the epoch and fences the previous writer into local read-only mode so local edits stay readable without risking split-brain overwrites.",
+  },
+  {
+    q: "What if my laptop dies or loses power mid-write?",
+    a: "Committed files are tracked separately from in-flight writes. On restore, bottomless replays the latest complete encrypted SQLite snapshot and contiguous .bwal batches, verifies integrity with PRAGMA quick_check, and rolls back any uncommitted writes cleanly to their last committed state.",
+  },
+  {
+    q: "Does macOS require macFUSE?",
+    a: "Prebuilt CLI releases use macFUSE 5.5+ (FSKit backend) on macOS 26.4+ and FUSE3 on Linux. A native macOS 27.0+ FSKit V3 .appex host app is also in-tree under macos/ for signed Apple Developer builds, and --backend auto switches automatically when installed.",
+  },
+];
+
+const jsonLd = {
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "SoftwareApplication",
+      name: "bottomless",
+      applicationCategory: "DeveloperApplication",
+      operatingSystem: "macOS, Linux",
+      license: "https://opensource.org/licenses/MIT",
+      url: `${PROD_URL}/`,
+      codeRepository: REPO_URL,
+      description,
+    },
+    {
+      "@type": "FAQPage",
+      mainEntity: faqs.map((item) => ({
+        "@type": "Question",
+        name: item.q,
+        acceptedAnswer: {
+          "@type": "Answer",
+          text: item.a,
+        },
+      })),
+    },
+  ],
+};
+---
+
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>{title}</title>
+    <meta name="description" content={description} />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="canonical" href={`${PROD_URL}/`} />
+    <link rel="alternate" type="text/plain" title="llms.txt" href="/llms.txt" />
+    {!isProd && <meta name="robots" content="noindex, nofollow" />}
+    <meta property="og:type" content="website" />
+    <meta property="og:title" content={title} />
+    <meta property="og:description" content={description} />
+    <meta property="og:url" content={`${PROD_URL}/`} />
+    <meta property="og:image" content={`${PROD_URL}/og-image.png`} />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content={title} />
+    <meta name="twitter:description" content={description} />
+    <meta name="twitter:image" content={`${PROD_URL}/og-image.png`} />
+    <script type="application/ld+json" set:html={JSON.stringify(jsonLd)} />
+  </head>
+  <body>
+    <header class="hero-band">
+      <div class="shell">
+        <nav class="top-nav" aria-label="Primary">
+          <a href="/" class="brand-link">
+            <BrandMark size={26} inverted={true} />
+            <span class="brand-name">bottomless</span>
+          </a>
+          <div class="nav-links">
+            <a href="/docs/">Docs</a>
+            <a href="/docs/quickstart/">Quickstart</a>
+            <a href="/docs/reference/cli/">CLI</a>
+            <a href={REPO_URL} rel="noopener noreferrer">GitHub</a>
+          </div>
+        </nav>
+
+        <div class="hero-grid">
+          <div class="hero-copy">
+            <h1>Local NVMe speed.<br />Object-storage capacity.</h1>
+            <p class="hero-lead">
+              A local-first, encrypted POSIX virtual filesystem in Rust for macOS and Linux.
+              Keep metadata and small files on local NVMe in SQLite while larger files stream
+              into content-addressed, client-side encrypted <strong>Packs</strong> on S3, R2, B2,
+              or Google Drive.
+            </p>
+
+            <div class="install-box" data-install-widget>
+              <div class="install-tabs" role="tablist" aria-label="Install method">
+                {installTabs.map((tab, idx) => (
+                  <button
+                    type="button"
+                    role="tab"
+                    id={`tab-${tab.id}`}
+                    aria-selected={idx === 0 ? "true" : "false"}
+                    aria-controls="install-panel"
+                    data-method={tab.id}
+                    data-command={tab.command}
+                    data-note={tab.note}
+                    class:list={["install-tab", idx === 0 && "is-active"]}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
+              </div>
+              <div
+                id="install-panel"
+                class="install-panel"
+                role="tabpanel"
+                aria-labelledby="tab-curl"
+              >
+                <div class="install-cmd-row">
+                  <code id="install-cmd">{installTabs[0].command}</code>
+                  <button
+                    type="button"
+                    id="copy-install-btn"
+                    class="copy-btn"
+                    aria-label="Copy install command"
+                  >
+                    Copy
+                  </button>
+                </div>
+                <p id="install-note" class="install-note">{installTabs[0].note}</p>
+              </div>
+            </div>
+
+            <div class="hero-actions">
+              <a href="/docs/quickstart/" class="cta-primary">Read the Quickstart</a>
+              <a href="/docs/concepts/architecture/" class="cta-secondary">Explore Architecture</a>
+            </div>
+
+            <p class="hero-meta">
+              macOS 26.4+ (macFUSE 5.5+) &middot; Linux (FUSE3) &middot; MIT / Apache-2.0
+            </p>
+          </div>
+
+          <figure class="hero-schematic" aria-label="Bottomless three-layer storage architecture">
+            <svg
+              viewBox="0 0 480 430"
+              fill="none"
+              xmlns="http://www.w3.org/2000/svg"
+              role="img"
+              aria-labelledby="schematic-title"
+            >
+              <title id="schematic-title">
+                Bottomless data flow from POSIX tools through local SQLite metadata and bounded Local Cache to encrypted remote Packs
+              </title>
+              <!-- Stratum 1: Workstation -->
+              <rect x="16" y="16" width="448" height="106" rx="6" fill="#0d3c49" stroke="#3ec4d6" stroke-width="1.5" />
+              <text x="34" y="42" fill="#3ec4d6" font-family="JetBrains Mono, monospace" font-size="11" font-weight="600">
+                WORKSTATION · POSIX VFS
+              </text>
+              <text x="34" y="66" fill="#f3f7f8" font-family="IBM Plex Sans, sans-serif" font-size="16" font-weight="700">
+                git, cargo, npm, IDEs, compilers
+              </text>
+              <text x="34" y="88" fill="#b6cbd1" font-family="JetBrains Mono, monospace" font-size="11.5">
+                FUSE3 / macFUSE 5.5+ / macOS 27 FSKit V3
+              </text>
+              <text x="34" y="106" fill="#b6cbd1" font-family="JetBrains Mono, monospace" font-size="11.5">
+                64-shard hot cache · SQLite meta.db + Inline Payloads &le; 4 KiB
+              </text>
+
+              <!-- Connector 1 -> 2 -->
+              <line x1="150" y1="122" x2="150" y2="152" stroke="#3ec4d6" stroke-width="1.5" />
+              <polygon points="145,146 155,146 150,154" fill="#3ec4d6" />
+              <line x1="330" y1="154" x2="330" y2="124" stroke="#e06224" stroke-width="1.5" />
+              <polygon points="325,130 335,130 330,122" fill="#e06224" />
+              <text x="160" y="141" fill="#b6cbd1" font-family="JetBrains Mono, monospace" font-size="10.5">
+                stage &amp; seal
+              </text>
+              <text x="340" y="141" fill="#f08249" font-family="JetBrains Mono, monospace" font-size="10.5">
+                pread / RAM
+              </text>
+
+              <!-- Stratum 2: Bounded Local Cache -->
+              <rect x="16" y="154" width="448" height="114" rx="6" fill="#0a323d" stroke="#3ec4d6" stroke-opacity="0.7" stroke-width="1.5" />
+              <text x="34" y="180" fill="#e06224" font-family="JetBrains Mono, monospace" font-size="11" font-weight="600">
+                LOCAL CACHE · BOUNDED NVME
+              </text>
+              <text x="34" y="204" fill="#f3f7f8" font-family="IBM Plex Sans, sans-serif" font-size="16" font-weight="700">
+                FastCDC Chunks (128 KiB &ndash; 2 MiB)
+              </text>
+              <rect x="34" y="218" width="132" height="34" rx="4" fill="#062129" stroke="#3ec4d6" stroke-opacity="0.45" />
+              <text x="46" y="239" fill="#f3f7f8" font-family="JetBrains Mono, monospace" font-size="11">
+                Pinned Chunks
+              </text>
+              <rect x="176" y="218" width="132" height="34" rx="4" fill="#062129" stroke="#e06224" stroke-opacity="0.65" />
+              <text x="188" y="239" fill="#f08249" font-family="JetBrains Mono, monospace" font-size="11">
+                Dirty Chunks
+              </text>
+              <rect x="318" y="218" width="128" height="34" rx="4" fill="#062129" stroke="#3ec4d6" stroke-opacity="0.45" />
+              <text x="330" y="239" fill="#b6cbd1" font-family="JetBrains Mono, monospace" font-size="11">
+                LRU Evictable
+              </text>
+
+              <!-- Connector 2 -> 3 -->
+              <line x1="150" y1="268" x2="150" y2="298" stroke="#e06224" stroke-width="1.5" />
+              <polygon points="145,292 155,292 150,300" fill="#e06224" />
+              <line x1="330" y1="300" x2="330" y2="270" stroke="#3ec4d6" stroke-width="1.5" />
+              <polygon points="325,276 335,276 330,268" fill="#3ec4d6" />
+              <text x="160" y="287" fill="#f08249" font-family="JetBrains Mono, monospace" font-size="10.5">
+                Zstd + AEAD Pack
+              </text>
+              <text x="340" y="287" fill="#3ec4d6" font-family="JetBrains Mono, monospace" font-size="10.5">
+                Range-GET Hydrate
+              </text>
+
+              <!-- Stratum 3: Remote Object Storage -->
+              <rect x="16" y="300" width="448" height="114" rx="6" fill="#062129" stroke="#e06224" stroke-width="1.5" />
+              <text x="34" y="326" fill="#3ec4d6" font-family="JetBrains Mono, monospace" font-size="11" font-weight="600">
+                OBJECT STORAGE · ZERO-KNOWLEDGE CIPHERTEXT
+              </text>
+              <text x="34" y="350" fill="#f3f7f8" font-family="IBM Plex Sans, sans-serif" font-size="16" font-weight="700">
+                S3 &middot; Cloudflare R2 &middot; Backblaze B2 &middot; Google Drive
+              </text>
+              <text x="34" y="374" fill="#b6cbd1" font-family="JetBrains Mono, monospace" font-size="11.5">
+                packs/&lt;epoch&gt;_&lt;uuidv7&gt;.bpack &nbsp;(XChaCha20-Poly1305)
+              </text>
+              <text x="34" y="394" fill="#b6cbd1" font-family="JetBrains Mono, monospace" font-size="11.5">
+                meta/leases/ &middot; meta/epochs/ (encrypted .bwal &amp; .bsnap)
+              </text>
+            </svg>
+          </figure>
+        </div>
+      </div>
+    </header>
+
+    <main>
+      <section class="section">
+        <div class="shell">
+          <div class="section-head">
+            <h2>Built for developer trees, not just cold file sync</h2>
+            <p>
+              Traditional cloud mounts turn <code>stat</code> and <code>readdir</code> into
+              network round-trips. Bottomless keeps the entire namespace on local NVMe and moves
+              immutable encrypted <strong>Packs</strong> asynchronously.
+            </p>
+          </div>
+
+          <div class="feature-matrix">
+            <article class="feature-cell">
+              <h3>NVMe-speed metadata</h3>
+              <p>
+                Split SQLite WAL stores (<code>meta.db</code> replicated, <code>local.db</code>
+                host-local) sit behind a 64-shard hot cache and group-commit writer so
+                <code>git status</code> and IDE indexing run without touching the network.
+              </p>
+            </article>
+            <article class="feature-cell">
+              <h3>Hybrid Inline Payloads &amp; FastCDC Packs</h3>
+              <p>
+                Files <code>&le; 4 KiB</code> live as <strong>Inline Payloads</strong> inside
+                metadata. Larger files are chunked with FastCDC, compressed with Zstd, and
+                coalesced into 16&ndash;24 MiB <code>.bpack</code> <strong>Packs</strong> so
+                short-lived build intermediates never generate remote PUT storms.
+              </p>
+            </article>
+            <article class="feature-cell">
+              <h3>Day-one client-side encryption</h3>
+              <p>
+                Every <strong>Chunk</strong>, footer, WAL batch, and snapshot is encrypted with
+                <code>XChaCha20-Poly1305</code> with contextual AAD and keyed BLAKE3 digests.
+                Recovery uses a single <code>bkey1...</code> Bech32m key stored in your OS
+                keychain or Argon2id keyfile.
+              </p>
+            </article>
+            <article class="feature-cell">
+              <h3>Bounded Local Cache &amp; inode Pins</h3>
+              <p>
+                A dual-guard budget enforces both a cache ceiling and a host free-space floor.
+                LRU <strong>Evict</strong> reclaims cold <strong>Chunks</strong> automatically,
+                while inode-anchored <strong>Pin</strong> rules keep active directories local
+                across renames and hardlinks.
+              </p>
+            </article>
+            <article class="feature-cell">
+              <h3>Offline-first with Lease fencing</h3>
+              <p>
+                Keep coding on a flight: local reads, writes, and <code>fsync</code> stay fast
+                offline. A monotonic single-writer <strong>Lease</strong> prevents split-brain
+                writes and guards every remote delete during 6-step <strong>Pack</strong> GC.
+              </p>
+            </article>
+            <article class="feature-cell">
+              <h3>Crash-safe restore &amp; full verification</h3>
+              <p>
+                <code>bottomless restore</code> replays encrypted snapshots and <code>.bwal</code>
+                logs onto a fresh machine in one transaction. <code>bottomless verify --full</code>
+                audits manifest MACs, <strong>Lease</strong> state, and every live
+                <strong>Chunk</strong>&apos;s AEAD tag and BLAKE3 hash.
+              </p>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <section class="section section-alt">
+        <div class="shell">
+          <div class="section-head">
+            <h2>One CLI from init to restore</h2>
+            <p>
+              Run volumes interactively, detach with <code>--daemon</code>, or generate
+              <code>launchd</code> and <code>systemd --user</code> services with
+              <code>bottomless service template</code>.
+            </p>
+          </div>
+
+          <div class="workflow-grid">
+            <pre class="terminal-block"><code><span class="t-comment"># 1. Create an encrypted Volume backed by Cloudflare R2 (or S3, B2, Google Drive)</span>
+<span class="t-prompt">$</span> bottomless init --name work \
+    --remote s3://my-storage/work \
+    --s3-endpoint https://&lt;account-id&gt;.r2.cloudflarestorage.com \
+    --s3-region auto
+<span class="t-out">Volume initialized. Save your recovery key: bkey1...</span>
+
+<span class="t-comment"># 2. Mount as a detached daemon and inspect live status</span>
+<span class="t-prompt">$</span> mkdir -p ~/work
+<span class="t-prompt">$</span> bottomless mount work ~/work --daemon
+<span class="t-prompt">$</span> bottomless status work
+
+<span class="t-comment"># 3. Pin active code, Evict cold trees, Hydrate on demand</span>
+<span class="t-prompt">$</span> bottomless pin work /projects/api
+<span class="t-prompt">$</span> bottomless evict work /datasets/2025
+<span class="t-prompt">$</span> bottomless hydrate work /datasets/2025/train.parquet
+
+<span class="t-comment"># 4. Flush, audit integrity, or restore on a new machine</span>
+<span class="t-prompt">$</span> bottomless flush work
+<span class="t-prompt">$</span> bottomless verify work --full
+<span class="t-prompt">$</span> BOTTOMLESS_RECOVERY_KEY="bkey1..." bottomless restore \
+    --name work --remote s3://my-storage/work</code></pre>
+
+            <ol class="workflow-steps">
+              <li>
+                <strong>Initialize once</strong>
+                <p>
+                  Generates a 256-bit master key in your OS keychain (or Argon2id keyfile), writes
+                  the MAC-authenticated manifest, and seeds <code>.metadata_never_index</code> so
+                  Spotlight never triggers hydration storms.
+                </p>
+              </li>
+              <li>
+                <strong>Work locally at full speed</strong>
+                <p>
+                  Writes stage locally and debounce sealing so transient <code>cargo</code> or
+                  <code>npm</code> build artifacts deleted within seconds never hit remote storage.
+                </p>
+              </li>
+              <li>
+                <strong>Control what stays local</strong>
+                <p>
+                  Use <code>pin</code>, <code>evict</code>, and <code>hydrate</code> over a
+                  UID-verified Unix IPC socket without remounting.
+                </p>
+              </li>
+              <li>
+                <strong>Move machines cleanly</strong>
+                <p>
+                  <code>restore</code> acquires the next monotonic <strong>Lease</strong> epoch,
+                  rebuilds <code>meta.db</code> from encrypted snapshots and WAL batches, and
+                  hydrates file <strong>Chunks</strong> on demand.
+                </p>
+              </li>
+            </ol>
+          </div>
+        </div>
+      </section>
+
+      <section class="section">
+        <div class="shell">
+          <div class="section-head">
+            <h2>Storage providers &amp; host platforms</h2>
+            <p>
+              Built behind four explicit seams in <code>bottomless-core</code>:
+              <code>Vfs</code>, <code>RemoteStore</code>, <code>KeyStore</code>, and
+              <code>Clock</code>.
+            </p>
+          </div>
+
+          <div class="table-wrap">
+            <table class="spec-table">
+              <thead>
+                <tr>
+                  <th>Provider / URI</th>
+                  <th>Pack Target</th>
+                  <th>Transport &amp; Fencing</th>
+                  <th>Notes</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><code>s3://...</code> (AWS S3, R2, MinIO)</td>
+                  <td>16 MiB</td>
+                  <td>HTTP/2 tuned reqwest &middot; atomic <code>.claim</code> fast-fail</td>
+                  <td>Configure with <code>--s3-endpoint</code> and <code>--s3-region</code></td>
+                </tr>
+                <tr>
+                  <td><code>b2://...</code> (Backblaze B2)</td>
+                  <td>16 MiB</td>
+                  <td>S3-compatible endpoint synthesis &middot; settle-window Lease</td>
+                  <td>Auto-disables <code>if_not_exists</code></td>
+                </tr>
+                <tr>
+                  <td><code>gdrive://...</code> (Google Drive)</td>
+                  <td>24 MiB</td>
+                  <td>Direct Drive v3 client &middot; two-lane AIMD limiter</td>
+                  <td>OAuth2 PKCE via <code>bottomless auth gdrive</code></td>
+                </tr>
+                <tr>
+                  <td><code>file:///...</code> (Local / NAS)</td>
+                  <td>8 MiB</td>
+                  <td>Direct POSIX <code>pread</code> + Pack FD cache</td>
+                  <td>Ideal for local testing, external disks, and CI</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div class="platform-bar">
+            <div>
+              <strong>macOS (26.4+ / 27+)</strong>
+              <p>
+                Uses <code>macFUSE 5.5+</code> (FSKit backend) out of the box. A native macOS 27.0+
+                FSKit V3 <code>.appex</code> with kernel <code>WriteBack</code> caching is also
+                in-tree for signed builds.
+              </p>
+            </div>
+            <div>
+              <strong>Linux (x86_64 &amp; aarch64)</strong>
+              <p>
+                Static musl binary with unprivileged FUSE3 (<code>FUSE_WRITEBACK_CACHE</code>,
+                <code>clone_fd</code>, <code>READDIRPLUS</code>) and pure-Rust Secret Service
+                keychain support.
+              </p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="section section-alt">
+        <div class="shell">
+          <div class="section-head">
+            <h2>Frequently asked questions</h2>
+          </div>
+
+          <div class="faq-list">
+            {faqs.map((item) => (
+              <details class="faq-item">
+                <summary>{item.q}</summary>
+                <p>{item.a}</p>
+              </details>
+            ))}
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="site-footer">
+      <div class="shell footer-inner">
+        <div class="footer-brand">
+          <BrandMark size={20} />
+          <span>bottomless &middot; Spirit-Led Software LLC</span>
+        </div>
+        <div class="footer-links">
+          <a href="/docs/">Docs</a>
+          <a href="/docs/installation/">Install</a>
+          <a href="/docs/reference/cli/">CLI Reference</a>
+          <a href="/llms.txt">llms.txt</a>
+          <a href={`${REPO_URL}/blob/main/SECURITY.md`} rel="noopener noreferrer">Security</a>
+          <a href={REPO_URL} rel="noopener noreferrer">GitHub</a>
+        </div>
+      </div>
+    </footer>
+
+    <script>
+      const tabs = Array.from(document.querySelectorAll<HTMLButtonElement>(".install-tab"));
+      const cmdEl = document.getElementById("install-cmd");
+      const noteEl = document.getElementById("install-note");
+      const panelEl = document.getElementById("install-panel");
+      const copyBtn = document.getElementById("copy-install-btn");
+
+      function selectTab(btn: HTMLButtonElement) {
+        for (const t of tabs) {
+          const active = t === btn;
+          t.setAttribute("aria-selected", active ? "true" : "false");
+          t.classList.toggle("is-active", active);
+        }
+        if (cmdEl && btn.dataset.command) cmdEl.textContent = btn.dataset.command;
+        if (noteEl && btn.dataset.note) noteEl.textContent = btn.dataset.note;
+        if (panelEl) panelEl.setAttribute("aria-labelledby", btn.id);
+        if (copyBtn) copyBtn.textContent = "Copy";
+      }
+
+      for (const tab of tabs) {
+        tab.addEventListener("click", () => selectTab(tab));
+        tab.addEventListener("keydown", (event) => {
+          const idx = tabs.indexOf(tab);
+          if (event.key === "ArrowRight") {
+            event.preventDefault();
+            const next = tabs[(idx + 1) % tabs.length];
+            next.focus();
+            selectTab(next);
+          } else if (event.key === "ArrowLeft") {
+            event.preventDefault();
+            const prev = tabs[(idx - 1 + tabs.length) % tabs.length];
+            prev.focus();
+            selectTab(prev);
+          }
+        });
+      }
+
+      if (copyBtn && cmdEl) {
+        copyBtn.addEventListener("click", async () => {
+          const text = cmdEl.textContent ?? "";
+          try {
+            await navigator.clipboard.writeText(text);
+            copyBtn.textContent = "Copied";
+            window.setTimeout(() => {
+              copyBtn.textContent = "Copy";
+            }, 1800);
+          } catch {
+            copyBtn.textContent = "Failed";
+          }
+        });
+      }
+    </script>
+
+    <style>
+      *,
+      *::before,
+      *::after {
+        box-sizing: border-box;
+      }
+
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        background: var(--bt-paper);
+        color: var(--bt-ink);
+        font-family: var(--font-sans);
+        font-size: 16px;
+        line-height: 1.6;
+        -webkit-font-smoothing: antialiased;
+      }
+
+      a {
+        color: var(--bt-teal-ink);
+        text-decoration-thickness: 1.5px;
+        text-underline-offset: 3px;
+      }
+
+      a:hover {
+        color: var(--bt-teal-hover);
+      }
+
+      code,
+      pre {
+        font-family: var(--font-mono);
+      }
+
+      .shell {
+        width: min(1140px, calc(100% - 2.5rem));
+        margin-inline: auto;
+      }
+
+      /* Hero band */
+      .hero-band {
+        background-color: var(--bt-teal-field);
+        background-image: linear-gradient(
+            to right,
+            rgba(62, 196, 214, 0.055) 1px,
+            transparent 1px
+          ),
+          linear-gradient(to bottom, rgba(62, 196, 214, 0.055) 1px, transparent 1px);
+        background-size: 48px 48px;
+        color: var(--bt-chalk);
+        padding-bottom: 4.5rem;
+        border-bottom: 1px solid var(--bt-hero-rule);
+      }
+
+      .top-nav {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 1.35rem 0 2.75rem;
+        gap: 1rem;
+      }
+
+      .brand-link {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.6rem;
+        text-decoration: none;
+        color: var(--bt-chalk);
+        font-weight: 700;
+        font-size: 1.2rem;
+        letter-spacing: -0.025em;
+      }
+
+      .brand-link:hover {
+        color: var(--bt-chalk);
+      }
+
+      .nav-links {
+        display: flex;
+        align-items: center;
+        gap: 1.5rem;
+        font-size: 0.95rem;
+        font-weight: 500;
+      }
+
+      .nav-links a {
+        color: var(--bt-chalk-muted);
+        text-decoration: none;
+      }
+
+      .nav-links a:hover {
+        color: var(--bt-chalk);
+      }
+
+      .hero-grid {
+        display: grid;
+        grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr);
+        gap: 3rem;
+        align-items: center;
+      }
+
+      .hero-copy h1 {
+        margin: 0 0 1.2rem;
+        font-size: clamp(2.35rem, 4.4vw, 3.5rem);
+        line-height: 1.07;
+        letter-spacing: -0.032em;
+        color: var(--bt-chalk);
+      }
+
+      .hero-lead {
+        margin: 0 0 1.75rem;
+        font-size: 1.08rem;
+        line-height: 1.62;
+        color: var(--bt-chalk-muted);
+        max-width: 56ch;
+      }
+
+      .hero-lead strong {
+        color: var(--bt-chalk);
+        font-weight: 600;
+      }
+
+      /* Install tabs */
+      .install-box {
+        background: var(--bt-teal-field-deep);
+        border: 1px solid var(--bt-hero-rule);
+        border-radius: var(--bt-radius-md);
+        overflow: hidden;
+        margin-bottom: 1.5rem;
+      }
+
+      .install-tabs {
+        display: flex;
+        border-bottom: 1px solid var(--bt-hero-rule);
+        background: rgba(255, 255, 255, 0.03);
+      }
+
+      .install-tab {
+        appearance: none;
+        background: transparent;
+        border: 0;
+        border-bottom: 2px solid transparent;
+        color: var(--bt-chalk-muted);
+        font-family: var(--font-mono);
+        font-size: 0.82rem;
+        font-weight: 500;
+        padding: 0.65rem 1rem;
+        cursor: pointer;
+      }
+
+      .install-tab:hover {
+        color: var(--bt-chalk);
+      }
+
+      .install-tab.is-active {
+        color: var(--bt-chalk);
+        border-bottom-color: var(--bt-copper-cta);
+        background: rgba(62, 196, 214, 0.07);
+      }
+
+      .install-panel {
+        padding: 0.9rem 1rem 0.85rem;
+      }
+
+      .install-cmd-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.75rem;
+      }
+
+      .install-cmd-row code {
+        font-size: 0.86rem;
+        color: var(--bt-chalk);
+        overflow-x: auto;
+        white-space: nowrap;
+        padding-bottom: 2px;
+      }
+
+      .copy-btn {
+        flex-shrink: 0;
+        background: transparent;
+        border: 1px solid var(--bt-hero-rule);
+        border-radius: var(--bt-radius-sm);
+        color: var(--bt-chalk);
+        font-family: var(--font-mono);
+        font-size: 0.78rem;
+        padding: 0.35rem 0.7rem;
+        cursor: pointer;
+      }
+
+      .copy-btn:hover {
+        border-color: var(--bt-teal-bright);
+        color: var(--bt-teal-bright);
+      }
+
+      .install-note {
+        margin: 0.55rem 0 0;
+        font-size: 0.82rem;
+        color: var(--bt-chalk-muted);
+      }
+
+      .hero-actions {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.85rem;
+        margin-bottom: 1.2rem;
+      }
+
+      .cta-primary {
+        display: inline-flex;
+        align-items: center;
+        padding: 0.72rem 1.25rem;
+        border-radius: var(--bt-radius-md);
+        background: var(--bt-copper-cta);
+        color: #ffffff;
+        font-weight: 600;
+        font-size: 0.95rem;
+        text-decoration: none;
+      }
+
+      .cta-primary:hover {
+        background: var(--bt-copper-cta-hover);
+        color: #ffffff;
+      }
+
+      .cta-secondary {
+        display: inline-flex;
+        align-items: center;
+        padding: 0.72rem 1.2rem;
+        border-radius: var(--bt-radius-md);
+        border: 1px solid var(--bt-hero-rule);
+        color: var(--bt-chalk);
+        font-weight: 500;
+        font-size: 0.95rem;
+        text-decoration: none;
+      }
+
+      .cta-secondary:hover {
+        border-color: var(--bt-teal-bright);
+        color: var(--bt-teal-bright);
+      }
+
+      .hero-meta {
+        margin: 0;
+        font-family: var(--font-mono);
+        font-size: 0.8rem;
+        color: var(--bt-chalk-muted);
+      }
+
+      .hero-schematic {
+        margin: 0;
+      }
+
+      .hero-schematic svg {
+        width: 100%;
+        height: auto;
+        display: block;
+      }
+
+      /* Content sections */
+      .section {
+        padding: 4.5rem 0;
+        border-bottom: 1px solid var(--bt-rule);
+      }
+
+      .section-alt {
+        background: var(--bt-surface-alt);
+      }
+
+      .section-head {
+        max-width: 64ch;
+        margin-bottom: 2.5rem;
+      }
+
+      .section-head h2 {
+        margin: 0 0 0.65rem;
+        font-size: clamp(1.65rem, 2.8vw, 2.25rem);
+        line-height: 1.15;
+        letter-spacing: -0.025em;
+      }
+
+      .section-head p {
+        margin: 0;
+        color: var(--bt-muted);
+        font-size: 1.02rem;
+      }
+
+      .section-head code,
+      .feature-cell code,
+      .workflow-steps code,
+      .platform-bar code,
+      .spec-table code {
+        font-size: 0.86em;
+        background: var(--bt-surface);
+        border: 1px solid var(--bt-rule);
+        border-radius: var(--bt-radius-sm);
+        padding: 0.08rem 0.34rem;
+      }
+
+      /* Feature matrix */
+      .feature-matrix {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        border-top: 1px solid var(--bt-rule);
+        border-left: 1px solid var(--bt-rule);
+        background: var(--bt-surface);
+      }
+
+      .feature-cell {
+        padding: 1.65rem 1.5rem;
+        border-right: 1px solid var(--bt-rule);
+        border-bottom: 1px solid var(--bt-rule);
+      }
+
+      .feature-cell h3 {
+        margin: 0 0 0.55rem;
+        font-size: 1.08rem;
+        line-height: 1.28;
+        letter-spacing: -0.015em;
+      }
+
+      .feature-cell p {
+        margin: 0;
+        color: var(--bt-muted);
+        font-size: 0.94rem;
+        line-height: 1.6;
+      }
+
+      /* Workflow */
+      .workflow-grid {
+        display: grid;
+        grid-template-columns: minmax(0, 1.25fr) minmax(0, 0.75fr);
+        gap: 2rem;
+        align-items: start;
+      }
+
+      .terminal-block {
+        margin: 0;
+        padding: 1.35rem 1.4rem;
+        border-radius: var(--bt-radius-md);
+        background: var(--bt-teal-field-deep);
+        border: 1px solid var(--bt-rule);
+        color: var(--bt-chalk);
+        font-size: 0.84rem;
+        line-height: 1.65;
+        overflow-x: auto;
+      }
+
+      .t-comment {
+        color: #7ca3ad;
+      }
+
+      .t-prompt {
+        color: var(--bt-copper-cta);
+        user-select: none;
+      }
+
+      .t-out {
+        color: var(--bt-teal-bright);
+      }
+
+      .workflow-steps {
+        margin: 0;
+        padding: 0;
+        list-style: none;
+        display: flex;
+        flex-direction: column;
+        gap: 1.2rem;
+      }
+
+      .workflow-steps li {
+        padding-left: 1rem;
+        border-left: 2px solid var(--bt-teal-ink);
+      }
+
+      .workflow-steps strong {
+        display: block;
+        margin-bottom: 0.2rem;
+        font-size: 0.98rem;
+      }
+
+      .workflow-steps p {
+        margin: 0;
+        color: var(--bt-muted);
+        font-size: 0.92rem;
+      }
+
+      /* Provider table */
+      .table-wrap {
+        overflow-x: auto;
+        border: 1px solid var(--bt-rule);
+        border-radius: var(--bt-radius-md);
+        background: var(--bt-surface);
+      }
+
+      .spec-table {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 0.93rem;
+        font-variant-numeric: tabular-nums;
+      }
+
+      .spec-table th,
+      .spec-table td {
+        padding: 0.9rem 1.1rem;
+        text-align: left;
+        border-bottom: 1px solid var(--bt-rule);
+        vertical-align: top;
+      }
+
+      .spec-table thead th {
+        background: var(--bt-surface-alt);
+        font-weight: 600;
+        font-size: 0.84rem;
+        color: var(--bt-muted);
+      }
+
+      .spec-table tbody tr:last-child td {
+        border-bottom: 0;
+      }
+
+      .platform-bar {
+        margin-top: 1.75rem;
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 1.5rem;
+      }
+
+      .platform-bar > div {
+        padding: 1.35rem 1.4rem;
+        border: 1px solid var(--bt-rule);
+        border-radius: var(--bt-radius-md);
+        background: var(--bt-surface);
+      }
+
+      .platform-bar strong {
+        display: block;
+        margin-bottom: 0.35rem;
+        font-size: 1rem;
+      }
+
+      .platform-bar p {
+        margin: 0;
+        color: var(--bt-muted);
+        font-size: 0.92rem;
+      }
+
+      /* FAQ */
+      .faq-list {
+        display: flex;
+        flex-direction: column;
+        border-top: 1px solid var(--bt-rule);
+      }
+
+      .faq-item {
+        border-bottom: 1px solid var(--bt-rule);
+        padding: 1.15rem 0;
+      }
+
+      .faq-item summary {
+        cursor: pointer;
+        font-weight: 600;
+        font-size: 1.02rem;
+        list-style: none;
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 1rem;
+      }
+
+      .faq-item summary::after {
+        content: "+";
+        font-family: var(--font-mono);
+        color: var(--bt-teal-ink);
+        font-size: 1.1rem;
+      }
+
+      .faq-item[open] summary::after {
+        content: "−";
+      }
+
+      .faq-item p {
+        margin: 0.75rem 0 0;
+        color: var(--bt-muted);
+        max-width: 72ch;
+        font-size: 0.95rem;
+      }
+
+      /* Footer */
+      .site-footer {
+        padding: 2.25rem 0;
+        background: var(--bt-paper);
+      }
+
+      .footer-inner {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 1rem;
+        font-size: 0.9rem;
+        color: var(--bt-muted);
+      }
+
+      .footer-brand {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.55rem;
+        font-weight: 500;
+      }
+
+      .footer-links {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 1.25rem;
+      }
+
+      .footer-links a {
+        color: var(--bt-muted);
+        text-decoration: none;
+      }
+
+      .footer-links a:hover {
+        color: var(--bt-teal-ink);
+      }
+
+      @media (max-width: 960px) {
+        .hero-grid,
+        .workflow-grid {
+          grid-template-columns: 1fr;
+        }
+        .feature-matrix {
+          grid-template-columns: repeat(2, minmax(0, 1fr));
+        }
+      }
+
+      @media (max-width: 640px) {
+        .shell {
+          width: min(1140px, calc(100% - 1.75rem));
+        }
+        .feature-matrix,
+        .platform-bar {
+          grid-template-columns: 1fr;
+        }
+        .nav-links {
+          gap: 1rem;
+          font-size: 0.88rem;
+        }
+      }
+    </style>
+  </body>
+</html>

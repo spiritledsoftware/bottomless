@@ -1,0 +1,429 @@
+name: Release
+
+# release-please.yml calls this with the tag of the release it just made, a draft:
+# it builds static Linux bottomless binaries (x86_64 + aarch64), builds + packages + smoke-tests
+# both macOS targets (aarch64 + x86_64) on a single macOS runner, packages + smoke-tests the Linux
+# tarballs via install.sh, attests build provenance, uploads the tarballs + SHA256SUMS + install.sh
+# and publishes the release, then updates spiritledsoftware/homebrew-tap (homebrew.yml).
+#
+# Note: crates.io publishing is deferred until `fuser` publishes a release with macOS macFUSE 5.5+
+# FSKit `MFMount.framework` support (replacing the pinned git revision in Cargo.toml).
+#
+# Dispatch it with a tag to finish a release whose run failed. A pull request that touches the
+# release pipeline (excluding automated release-please--* bump PRs) only builds, packages,
+# smoke-tests, and validates the Homebrew formula.
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: The release's tag, such as v0.1.0
+        required: true
+        type: string
+    secrets:
+      RELEASE_APP_CLIENT_ID:
+        required: true
+      RELEASE_APP_PRIVATE_KEY:
+        required: true
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: The tag of a release release-please made, such as v0.1.0
+        required: true
+        type: string
+  pull_request:
+    paths:
+      - ".github/workflows/release.yml"
+      - ".github/workflows/homebrew.yml"
+      - ".github/workflows/release-please.yml"
+      - ".github/actions/install-musl-tools/action.yml"
+      - "scripts/homebrew-formula.sh"
+      - "install.sh"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/bottomless-cli/Cargo.toml"
+      - "crates/bottomless-core/Cargo.toml"
+      - "crates/bottomless-fuse/Cargo.toml"
+      - "crates/bottomless-fskit-ffi/Cargo.toml"
+      - "release-please-config.json"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  prepare:
+    name: Verify workspace version and release tag
+    if: >-
+      ${{
+        github.event_name != 'pull_request'
+        || !(
+          github.event.pull_request.head.repo.full_name == github.repository
+          && startsWith(github.head_ref, 'release-please--')
+          && github.event.pull_request.user.type == 'Bot'
+        )
+      }}
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      should_publish: ${{ steps.meta.outputs.should_publish }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # The tag's commit; a pull request's own (inputs.tag is empty).
+          ref: ${{ inputs.tag }}
+          sparse-checkout: |
+            Cargo.toml
+            Cargo.lock
+            crates/bottomless-core/Cargo.toml
+            crates/bottomless-fuse/Cargo.toml
+            crates/bottomless-cli/Cargo.toml
+            crates/bottomless-fskit-ffi/Cargo.toml
+          sparse-checkout-cone-mode: false
+      - name: Validate workspace crate versions
+        id: meta
+        run: |
+          python3 - <<'PY'
+          import os, sys, tomllib
+
+          with open("Cargo.toml", "rb") as f:
+              root = tomllib.load(f)
+          ws_version = root.get("workspace", {}).get("package", {}).get("version")
+
+          versions = {}
+          for path in (
+              "crates/bottomless-core/Cargo.toml",
+              "crates/bottomless-fuse/Cargo.toml",
+              "crates/bottomless-cli/Cargo.toml",
+              "crates/bottomless-fskit-ffi/Cargo.toml",
+          ):
+              with open(path, "rb") as f:
+                  pkg = tomllib.load(f)["package"]
+              ver = pkg.get("version")
+              if isinstance(ver, dict) and ver.get("workspace") is True:
+                  ver = ws_version
+              if not isinstance(ver, str) or not ver:
+                  print(f"::error::Missing package version in {path}")
+                  sys.exit(1)
+              versions[pkg["name"]] = ver
+
+          for name in sorted(versions):
+              print(f"{name}={versions[name]}")
+
+          unique = sorted(set(versions.values()))
+          if len(unique) != 1:
+              print(f"::error::Workspace crate versions diverge: {versions}")
+              sys.exit(1)
+
+          version = unique[0]
+          tag = f"v{version}"
+
+          with open("Cargo.lock", "rb") as f:
+              lock = tomllib.load(f)
+          lock_versions = {
+              p["name"]: p["version"]
+              for p in lock.get("package", [])
+              if p.get("name") in versions
+          }
+          if lock_versions != versions:
+              print(f"::error::Cargo.lock versions {lock_versions} do not match Cargo.toml {versions}")
+              sys.exit(1)
+
+          input_tag = os.environ.get("INPUT_TAG", "")
+          should_publish = "false"
+          if input_tag:
+              if input_tag != tag:
+                  print(f"::error::Tag {input_tag} does not match Cargo workspace version {version} (expected {tag})")
+                  sys.exit(1)
+              should_publish = "true"
+
+          is_prerelease = "true" if "-" in version else "false"
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"version={version}\n")
+              out.write(f"tag={tag}\n")
+              out.write(f"should_publish={should_publish}\n")
+              out.write(f"is_prerelease={is_prerelease}\n")
+          PY
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+
+  build-and-package-linux:
+    name: Build, package & smoke-test Linux (${{ matrix.target }})
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            artifact_id: linux-x86_64
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            artifact_id: linux-aarch64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-linux-${{ matrix.target }}
+      - uses: ./.github/actions/install-musl-tools
+        with:
+          target: ${{ matrix.target }}
+      - name: Build static release bottomless binary
+        run: |
+          set -euo pipefail
+          CARGO_HOME_DIR="${CARGO_HOME:-${HOME}/.cargo}"
+          export CARGO_ENCODED_RUSTFLAGS="$(printf '%s\x1f%s\x1f%s' \
+            "--remap-path-prefix=${HOME}=/home" \
+            "--remap-path-prefix=${CARGO_HOME_DIR}=/cargo" \
+            "--remap-path-prefix=${GITHUB_WORKSPACE}=/src")"
+          cargo build --locked --release -p bottomless-cli --target "${TARGET}"
+        env:
+          TARGET: ${{ matrix.target }}
+      - name: Verify static linkage, stage tarball, and smoke-test via install.sh
+        run: |
+          set -euo pipefail
+          run_isolated() {
+            local iso_home="$1"
+            shift
+            HOME="${iso_home}" \
+            XDG_CONFIG_HOME="${iso_home}/cfg" \
+            XDG_DATA_HOME="${iso_home}/data" \
+            XDG_RUNTIME_DIR="${iso_home}/run" \
+              "$@"
+          }
+
+          bin="target/${TARGET}/release/bottomless"
+          file_desc="$(file -b "${bin}")"
+          echo "${file_desc}"
+          if ! echo "${file_desc}" | grep -Eq 'statically linked|static-pie linked'; then
+            echo "::error::${bin} is not statically linked"
+            exit 1
+          fi
+          if readelf -l "${bin}" | grep -q 'INTERP'; then
+            echo "::error::${bin} has a dynamic PT_INTERP header"
+            exit 1
+          fi
+
+          mkdir -p dist
+          pkg="bottomless-${TAG}-${TARGET}"
+          tarball="${pkg}.tar.gz"
+          stage="stage/${pkg}"
+          rm -rf "${stage}"
+          mkdir -p "${stage}/bin" "${stage}/contrib/systemd"
+          cp "${bin}" "${stage}/bin/bottomless"
+          chmod 0755 "${stage}/bin/bottomless"
+          cp contrib/systemd/bottomless@.service "${stage}/contrib/systemd/"
+          cp LICENSE-MIT LICENSE-APACHE README.md "${stage}/"
+          tar -czf "dist/${tarball}" -C stage "${pkg}"
+          (cd dist && sha256sum "${tarball}" > "${tarball}.sha256")
+          cat "dist/${tarball}.sha256"
+
+          smoke_dir="$(mktemp -d)"
+          iso_home="${smoke_dir}/home"
+          iso_prefix="${smoke_dir}/prefix"
+          mkdir -p "${iso_home}/run" "${iso_prefix}"
+          chmod 0700 "${iso_home}/run"
+
+          BOTTOMLESS_BASE_URL="file://${PWD}/dist" \
+          BOTTOMLESS_VERSION="${TAG}" \
+          BOTTOMLESS_PREFIX="${iso_prefix}" \
+            /bin/bash install.sh
+
+          ver_out="$(run_isolated "${iso_home}" "${iso_prefix}/bin/bottomless" --version)"
+          echo "${TARGET} version => ${ver_out}"
+          echo "${ver_out}" | grep -Fq "bottomless ${VERSION}"
+
+          run_isolated "${iso_home}" "${iso_prefix}/bin/bottomless" doctor
+          run_isolated "${iso_home}" "${iso_prefix}/bin/bottomless" service template --platform systemd --volume smoke >/dev/null
+          rm -rf "${smoke_dir}"
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: tarball-${{ matrix.artifact_id }}
+          path: dist/
+          if-no-files-found: error
+
+  build-and-package-macos:
+    name: Build, package & smoke-test macOS (aarch64 + x86_64)
+    needs: prepare
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-cli-macos
+      - name: Build, package, and smoke-test macOS tarballs (aarch64 + x86_64)
+        run: |
+          set -euo pipefail
+          run_for_target() {
+            local target="$1"
+            shift
+            if [ "${target}" = "x86_64-apple-darwin" ] && [ "$(uname -m)" = "arm64" ]; then
+              # Put Apple's universal /usr/bin tools ahead of arm64-only Homebrew tools so
+              # `uname -m` reports `x86_64` inside `install.sh` under Rosetta 2.
+              PATH="/usr/bin:/bin:/usr/sbin:/sbin:${PATH}" arch -x86_64 "$@"
+            else
+              "$@"
+            fi
+          }
+          run_isolated() {
+            local target="$1"
+            local iso_home="$2"
+            shift 2
+            HOME="${iso_home}" \
+            XDG_CONFIG_HOME="${iso_home}/cfg" \
+            XDG_DATA_HOME="${iso_home}/data" \
+              run_for_target "${target}" "$@"
+          }
+
+          CARGO_HOME_DIR="${CARGO_HOME:-${HOME}/.cargo}"
+          export CARGO_ENCODED_RUSTFLAGS="$(printf '%s\x1f%s\x1f%s' \
+            "--remap-path-prefix=${HOME}=/home" \
+            "--remap-path-prefix=${CARGO_HOME_DIR}=/cargo" \
+            "--remap-path-prefix=${GITHUB_WORKSPACE}=/src")"
+
+          mkdir -p dist
+          for pair in aarch64-apple-darwin:arm64 x86_64-apple-darwin:x86_64; do
+            target="${pair%%:*}"
+            expected_arch="${pair##*:}"
+
+            cargo build --locked --release -p bottomless-cli --target "${target}"
+            bin="target/${target}/release/bottomless"
+            file_desc="$(file -b "${bin}")"
+            echo "${target} => ${file_desc}"
+            echo "${file_desc}" | grep -Fq "${expected_arch}"
+
+            pkg="bottomless-${TAG}-${target}"
+            tarball="${pkg}.tar.gz"
+            stage="stage/${pkg}"
+            rm -rf "${stage}"
+            mkdir -p "${stage}/bin" "${stage}/contrib/launchd"
+            cp "${bin}" "${stage}/bin/bottomless"
+            chmod 0755 "${stage}/bin/bottomless"
+            cp contrib/launchd/com.bottomless.mount.plist "${stage}/contrib/launchd/"
+            cp LICENSE-MIT LICENSE-APACHE README.md "${stage}/"
+            COPYFILE_DISABLE=1 tar -czf "dist/${tarball}" -C stage "${pkg}"
+            (cd dist && shasum -a 256 "${tarball}" > "${tarball}.sha256")
+            cat "dist/${tarball}.sha256"
+
+            smoke_dir="$(mktemp -d)"
+            iso_home="${smoke_dir}/home"
+            iso_prefix="${smoke_dir}/prefix"
+            mkdir -p "${iso_home}" "${iso_prefix}"
+
+            # Use universal /bin/bash (not arm64-only Homebrew bash) so arch -x86_64 works under Rosetta 2.
+            BOTTOMLESS_BASE_URL="file://${PWD}/dist" \
+            BOTTOMLESS_VERSION="${TAG}" \
+            BOTTOMLESS_PREFIX="${iso_prefix}" \
+              run_for_target "${target}" /bin/bash install.sh
+
+            file -b "${iso_prefix}/bin/bottomless" | grep -Fq "${expected_arch}"
+
+            ver_out="$(run_isolated "${target}" "${iso_home}" "${iso_prefix}/bin/bottomless" --version)"
+            echo "${target} version => ${ver_out}"
+            echo "${ver_out}" | grep -Fq "bottomless ${VERSION}"
+
+            run_isolated "${target}" "${iso_home}" "${iso_prefix}/bin/bottomless" doctor
+            run_isolated "${target}" "${iso_home}" "${iso_prefix}/bin/bottomless" service template --platform launchd --volume smoke >/dev/null
+            rm -rf "${smoke_dir}"
+          done
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: tarball-macos
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    name: Checksums, formula validation, attestation, and release
+    needs: [prepare, build-and-package-linux, build-and-package-macos]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag }}
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: tarball-*
+          merge-multiple: true
+          path: dist
+      - name: Generate sorted SHA256SUMS and dry-run Homebrew formula
+        run: |
+          set -euo pipefail
+          (
+            cd dist
+            LC_ALL=C ls -1 bottomless-*.tar.gz | sort | xargs sha256sum > SHA256SUMS
+          )
+          cat dist/SHA256SUMS
+          sh scripts/homebrew-formula.sh "${VERSION}" dist/SHA256SUMS > /tmp/bottomless.rb
+          ruby -c /tmp/bottomless.rb
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+      - name: Attest build provenance
+        if: needs.prepare.outputs.should_publish == 'true' && github.repository_owner == 'spiritledsoftware'
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: |
+            dist/bottomless-*.tar.gz
+            dist/SHA256SUMS
+      # The draft release-please made, with its changelog as the notes. Publishing it last means `releases/latest`,
+      # which install.sh downloads from, never names a release without its tarballs.
+      - name: Upload tarballs and publish GitHub Release
+        if: needs.prepare.outputs.should_publish == 'true' && github.repository_owner == 'spiritledsoftware'
+        run: |
+          set -euo pipefail
+          cp install.sh dist/
+          if ! gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release create "${TAG}" --draft --title "bottomless ${TAG}" --generate-notes --repo "${GITHUB_REPOSITORY}"
+          fi
+          gh release upload "${TAG}" dist/* --clobber --repo "${GITHUB_REPOSITORY}"
+          if [ "${IS_PRERELEASE}" = "true" ]; then
+            gh release edit "${TAG}" --draft=false --prerelease --title "bottomless ${TAG}" --repo "${GITHUB_REPOSITORY}"
+          else
+            gh release edit "${TAG}" --draft=false --latest --title "bottomless ${TAG}" --repo "${GITHUB_REPOSITORY}"
+          fi
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          IS_PRERELEASE: ${{ needs.prepare.outputs.is_prerelease }}
+
+  homebrew:
+    name: Update spiritledsoftware/homebrew-tap
+    needs: [prepare, publish]
+    if: needs.prepare.outputs.should_publish == 'true' && needs.prepare.outputs.is_prerelease == 'false' && github.repository_owner == 'spiritledsoftware'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/homebrew.yml
+    with:
+      tag: ${{ needs.prepare.outputs.tag }}
+    secrets:
+      RELEASE_APP_CLIENT_ID: ${{ secrets.RELEASE_APP_CLIENT_ID }}
+      RELEASE_APP_PRIVATE_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}

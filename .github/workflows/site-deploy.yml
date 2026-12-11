@@ -1,0 +1,286 @@
+name: Deploy bottomless.spiritledsoftware.com
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "site/**"
+      - "install.sh"
+      - ".github/workflows/site-deploy.yml"
+  pull_request:
+    types: [opened, synchronize, reopened, closed]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: >-
+    site-deploy-${{
+      github.event_name == 'pull_request'
+      && format('pr-{0}', github.event.pull_request.number)
+      || 'prod'
+    }}
+  cancel-in-progress: false
+
+jobs:
+  preview:
+    name: PR preview (${{ github.event.action == 'closed' && 'destroy' || 'deploy' }})
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: write
+    environment:
+      name: preview
+      url: ${{ steps.deploy.outputs.url }}
+    steps:
+      - name: Check credentials and preview scope
+        id: gate
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID || secrets.CLOUDFLARE_ACCOUNT_ID }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          ACTION: ${{ github.event.action }}
+        run: |
+          set -euo pipefail
+          if [ -z "${CLOUDFLARE_API_TOKEN}" ] || [ -z "${CLOUDFLARE_ACCOUNT_ID}" ]; then
+            echo "::notice::Skipping PR preview: set secret CLOUDFLARE_API_TOKEN and variable (or secret) CLOUDFLARE_ACCOUNT_ID to enable bottomless.spiritledsoftware.com preview deployments."
+            echo "run=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          COMMENT_ID="$(gh api --paginate --slurp "repos/${REPO}/issues/${PR_NUMBER}/comments?per_page=100" \
+            | jq -r '[.[][] | select(.user.login == "github-actions[bot]" and ((.body // "") | contains("<!-- bottomless-site-preview -->"))) | .id] | first // empty')"
+          echo "comment_id=${COMMENT_ID}" >> "${GITHUB_OUTPUT}"
+
+          SITE_CHANGED="$(gh api --paginate --slurp "repos/${REPO}/pulls/${PR_NUMBER}/files?per_page=100" \
+            | jq -r '[.[][] | (.filename, (.previous_filename // empty)) | select(test("^(site/|install\\.sh$|\\.github/workflows/site-deploy\\.yml$)"))] | first // empty')"
+
+          if [ "${ACTION}" = "closed" ]; then
+            if [ -n "${COMMENT_ID}" ] || [ -n "${SITE_CHANGED}" ]; then
+              echo "run=true" >> "${GITHUB_OUTPUT}"
+            else
+              echo "No site preview deployed for PR #${PR_NUMBER}; skipping teardown."
+              echo "run=false" >> "${GITHUB_OUTPUT}"
+            fi
+          else
+            if [ -n "${SITE_CHANGED}" ]; then
+              echo "run=true" >> "${GITHUB_OUTPUT}"
+            else
+              echo "PR #${PR_NUMBER} does not touch site/, install.sh, or site-deploy.yml; skipping preview."
+              echo "run=false" >> "${GITHUB_OUTPUT}"
+            fi
+          fi
+
+      - name: Checkout (deploy)
+        if: steps.gate.outputs.run == 'true' && github.event.action != 'closed'
+        uses: actions/checkout@v7
+
+      - name: Checkout default branch (teardown)
+        if: steps.gate.outputs.run == 'true' && github.event.action == 'closed'
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+
+      - name: Check teardown stack config on default branch
+        id: teardown_stack
+        if: steps.gate.outputs.run == 'true' && github.event.action == 'closed'
+        run: |
+          if [ -f "site/alchemy.run.ts" ]; then
+            echo "fallback_head=false" >> "${GITHUB_OUTPUT}"
+          else
+            echo "fallback_head=true" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Checkout PR head fallback (teardown)
+        if: >-
+          steps.gate.outputs.run == 'true' &&
+          github.event.action == 'closed' &&
+          steps.teardown_stack.outputs.fallback_head == 'true'
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+
+      - name: Setup pnpm
+        if: steps.gate.outputs.run == 'true'
+        uses: pnpm/action-setup@v6
+        with:
+          version: "12.29.0"
+
+      - name: Setup Node.js
+        if: steps.gate.outputs.run == 'true'
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          cache: "pnpm"
+          cache-dependency-path: site/pnpm-lock.yaml
+
+      - name: Install site dependencies
+        if: steps.gate.outputs.run == 'true'
+        working-directory: site
+        run: pnpm install --frozen-lockfile
+
+      - name: Deploy PR preview
+        id: deploy
+        if: steps.gate.outputs.run == 'true' && github.event.action != 'closed'
+        working-directory: site
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID || secrets.CLOUDFLARE_ACCOUNT_ID }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          STAGE="pr-${PR_NUMBER}"
+          pnpm exec alchemy deploy --stage "${STAGE}" --yes --no-input
+          PREVIEW_URL="$(pnpm exec alchemy state read "bottomless-site/${STAGE}/output" --no-input --log-level none | jq -r '.url // empty' || true)"
+          if [ -z "${PREVIEW_URL}" ]; then
+            PREVIEW_URL="https://bottomless-${STAGE}.spiritledsoftware.com"
+          fi
+          echo "url=${PREVIEW_URL}" >> "${GITHUB_OUTPUT}"
+          {
+            echo "### PR Preview Deployed"
+            echo ""
+            echo "- **URL:** ${PREVIEW_URL}"
+            echo "- **Stage:** \`${STAGE}\`"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Comment PR preview URL
+        if: steps.gate.outputs.run == 'true' && github.event.action != 'closed'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PREVIEW_URL: ${{ steps.deploy.outputs.url }}
+          COMMENT_ID: ${{ steps.gate.outputs.comment_id }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          SHORT_SHA="${HEAD_SHA:0:7}"
+          cat <<COMMENT > /tmp/preview-comment.md
+          <!-- bottomless-site-preview -->
+          ### bottomless.spiritledsoftware.com PR Preview
+
+          | Route | Link |
+          | --- | --- |
+          | Landing | ${PREVIEW_URL} |
+          | Docs | ${PREVIEW_URL}/docs/ |
+          | Installer | ${PREVIEW_URL}/install.sh |
+          | \`llms.txt\` | ${PREVIEW_URL}/llms.txt |
+
+          Deployed from \`${SHORT_SHA}\` ([workflow run](${RUN_URL})). Automatically torn down when this PR closes.
+          COMMENT
+
+          if [ -n "${COMMENT_ID}" ]; then
+            gh api --method PATCH "repos/${REPO}/issues/comments/${COMMENT_ID}" -F body=@/tmp/preview-comment.md >/dev/null
+          else
+            gh api --method POST "repos/${REPO}/issues/${PR_NUMBER}/comments" -F body=@/tmp/preview-comment.md >/dev/null
+          fi
+
+      - name: Destroy PR preview
+        if: steps.gate.outputs.run == 'true' && github.event.action == 'closed'
+        working-directory: site
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID || secrets.CLOUDFLARE_ACCOUNT_ID }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          STAGE="pr-${PR_NUMBER}"
+          pnpm exec alchemy destroy --stage "${STAGE}" --yes --no-input
+          {
+            echo "### PR Preview Destroyed"
+            echo ""
+            echo "- **Stage:** \`${STAGE}\`"
+            echo "- **URL:** \`https://bottomless-${STAGE}.spiritledsoftware.com\` removed"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Update PR preview comment on teardown
+        if: steps.gate.outputs.run == 'true' && github.event.action == 'closed' && steps.gate.outputs.comment_id != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          COMMENT_ID: ${{ steps.gate.outputs.comment_id }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          cat <<COMMENT > /tmp/preview-comment.md
+          <!-- bottomless-site-preview -->
+          ### bottomless.spiritledsoftware.com PR Preview
+
+          Preview environment \`bottomless-pr-${PR_NUMBER}.spiritledsoftware.com\` has been torn down after PR close ([workflow run](${RUN_URL})).
+          COMMENT
+          gh api --method PATCH "repos/${REPO}/issues/comments/${COMMENT_ID}" -F body=@/tmp/preview-comment.md >/dev/null
+
+  production:
+    name: Production deploy (bottomless.spiritledsoftware.com)
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    environment:
+      name: production
+      url: https://bottomless.spiritledsoftware.com
+    steps:
+      - name: Check Cloudflare credentials
+        id: creds
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID || secrets.CLOUDFLARE_ACCOUNT_ID }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          if [ -z "${CLOUDFLARE_API_TOKEN}" ] || [ -z "${CLOUDFLARE_ACCOUNT_ID}" ]; then
+            if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+              echo "::error::Missing Cloudflare credentials: set secret CLOUDFLARE_API_TOKEN and variable (or secret) CLOUDFLARE_ACCOUNT_ID."
+              exit 1
+            fi
+            echo "::warning::Skipping production deploy: set secret CLOUDFLARE_API_TOKEN and variable (or secret) CLOUDFLARE_ACCOUNT_ID to enable automatic bottomless.spiritledsoftware.com deployments."
+            echo "configured=false" >> "${GITHUB_OUTPUT}"
+          else
+            echo "configured=true" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Checkout
+        if: steps.creds.outputs.configured == 'true'
+        uses: actions/checkout@v7
+
+      - name: Setup pnpm
+        if: steps.creds.outputs.configured == 'true'
+        uses: pnpm/action-setup@v6
+        with:
+          version: "12.29.0"
+
+      - name: Setup Node.js
+        if: steps.creds.outputs.configured == 'true'
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          cache: "pnpm"
+          cache-dependency-path: site/pnpm-lock.yaml
+
+      - name: Install site dependencies
+        if: steps.creds.outputs.configured == 'true'
+        working-directory: site
+        run: pnpm install --frozen-lockfile
+
+      - name: Deploy production site
+        if: steps.creds.outputs.configured == 'true'
+        working-directory: site
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID || secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          pnpm exec alchemy deploy --stage prod --yes --no-input
+          {
+            echo "### Production Deployed"
+            echo ""
+            echo "- **URL:** https://bottomless.spiritledsoftware.com"
+            echo "- **Stage:** \`prod\`"
+          } >> "${GITHUB_STEP_SUMMARY}"
