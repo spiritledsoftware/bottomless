@@ -67,6 +67,11 @@ export default Alchemy.Stack(
             include: ["install.sh"],
             exclude: ["*/"],
           },
+          {
+            cwd: "../skills/install-bottomless",
+            include: ["SKILL.md"],
+            exclude: ["*/"],
+          },
         ],
       },
     });

@@ -9,22 +9,36 @@ const title = "bottomless: Local speed. Bottomless disk.";
 const description =
   "Mount an encrypted POSIX Volume backed by S3, Cloudflare R2, Backblaze B2, or Google Drive while SQLite metadata stays on local NVMe.";
 
+const installSkillPath = "/install-bottomless/SKILL.md";
+const installSkillUrl = `${PROD_URL}${installSkillPath}`;
+const agentPrompt = `Follow the instructions at ${installSkillUrl} to install and set up bottomless.`;
+
 const installMethods = [
+  {
+    id: "agent",
+    label: "Agent prompt",
+    mode: "prompt",
+    command: agentPrompt,
+    note: "Paste into Claude Code, Codex, or any coding agent to install and set up bottomless.",
+  },
   {
     id: "curl",
     label: "install.sh",
+    mode: "command",
     command: `curl -fsSL ${PROD_URL}/install.sh | bash`,
     note: "Verifies SHA-256 checksums and installs into ~/.local/bin/bottomless on macOS and Linux.",
   },
   {
     id: "homebrew",
     label: "Homebrew",
+    mode: "command",
     command: "brew install spiritledsoftware/tap/bottomless",
     note: "Prebuilt binaries for macOS (Apple Silicon and Intel) and Linux (arm64 and x86_64).",
   },
   {
     id: "cargo",
     label: "Cargo",
+    mode: "command",
     command: `cargo install --git ${REPO_URL} bottomless-cli`,
     note: "Builds from source with a Rust 2024 toolchain.",
   },
@@ -313,6 +327,7 @@ const jsonLd = {
                   aria-selected={idx === 0 ? "true" : "false"}
                   aria-controls="hero-install-panel"
                   data-method={m.id}
+                  data-mode={m.mode}
                   data-command={m.command}
                   data-note={m.note}
                   class:list={["tab-btn", idx === 0 && "is-active"]}
@@ -325,14 +340,21 @@ const jsonLd = {
               id="hero-install-panel"
               class="cmd-surface"
               role="tabpanel"
-              aria-labelledby="hero-tab-curl"
+              aria-labelledby="hero-tab-agent"
+              data-mode="prompt"
             >
-              <code class="cmd-text" data-cmd-text>{installMethods[0].command}</code>
+              <p class="prompt-text" data-prompt-text>
+                Follow the instructions at{" "}
+                <a class="install-prompt-url" href={installSkillPath}>{installSkillUrl}</a>{" "}
+                to install and set up bottomless.
+              </p>
+              <code class="cmd-text is-hidden" data-cmd-text>{installMethods[1].command}</code>
               <button
                 type="button"
                 class="copy-btn"
                 data-copy-btn
-                aria-label="Copy install command"
+                data-copy-value={agentPrompt}
+                aria-label="Copy install prompt"
               >
                 Copy
               </button>
@@ -566,6 +588,7 @@ const jsonLd = {
                   aria-selected={idx === 0 ? "true" : "false"}
                   aria-controls="close-install-panel"
                   data-method={m.id}
+                  data-mode={m.mode}
                   data-command={m.command}
                   data-note={m.note}
                   class:list={["tab-btn", idx === 0 && "is-active"]}
@@ -578,14 +601,21 @@ const jsonLd = {
               id="close-install-panel"
               class="cmd-surface"
               role="tabpanel"
-              aria-labelledby="close-tab-curl"
+              aria-labelledby="close-tab-agent"
+              data-mode="prompt"
             >
-              <code class="cmd-text" data-cmd-text>{installMethods[0].command}</code>
+              <p class="prompt-text" data-prompt-text>
+                Follow the instructions at{" "}
+                <a class="install-prompt-url" href={installSkillPath}>{installSkillUrl}</a>{" "}
+                to install and set up bottomless.
+              </p>
+              <code class="cmd-text is-hidden" data-cmd-text>{installMethods[1].command}</code>
               <button
                 type="button"
                 class="copy-btn"
                 data-copy-btn
-                aria-label="Copy install command"
+                data-copy-value={agentPrompt}
+                aria-label="Copy install prompt"
               >
                 Copy
               </button>
@@ -635,20 +665,33 @@ const jsonLd = {
       document.querySelectorAll<HTMLElement>("[data-switcher]").forEach((root) => {
         const tabs = Array.from(root.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
         const panel = root.querySelector<HTMLElement>('[role="tabpanel"]');
+        const promptEl = root.querySelector<HTMLElement>("[data-prompt-text]");
         const cmdEl = root.querySelector<HTMLElement>("[data-cmd-text]");
         const noteEl = root.querySelector<HTMLElement>("[data-cmd-note]");
         const copyBtn = root.querySelector<HTMLButtonElement>("[data-copy-btn]");
 
         const activate = (btn: HTMLButtonElement) => {
+          const isPrompt = btn.dataset.mode === "prompt";
           for (const t of tabs) {
             const active = t === btn;
             t.setAttribute("aria-selected", active ? "true" : "false");
             t.classList.toggle("is-active", active);
           }
-          if (cmdEl && btn.dataset.command) cmdEl.textContent = btn.dataset.command;
+          if (promptEl) promptEl.classList.toggle("is-hidden", !isPrompt);
+          if (cmdEl) {
+            cmdEl.classList.toggle("is-hidden", isPrompt);
+            if (!isPrompt && btn.dataset.command) cmdEl.textContent = btn.dataset.command;
+          }
           if (noteEl && btn.dataset.note) noteEl.textContent = btn.dataset.note;
-          if (panel) panel.setAttribute("aria-labelledby", btn.id);
-          if (copyBtn) copyBtn.textContent = "Copy";
+          if (panel) {
+            panel.setAttribute("aria-labelledby", btn.id);
+            panel.dataset.mode = isPrompt ? "prompt" : "command";
+          }
+          if (copyBtn) {
+            if (btn.dataset.command) copyBtn.dataset.copyValue = btn.dataset.command;
+            copyBtn.setAttribute("aria-label", isPrompt ? "Copy install prompt" : "Copy install command");
+            copyBtn.textContent = "Copy";
+          }
         };
 
         tabs.forEach((tab, idx) => {
@@ -668,9 +711,9 @@ const jsonLd = {
           });
         });
 
-        if (copyBtn && cmdEl) {
+        if (copyBtn) {
           copyBtn.addEventListener("click", async () => {
-            const text = cmdEl.textContent ?? "";
+            const text = copyBtn.dataset.copyValue ?? cmdEl?.textContent ?? "";
             try {
               await navigator.clipboard.writeText(text);
               copyBtn.textContent = "Copied";
@@ -998,6 +1041,28 @@ const jsonLd = {
         border-radius: var(--radius-md);
         background: var(--bm-surface);
         min-width: 0;
+      }
+
+      .prompt-text {
+        font-size: 0.94rem;
+        color: var(--bm-ink);
+        line-height: 1.5;
+        min-width: 0;
+        flex: 1;
+        overflow-wrap: anywhere;
+      }
+
+      .install-prompt-url {
+        font-family: var(--font-mono);
+        font-size: 0.84rem;
+        color: var(--bm-accent);
+        text-decoration: underline;
+        text-underline-offset: 3px;
+        overflow-wrap: anywhere;
+      }
+
+      .is-hidden {
+        display: none;
       }
 
       .cmd-text {
@@ -1484,8 +1549,13 @@ const jsonLd = {
         border-color: var(--bm-field-rule);
       }
 
-      .install-switcher-dark .cmd-text {
+      .install-switcher-dark .cmd-text,
+      .install-switcher-dark .prompt-text {
         color: var(--bm-field-ink);
+      }
+
+      .install-switcher-dark .install-prompt-url {
+        color: var(--bm-field-accent);
       }
 
       .install-switcher-dark .copy-btn {
@@ -1615,6 +1685,14 @@ const jsonLd = {
 
         .hero-display {
           font-size: clamp(2.45rem, 11vw, 3.1rem);
+        }
+
+        .tab-bar {
+          gap: 0.25rem 0.85rem;
+        }
+
+        .tab-btn {
+          font-size: var(--text-sm);
         }
 
         .cmd-surface {

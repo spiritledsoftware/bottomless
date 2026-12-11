@@ -27,6 +27,7 @@
       "exclude-paths": [
         "site",
         "docs",
+        "skills/install-bottomless",
         "scripts",
         ".github"
       ],

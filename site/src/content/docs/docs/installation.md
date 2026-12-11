@@ -3,7 +3,19 @@ title: Installation
 description: Install bottomless on macOS and Linux via install.sh, Homebrew, or Cargo, and configure FUSE prerequisites.
 ---
 
-## Install the CLI
+## Install with your coding agent
+
+Paste this prompt into Claude Code, Codex, or any coding agent:
+
+```text
+Follow the instructions at https://bottomless.spiritledsoftware.com/install-bottomless/SKILL.md to install and set up bottomless.
+```
+
+Your agent installs `bottomless`, checks FUSE prerequisites with `bottomless doctor`, guides you through selecting a storage provider and storing your `bkey1...` recovery key safely, verifies a live mount, and optionally configures `launchd` or `systemd --user`.
+
+---
+
+## Install the CLI manually
 
 ### Shell installer (macOS & Linux)
 

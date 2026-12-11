@@ -12,6 +12,7 @@ export const GET: APIRoute = async () => {
     "",
     `- Website: ${PROD_URL}/`,
     `- Full documentation corpus: ${PROD_URL}/llms-full.txt`,
+    `- Agent install skill: ${PROD_URL}/install-bottomless/SKILL.md`,
     `- Shell installer: ${PROD_URL}/install.sh`,
     `- Repository: ${REPO_URL}`,
     "",

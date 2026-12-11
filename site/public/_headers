@@ -6,6 +6,11 @@
   Cache-Control: public, max-age=300
   X-Content-Type-Options: nosniff
 
+/install-bottomless/SKILL.md
+  Content-Type: text/markdown; charset=utf-8
+  Cache-Control: public, max-age=300
+  X-Content-Type-Options: nosniff
+
 /llms.txt
   Content-Type: text/plain; charset=utf-8
   Cache-Control: public, max-age=300

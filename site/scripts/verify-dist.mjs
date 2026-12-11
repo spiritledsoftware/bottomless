@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 const siteDir = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const distDir = resolve(siteDir, "dist");
 const rootInstall = resolve(siteDir, "..", "install.sh");
+const rootInstallSkill = resolve(siteDir, "..", "skills", "install-bottomless", "SKILL.md");
 const PROD_URL = "https://bottomless.spiritledsoftware.com";
 
 for (const rel of [
@@ -29,6 +30,7 @@ for (const rel of [
   "docs/reference/glossary/index.html",
   "docs/internals/index.html",
   "install.sh",
+  "install-bottomless/SKILL.md",
   "llms.txt",
   "llms-full.txt",
   "robots.txt",
@@ -51,7 +53,39 @@ const rootScript = readFileSync(rootInstall, "utf8");
 const builtScript = readFileSync(resolve(distDir, "install.sh"), "utf8");
 assert.equal(builtScript, rootScript, "dist/install.sh must match root install.sh byte-for-byte");
 
+const rootSkill = readFileSync(rootInstallSkill, "utf8");
+const builtSkill = readFileSync(resolve(distDir, "install-bottomless/SKILL.md"), "utf8");
+assert.equal(
+  builtSkill,
+  rootSkill,
+  "dist/install-bottomless/SKILL.md must match skills/install-bottomless/SKILL.md byte-for-byte",
+);
+
 const indexHtml = readFileSync(resolve(distDir, "index.html"), "utf8");
+const agentTabMatch = indexHtml.match(/<button\b[^>]*\bid="hero-tab-agent"[^>]*>/);
+assert.ok(agentTabMatch, "Landing page hero must include #hero-tab-agent button");
+assert.ok(
+  agentTabMatch[0].includes('aria-selected="true"') &&
+    agentTabMatch[0].includes('data-method="agent"') &&
+    agentTabMatch[0].includes('data-mode="prompt"'),
+  "Landing page hero must make Agent prompt the default selected install tab",
+);
+const tabAgentPos = indexHtml.indexOf('id="hero-tab-agent"');
+const tabCurlPos = indexHtml.indexOf('id="hero-tab-curl"');
+const tabHomebrewPos = indexHtml.indexOf('id="hero-tab-homebrew"');
+const tabCargoPos = indexHtml.indexOf('id="hero-tab-cargo"');
+assert.ok(
+  tabAgentPos > 0 &&
+    tabAgentPos < tabCurlPos &&
+    tabCurlPos < tabHomebrewPos &&
+    tabHomebrewPos < tabCargoPos,
+  "Landing page hero tabs must order Agent prompt first ahead of install.sh, Homebrew, and Cargo",
+);
+assert.ok(
+  indexHtml.includes(`${PROD_URL}/install-bottomless/SKILL.md`) &&
+    indexHtml.includes('href="/install-bottomless/SKILL.md"'),
+  "Landing page hero must include the clickable install-bottomless skill prompt link",
+);
 assert.ok(
   indexHtml.includes(`curl -fsSL ${PROD_URL}/install.sh | bash`),
   "Landing page hero must include the install.sh command",
@@ -145,6 +179,10 @@ for (const file of walkFiles(resolve(siteDir, "src"), /\.(css|astro)$/)) {
 }
 
 const llmsTxt = readFileSync(resolve(distDir, "llms.txt"), "utf8");
+assert.ok(
+  llmsTxt.includes(`${PROD_URL}/install-bottomless/SKILL.md`),
+  "llms.txt missing install-bottomless skill",
+);
 assert.ok(llmsTxt.includes(`${PROD_URL}/install.sh`), "llms.txt missing install.sh");
 assert.ok(llmsTxt.includes(`${PROD_URL}/docs/quickstart/`), "llms.txt missing quickstart");
 assert.ok(llmsTxt.includes(`${PROD_URL}/docs/reference/cli/`), "llms.txt missing CLI reference");

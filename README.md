@@ -10,6 +10,16 @@ Documentation: **[bottomless.spiritledsoftware.com](https://bottomless.spiritled
 
 ## Install
 
+### With your coding agent
+
+Paste this prompt into Claude Code, Codex, or any coding agent:
+
+```text
+Follow the instructions at https://bottomless.spiritledsoftware.com/install-bottomless/SKILL.md to install and set up bottomless.
+```
+
+Your agent installs `bottomless`, runs `bottomless doctor` to verify macFUSE or FUSE3, guides you through configuring your storage provider and saving your `bkey1...` recovery key, verifies an end-to-end mount, and optionally sets up `launchd` or `systemd --user`.
+
 ### Shell installer (macOS & Linux)
 
 ```sh

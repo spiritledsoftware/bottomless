@@ -10,6 +10,7 @@ export const GET: APIRoute = async () => {
     "",
     `Source: ${PROD_URL}/docs/`,
     `Index: ${PROD_URL}/llms.txt`,
+    `Agent install skill: ${PROD_URL}/install-bottomless/SKILL.md`,
     `Installer: ${PROD_URL}/install.sh`,
     "",
     ...entries.flatMap((entry) => [
