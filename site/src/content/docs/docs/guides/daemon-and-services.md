@@ -33,7 +33,7 @@ Generate a ready-to-install service definition for **launchd** (macOS) or **syst
 
 ```sh
 bottomless service template \
-  --platform launchd \
+  --platform macos \
   --volume work \
   --mountpoint "$HOME/work" \
   --output "$HOME/Library/LaunchAgents/com.bottomless.mount.work.plist"
@@ -54,7 +54,7 @@ launchctl bootout "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.bottomless.moun
 mkdir -p "$HOME/.config/systemd/user"
 
 bottomless service template \
-  --platform systemd \
+  --platform linux \
   --volume work \
   --mountpoint "$HOME/work" \
   --output "$HOME/.config/systemd/user/bottomless-work.service"

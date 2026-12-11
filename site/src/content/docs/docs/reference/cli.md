@@ -190,12 +190,12 @@ bottomless verify <VOLUME> [--full] [--json] [--passphrase-env <VAR>] [--config-
 Render a ready-to-install `launchd` (macOS) or `systemd --user` (Linux) service definition.
 
 ```sh
-bottomless service template --platform <launchd|systemd> --volume <VOLUME> [OPTIONS]
+bottomless service template --platform <macos|linux> --volume <VOLUME> [OPTIONS]
 ```
 
 | Flag | Default | Description |
 | --- | --- | --- |
-| `--platform <launchd\|systemd>` | *(required)* | Target service manager. |
+| `--platform <macos\|linux>` | *(required)* | Target platform (`macos` for `launchd` plist, `linux` for `systemd --user` unit). |
 | `--volume <NAME>` | *(required)* | Configured **Volume** name. |
 | `--mountpoint <PATH>` | `~/bottomless/<volume>` | Mountpoint directory. |
 | `--binary <PATH>` | current executable | Path to `bottomless` binary. |

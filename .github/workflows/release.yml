@@ -247,7 +247,7 @@ jobs:
           echo "${ver_out}" | grep -Fq "bottomless ${VERSION}"
 
           run_isolated "${iso_home}" "${iso_prefix}/bin/bottomless" doctor
-          run_isolated "${iso_home}" "${iso_prefix}/bin/bottomless" service template --platform systemd --volume smoke >/dev/null
+          run_isolated "${iso_home}" "${iso_prefix}/bin/bottomless" service template --platform linux --volume smoke >/dev/null
           rm -rf "${smoke_dir}"
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
@@ -345,7 +345,7 @@ jobs:
             echo "${ver_out}" | grep -Fq "bottomless ${VERSION}"
 
             run_isolated "${target}" "${iso_home}" "${iso_prefix}/bin/bottomless" doctor
-            run_isolated "${target}" "${iso_home}" "${iso_prefix}/bin/bottomless" service template --platform launchd --volume smoke >/dev/null
+            run_isolated "${target}" "${iso_home}" "${iso_prefix}/bin/bottomless" service template --platform macos --volume smoke >/dev/null
             rm -rf "${smoke_dir}"
           done
         env:
