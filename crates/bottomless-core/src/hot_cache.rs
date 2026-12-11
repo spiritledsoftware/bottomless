@@ -1,7 +1,9 @@
 //! 64-way sharded hot in-memory metadata cache with 64 per-shard seqlock epochs (DESIGN.md §3.3).
 
+use std::borrow::Borrow;
 use std::hash::{Hash, Hasher};
 use std::num::NonZeroUsize;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use lru::LruCache;
@@ -9,7 +11,7 @@ use parking_lot::RwLock;
 use smallvec::SmallVec;
 
 use crate::db::{STORAGE_KIND_CHUNKS, STORAGE_KIND_INLINE};
-use crate::vfs::{FileAttr, FileExtent, InodeId, NodeKind};
+use crate::vfs::{DirEntry, FileAttr, FileExtent, InodeId, NodeKind};
 
 /// Number of cache shards and matching per-shard seqlock epochs.
 pub const CACHE_SHARDS: usize = 64;
@@ -19,6 +21,24 @@ pub const INODE_CACHE_PER_SHARD: usize = 4096;
 
 /// Per-shard capacity for `dentry_cache` (`64 * 8,192 = 524,288` entries).
 pub const DENTRY_CACHE_PER_SHARD: usize = 8192;
+
+/// Per-shard capacity for multi-chunk `extent_cache` (`64 * 128 = 8,192` files).
+pub const EXTENT_CACHE_PER_SHARD: usize = 128;
+
+/// Per-shard capacity for `inline_payload_cache` (`64 * 256 = 16,384` small files, bounded `<= 64 MiB`).
+pub const INLINE_PAYLOAD_CACHE_PER_SHARD: usize = 256;
+
+/// Per-shard capacity for `symlink_cache` (`64 * 128 = 8,192` symlinks).
+pub const SYMLINK_CACHE_PER_SHARD: usize = 128;
+
+/// Per-shard capacity for `readdir_cache` (`64 * 64 = 4,096` directories).
+pub const DIR_CACHE_PER_SHARD: usize = 64;
+
+/// Maximum number of extents cached in `extent_cache` for a single file.
+pub const MAX_CACHED_EXTENTS_PER_FILE: usize = 65_536;
+
+/// Maximum number of entries cached in `readdir_cache` for a single directory.
+pub const MAX_CACHED_DIR_ENTRIES: usize = 16_384;
 
 /// Cached inode metadata held in `inode_cache`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,10 +50,13 @@ pub struct CachedInode {
     /// Inline cached extents for 1–2 `Chunk` files (DESIGN.md §3.3) so 1–2 Chunk reads
     /// skip SQLite extent queries. `None` when the file has `> 2` extents.
     pub inline_extents: Option<SmallVec<[FileExtent; 2]>>,
+    /// Whether this inode has any rows in `xattrs`; `false` lets `getxattr`/`listxattr`
+    /// short-circuit in memory without touching SQLite.
+    pub has_xattrs: bool,
 }
 
 impl CachedInode {
-    /// Construct a `CachedInode` for an inline/non-chunked inode.
+    /// Construct a `CachedInode` for an inline/non-chunked inode with no xattrs.
     pub fn inline(attr: FileAttr, write_generation: u64) -> Self {
         Self {
             attr,
@@ -41,6 +64,7 @@ impl CachedInode {
             has_pending: false,
             committed_storage_kind: STORAGE_KIND_INLINE,
             inline_extents: Some(SmallVec::new()),
+            has_xattrs: false,
         }
     }
 
@@ -51,8 +75,47 @@ impl CachedInode {
     }
 }
 
-/// Dentry lookup key `(parent_inode, name_folded)`.
-pub type DentryKey = (InodeId, String);
+/// Compact owned dentry key `[parent_inode_le (8B) || name_folded_bytes]` implementing
+/// `Borrow<[u8]>` so `HotCache::get_dentry` performs zero heap allocations on lookups.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct DentryKey(Box<[u8]>);
+
+impl DentryKey {
+    #[inline]
+    fn from_parts(parent: InodeId, name_folded: &str) -> Self {
+        let name_bytes = name_folded.as_bytes();
+        let mut buf = Vec::with_capacity(8 + name_bytes.len());
+        buf.extend_from_slice(&parent.0.to_le_bytes());
+        buf.extend_from_slice(name_bytes);
+        Self(buf.into_boxed_slice())
+    }
+}
+
+impl Borrow<[u8]> for DentryKey {
+    #[inline]
+    fn borrow(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+/// Encode `(parent, name_folded)` onto a stack buffer for zero-allocation `dentry_cache` lookup.
+/// Falls back to a heap `Vec` only if `name_folded.len() > 256` (above POSIX `NAME_MAX`).
+#[inline]
+fn with_dentry_key_slice<R>(parent: InodeId, name_folded: &str, f: impl FnOnce(&[u8]) -> R) -> R {
+    let name_bytes = name_folded.as_bytes();
+    let total = 8 + name_bytes.len();
+    if total <= 264 {
+        let mut stack = [0u8; 264];
+        stack[..8].copy_from_slice(&parent.0.to_le_bytes());
+        stack[8..total].copy_from_slice(name_bytes);
+        f(&stack[..total])
+    } else {
+        let mut heap = Vec::with_capacity(total);
+        heap.extend_from_slice(&parent.0.to_le_bytes());
+        heap.extend_from_slice(name_bytes);
+        f(&heap)
+    }
+}
 
 /// Dentry cache value: `Some((child_inode, child_kind))` for positive hits,
 /// `None` for negative (`ENOENT`) hits.
@@ -95,18 +158,27 @@ impl Hasher for Fnv1aHasher {
     }
 }
 
-/// 64-way sharded hot cache for inodes and dentries (including negative `ENOENT` hits).
+type ExtentShard = RwLock<LruCache<InodeId, Arc<[FileExtent]>>>;
+type BytesShard = RwLock<LruCache<InodeId, Arc<[u8]>>>;
+type DirShard = RwLock<LruCache<InodeId, Arc<[DirEntry]>>>;
+
+/// 64-way sharded hot cache for inodes, dentries (including negative `ENOENT` hits),
+/// multi-chunk extent lists, bounded small inline payloads, symlink targets, and directory listings.
 ///
 /// Each shard has an independent [`AtomicU64`] seqlock epoch so write invalidations in
 /// one shard never abort concurrent read-miss cache fills in unrelated shards.
-///
-/// Per DESIGN.md §3.3, there is intentionally no separate `inline_cache`: `inline_payloads`
-/// rely on SQLite's `mmap_size` and the OS page cache.
 pub struct HotCache {
     inode_shards: Box<[RwLock<LruCache<InodeId, CachedInode>>]>,
     inode_epochs: Box<[AtomicU64]>,
     dentry_shards: Box<[RwLock<LruCache<DentryKey, CachedDentry>>]>,
     dentry_epochs: Box<[AtomicU64]>,
+    extent_shards: Box<[ExtentShard]>,
+    inline_payload_shards: Box<[BytesShard]>,
+    symlink_shards: Box<[BytesShard]>,
+    dir_shards: Box<[DirShard]>,
+    dir_epochs: Box<[AtomicU64]>,
+    /// Sampled LRU promotion counter so read-heavy paths stay on shared `read()` locks 15/16 times.
+    promote_tick: AtomicU64,
 }
 
 impl std::fmt::Debug for HotCache {
@@ -132,6 +204,10 @@ impl HotCache {
     pub fn with_shard_capacities(inode_per_shard: usize, dentry_per_shard: usize) -> Self {
         let inode_cap = NonZeroUsize::new(inode_per_shard.max(1)).expect("clamped >= 1");
         let dentry_cap = NonZeroUsize::new(dentry_per_shard.max(1)).expect("clamped >= 1");
+        let extent_cap = NonZeroUsize::new(EXTENT_CACHE_PER_SHARD).expect("non-zero");
+        let inline_cap = NonZeroUsize::new(INLINE_PAYLOAD_CACHE_PER_SHARD).expect("non-zero");
+        let symlink_cap = NonZeroUsize::new(SYMLINK_CACHE_PER_SHARD).expect("non-zero");
+        let dir_cap = NonZeroUsize::new(DIR_CACHE_PER_SHARD).expect("non-zero");
 
         let inode_shards = (0..CACHE_SHARDS)
             .map(|_| RwLock::new(LruCache::new(inode_cap)))
@@ -149,13 +225,44 @@ impl HotCache {
             .map(|_| AtomicU64::new(0))
             .collect::<Vec<_>>()
             .into_boxed_slice();
+        let extent_shards = (0..CACHE_SHARDS)
+            .map(|_| RwLock::new(LruCache::new(extent_cap)))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        let inline_payload_shards = (0..CACHE_SHARDS)
+            .map(|_| RwLock::new(LruCache::new(inline_cap)))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        let symlink_shards = (0..CACHE_SHARDS)
+            .map(|_| RwLock::new(LruCache::new(symlink_cap)))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        let dir_shards = (0..CACHE_SHARDS)
+            .map(|_| RwLock::new(LruCache::new(dir_cap)))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        let dir_epochs = (0..CACHE_SHARDS)
+            .map(|_| AtomicU64::new(0))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
 
         Self {
             inode_shards,
             inode_epochs,
             dentry_shards,
             dentry_epochs,
+            extent_shards,
+            inline_payload_shards,
+            symlink_shards,
+            dir_shards,
+            dir_epochs,
+            promote_tick: AtomicU64::new(0),
         }
+    }
+
+    #[inline]
+    fn should_promote(&self) -> bool {
+        (self.promote_tick.fetch_add(1, Ordering::Relaxed) & 15) == 0
     }
 
     /// Read the current seqlock epoch for `inode`'s shard before querying SQLite.
@@ -164,15 +271,17 @@ impl HotCache {
         self.inode_epochs[inode_shard(inode)].load(Ordering::Acquire)
     }
 
-    /// Look up `inode` in `inode_cache`, promoting its LRU recency when the shard is
-    /// uncontended (`try_write`) and falling back to a shared `peek` under contention.
+    /// Look up `inode` in `inode_cache`, using shared `read()` locks on the fast path and
+    /// sampled `try_write()` LRU promotion to avoid write-lock bouncing across FUSE threads.
+    #[inline]
     pub fn get_inode(&self, inode: InodeId) -> Option<CachedInode> {
         let shard = &self.inode_shards[inode_shard(inode)];
-        if let Some(mut guard) = shard.try_write() {
-            guard.get(&inode).cloned()
-        } else {
-            shard.read().peek(&inode).cloned()
+        if self.should_promote()
+            && let Some(mut guard) = shard.try_write()
+        {
+            return guard.get(&inode).cloned();
         }
+        shard.read().peek(&inode).cloned()
     }
 
     /// Insert `entry` into `inode_cache` only if `inode`'s shard epoch still equals `expected_epoch`.
@@ -192,8 +301,21 @@ impl HotCache {
         true
     }
 
-    /// Writer-side post-commit update: bumps `inode`'s shard epoch and writes the fresh entry.
+    /// Writer-side post-commit update: bumps `inode`'s shard epoch, writes the fresh entry,
+    /// and invalidates any cached multi-chunk extents / inline payload / symlink for `inode`.
     pub fn update_inode(&self, entry: CachedInode) {
+        let inode = entry.attr.inode;
+        let shard = inode_shard(inode);
+        let mut guard = self.inode_shards[shard].write();
+        self.inode_epochs[shard].fetch_add(1, Ordering::Release);
+        guard.put(inode, entry);
+        drop(guard);
+        self.extent_shards[shard].write().pop(&inode);
+        self.inline_payload_shards[shard].write().pop(&inode);
+    }
+
+    /// Writer-side post-commit update for an inode whose contents did not change (metadata-only).
+    pub fn update_inode_attr_only(&self, entry: CachedInode) {
         let inode = entry.attr.inode;
         let shard = inode_shard(inode);
         let mut guard = self.inode_shards[shard].write();
@@ -201,12 +323,135 @@ impl HotCache {
         guard.put(inode, entry);
     }
 
-    /// Writer-side post-commit invalidation: bumps `inode`'s shard epoch and evicts any stale entry.
+    /// Writer-side post-commit invalidation: bumps `inode`'s shard epoch and removes all cached state.
     pub fn invalidate_inode(&self, inode: InodeId) {
         let shard = inode_shard(inode);
         let mut guard = self.inode_shards[shard].write();
         self.inode_epochs[shard].fetch_add(1, Ordering::Release);
         guard.pop(&inode);
+        drop(guard);
+        self.extent_shards[shard].write().pop(&inode);
+        self.inline_payload_shards[shard].write().pop(&inode);
+        self.symlink_shards[shard].write().pop(&inode);
+        self.invalidate_dir_listing(inode);
+    }
+
+    /// Look up cached multi-chunk extents for `inode`.
+    #[inline]
+    pub fn get_extents(&self, inode: InodeId) -> Option<Arc<[FileExtent]>> {
+        let shard = &self.extent_shards[inode_shard(inode)];
+        shard.read().peek(&inode).cloned()
+    }
+
+    /// Insert multi-chunk extents into `extent_cache` if `inode`'s shard epoch still matches.
+    pub fn insert_extents_if_epoch_matches(
+        &self,
+        inode: InodeId,
+        extents: Arc<[FileExtent]>,
+        expected_epoch: u64,
+    ) -> bool {
+        if extents.len() > MAX_CACHED_EXTENTS_PER_FILE {
+            return false;
+        }
+        let shard = inode_shard(inode);
+        let mut guard = self.extent_shards[shard].write();
+        if self.inode_epochs[shard].load(Ordering::Acquire) != expected_epoch {
+            return false;
+        }
+        guard.put(inode, extents);
+        true
+    }
+
+    /// Look up cached inline payload bytes (`<= 4 KiB`) for `inode`.
+    #[inline]
+    pub fn get_inline_payload(&self, inode: InodeId) -> Option<Arc<[u8]>> {
+        let shard = &self.inline_payload_shards[inode_shard(inode)];
+        shard.read().peek(&inode).cloned()
+    }
+
+    /// Insert inline payload bytes if `inode`'s shard epoch matches.
+    pub fn insert_inline_payload_if_epoch_matches(
+        &self,
+        inode: InodeId,
+        data: Arc<[u8]>,
+        expected_epoch: u64,
+    ) -> bool {
+        let shard = inode_shard(inode);
+        let mut guard = self.inline_payload_shards[shard].write();
+        if self.inode_epochs[shard].load(Ordering::Acquire) != expected_epoch {
+            return false;
+        }
+        guard.put(inode, data);
+        true
+    }
+
+    /// Writer-side post-commit update for an inline payload.
+    pub fn update_inline_payload(&self, inode: InodeId, data: Arc<[u8]>) {
+        let shard = inode_shard(inode);
+        self.inline_payload_shards[shard].write().put(inode, data);
+    }
+
+    /// Look up cached symlink target bytes for `inode`.
+    #[inline]
+    pub fn get_symlink(&self, inode: InodeId) -> Option<Arc<[u8]>> {
+        let shard = &self.symlink_shards[inode_shard(inode)];
+        shard.read().peek(&inode).cloned()
+    }
+
+    /// Insert symlink target bytes if `inode`'s shard epoch matches.
+    pub fn insert_symlink_if_epoch_matches(
+        &self,
+        inode: InodeId,
+        target: Arc<[u8]>,
+        expected_epoch: u64,
+    ) -> bool {
+        let shard = inode_shard(inode);
+        let mut guard = self.symlink_shards[shard].write();
+        if self.inode_epochs[shard].load(Ordering::Acquire) != expected_epoch {
+            return false;
+        }
+        guard.put(inode, target);
+        true
+    }
+
+    /// Read the current seqlock epoch for `dir`'s directory-listing shard.
+    #[inline]
+    pub fn dir_epoch(&self, dir: InodeId) -> u64 {
+        self.dir_epochs[inode_shard(dir)].load(Ordering::Acquire)
+    }
+
+    /// Look up cached full sorted `DirEntry` list for `dir`.
+    #[inline]
+    pub fn get_dir_listing(&self, dir: InodeId) -> Option<Arc<[DirEntry]>> {
+        let shard = &self.dir_shards[inode_shard(dir)];
+        shard.read().peek(&dir).cloned()
+    }
+
+    /// Insert a full directory listing into `dir_cache` if `dir`'s shard epoch still matches.
+    pub fn insert_dir_listing_if_epoch_matches(
+        &self,
+        dir: InodeId,
+        entries: Arc<[DirEntry]>,
+        expected_epoch: u64,
+    ) -> bool {
+        if entries.len() > MAX_CACHED_DIR_ENTRIES {
+            return false;
+        }
+        let shard = inode_shard(dir);
+        let mut guard = self.dir_shards[shard].write();
+        if self.dir_epochs[shard].load(Ordering::Acquire) != expected_epoch {
+            return false;
+        }
+        guard.put(dir, entries);
+        true
+    }
+
+    /// Invalidate cached directory listing for `dir` and bump its shard epoch.
+    pub fn invalidate_dir_listing(&self, dir: InodeId) {
+        let shard = inode_shard(dir);
+        let mut guard = self.dir_shards[shard].write();
+        self.dir_epochs[shard].fetch_add(1, Ordering::Release);
+        guard.pop(&dir);
     }
 
     /// Read the current seqlock epoch for `(parent, name_folded)`'s shard before querying SQLite.
@@ -215,21 +460,23 @@ impl HotCache {
         self.dentry_epochs[dentry_shard(parent, name_folded)].load(Ordering::Acquire)
     }
 
-    /// Look up `(parent, name_folded)` in `dentry_cache`, promoting LRU recency when
-    /// uncontended (`try_write`) and falling back to a shared `peek` under contention.
+    /// Look up `(parent, name_folded)` in `dentry_cache` with zero heap allocation on the hot path.
     ///
     /// Returns:
     /// - `None`: cache miss
     /// - `Some(None)`: cached negative (`ENOENT`) hit
     /// - `Some(Some((child_inode, child_kind)))`: cached positive hit
+    #[inline]
     pub fn get_dentry(&self, parent: InodeId, name_folded: &str) -> Option<CachedDentry> {
         let shard = &self.dentry_shards[dentry_shard(parent, name_folded)];
-        let key = (parent, name_folded.to_owned());
-        if let Some(mut guard) = shard.try_write() {
-            guard.get(&key).copied()
-        } else {
-            shard.read().peek(&key).copied()
-        }
+        with_dentry_key_slice(parent, name_folded, |key| {
+            if self.should_promote()
+                && let Some(mut guard) = shard.try_write()
+            {
+                return guard.get(key).copied();
+            }
+            shard.read().peek(key).copied()
+        })
     }
 
     /// Insert a positive or negative dentry into `dentry_cache` only if its shard epoch matches.
@@ -241,19 +488,24 @@ impl HotCache {
         expected_epoch: u64,
     ) -> bool {
         let shard = dentry_shard(parent, &name_folded);
+        let key = DentryKey::from_parts(parent, &name_folded);
         let mut guard = self.dentry_shards[shard].write();
         if self.dentry_epochs[shard].load(Ordering::Acquire) != expected_epoch {
             return false;
         }
-        guard.put((parent, name_folded), value);
+        guard.put(key, value);
         true
     }
 
-    /// Writer-side post-commit dentry update: bumps shard epoch and stores the new mapping.
+    /// Writer-side post-commit dentry update: bumps shard epoch, stores the new mapping,
+    /// and invalidates `parent`'s cached directory listing.
     pub fn update_dentry(&self, parent: InodeId, name_folded: String, value: CachedDentry) {
         let shard = dentry_shard(parent, &name_folded);
+        let key = DentryKey::from_parts(parent, &name_folded);
         let mut guard = self.dentry_shards[shard].write();
         self.dentry_epochs[shard].fetch_add(1, Ordering::Release);
-        guard.put((parent, name_folded), value);
+        guard.put(key, value);
+        drop(guard);
+        self.invalidate_dir_listing(parent);
     }
 }

@@ -1682,3 +1682,462 @@ fn uri_validation_b2_default_endpoint_gdrive_case_and_retry_after_http_date() {
         Some(Duration::from_secs(12))
     );
 }
+
+#[derive(Default)]
+struct InMemoryDriveState {
+    next_id: u64,
+    /// `id -> (parent_id, name, mime_type, data)`
+    files: std::collections::HashMap<String, (String, String, String, Vec<u8>)>,
+    /// `upload_session_id -> (parent_id, name)`
+    resumable: std::collections::HashMap<String, (String, String)>,
+    http_requests: usize,
+}
+
+struct MockGdriveV3Transport {
+    state: Arc<Mutex<InMemoryDriveState>>,
+}
+
+impl MockGdriveV3Transport {
+    fn json_resp(status: StatusCode, body: String) -> Response<HttpBody> {
+        let len = body.len() as u64;
+        let http_body = HttpBody::new(
+            futures::stream::iter(std::iter::once(Ok(Buffer::from(body.into_bytes())))),
+            Some(len),
+        );
+        Response::builder()
+            .status(status)
+            .header(
+                http::header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            )
+            .body(http_body)
+            .unwrap()
+    }
+}
+
+impl HttpTransport for MockGdriveV3Transport {
+    async fn fetch(&self, req: Request<Buffer>) -> opendal::Result<Response<HttpBody>> {
+        let method = req.method().clone();
+        let uri = req.uri().to_string();
+        let headers = req.headers().clone();
+        let body = req.into_body().to_bytes();
+
+        if uri.contains("oauth2.googleapis.com/token") {
+            return Ok(Self::json_resp(
+                StatusCode::OK,
+                r#"{"access_token":"ya29.direct-test","expires_in":3600}"#.to_string(),
+            ));
+        }
+
+        let mut st = self.state.lock();
+        st.http_requests += 1;
+
+        // Resumable upload PUT (new file or PATCH overwrite)
+        if method == Method::PUT && uri.contains("mock-resumable/") {
+            let sid = uri.rsplit('/').next().unwrap().to_string();
+            let (parent, name) = st.resumable.remove(&sid).unwrap();
+            if let Some(patch_id) = name.strip_prefix("__patch__:") {
+                if let Some(entry) = st.files.get_mut(patch_id) {
+                    entry.3 = body.to_vec();
+                    return Ok(Self::json_resp(
+                        StatusCode::OK,
+                        format!(r#"{{"id":"{patch_id}"}}"#),
+                    ));
+                }
+                return Ok(Self::json_resp(StatusCode::NOT_FOUND, "{}".to_string()));
+            }
+            st.next_id += 1;
+            let id = format!("f{}", st.next_id);
+            st.files.insert(
+                id.clone(),
+                (
+                    parent,
+                    name,
+                    "application/octet-stream".to_string(),
+                    body.to_vec(),
+                ),
+            );
+            return Ok(Self::json_resp(
+                StatusCode::OK,
+                format!(r#"{{"id":"{id}"}}"#),
+            ));
+        }
+
+        // Resumable upload initiate
+        if method == Method::POST && uri.contains("uploadType=resumable") {
+            let meta: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let name = meta["name"].as_str().unwrap().to_string();
+            let parent = meta["parents"][0].as_str().unwrap().to_string();
+            st.next_id += 1;
+            let sid = format!("sess{}", st.next_id);
+            st.resumable.insert(sid.clone(), (parent, name));
+            let http_body = HttpBody::new(
+                futures::stream::iter(std::iter::once(Ok(Buffer::new()))),
+                Some(0),
+            );
+            return Ok(Response::builder()
+                .status(StatusCode::OK)
+                .header(
+                    http::header::LOCATION,
+                    HeaderValue::from_str(&format!(
+                        "https://www.googleapis.com/upload/drive/v3/mock-resumable/{sid}"
+                    ))
+                    .unwrap(),
+                )
+                .body(http_body)
+                .unwrap());
+        }
+
+        // Multipart upload POST (1 RTT)
+        if method == Method::POST && uri.contains("uploadType=multipart") {
+            let ct = headers
+                .get(http::header::CONTENT_TYPE)
+                .unwrap()
+                .to_str()
+                .unwrap();
+            let boundary = ct.split("boundary=").nth(1).unwrap();
+            let marker = format!("--{boundary}").into_bytes();
+            let mut parts = Vec::new();
+            let mut pos = 0usize;
+            while let Some(idx) = body[pos..].windows(marker.len()).position(|w| w == marker) {
+                let start = pos + idx + marker.len();
+                if body[start..].starts_with(b"--") {
+                    break;
+                }
+                let next = body[start..]
+                    .windows(marker.len())
+                    .position(|w| w == marker)
+                    .map(|n| start + n)
+                    .unwrap_or(body.len());
+                parts.push(&body[start..next]);
+                pos = next;
+            }
+            let meta_part = parts[0];
+            let meta_body_start = meta_part.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+            let meta_bytes = &meta_part[meta_body_start..meta_part.len() - 2];
+            let meta: serde_json::Value = serde_json::from_slice(meta_bytes).unwrap();
+            let name = meta["name"].as_str().unwrap().to_string();
+            let parent = meta["parents"][0].as_str().unwrap().to_string();
+
+            let data_part = parts[1];
+            let data_body_start = data_part.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+            let data_bytes = &data_part[data_body_start..data_part.len() - 2];
+
+            st.next_id += 1;
+            let id = format!("f{}", st.next_id);
+            st.files.insert(
+                id.clone(),
+                (
+                    parent,
+                    name,
+                    "application/octet-stream".to_string(),
+                    data_bytes.to_vec(),
+                ),
+            );
+            return Ok(Self::json_resp(
+                StatusCode::OK,
+                format!(r#"{{"id":"{id}"}}"#),
+            ));
+        }
+
+        // Media or Resumable PATCH overwrite
+        if method == Method::PATCH && uri.contains("upload/drive/v3/files/") {
+            let after = uri.split("upload/drive/v3/files/").nth(1).unwrap();
+            let id = after.split('?').next().unwrap();
+            if uri.contains("uploadType=resumable") {
+                if !st.files.contains_key(id) {
+                    return Ok(Self::json_resp(StatusCode::NOT_FOUND, "{}".to_string()));
+                }
+                st.next_id += 1;
+                let sid = format!("psess{}", st.next_id);
+                st.resumable
+                    .insert(sid.clone(), (String::new(), format!("__patch__:{id}")));
+                let http_body = HttpBody::new(
+                    futures::stream::iter(std::iter::once(Ok(Buffer::new()))),
+                    Some(0),
+                );
+                return Ok(Response::builder()
+                    .status(StatusCode::OK)
+                    .header(
+                        http::header::LOCATION,
+                        HeaderValue::from_str(&format!(
+                            "https://www.googleapis.com/upload/drive/v3/mock-resumable/{sid}"
+                        ))
+                        .unwrap(),
+                    )
+                    .body(http_body)
+                    .unwrap());
+            }
+            if let Some(entry) = st.files.get_mut(id) {
+                entry.3 = body.to_vec();
+                return Ok(Self::json_resp(
+                    StatusCode::OK,
+                    format!(r#"{{"id":"{id}"}}"#),
+                ));
+            }
+            return Ok(Self::json_resp(StatusCode::NOT_FOUND, "{}".to_string()));
+        }
+
+        // Create folder POST
+        if method == Method::POST && uri.contains("drive/v3/files") {
+            let meta: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let name = meta["name"].as_str().unwrap().to_string();
+            let mime = meta["mimeType"].as_str().unwrap().to_string();
+            let parent = meta["parents"][0].as_str().unwrap().to_string();
+            st.next_id += 1;
+            let id = format!("d{}", st.next_id);
+            st.files
+                .insert(id.clone(), (parent, name, mime, Vec::new()));
+            return Ok(Self::json_resp(
+                StatusCode::OK,
+                format!(r#"{{"id":"{id}"}}"#),
+            ));
+        }
+
+        // DELETE file
+        if method == Method::DELETE && uri.contains("drive/v3/files/") {
+            let after = uri.split("drive/v3/files/").nth(1).unwrap();
+            let id = after.split('?').next().unwrap();
+            st.files.remove(id);
+            return Ok(Self::json_resp(StatusCode::NO_CONTENT, String::new()));
+        }
+
+        // Media GET or metadata GET for specific file ID
+        if method == Method::GET && uri.contains("drive/v3/files/") {
+            let after = uri.split("drive/v3/files/").nth(1).unwrap();
+            let id = after.split('?').next().unwrap();
+            let Some((_, name, mime, data)) = st.files.get(id) else {
+                return Ok(Self::json_resp(StatusCode::NOT_FOUND, "{}".to_string()));
+            };
+            if uri.contains("alt=media") {
+                let slice = if let Some(range_hdr) = headers.get(http::header::RANGE) {
+                    let s = range_hdr.to_str().unwrap().strip_prefix("bytes=").unwrap();
+                    let (a, b) = s.split_once('-').unwrap();
+                    let start: usize = a.parse().unwrap();
+                    let end: usize = b.parse().unwrap();
+                    data[start..=end.min(data.len().saturating_sub(1))].to_vec()
+                } else {
+                    data.clone()
+                };
+                let len = slice.len() as u64;
+                let http_body = HttpBody::new(
+                    futures::stream::iter(std::iter::once(Ok(Buffer::from(slice)))),
+                    Some(len),
+                );
+                return Ok(Response::builder()
+                    .status(StatusCode::OK)
+                    .body(http_body)
+                    .unwrap());
+            }
+            return Ok(Self::json_resp(
+                StatusCode::OK,
+                serde_json::json!({"id": id, "name": name, "mimeType": mime, "trashed": false})
+                    .to_string(),
+            ));
+        }
+
+        // files.list GET
+        if method == Method::GET && uri.contains("drive/v3/files?") {
+            let parsed = url::Url::parse(&uri).unwrap();
+            let q = parsed
+                .query_pairs()
+                .find(|(k, _)| k == "q")
+                .map(|(_, v)| v.into_owned())
+                .unwrap_or_default();
+            // Extract '<parent>' in parents and optional name = '<name>'
+            let parent_id = q
+                .split(" in parents")
+                .next()
+                .unwrap()
+                .rsplit('\'')
+                .nth(1)
+                .unwrap();
+            let filter_name = q
+                .strip_prefix("name = '")
+                .and_then(|s| s.split('\'').next());
+            let folders_only = q.contains("mimeType = 'application/vnd.google-apps.folder'");
+            let files_only = q.contains("mimeType != 'application/vnd.google-apps.folder'");
+
+            let mut out = Vec::new();
+            for (id, (p, n, mime, _)) in &st.files {
+                if p != parent_id {
+                    continue;
+                }
+                if let Some(target_n) = filter_name
+                    && n != target_n
+                {
+                    continue;
+                }
+                let is_folder = mime == "application/vnd.google-apps.folder";
+                if folders_only && !is_folder {
+                    continue;
+                }
+                if files_only && is_folder {
+                    continue;
+                }
+                out.push(serde_json::json!({"id": id, "name": n, "mimeType": mime}));
+            }
+            return Ok(Self::json_resp(
+                StatusCode::OK,
+                serde_json::json!({"files": out}).to_string(),
+            ));
+        }
+
+        unreachable!("unexpected mock gdrive request: {method} {uri}");
+    }
+}
+
+#[tokio::test]
+async fn direct_gdrive_client_uses_1rtt_multipart_2rtt_resumable_and_persistent_id_cache() {
+    let state = Arc::new(Mutex::new(InMemoryDriveState::default()));
+    let make_store = || {
+        OpenDalRemoteStore::from_gdrive_config(GdriveStoreConfig {
+            root: "/Bottomless/vol".to_string(),
+            credentials: GdriveCredentials {
+                client_id: "cid".into(),
+                client_secret: "csec".into(),
+                refresh_token: "rtok".into(),
+            },
+            limiter: PriorityLimiterConfig {
+                requests_per_sec: 500.0,
+                burst_capacity: 100.0,
+                max_retries: 2,
+                base_backoff: Duration::from_millis(5),
+                max_backoff: Duration::from_millis(20),
+            },
+            custom_transport: Some(HttpTransporter::new(MockGdriveV3Transport {
+                state: Arc::clone(&state),
+            })),
+        })
+        .unwrap()
+    };
+
+    let store = make_store();
+    // Pre-create `packs/` folder once.
+    store.create_dir("packs/").await.unwrap();
+
+    // 1. Immutable Pack <= 5 MiB uses EXACTLY 1 HTTP request (multipart/related, 0 lookup RTTs).
+    let reqs_before = state.lock().http_requests;
+    let small_pack = vec![0xABu8; 256 * 1024];
+    store
+        .put(
+            "packs/000001_01950000000070008000000000000001.bpack",
+            small_pack.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        state.lock().http_requests - reqs_before,
+        1,
+        "immutable Pack <= 5 MiB must upload in exactly 1 HTTP request"
+    );
+
+    // 2. Immutable Pack > 5 MiB uses EXACTLY 2 HTTP requests (initiate + single full-body PUT).
+    let reqs_before = state.lock().http_requests;
+    let big_pack: Vec<u8> = (0..(6 * 1024 * 1024)).map(|i| (i % 251) as u8).collect();
+    store
+        .put(
+            "packs/000001_01950000000070008000000000000002.bpack",
+            big_pack.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        state.lock().http_requests - reqs_before,
+        2,
+        "immutable Pack > 5 MiB must upload in exactly 2 HTTP requests (no 4 MiB chunk slicing)"
+    );
+
+    // 3. Cached Range-GET uses EXACTLY 1 HTTP request.
+    let reqs_before = state.lock().http_requests;
+    let slice = store
+        .get_range(
+            "packs/000001_01950000000070008000000000000002.bpack",
+            1024..2048,
+        )
+        .await
+        .unwrap();
+    assert_eq!(slice, &big_pack[1024..2048]);
+    assert_eq!(state.lock().http_requests - reqs_before, 1);
+
+    // 4. Fresh client listing `packs/` populates its ID cache so subsequent Range-GET is 1 RTT.
+    let fresh_store = make_store();
+    let mut listed = fresh_store.list("packs/").await.unwrap();
+    listed.sort();
+    assert_eq!(
+        listed,
+        vec![
+            "packs/000001_01950000000070008000000000000001.bpack",
+            "packs/000001_01950000000070008000000000000002.bpack",
+        ]
+    );
+    let reqs_before = state.lock().http_requests;
+    let slice2 = fresh_store
+        .get_range("packs/000001_01950000000070008000000000000001.bpack", 0..64)
+        .await
+        .unwrap();
+    assert_eq!(slice2, &small_pack[0..64]);
+    assert_eq!(state.lock().http_requests - reqs_before, 1);
+
+    // 5. Mutable overwrite uses PATCH (and resumable PATCH for > 5 MiB), re-resolving stale IDs
+    // without creating duplicate files; delete cleans up and exists reflects deletion.
+    store.put("meta/volume.json", b"v1".to_vec()).await.unwrap();
+    store.put("meta/volume.json", b"v2".to_vec()).await.unwrap();
+    assert_eq!(store.get("meta/volume.json").await.unwrap(), b"v2");
+
+    // Simulate another client replacing `meta/volume.json` under a brand-new Drive file ID so
+    // `store`'s cached ID becomes stale (404 on first PATCH): `put` must re-resolve and PATCH
+    // the new ID rather than POSTing a duplicate file!
+    {
+        let mut st = state.lock();
+        let old_id = st
+            .files
+            .iter()
+            .find_map(|(id, (_, name, _, _))| (name == "volume.json").then(|| id.clone()))
+            .unwrap();
+        let (parent, name, mime, _) = st.files.remove(&old_id).unwrap();
+        st.files.insert(
+            "f_replaced".to_string(),
+            (parent, name, mime, b"v2".to_vec()),
+        );
+    }
+    let big_mutable = vec![0x5Au8; 5 * 1024 * 1024 + 128];
+    store
+        .put("meta/volume.json", big_mutable.clone())
+        .await
+        .unwrap();
+    assert_eq!(store.get("meta/volume.json").await.unwrap(), big_mutable);
+    let vol_json_count = state
+        .lock()
+        .files
+        .values()
+        .filter(|(_, name, _, _)| name == "volume.json")
+        .count();
+    assert_eq!(
+        vol_json_count, 1,
+        "stale-ID 404 on mutable PATCH must re-resolve and overwrite in place without duplicates"
+    );
+
+    // 6. Immutable `.db.zst.enc` snapshots also upload in 1 RTT (<= 5 MiB) without files.list.
+    store
+        .create_dir("meta/epochs/000001_h1/snapshots/")
+        .await
+        .unwrap();
+    let reqs_before = state.lock().http_requests;
+    store
+        .put(
+            "meta/epochs/000001_h1/snapshots/000000000001.db.zst.enc",
+            vec![0x77u8; 64 * 1024],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        state.lock().http_requests - reqs_before,
+        1,
+        "immutable .db.zst.enc snapshot <= 5 MiB must upload in 1 HTTP request"
+    );
+
+    assert!(store.exists("meta/volume.json").await.unwrap());
+    store.delete("meta/volume.json").await.unwrap();
+    assert!(!store.exists("meta/volume.json").await.unwrap());
+}

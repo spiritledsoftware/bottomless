@@ -8,6 +8,7 @@ use std::os::unix::fs::FileExt;
 use std::os::unix::io::AsRawFd;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -73,48 +74,102 @@ pub struct InodeStageSlot {
     pub stage: Option<StagedFile>,
 }
 
-/// Table of per-inode staging locks.
-#[derive(Debug, Default)]
+const STAGING_SHARDS: usize = 64;
+
+type StageShard = Mutex<HashMap<InodeId, Arc<Mutex<InodeStageSlot>>>>;
+
+/// 64-way sharded table of per-inode staging locks with a lock-free `active_count` fast path
+/// so read/getattr on idle Volumes acquire zero mutexes.
 pub struct StagingTable {
-    slots: Mutex<HashMap<InodeId, Arc<Mutex<InodeStageSlot>>>>,
+    shards: Box<[StageShard]>,
+    active_count: AtomicUsize,
+}
+
+impl std::fmt::Debug for StagingTable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StagingTable")
+            .field("active_count", &self.active_count.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for StagingTable {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl StagingTable {
     pub fn new() -> Self {
-        Self::default()
+        let shards = (0..STAGING_SHARDS)
+            .map(|_| Mutex::new(HashMap::new()))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Self {
+            shards,
+            active_count: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn shard_index(inode: InodeId) -> usize {
+        ((inode.0.wrapping_mul(0x9e37_79b9_7f4a_7c15)) >> 58) as usize
     }
 
     /// Return the per-inode lock slot for `inode`, creating one if absent.
     pub fn slot(&self, inode: InodeId) -> Arc<Mutex<InodeStageSlot>> {
-        let mut map = self.slots.lock();
-        map.entry(inode)
-            .or_insert_with(|| Arc::new(Mutex::new(InodeStageSlot::default())))
-            .clone()
+        let mut map = self.shards[Self::shard_index(inode)].lock();
+        if let Some(existing) = map.get(&inode) {
+            return existing.clone();
+        }
+        let created = Arc::new(Mutex::new(InodeStageSlot::default()));
+        map.insert(inode, created.clone());
+        self.active_count.fetch_add(1, Ordering::Release);
+        created
     }
 
-    /// Return the per-inode slot only if one already exists (avoids allocating for read-only cold inodes).
+    /// Return the per-inode slot only if one already exists (lock-free fast path when idle).
+    #[inline]
     pub fn get_existing_slot(&self, inode: InodeId) -> Option<Arc<Mutex<InodeStageSlot>>> {
-        self.slots.lock().get(&inode).cloned()
+        if self.active_count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        self.shards[Self::shard_index(inode)]
+            .lock()
+            .get(&inode)
+            .cloned()
     }
 
     /// Remove an inode's slot from the table if it has no active `StagedFile` and no other holders.
     pub fn prune_if_idle(&self, inode: InodeId) {
-        let mut map = self.slots.lock();
+        let mut map = self.shards[Self::shard_index(inode)].lock();
         let should_remove = map.get(&inode).is_some_and(|slot| {
             Arc::strong_count(slot) == 1
                 && slot.try_lock().is_some_and(|guard| guard.stage.is_none())
         });
         if should_remove {
             map.remove(&inode);
+            self.active_count.fetch_sub(1, Ordering::AcqRel);
         }
     }
 
     /// Snapshot all inode IDs that currently have an active slot in the table.
     pub fn active_inodes(&self) -> Vec<InodeId> {
-        self.slots.lock().keys().copied().collect()
+        if self.active_count.load(Ordering::Acquire) == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for shard in &self.shards {
+            let map = shard.lock();
+            if !map.is_empty() {
+                out.extend(map.keys().copied());
+            }
+        }
+        out
     }
 
     /// Fast attribute overlay `(staged_size, mtime_ns, ctime_ns)` if `inode` is currently staged.
+    #[inline]
     pub fn staged_attr_overlay(&self, inode: InodeId) -> Option<(u64, i64, i64)> {
         let slot = self.get_existing_slot(inode)?;
         let guard = slot.lock();
@@ -126,17 +181,22 @@ impl StagingTable {
 
     /// Total dirty bytes currently staged across all active working files (`work/<inode>.dat`).
     pub fn total_staged_bytes(&self) -> u64 {
-        let slots: Vec<Arc<Mutex<InodeStageSlot>>> = self.slots.lock().values().cloned().collect();
+        if self.active_count.load(Ordering::Acquire) == 0 {
+            return 0;
+        }
         let mut total = 0u64;
-        for slot in slots {
-            let guard = slot.lock();
-            if let Some(stage) = guard.stage.as_ref() {
-                let dirty: u64 = stage
-                    .dirty_ranges
-                    .iter()
-                    .map(|(start, end)| end.saturating_sub(*start))
-                    .sum();
-                total = total.saturating_add(dirty);
+        for shard in &self.shards {
+            let slots: Vec<Arc<Mutex<InodeStageSlot>>> = shard.lock().values().cloned().collect();
+            for slot in slots {
+                let guard = slot.lock();
+                if let Some(stage) = guard.stage.as_ref() {
+                    let dirty: u64 = stage
+                        .dirty_ranges
+                        .iter()
+                        .map(|(start, end)| end.saturating_sub(*start))
+                        .sum();
+                    total = total.saturating_add(dirty);
+                }
             }
         }
         total

@@ -7,7 +7,9 @@ use parking_lot::{Mutex, RwLock};
 use thiserror::Error;
 use tokio::sync::{Semaphore, watch};
 
-use crate::bpack::{BpackError, PackId, decode_chunk_record, pack_remote_path};
+use crate::bpack::{
+    BpackError, PackId, decode_chunk_record, decode_chunk_records_parallel, pack_remote_path,
+};
 use crate::circuit_breaker::{BreakerPermit, BreakerState, CircuitBreaker};
 use crate::clock::Clock;
 use crate::crypto::{ChunkId, VolumeKeys};
@@ -18,14 +20,23 @@ use crate::remote::{BackendProfile, RemoteError, RemoteStore};
 use crate::space_manager::SpaceManager;
 use crate::vfs::{FileExtent, InodeId, VfsError};
 
-/// Maximum inter-chunk gap coalesced into a single Range-GET on S3 / local remotes (`128 KiB`).
+/// Maximum inter-chunk gap coalesced into a single Range-GET on S3 / local remotes (`256 KiB`).
 pub const S3_COALESCE_MAX_GAP_BYTES: u64 = BackendProfile::S3.max_coalesce_gap_bytes;
 
-/// Maximum inter-chunk gap coalesced into a single Range-GET on Google Drive (`256 KiB`).
+/// Maximum inter-chunk gap coalesced into a single Range-GET on Google Drive (`512 KiB`).
 pub const GDRIVE_COALESCE_MAX_GAP_BYTES: u64 = BackendProfile::GDRIVE.max_coalesce_gap_bytes;
 
-/// Maximum total byte span of a single coalesced Range-GET (`8 MiB`).
-pub const MAX_COALESCED_RANGE_BYTES: u64 = 8 * 1024 * 1024;
+/// Maximum total byte span of a single coalesced Range-GET (`16 MiB`).
+pub const MAX_COALESCED_RANGE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Maximum raw size of a single Chunk miss that triggers Pack-locality speculative read-around.
+const PACK_READ_AROUND_MAX_CHUNK_BYTES: u32 = 256 * 1024;
+
+/// Maximum byte span for Pack-locality speculative read-around on a small-Chunk miss (`2 MiB`).
+const PACK_READ_AROUND_MAX_SPAN_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Maximum number of neighboring Chunks folded into a Pack-locality read-around Range-GET.
+const PACK_READ_AROUND_MAX_CHUNKS: usize = 64;
 
 /// Maximum sequential prefetch window in Chunks on S3 / local remotes (`1 -> 2 -> 4`).
 pub const S3_MAX_PREFETCH_WINDOW: usize = BackendProfile::S3.max_prefetch_window;
@@ -457,10 +468,12 @@ impl Hydrator {
                 let circuit_breaker = self.circuit_breaker.clone();
                 let sem = self.hydrate_sem.clone();
                 let auth_error = self.auth_error.clone();
+                let in_flight = self.in_flight.clone();
 
                 spawn_handle.spawn(async move {
                     let outcome = execute_single_hydrate(
                         chunk_id,
+                        in_flight,
                         meta,
                         local_cache,
                         remote,
@@ -501,7 +514,9 @@ impl Hydrator {
         }
     }
 
-    /// Hydrate a batch of missing `ChunkIds` concurrently (deduplicating via `singleflight`).
+    /// Hydrate a batch of missing `ChunkIds` using same-`Pack` Range-GET coalescing and
+    /// `singleflight` deduplication so bulk reads and `bottomless hydrate` collapse dozens of
+    /// adjacent Chunks into 1–2 Range-GETs instead of N individual requests.
     pub async fn hydrate_chunks(&self, chunk_ids: &[ChunkId]) -> Result<(), HydrateError> {
         if chunk_ids.is_empty() {
             return Ok(());
@@ -510,18 +525,184 @@ impl Hydrator {
             return self.hydrate_chunk(chunk_ids[0]).await;
         }
 
-        let mut futs = Vec::with_capacity(chunk_ids.len());
+        let mut unique_missing = Vec::with_capacity(chunk_ids.len());
         let mut seen = HashSet::with_capacity(chunk_ids.len());
         for &cid in chunk_ids {
-            if seen.insert(cid) {
-                futs.push(self.hydrate_chunk(cid));
+            if seen.insert(cid) && !self.local_cache.is_chunk_cached(&cid) {
+                unique_missing.push(cid);
+            }
+        }
+        if unique_missing.is_empty() {
+            return Ok(());
+        }
+        if unique_missing.len() == 1 {
+            return self.hydrate_chunk(unique_missing[0]).await;
+        }
+
+        let spawn_handle = self.resolve_runtime_handle().ok_or_else(|| {
+            HydrateError::Vfs(VfsError::Io(
+                "no Tokio runtime handle available for Hydrate".into(),
+            ))
+        })?;
+
+        // Split already-in-flight chunks (join existing singleflight) from newly needed chunks.
+        let mut receivers: Vec<(ChunkId, watch::Receiver<Option<SharedOutcome>>)> =
+            Vec::with_capacity(unique_missing.len());
+        let mut to_lookup: Vec<ChunkId> = Vec::with_capacity(unique_missing.len());
+        {
+            let map = self.in_flight.lock();
+            for cid in unique_missing {
+                if let Some(existing) = map.get(&cid) {
+                    receivers.push((cid, existing.clone()));
+                } else {
+                    to_lookup.push(cid);
+                }
             }
         }
 
-        // Poll all chunk hydrations concurrently without requiring an extra crate.
+        if !to_lookup.is_empty() {
+            // Look up all Pack locations in ONE SQLite read transaction.
+            let meta = self.meta.clone();
+            let lookup_ids = to_lookup.clone();
+            let loc_map =
+                tokio::task::spawn_blocking(move || meta.get_chunk_locations_batch(&lookup_ids))
+                    .await
+                    .map_err(|e| {
+                        HydrateError::Vfs(VfsError::Io(format!(
+                            "spawn_blocking get_chunk_locations_batch failed: {e}"
+                        )))
+                    })?
+                    .map_err(HydrateError::Vfs)?;
+
+            let mut locs = Vec::with_capacity(to_lookup.len());
+            for &cid in &to_lookup {
+                match loc_map.get(&cid) {
+                    Some(&loc) => locs.push(loc),
+                    None => {
+                        if !self.local_cache.is_chunk_cached(&cid) {
+                            return Err(HydrateError::NoRemoteLocation(cid));
+                        }
+                    }
+                }
+            }
+
+            let max_gap = self.remote.profile().max_coalesce_gap_bytes;
+            let runs = plan_coalesced_runs(&locs, max_gap);
+
+            for run in runs {
+                let mut claimed_locs = Vec::with_capacity(run.chunks.len());
+                let mut senders = Vec::with_capacity(run.chunks.len());
+                let (permit, cleanup) = {
+                    let mut map = self.in_flight.lock();
+                    for loc in run.chunks {
+                        if let Some(existing) = map.get(&loc.chunk_id) {
+                            receivers.push((loc.chunk_id, existing.clone()));
+                        } else {
+                            claimed_locs.push(loc);
+                        }
+                    }
+                    if claimed_locs.is_empty() {
+                        continue;
+                    }
+                    let permit = match self.circuit_breaker.acquire() {
+                        Ok(p) => p,
+                        Err(_) => return Err(HydrateError::Offline),
+                    };
+                    let mut claimed_ids = Vec::with_capacity(claimed_locs.len());
+                    for loc in &claimed_locs {
+                        let (tx, rx) = watch::channel(None);
+                        map.insert(loc.chunk_id, rx.clone());
+                        receivers.push((loc.chunk_id, rx));
+                        senders.push((loc.chunk_id, tx));
+                        claimed_ids.push(loc.chunk_id);
+                    }
+                    let cleanup = InFlightCleanup::new(self.in_flight.clone(), claimed_ids);
+                    (permit, cleanup)
+                };
+
+                let run_start = claimed_locs
+                    .iter()
+                    .map(|l| l.pack_offset)
+                    .min()
+                    .unwrap_or(run.range_start);
+                let run_end = claimed_locs
+                    .iter()
+                    .map(|l| l.pack_offset.saturating_add(u64::from(l.pack_enc_len)))
+                    .max()
+                    .unwrap_or(run.range_end);
+
+                let meta = self.meta.clone();
+                let local_cache = self.local_cache.clone();
+                let remote = self.remote.clone();
+                let keys = self.keys.clone();
+                let clock = self.clock.clone();
+                let space_manager = self.space_manager.clone();
+                let evictor = self.evictor.clone();
+                let circuit_breaker = self.circuit_breaker.clone();
+                let sem = self.hydrate_sem.clone();
+                let auth_error = self.auth_error.clone();
+                let pack_id = run.pack_id;
+                let created_epoch = run.created_epoch;
+                let is_probe = permit.is_probe();
+
+                let run_task = spawn_handle.spawn(async move {
+                    execute_coalesced_run(
+                        pack_id,
+                        created_epoch,
+                        run_start,
+                        run_end,
+                        claimed_locs,
+                        senders,
+                        cleanup,
+                        meta,
+                        local_cache,
+                        remote,
+                        keys,
+                        clock,
+                        space_manager,
+                        evictor,
+                        circuit_breaker,
+                        sem,
+                        permit,
+                        auth_error,
+                    )
+                    .await;
+                });
+
+                // In `HalfOpen`, only 1 probe permit exists concurrently: await the probe run so
+                // a successful probe transitions the breaker back to `Closed` before acquiring
+                // permits for subsequent runs.
+                if is_probe {
+                    let _ = run_task.await;
+                }
+            }
+        }
+
+        // Await all singleflight receivers concurrently.
+        let wait_futs: Vec<_> = receivers
+            .into_iter()
+            .map(|(cid, mut rx)| {
+                let local_cache = self.local_cache.clone();
+                async move {
+                    loop {
+                        if let Some(outcome) = rx.borrow().clone() {
+                            return outcome.into_result();
+                        }
+                        if rx.changed().await.is_err() {
+                            if local_cache.is_chunk_cached(&cid) {
+                                return Ok(());
+                            }
+                            return Err(HydrateError::Shared(
+                                "detached hydrate task terminated unexpectedly".into(),
+                            ));
+                        }
+                    }
+                }
+            })
+            .collect();
+
         let mut first_err: Option<HydrateError> = None;
-        let results = join_all_futures(futs).await;
-        for res in results {
+        for res in join_all_futures(wait_futs).await {
             if let Err(err) = res
                 && first_err.is_none()
             {
@@ -820,9 +1001,155 @@ fn write_hydrated_chunk_pin_safe(
     Err(VfsError::WouldBlock)
 }
 
+/// Write a batch of hydrated `Chunks` to `Local Cache` in one batched transaction while closing
+/// the `meta.db` -> `local.db` `is_pinned` TOCTOU via `local_state.pin_sync_gen`.
+fn write_hydrated_chunks_batch_pin_safe(
+    meta: &MetaStore,
+    local_cache: &LocalCache,
+    space_manager: &SpaceManager,
+    evictor: &Evictor,
+    chunks: Vec<(ChunkId, Vec<u8>)>,
+    now_ns: i64,
+) -> Vec<(ChunkId, Result<(), VfsError>)> {
+    if chunks.is_empty() {
+        return Vec::new();
+    }
+    if chunks.len() == 1 {
+        let (cid, plain) = chunks.into_iter().next().expect("1 item");
+        let res = write_hydrated_chunk_pin_safe(
+            meta,
+            local_cache,
+            space_manager,
+            evictor,
+            cid,
+            &plain,
+            now_ns,
+        );
+        return vec![(cid, res)];
+    }
+
+    let total_bytes: u64 = chunks.iter().map(|(_, b)| b.len() as u64).sum();
+    if let Err(err) = admit_hydrated_bytes(space_manager, evictor, total_bytes) {
+        // Fall back to per-chunk admission if the combined batch exceeds remaining headroom.
+        return chunks
+            .into_iter()
+            .map(|(cid, plain)| {
+                let res = if matches!(err, VfsError::NoSpace) {
+                    write_hydrated_chunk_pin_safe(
+                        meta,
+                        local_cache,
+                        space_manager,
+                        evictor,
+                        cid,
+                        &plain,
+                        now_ns,
+                    )
+                } else {
+                    Err(VfsError::Io(err.to_string()))
+                };
+                (cid, res)
+            })
+            .collect();
+    }
+
+    let arc_chunks: Vec<(ChunkId, Arc<[u8]>)> = chunks
+        .into_iter()
+        .map(|(cid, plain)| (cid, Arc::<[u8]>::from(plain)))
+        .collect();
+    let all_ids: Vec<ChunkId> = arc_chunks.iter().map(|(cid, _)| *cid).collect();
+
+    let clone_err = |e: &VfsError| -> VfsError {
+        match e {
+            VfsError::NoSpace => VfsError::NoSpace,
+            VfsError::NotFound => VfsError::NotFound,
+            VfsError::WouldBlock => VfsError::WouldBlock,
+            VfsError::ReadOnly => VfsError::ReadOnly,
+            other => VfsError::Io(other.to_string()),
+        }
+    };
+
+    for attempt in 0..PIN_SYNC_GEN_MAX_RETRIES {
+        let gen_before = match local_cache.pin_sync_gen() {
+            Ok(g) => g,
+            Err(e) => {
+                for cid in &all_ids {
+                    let _ = local_cache.remove_untracked_orphan_chunk(cid);
+                }
+                return all_ids
+                    .into_iter()
+                    .map(|cid| (cid, Err(clone_err(&e))))
+                    .collect();
+            }
+        };
+        let loc_map = match meta.get_chunk_locations_batch(&all_ids) {
+            Ok(m) => m,
+            Err(e) => {
+                for cid in &all_ids {
+                    let _ = local_cache.remove_untracked_orphan_chunk(cid);
+                }
+                return all_ids
+                    .into_iter()
+                    .map(|cid| (cid, Err(clone_err(&e))))
+                    .collect();
+            }
+        };
+
+        let mut present: Vec<(ChunkId, Arc<[u8]>, bool)> = Vec::with_capacity(arc_chunks.len());
+        let mut missing_ids: HashSet<ChunkId> = HashSet::new();
+        for (cid, data) in &arc_chunks {
+            if let Some(loc) = loc_map.get(cid) {
+                present.push((*cid, data.clone(), loc.is_pinned));
+            } else {
+                if attempt > 0 {
+                    let _ = local_cache.remove_untracked_orphan_chunk(cid);
+                }
+                missing_ids.insert(*cid);
+            }
+        }
+
+        match local_cache.write_clean_chunks_batch_if_pin_gen_matches(
+            &present,
+            Some(gen_before),
+            now_ns,
+        ) {
+            Ok(Some(_)) => {
+                return all_ids
+                    .into_iter()
+                    .map(|cid| {
+                        if missing_ids.contains(&cid) {
+                            (cid, Err(VfsError::NotFound))
+                        } else {
+                            (cid, Ok(()))
+                        }
+                    })
+                    .collect();
+            }
+            Ok(None) => continue,
+            Err(e) => {
+                for cid in &all_ids {
+                    let _ = local_cache.remove_untracked_orphan_chunk(cid);
+                }
+                return all_ids
+                    .into_iter()
+                    .map(|cid| (cid, Err(clone_err(&e))))
+                    .collect();
+            }
+        }
+    }
+
+    for cid in &all_ids {
+        let _ = local_cache.remove_untracked_orphan_chunk(cid);
+    }
+    all_ids
+        .into_iter()
+        .map(|cid| (cid, Err(VfsError::WouldBlock)))
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_single_hydrate(
     chunk_id: ChunkId,
+    in_flight: Arc<Mutex<InFlightMap>>,
     meta: Arc<MetaStore>,
     local_cache: Arc<LocalCache>,
     remote: Arc<dyn RemoteStore>,
@@ -846,21 +1173,107 @@ async fn execute_single_hydrate(
         return SharedOutcome::Offline;
     }
 
-    let meta_clone = meta.clone();
-    let loc_res = tokio::task::spawn_blocking(move || meta_clone.get_chunk_location(&chunk_id))
-        .await
-        .map_err(|e| VfsError::Io(format!("spawn_blocking get_chunk_location failed: {e}")))
-        .and_then(|r| r);
+    let allow_read_around = !permit.is_probe()
+        && matches!(circuit_breaker.state(), BreakerState::Closed)
+        && space_manager.should_allow_prefetch();
 
-    let loc = match loc_res {
-        Ok(Some(l)) => l,
+    let meta_clone = meta.clone();
+    let lookup_res = tokio::task::spawn_blocking(
+        move || -> Result<Option<(ChunkLocation, Vec<ChunkLocation>)>, VfsError> {
+            let Some(loc) = meta_clone.get_chunk_location(&chunk_id)? else {
+                return Ok(None);
+            };
+            let neighbors = if allow_read_around && loc.raw_len <= PACK_READ_AROUND_MAX_CHUNK_BYTES
+            {
+                let start_after = loc.pack_offset.saturating_add(u64::from(loc.pack_enc_len));
+                let max_end = loc
+                    .pack_offset
+                    .saturating_add(PACK_READ_AROUND_MAX_SPAN_BYTES);
+                meta_clone.list_pack_chunks_from_offset(
+                    loc.pack_id,
+                    loc.created_epoch,
+                    start_after,
+                    max_end,
+                    PACK_READ_AROUND_MAX_CHUNKS,
+                )?
+            } else {
+                Vec::new()
+            };
+            Ok(Some((loc, neighbors)))
+        },
+    )
+    .await
+    .map_err(|e| VfsError::Io(format!("spawn_blocking get_chunk_location failed: {e}")))
+    .and_then(|r| r);
+
+    let (loc, candidate_neighbors) = match lookup_res {
+        Ok(Some(pair)) => pair,
         Ok(None) => return SharedOutcome::NoRemoteLocation(chunk_id),
         Err(e) => return SharedOutcome::from_vfs_error(e),
     };
 
+    // Claim uncached, non-in-flight neighboring Chunks from the SAME Pack into this single
+    // Range-GET (Pack-locality speculative read-around for small-file workloads).
+    let max_gap = remote.profile().max_coalesce_gap_bytes;
+    let mut range_end = loc.pack_offset.saturating_add(u64::from(loc.pack_enc_len));
+    let mut extra_locs: Vec<ChunkLocation> = Vec::new();
+    let mut extra_senders: Vec<(ChunkId, OutcomeSender)> = Vec::new();
+    let mut extra_cleanup: Option<InFlightCleanup> = None;
+
+    if !candidate_neighbors.is_empty() {
+        let mut eligible = Vec::new();
+        let mut cur_end = range_end;
+        for nloc in candidate_neighbors {
+            if nloc.chunk_id == chunk_id {
+                continue;
+            }
+            if local_cache.is_chunk_cached(&nloc.chunk_id) {
+                continue;
+            }
+            let gap = nloc.pack_offset.saturating_sub(cur_end);
+            let n_end = nloc
+                .pack_offset
+                .saturating_add(u64::from(nloc.pack_enc_len));
+            let new_span = n_end.saturating_sub(loc.pack_offset);
+            if gap > max_gap || new_span > PACK_READ_AROUND_MAX_SPAN_BYTES {
+                break;
+            }
+            cur_end = cur_end.max(n_end);
+            eligible.push(nloc);
+        }
+
+        if !eligible.is_empty() {
+            let mut claimed_ids = Vec::with_capacity(eligible.len());
+            {
+                let mut map = in_flight.lock();
+                for nloc in eligible {
+                    if map.contains_key(&nloc.chunk_id) {
+                        continue;
+                    }
+                    // Preserve `max_gap` even if an earlier neighbor was skipped as already in-flight.
+                    if nloc.pack_offset.saturating_sub(range_end) > max_gap {
+                        break;
+                    }
+                    let (tx, rx) = watch::channel(None);
+                    map.insert(nloc.chunk_id, rx);
+                    let n_end = nloc
+                        .pack_offset
+                        .saturating_add(u64::from(nloc.pack_enc_len));
+                    range_end = range_end.max(n_end);
+                    claimed_ids.push(nloc.chunk_id);
+                    extra_locs.push(nloc);
+                    extra_senders.push((nloc.chunk_id, tx));
+                }
+                if !claimed_ids.is_empty() {
+                    extra_cleanup = Some(InFlightCleanup::new(in_flight.clone(), claimed_ids));
+                }
+            }
+        }
+    }
+
     let path = pack_remote_path(loc.created_epoch, loc.pack_id);
-    let range = loc.pack_offset..loc.pack_offset.saturating_add(u64::from(loc.pack_enc_len));
-    let record_bytes = match remote.get_range(&path, range).await {
+    let range_start = loc.pack_offset;
+    let buf = match remote.get_range(&path, range_start..range_end).await {
         Ok(bytes) => {
             *auth_error.write() = None;
             bytes
@@ -870,57 +1283,191 @@ async fn execute_single_hydrate(
                 *auth_error.write() = Some(err.to_string());
             }
             permit.record_remote_error(&err);
-            return SharedOutcome::from_remote_error(&err);
-        }
-    };
-
-    let keys_clone = keys.clone();
-    let decode_res = tokio::task::spawn_blocking(move || {
-        decode_chunk_record(
-            &keys_clone,
-            loc.pack_id,
-            chunk_id,
-            loc.pack_offset,
-            &record_bytes,
-        )
-    })
-    .await
-    .map_err(|e| BpackError::InvalidChunkRecord(format!("decode join failed: {e}")))
-    .and_then(|r| r);
-
-    let plaintext = match decode_res {
-        Ok(p) => {
-            permit.record_success();
-            p
-        }
-        Err(err) => {
-            // AEAD/BLAKE3/.bpack integrity errors NEVER trip the offline circuit breaker!
-            permit.record_integrity_error();
-            return SharedOutcome::Integrity(err.to_string());
+            let outcome = SharedOutcome::from_remote_error(&err);
+            if let Some(mut c) = extra_cleanup {
+                c.remove_now();
+            }
+            for (_, tx) in extra_senders {
+                let _ = tx.send(Some(outcome.clone()));
+            }
+            return outcome;
         }
     };
 
     let now_ns = clock.now_ns();
-    let write_res = tokio::task::spawn_blocking(move || {
-        write_hydrated_chunk_pin_safe(
+    if extra_locs.is_empty() {
+        // Fast single-chunk path: merge decode + pin-safe cache write into ONE spawn_blocking hop.
+        let res = tokio::task::spawn_blocking(move || {
+            let plaintext =
+                match decode_chunk_record(&keys, loc.pack_id, chunk_id, loc.pack_offset, &buf) {
+                    Ok(p) => p,
+                    Err(err) => return Err(Err(err)),
+                };
+            match write_hydrated_chunk_pin_safe(
+                &meta,
+                &local_cache,
+                &space_manager,
+                &evictor,
+                chunk_id,
+                &plaintext,
+                now_ns,
+            ) {
+                Ok(()) => Ok(()),
+                Err(err) => Err(Ok(err)),
+            }
+        })
+        .await;
+
+        return match res {
+            Ok(Ok(())) => {
+                permit.record_success();
+                SharedOutcome::Ok
+            }
+            Ok(Err(Err(bpack_err))) => {
+                // AEAD/BLAKE3/.bpack integrity errors NEVER trip the offline circuit breaker!
+                permit.record_integrity_error();
+                SharedOutcome::Integrity(bpack_err.to_string())
+            }
+            Ok(Err(Ok(VfsError::NotFound))) => {
+                permit.record_success();
+                SharedOutcome::NoRemoteLocation(chunk_id)
+            }
+            Ok(Err(Ok(vfs_err))) => {
+                permit.record_success();
+                SharedOutcome::from_vfs_error(vfs_err)
+            }
+            Err(e) => SharedOutcome::Vfs(format!("hydrate decode/write join failed: {e}")),
+        };
+    }
+
+    // Coalesced primary + Pack-locality read-around neighbors path.
+    let mut all_locs = Vec::with_capacity(1 + extra_locs.len());
+    all_locs.push(loc);
+    all_locs.extend(extra_locs);
+
+    let decode_write_res = tokio::task::spawn_blocking(move || {
+        decode_and_write_coalesced_run(
+            loc.pack_id,
+            range_start,
+            &buf,
+            &all_locs,
+            &keys,
             &meta,
             &local_cache,
             &space_manager,
             &evictor,
-            chunk_id,
-            &plaintext,
             now_ns,
         )
     })
-    .await
-    .map_err(|e| VfsError::Io(format!("spawn_blocking write_clean_chunk failed: {e}")))
-    .and_then(|r| r);
+    .await;
 
-    match write_res {
-        Ok(()) => SharedOutcome::Ok,
-        Err(VfsError::NotFound) => SharedOutcome::NoRemoteLocation(chunk_id),
-        Err(e) => SharedOutcome::from_vfs_error(e),
+    match decode_write_res {
+        Ok((outcomes, any_ok, any_integrity_err)) => {
+            if any_ok {
+                permit.record_success();
+            } else if any_integrity_err {
+                permit.record_integrity_error();
+            } else {
+                permit.record_success();
+            }
+            let mut outcome_map: HashMap<ChunkId, SharedOutcome> = outcomes.into_iter().collect();
+            if let Some(mut c) = extra_cleanup {
+                c.remove_now();
+            }
+            for (cid, tx) in extra_senders {
+                let res = outcome_map
+                    .remove(&cid)
+                    .unwrap_or(SharedOutcome::Vfs("missing read-around outcome".into()));
+                let _ = tx.send(Some(res));
+            }
+            outcome_map
+                .remove(&chunk_id)
+                .unwrap_or(SharedOutcome::Vfs("missing primary hydrate outcome".into()))
+        }
+        Err(e) => {
+            let msg = format!("read-around decode join failed: {e}");
+            if let Some(mut c) = extra_cleanup {
+                c.remove_now();
+            }
+            for (_, tx) in extra_senders {
+                let _ = tx.send(Some(SharedOutcome::Vfs(msg.clone())));
+            }
+            SharedOutcome::Vfs(msg)
+        }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_and_write_coalesced_run(
+    pack_id: PackId,
+    run_start: u64,
+    buf: &[u8],
+    locs: &[ChunkLocation],
+    keys: &VolumeKeys,
+    meta: &MetaStore,
+    local_cache: &LocalCache,
+    space_manager: &SpaceManager,
+    evictor: &Evictor,
+    now_ns: i64,
+) -> (Vec<(ChunkId, SharedOutcome)>, bool, bool) {
+    let mut outcomes: Vec<(ChunkId, SharedOutcome)> = Vec::with_capacity(locs.len());
+    let mut valid_records: Vec<(ChunkId, u64, &[u8])> = Vec::with_capacity(locs.len());
+    let mut any_integrity_err = false;
+
+    for loc in locs {
+        let rel_start = (loc.pack_offset.saturating_sub(run_start)) as usize;
+        let rel_end = rel_start.saturating_add(loc.pack_enc_len as usize);
+        if rel_end > buf.len() {
+            any_integrity_err = true;
+            outcomes.push((
+                loc.chunk_id,
+                SharedOutcome::Integrity(format!(
+                    "coalesced Range-GET response truncated (need {rel_end}, got {})",
+                    buf.len()
+                )),
+            ));
+            continue;
+        }
+        valid_records.push((loc.chunk_id, loc.pack_offset, &buf[rel_start..rel_end]));
+    }
+
+    // Parallel decode fast path; fall back to per-chunk isolation if any chunk fails integrity.
+    let decoded_ok: Vec<(ChunkId, Vec<u8>)> =
+        match decode_chunk_records_parallel(keys, pack_id, &valid_records) {
+            Ok(all) => all,
+            Err(_) => {
+                let mut ok_list = Vec::with_capacity(valid_records.len());
+                for (cid, offset, slice) in valid_records {
+                    match decode_chunk_record(keys, pack_id, cid, offset, slice) {
+                        Ok(plain) => ok_list.push((cid, plain)),
+                        Err(err) => {
+                            any_integrity_err = true;
+                            outcomes.push((cid, SharedOutcome::Integrity(err.to_string())));
+                        }
+                    }
+                }
+                ok_list
+            }
+        };
+
+    let any_ok = !decoded_ok.is_empty();
+    let write_results = write_hydrated_chunks_batch_pin_safe(
+        meta,
+        local_cache,
+        space_manager,
+        evictor,
+        decoded_ok,
+        now_ns,
+    );
+    for (cid, res) in write_results {
+        match res {
+            Ok(()) => outcomes.push((cid, SharedOutcome::Ok)),
+            Err(VfsError::NotFound) => outcomes.push((cid, SharedOutcome::NoRemoteLocation(cid))),
+            Err(e) => outcomes.push((cid, SharedOutcome::from_vfs_error(e))),
+        }
+    }
+
+    (outcomes, any_ok, any_integrity_err)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -985,51 +1532,18 @@ async fn execute_coalesced_run(
 
     let now_ns = clock.now_ns();
     let results = tokio::task::spawn_blocking(move || {
-        let mut out = Vec::with_capacity(locs.len());
-        let mut any_integrity_err = false;
-        let mut any_ok = false;
-
-        for loc in locs {
-            let rel_start = (loc.pack_offset.saturating_sub(run_start)) as usize;
-            let rel_end = rel_start.saturating_add(loc.pack_enc_len as usize);
-            if rel_end > buf.len() {
-                any_integrity_err = true;
-                out.push((
-                    loc.chunk_id,
-                    SharedOutcome::Integrity(format!(
-                        "coalesced Range-GET response truncated (need {rel_end}, got {})",
-                        buf.len()
-                    )),
-                ));
-                continue;
-            }
-            let slice = &buf[rel_start..rel_end];
-            match decode_chunk_record(&keys, pack_id, loc.chunk_id, loc.pack_offset, slice) {
-                Ok(plaintext) => {
-                    any_ok = true;
-                    match write_hydrated_chunk_pin_safe(
-                        &meta,
-                        &local_cache,
-                        &space_manager,
-                        &evictor,
-                        loc.chunk_id,
-                        &plaintext,
-                        now_ns,
-                    ) {
-                        Ok(()) => out.push((loc.chunk_id, SharedOutcome::Ok)),
-                        Err(VfsError::NotFound) => {
-                            out.push((loc.chunk_id, SharedOutcome::NoRemoteLocation(loc.chunk_id)))
-                        }
-                        Err(e) => out.push((loc.chunk_id, SharedOutcome::from_vfs_error(e))),
-                    }
-                }
-                Err(err) => {
-                    any_integrity_err = true;
-                    out.push((loc.chunk_id, SharedOutcome::Integrity(err.to_string())));
-                }
-            }
-        }
-        (out, any_ok, any_integrity_err)
+        decode_and_write_coalesced_run(
+            pack_id,
+            run_start,
+            &buf,
+            &locs,
+            &keys,
+            &meta,
+            &local_cache,
+            &space_manager,
+            &evictor,
+            now_ns,
+        )
     })
     .await;
 

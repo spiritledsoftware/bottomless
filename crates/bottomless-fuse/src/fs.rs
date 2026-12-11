@@ -7,8 +7,8 @@ use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bottomless_core::clock::Clock;
 use bottomless_core::vfs::{
@@ -24,7 +24,7 @@ use fuser::{
     ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyDirectoryPlus, ReplyEmpty, ReplyEntry,
     ReplyLock, ReplyOpen, ReplyStatfs, ReplyWrite, ReplyXattr, Request, TimeOrNow, WriteFlags,
 };
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 
 use crate::MountConfig;
 use crate::error::{MountError, vfs_error_to_errno};
@@ -39,14 +39,20 @@ pub const DEFAULT_LINUX_WRITEBACK_HEADROOM_BYTES: u64 = 1024 * 1024 * 1024;
 /// Minimum host free-space safety floor (`5 GiB` per `DESIGN.md` §6).
 pub const DEFAULT_ENOSPC_FLOOR_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 
-/// Requested `max_readahead` and `max_write` (`1 MiB` per `DESIGN.md` §9).
+/// Requested `max_readahead` and `max_write` (`1 MiB` on Linux, `4 MiB` on macOS).
+#[cfg(target_os = "macos")]
+pub const DEFAULT_MAX_IO_BYTES: u32 = 4 * 1024 * 1024;
+#[cfg(not(target_os = "macos"))]
 pub const DEFAULT_MAX_IO_BYTES: u32 = 1024 * 1024;
 
-/// Requested `max_background` (`64` per `DESIGN.md` §9).
-pub const DEFAULT_MAX_BACKGROUND: u16 = 64;
+/// Requested `max_background` (`128` for deep async readahead & concurrent ops).
+pub const DEFAULT_MAX_BACKGROUND: u16 = 128;
 
-/// Requested `congestion_threshold` (`48` per `DESIGN.md` §9).
-pub const DEFAULT_CONGESTION_THRESHOLD: u16 = 48;
+/// Requested `congestion_threshold` (`96`).
+pub const DEFAULT_CONGESTION_THRESHOLD: u16 = 96;
+
+/// Cache TTL for host `statvfs` probes inside `SpaceBudget::for_data_dir` (`250 ms`).
+const STATFS_FREE_CACHE_TTL_NS: u64 = 250_000_000;
 
 const WRITE_GEN_SHARDS: usize = 64;
 const SECURITY_CAPABILITY_XATTR: &[u8] = b"security.capability";
@@ -118,6 +124,10 @@ pub struct SpaceBudget {
     enospc_floor_bytes: u64,
     writeback_headroom_bytes: u64,
     local_free_bytes: LocalFreeBytesFn,
+    cache_ttl_ns: u64,
+    epoch_start: Instant,
+    cached_free_bytes: AtomicU64,
+    cached_at_ns: AtomicU64,
 }
 
 impl std::fmt::Debug for SpaceBudget {
@@ -142,18 +152,22 @@ impl SpaceBudget {
             enospc_floor_bytes,
             writeback_headroom_bytes,
             local_free_bytes,
+            cache_ttl_ns: 0,
+            epoch_start: Instant::now(),
+            cached_free_bytes: AtomicU64::new(u64::MAX),
+            cached_at_ns: AtomicU64::new(0),
         }
     }
 
-    /// Construct a default `SpaceBudget` probing `data_dir` via `statvfs` with
-    /// `host_free_floor_bytes = max(5 GiB, 5% host fs)` (or unlimited if `data_dir` is unset).
+    /// Construct a default `SpaceBudget` probing `data_dir` via `statvfs` (amortized over 250ms)
+    /// with `host_free_floor_bytes = max(5 GiB, 5% host fs)` (or unlimited if `data_dir` is unset).
     pub fn for_data_dir(data_dir: Option<&Path>) -> Self {
         let writeback_headroom = if cfg!(target_os = "linux") {
             DEFAULT_LINUX_WRITEBACK_HEADROOM_BYTES
         } else {
             0
         };
-        let (floor, free_fn): (u64, LocalFreeBytesFn) = match data_dir {
+        let (floor, free_fn, ttl): (u64, LocalFreeBytesFn, u64) = match data_dir {
             Some(dir) => {
                 let floor = local_fs_stats(dir)
                     .map(|s| compute_host_free_floor_bytes(s.total_bytes))
@@ -162,21 +176,40 @@ impl SpaceBudget {
                 (
                     floor,
                     Arc::new(move || local_available_bytes(&path).unwrap_or(u64::MAX)),
+                    STATFS_FREE_CACHE_TTL_NS,
                 )
             }
-            None => (DEFAULT_ENOSPC_FLOOR_BYTES, Arc::new(|| u64::MAX)),
+            None => (DEFAULT_ENOSPC_FLOOR_BYTES, Arc::new(|| u64::MAX), 0),
         };
-        Self::new(
+        let mut budget = Self::new(
             DEFAULT_VIRTUAL_CAPACITY_BYTES,
             floor,
             writeback_headroom,
             free_fn,
-        )
+        );
+        budget.cache_ttl_ns = ttl;
+        budget
     }
 
     /// Configured local `ENOSPC` safety floor in bytes.
     pub const fn enospc_floor_bytes(&self) -> u64 {
         self.enospc_floor_bytes
+    }
+
+    #[inline]
+    fn probe_local_free_bytes(&self) -> u64 {
+        if self.cache_ttl_ns == 0 {
+            return (self.local_free_bytes)();
+        }
+        let now_ns = self.epoch_start.elapsed().as_nanos() as u64;
+        let last_ns = self.cached_at_ns.load(Ordering::Acquire);
+        if last_ns != 0 && now_ns.saturating_sub(last_ns) < self.cache_ttl_ns {
+            return self.cached_free_bytes.load(Ordering::Relaxed);
+        }
+        let fresh = (self.local_free_bytes)();
+        self.cached_free_bytes.store(fresh, Ordering::Relaxed);
+        self.cached_at_ns.store(now_ns.max(1), Ordering::Release);
+        fresh
     }
 
     /// Returns `true` when the local cache filesystem is at or below
@@ -185,7 +218,7 @@ impl SpaceBudget {
         let effective_floor = self
             .enospc_floor_bytes
             .saturating_add(self.writeback_headroom_bytes);
-        (self.local_free_bytes)() <= effective_floor
+        self.probe_local_free_bytes() <= effective_floor
     }
 
     /// Adjust `Vfs::statfs` output to report virtual capacity (`1 PiB` default) while
@@ -250,7 +283,7 @@ pub struct BottomlessFs {
     /// 64-shard per-inode lock serializing `FUSE_WRITE_CACHE` mtime preservation against
     /// concurrent `FUSE_SETATTR(mtime)` under Linux `FUSE_WRITEBACK_CACHE`.
     mtime_locks: [Mutex<()>; WRITE_GEN_SHARDS],
-    parent_map: Mutex<HashMap<InodeId, InodeId>>,
+    parent_map: [RwLock<HashMap<InodeId, InodeId>>; WRITE_GEN_SHARDS],
     space_budget: SpaceBudget,
     mount_uid: u32,
     mount_gid: u32,
@@ -285,7 +318,7 @@ impl BottomlessFs {
         clock: Arc<dyn Clock>,
         config: MountConfig,
     ) -> Result<Self, MountError> {
-        let remote_threads = config.remote_worker_threads.clamp(2, 4);
+        let remote_threads = config.remote_worker_threads.clamp(2, 8);
         let remote_rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(remote_threads)
             .thread_name("bottomless-remote")
@@ -301,8 +334,11 @@ impl BottomlessFs {
         let mount_uid = unsafe { libc::geteuid() };
         let mount_gid = unsafe { libc::getegid() };
 
-        let mut parents = HashMap::new();
-        parents.insert(ROOT_INODE, ROOT_INODE);
+        let parent_map: [RwLock<HashMap<InodeId, InodeId>>; WRITE_GEN_SHARDS] =
+            std::array::from_fn(|_| RwLock::new(HashMap::new()));
+        parent_map[WriteGenTracker::shard_index(ROOT_INODE)]
+            .write()
+            .insert(ROOT_INODE, ROOT_INODE);
 
         // Wire `remote_rt`'s persistent handle into `Vfs` so inline cached/hydrated reads on
         // `fuser-{i}` OS threads can still spawn background sequential prefetch onto `remote_rt`.
@@ -314,7 +350,7 @@ impl BottomlessFs {
             remote_rt: RemoteRuntime::new(remote_rt),
             write_gen_tracker: WriteGenTracker::new(),
             mtime_locks: std::array::from_fn(|_| Mutex::new(())),
-            parent_map: Mutex::new(parents),
+            parent_map,
             space_budget,
             mount_uid,
             mount_gid,
@@ -414,13 +450,19 @@ impl BottomlessFs {
         }
     }
 
+    #[inline]
     fn record_parent(&self, child: InodeId, parent: InodeId) {
-        self.parent_map.lock().insert(child, parent);
+        let shard = &self.parent_map[WriteGenTracker::shard_index(child)];
+        if shard.read().get(&child).copied() == Some(parent) {
+            return;
+        }
+        shard.write().insert(child, parent);
     }
 
+    #[inline]
     fn parent_of(&self, inode: InodeId) -> InodeId {
-        self.parent_map
-            .lock()
+        self.parent_map[WriteGenTracker::shard_index(inode)]
+            .read()
             .get(&inode)
             .copied()
             .unwrap_or(ROOT_INODE)
@@ -469,15 +511,22 @@ impl Filesystem for BottomlessFs {
             | InitFlags::FUSE_READDIRPLUS_AUTO
             | InitFlags::FUSE_ASYNC_READ
             | InitFlags::FUSE_ASYNC_DIO
+            | InitFlags::FUSE_BIG_WRITES
+            | InitFlags::FUSE_MAX_PAGES
             | InitFlags::FUSE_CACHE_SYMLINKS
+            | InitFlags::FUSE_NO_OPENDIR_SUPPORT
             | InitFlags::FUSE_FLOCK_LOCKS
             | InitFlags::FUSE_POSIX_LOCKS
             | InitFlags::FUSE_ATOMIC_O_TRUNC
             | InitFlags::FUSE_PARALLEL_DIROPS;
 
-        // Never negotiate FUSE_WRITEBACK_CACHE on macOS.
+        // Never negotiate FUSE_WRITEBACK_CACHE on macOS; enable concurrent per-node ops
+        // (`FUSE_NODE_RWLOCK`), large writes (`FUSE_BIG_WRITES`), and `FUSE_FILE_OPS`.
         #[cfg(target_os = "macos")]
         let desired = InitFlags::FUSE_ASYNC_READ
+            | InitFlags::FUSE_BIG_WRITES
+            | InitFlags::FUSE_FILE_OPS
+            | InitFlags::FUSE_NODE_RWLOCK
             | InitFlags::FUSE_FLOCK_LOCKS
             | InitFlags::FUSE_POSIX_LOCKS
             | InitFlags::FUSE_ATOMIC_O_TRUNC;
@@ -506,7 +555,9 @@ impl Filesystem for BottomlessFs {
         let inode = InodeId(ino.0);
         self.write_gen_tracker.forget(inode);
         if inode != ROOT_INODE {
-            self.parent_map.lock().remove(&inode);
+            self.parent_map[WriteGenTracker::shard_index(inode)]
+                .write()
+                .remove(&inode);
         }
     }
 
@@ -917,8 +968,14 @@ impl Filesystem for BottomlessFs {
                     }
                 }
                 self.record_parent(attr.inode, parent_id);
-                self.write_gen_tracker
-                    .record(attr.inode, opened.write_generation);
+                let keep_cache = self
+                    .write_gen_tracker
+                    .should_keep_cache(attr.inode, opened.write_generation);
+                let open_flags = if keep_cache {
+                    FopenFlags::FOPEN_KEEP_CACHE
+                } else {
+                    FopenFlags::empty()
+                };
                 let fuse_attr = self.fuse_attr(&attr);
                 reply.created_with_ttls(
                     &self.attr_ttl,
@@ -926,7 +983,7 @@ impl Filesystem for BottomlessFs {
                     &fuse_attr,
                     Generation(attr.generation),
                     FuseFileHandle(opened.fh.0),
-                    FopenFlags::empty(),
+                    open_flags,
                 );
             }
             Err(err) => reply.error(vfs_error_to_errno(&err)),
@@ -1333,6 +1390,14 @@ impl Filesystem for BottomlessFs {
     }
 
     fn access(&self, _req: &Request, ino: INodeNo, mask: AccessFlags, reply: ReplyEmpty) {
+        // On macOS FSKit, returning `ENOSYS` on read-write mounts disables redundant `FUSE_ACCESS`
+        // RPC storms on every `stat`/`open`/`write`/`unlink` (saving 200-1000+ XPC round-trips per
+        // workload) while mutating ops still enforce `check_writable() -> EROFS`.
+        #[cfg(target_os = "macos")]
+        if !self.is_read_only() {
+            reply.error(Errno::ENOSYS);
+            return;
+        }
         match self.vfs.getattr(InodeId(ino.0)) {
             Ok(_) => {
                 if self.is_read_only() && mask.contains(AccessFlags::W_OK) {

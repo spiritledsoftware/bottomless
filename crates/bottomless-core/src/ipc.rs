@@ -773,22 +773,41 @@ impl VolumeIpcHandler {
             Some(format!("hydrating {total_chunks} chunks for {path}")),
         );
 
-        for (cid, raw_len) in to_hydrate {
+        // Process missing Chunks in coalesced batches (~16 MiB or 128 chunks per batch) so
+        // `Hydrator::hydrate_chunks` collapses same-Pack Chunks into minimal Range-GETs while
+        // still streaming progress and honoring cancellation promptly.
+        const HYDRATE_IPC_BATCH_MAX_CHUNKS: usize = 128;
+        const HYDRATE_IPC_BATCH_MAX_BYTES: u64 = 16 * 1024 * 1024;
+        let mut cursor = 0usize;
+        while cursor < to_hydrate.len() {
             if cancel.is_cancelled() {
                 return Err(IpcHandlerError::new("ECANCELED", "hydrate cancelled"));
+            }
+            let mut batch_cids = Vec::with_capacity(HYDRATE_IPC_BATCH_MAX_CHUNKS);
+            let mut batch_bytes = 0u64;
+            while cursor < to_hydrate.len() && batch_cids.len() < HYDRATE_IPC_BATCH_MAX_CHUNKS {
+                let (cid, raw_len) = to_hydrate[cursor];
+                if !batch_cids.is_empty()
+                    && batch_bytes.saturating_add(raw_len) > HYDRATE_IPC_BATCH_MAX_BYTES
+                {
+                    break;
+                }
+                batch_cids.push(cid);
+                batch_bytes = batch_bytes.saturating_add(raw_len);
+                cursor += 1;
             }
             let res = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => {
                     return Err(IpcHandlerError::new("ECANCELED", "hydrate cancelled"));
                 }
-                r = hydrator.hydrate_chunk(cid) => r,
+                r = hydrator.hydrate_chunks(&batch_cids) => r,
             };
             if let Err(err) = res {
                 return Err(IpcHandlerError::from_vfs(err.into_vfs_error()));
             }
-            chunks_hydrated += 1;
-            bytes_hydrated = bytes_hydrated.saturating_add(raw_len);
+            chunks_hydrated += batch_cids.len();
+            bytes_hydrated = bytes_hydrated.saturating_add(batch_bytes);
             progress.send(
                 "hydrate",
                 chunks_hydrated as u64,

@@ -9,7 +9,7 @@ use std::os::unix::fs::{FileExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 
 use lru::LruCache;
 use parking_lot::{Mutex, RwLock};
@@ -119,6 +119,107 @@ pub fn raise_rlimit_nofile() -> u64 {
     current
 }
 
+/// Default total RAM budget for the 64-shard in-memory hot `Chunk` data cache (`128 MiB`).
+pub const DEFAULT_CHUNK_DATA_CACHE_BYTES: usize = 128 * 1024 * 1024;
+
+/// Maximum individual `Chunk` size eligible for RAM caching (`2 MiB`).
+const MAX_CACHED_CHUNK_BYTES: usize = 2 * 1024 * 1024;
+
+struct DataShardInner {
+    cache: LruCache<ChunkId, Arc<[u8]>>,
+    bytes_used: usize,
+    evict_gen: u64,
+}
+
+/// 64-shard bounded in-memory LRU cache of immutable plaintext `Chunk` payloads (`Arc<[u8]>`).
+///
+/// Always evicted strictly BEFORE unlinking the corresponding `Chunk` file on disk so
+/// `bottomless evict` and LRU reclamation never serve stale RAM hits.
+struct ChunkDataCache {
+    shards: Box<[RwLock<DataShardInner>]>,
+    per_shard_budget: usize,
+    probe_counter: AtomicUsize,
+}
+
+impl ChunkDataCache {
+    fn with_budget(total_bytes: usize) -> Self {
+        let per_shard_budget = (total_bytes / FD_CACHE_SHARDS).max(MAX_CACHED_CHUNK_BYTES);
+        let shards = (0..FD_CACHE_SHARDS)
+            .map(|_| {
+                RwLock::new(DataShardInner {
+                    cache: LruCache::unbounded(),
+                    bytes_used: 0,
+                    evict_gen: 0,
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Self {
+            shards,
+            per_shard_budget,
+            probe_counter: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn shard_index(chunk_id: &ChunkId) -> usize {
+        (chunk_id.as_bytes()[0] as usize) & (FD_CACHE_SHARDS - 1)
+    }
+
+    #[inline]
+    fn generation(&self, chunk_id: &ChunkId) -> u64 {
+        self.shards[Self::shard_index(chunk_id)].read().evict_gen
+    }
+
+    #[inline]
+    fn get(&self, chunk_id: &ChunkId) -> Option<Arc<[u8]>> {
+        let shard = &self.shards[Self::shard_index(chunk_id)];
+        let tick = self.probe_counter.fetch_add(1, Ordering::Relaxed);
+        if (tick & 15) == 0
+            && let Some(mut guard) = shard.try_write()
+        {
+            return guard.cache.get(chunk_id).cloned();
+        }
+        shard.read().cache.peek(chunk_id).cloned()
+    }
+
+    fn put_if_gen(&self, chunk_id: ChunkId, data: Arc<[u8]>, expected_gen: Option<u64>) {
+        let len = data.len();
+        if len == 0 || len > MAX_CACHED_CHUNK_BYTES || len > self.per_shard_budget {
+            return;
+        }
+        let shard = &self.shards[Self::shard_index(&chunk_id)];
+        let mut guard = shard.write();
+        if let Some(exp) = expected_gen
+            && guard.evict_gen != exp
+        {
+            return;
+        }
+        if guard.cache.contains(&chunk_id) {
+            return;
+        }
+        while guard.bytes_used.saturating_add(len) > self.per_shard_budget {
+            if let Some((_, evicted)) = guard.cache.pop_lru() {
+                guard.bytes_used = guard.bytes_used.saturating_sub(evicted.len());
+            } else {
+                break;
+            }
+        }
+        guard.bytes_used = guard.bytes_used.saturating_add(len);
+        guard.cache.put(chunk_id, data);
+    }
+
+    #[inline]
+    fn evict(&self, chunk_id: &ChunkId) {
+        let shard = &self.shards[Self::shard_index(chunk_id)];
+        let mut guard = shard.write();
+        guard.evict_gen = guard.evict_gen.wrapping_add(1);
+        if let Some(removed) = guard.cache.pop(chunk_id) {
+            guard.bytes_used = guard.bytes_used.saturating_sub(removed.len());
+        }
+    }
+}
+
 struct FdShardInner {
     cache: LruCache<ChunkId, Arc<File>>,
     /// Monotonic eviction generation incremented on every `evict()` so a concurrent
@@ -133,6 +234,7 @@ type FdShard = RwLock<FdShardInner>;
 pub struct ChunkFdCache {
     shards: Box<[FdShard]>,
     total_capacity: usize,
+    probe_counter: AtomicUsize,
 }
 
 impl std::fmt::Debug for ChunkFdCache {
@@ -161,6 +263,7 @@ impl ChunkFdCache {
         Self {
             shards,
             total_capacity: per_shard * FD_CACHE_SHARDS,
+            probe_counter: AtomicUsize::new(0),
         }
     }
 
@@ -179,10 +282,17 @@ impl ChunkFdCache {
         shard.read().cache.contains(chunk_id)
     }
 
-    /// Return a cached read-only `File` handle for `chunk_id`, opening `path` on cache miss.
-    pub fn get_or_open(&self, chunk_id: &ChunkId, path: &Path) -> io::Result<Arc<File>> {
+    /// Return a cached read-only `File` handle for `chunk_id`, invoking `make_path` and opening
+    /// the file only on cache miss (zero path allocation on FD cache hit).
+    pub fn get_or_open_with<F>(&self, chunk_id: &ChunkId, make_path: F) -> io::Result<Arc<File>>
+    where
+        F: FnOnce() -> PathBuf,
+    {
         let shard = &self.shards[Self::shard_index(chunk_id)];
-        let seen_gen = if let Some(mut guard) = shard.try_write() {
+        let tick = self.probe_counter.fetch_add(1, Ordering::Relaxed);
+        let seen_gen = if (tick & 15) == 0
+            && let Some(mut guard) = shard.try_write()
+        {
             if let Some(file) = guard.cache.get(chunk_id) {
                 return Ok(file.clone());
             }
@@ -195,7 +305,8 @@ impl ChunkFdCache {
             guard.evict_gen
         };
 
-        let opened = Arc::new(File::open(path)?);
+        let path = make_path();
+        let opened = Arc::new(File::open(&path)?);
         let mut guard = shard.write();
         if let Some(existing) = guard.cache.get(chunk_id) {
             return Ok(existing.clone());
@@ -206,6 +317,26 @@ impl ChunkFdCache {
             guard.cache.put(*chunk_id, opened.clone());
         }
         Ok(opened)
+    }
+
+    /// Return a cached read-only `File` handle for `chunk_id`, opening `path` on cache miss.
+    pub fn get_or_open(&self, chunk_id: &ChunkId, path: &Path) -> io::Result<Arc<File>> {
+        self.get_or_open_with(chunk_id, || path.to_path_buf())
+    }
+
+    /// Perform a positional `pread` on a cached `Chunk` file, computing the path lazily on miss.
+    pub fn read_at_with<F>(
+        &self,
+        chunk_id: &ChunkId,
+        make_path: F,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> io::Result<usize>
+    where
+        F: FnOnce() -> PathBuf,
+    {
+        let file = self.get_or_open_with(chunk_id, make_path)?;
+        file.read_at(buf, offset)
     }
 
     /// Perform a positional `pread` on a cached `Chunk` file.
@@ -301,6 +432,10 @@ pub struct LocalCache {
     tmp_dir: PathBuf,
     work_dir: PathBuf,
     fd_cache: ChunkFdCache,
+    /// 64-shard bounded in-memory LRU cache of immutable plaintext `Chunk` payloads.
+    data_cache: ChunkDataCache,
+    /// 256-entry bitmap avoiding repeated `stat()` syscalls for `chunks/<ab>` bucket dirs.
+    bucket_created: Box<[AtomicBool; 256]>,
     /// 64-shard active-read refcounts spanning ONLY active `pread`/read calls (DESIGN.md §6).
     open_chunk_refs: Box<[RwLock<HashMap<ChunkId, usize>>]>,
     local_db: Mutex<Connection>,
@@ -345,6 +480,12 @@ impl LocalCache {
 
         let local_db = ensure_local_db(&data_dir.join("local.db"), now_ns)
             .map_err(|e| VfsError::Io(format!("open local.db failed: {e}")))?;
+        // Cache index tables (`local_chunks`, `active_write_files`) are reconciled from disk and
+        // `meta.db` on mount, so run them under `PRAGMA synchronous = NORMAL` while bracketing
+        // `local_state` durability mutations with `PRAGMA synchronous = FULL` via `with_full_sync`.
+        local_db
+            .execute_batch("PRAGMA synchronous = NORMAL;")
+            .map_err(|e| VfsError::Io(format!("configure local.db sync mode failed: {e}")))?;
 
         let open_chunk_refs = (0..FD_CACHE_SHARDS)
             .map(|_| RwLock::new(HashMap::new()))
@@ -354,6 +495,12 @@ impl LocalCache {
             .map(|_| Mutex::new(HashMap::new()))
             .collect::<Vec<_>>()
             .into_boxed_slice();
+        let bucket_created: Box<[AtomicBool; 256]> = (0..256)
+            .map(|_| AtomicBool::new(false))
+            .collect::<Vec<_>>()
+            .into_boxed_slice()
+            .try_into()
+            .expect("256 entries");
 
         Ok(Self {
             data_dir: data_dir.to_path_buf(),
@@ -361,6 +508,8 @@ impl LocalCache {
             tmp_dir,
             work_dir,
             fd_cache,
+            data_cache: ChunkDataCache::with_budget(DEFAULT_CHUNK_DATA_CACHE_BYTES),
+            bucket_created,
             open_chunk_refs,
             local_db: Mutex::new(local_db),
             in_flight_writes: Arc::new(Mutex::new(HashMap::new())),
@@ -475,6 +624,40 @@ impl LocalCache {
         self.chunks_dir.join(&hex_id[..2]).join(&hex_id)
     }
 
+    #[inline]
+    fn ensure_bucket_dir(&self, bucket: u8, bucket_dir: &Path) -> Result<(), VfsError> {
+        if self.bucket_created[bucket as usize].load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        fs::create_dir_all(bucket_dir).map_err(|e| {
+            VfsError::Io(format!(
+                "failed to create chunk bucket {}: {e}",
+                bucket_dir.display()
+            ))
+        })?;
+        self.bucket_created[bucket as usize].store(true, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Execute a `local_state` mutation under `PRAGMA synchronous = FULL`, then restore `NORMAL`.
+    fn with_full_sync<T>(
+        &self,
+        f: impl FnOnce(&Connection) -> Result<T, VfsError>,
+    ) -> Result<T, VfsError> {
+        let conn = self.local_db.lock();
+        conn.execute_batch("PRAGMA synchronous = FULL;")
+            .map_err(|e| VfsError::Io(format!("enable local.db synchronous=FULL failed: {e}")))?;
+        let res = f(&conn);
+        let _ = conn.execute_batch("PRAGMA synchronous = NORMAL;");
+        res
+    }
+
+    /// Return a cloned `Arc<[u8]>` if `chunk_id`'s immutable plaintext is hot in RAM.
+    #[inline]
+    pub fn get_cached_chunk_arc(&self, chunk_id: &ChunkId) -> Option<Arc<[u8]>> {
+        self.data_cache.get(chunk_id)
+    }
+
     /// Write a batch of `Dirty Chunks` atomically as immutable `0400` files into the 256-bucket
     /// `Local Cache`, skipping chunks that already exist on disk (local deduplication), issuing
     /// batched syncs, and recording rows in `local.db`'s `local_chunks`.
@@ -491,38 +674,34 @@ impl LocalCache {
         }
 
         let mut seen = HashSet::with_capacity(chunks.len());
-        let mut pending_syncs: Vec<(File, PathBuf, PathBuf, ChunkId, u64)> = Vec::new();
-        let mut touched_buckets: HashSet<PathBuf> = HashSet::new();
-        let mut db_records: Vec<(ChunkId, u64)> = Vec::new();
-
+        let mut unique_chunks: Vec<(ChunkId, &[u8])> = Vec::with_capacity(chunks.len());
         for &(chunk_id, data) in chunks {
-            if !seen.insert(chunk_id) {
-                continue;
+            if seen.insert(chunk_id) {
+                unique_chunks.push((chunk_id, data));
             }
+        }
+
+        let unique_ids: Vec<ChunkId> = unique_chunks.iter().map(|(cid, _)| *cid).collect();
+        let _in_flight_guard = self.acquire_in_flight_chunks(&unique_ids);
+
+        let pid = std::process::id();
+        let write_one = |chunk_id: ChunkId,
+                         data: &[u8]|
+         -> Result<(ChunkId, u64, bool, Option<PathBuf>), VfsError> {
             let dst_path = self.chunk_path(&chunk_id);
             if dst_path.exists() {
                 // Content-addressed local deduplication: immutable file already on disk.
-                db_records.push((chunk_id, data.len() as u64));
-                continue;
+                return Ok((chunk_id, data.len() as u64, false, None));
             }
 
+            let bucket = chunk_id.as_bytes()[0];
             let bucket_dir = dst_path.parent().expect("chunk_path has bucket parent");
-            if !bucket_dir.exists() {
-                fs::create_dir_all(bucket_dir).map_err(|e| {
-                    VfsError::Io(format!(
-                        "failed to create chunk bucket {}: {e}",
-                        bucket_dir.display()
-                    ))
-                })?;
-            }
-            touched_buckets.insert(bucket_dir.to_path_buf());
+            self.ensure_bucket_dir(bucket, bucket_dir)?;
 
             let seq = self.tmp_seq.fetch_add(1, Ordering::Relaxed);
-            let tmp_path = self.tmp_dir.join(format!(
-                "{}-{}-{seq}.tmp",
-                chunk_id.to_hex(),
-                std::process::id()
-            ));
+            let tmp_path = self
+                .tmp_dir
+                .join(format!("{}-{pid}-{seq}.tmp", chunk_id.to_hex()));
 
             let mut file = OpenOptions::new()
                 .write(true)
@@ -543,12 +722,6 @@ impl LocalCache {
                 return Err(VfsError::Io(format!("chmod 0400 chunk file failed: {e}")));
             }
 
-            pending_syncs.push((file, tmp_path, dst_path, chunk_id, data.len() as u64));
-        }
-
-        // Batched sync + atomic rename pass.
-        let written = pending_syncs.len();
-        for (file, tmp_path, dst_path, chunk_id, len) in pending_syncs {
             if let Err(e) = sync_chunk_file(&file, sync_mode) {
                 drop(file);
                 let _ = fs::remove_file(&tmp_path);
@@ -565,14 +738,95 @@ impl LocalCache {
                     }
                 }
             }
-            db_records.push((chunk_id, len));
+
+            let bucket_out = if sync_mode == ChunkSyncMode::Full {
+                Some(bucket_dir.to_path_buf())
+            } else {
+                None
+            };
+            Ok((chunk_id, data.len() as u64, true, bucket_out))
+        };
+
+        let worker_count = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(unique_chunks.len())
+            .min(8);
+
+        type DirtyWriteOutcome = (ChunkId, u64, bool, Option<PathBuf>);
+        let outcomes: Vec<DirtyWriteOutcome> = if worker_count >= 2 && unique_chunks.len() >= 8 {
+            let group_size = unique_chunks.len().div_ceil(worker_count);
+            let results: Vec<Result<Vec<DirtyWriteOutcome>, VfsError>> = std::thread::scope(|s| {
+                let write_one_ref = &write_one;
+                let handles: Vec<_> = unique_chunks
+                    .chunks(group_size)
+                    .map(|slice| {
+                        s.spawn(move || {
+                            let mut local = Vec::with_capacity(slice.len());
+                            for &(cid, data) in slice {
+                                local.push(write_one_ref(cid, data)?);
+                            }
+                            Ok(local)
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("dirty chunk writer panicked"))
+                    .collect()
+            });
+            let mut flat = Vec::with_capacity(unique_chunks.len());
+            for group in results {
+                flat.extend(group?);
+            }
+            flat
+        } else {
+            let mut flat = Vec::with_capacity(unique_chunks.len());
+            for &(cid, data) in &unique_chunks {
+                flat.push(write_one(cid, data)?);
+            }
+            flat
+        };
+
+        let mut written = 0usize;
+        let mut touched_buckets: HashSet<PathBuf> = HashSet::new();
+        let mut db_records: Vec<(ChunkId, u64)> = Vec::with_capacity(outcomes.len());
+        for (cid, len, did_write, bucket_opt) in outcomes {
+            if did_write {
+                written += 1;
+            }
+            if let Some(bucket) = bucket_opt {
+                touched_buckets.insert(bucket);
+            }
+            db_records.push((cid, len));
         }
 
-        // Sync touched bucket directories on full durability seals.
-        if sync_mode == ChunkSyncMode::Full {
-            for bucket in touched_buckets {
-                if let Ok(dir_file) = File::open(&bucket) {
+        // Sync touched bucket directories on full durability seals (parallelized when many buckets).
+        if sync_mode == ChunkSyncMode::Full && !touched_buckets.is_empty() {
+            let sync_bucket_dir = |bucket: &Path| {
+                if let Ok(dir_file) = File::open(bucket) {
+                    #[cfg(target_os = "macos")]
+                    let _ = dir_file.sync_data();
+                    #[cfg(not(target_os = "macos"))]
                     let _ = dir_file.sync_all();
+                }
+            };
+            let buckets: Vec<PathBuf> = touched_buckets.into_iter().collect();
+            if buckets.len() >= 4 {
+                let dir_workers = worker_count.min(buckets.len());
+                let group_size = buckets.len().div_ceil(dir_workers);
+                std::thread::scope(|s| {
+                    for slice in buckets.chunks(group_size) {
+                        s.spawn(move || {
+                            for bucket in slice {
+                                sync_bucket_dir(bucket);
+                            }
+                        });
+                    }
+                });
+            } else {
+                for bucket in buckets {
+                    sync_bucket_dir(&bucket);
                 }
             }
         }
@@ -609,6 +863,12 @@ impl LocalCache {
             }
             tx.commit()
                 .map_err(|e| VfsError::Io(format!("local.db commit failed: {e}")))?;
+        }
+
+        // Populate the hot RAM cache strictly AFTER `local.db` commits while `_in_flight_guard`
+        // prevents concurrent eviction/deletion.
+        for &(cid, data) in &unique_chunks {
+            self.data_cache.put_if_gen(cid, Arc::from(data), None);
         }
 
         if newly_inserted_dirty_bytes > 0
@@ -666,6 +926,8 @@ impl LocalCache {
         if in_flight.contains_key(chunk_id) {
             return Ok(false);
         }
+        let ref_shard = &self.open_chunk_refs[Self::ref_shard_index(chunk_id)];
+        let _refs_guard = ref_shard.write();
         let conn = self.local_db.lock();
         let tracked: Option<i64> = conn
             .query_row(
@@ -678,6 +940,7 @@ impl LocalCache {
         if tracked.is_some() {
             return Ok(false);
         }
+        self.data_cache.evict(chunk_id);
         self.fd_cache.evict(chunk_id);
         let path = self.chunk_path(chunk_id);
         match fs::remove_file(&path) {
@@ -688,6 +951,195 @@ impl LocalCache {
                 path.display()
             ))),
         }
+    }
+
+    /// Atomically write a batch of Clean (remotely backed, hydrated) `Chunks` as immutable `0400`
+    /// files without `fsync` (DESIGN.md §6), populate the hot RAM chunk cache, and record all rows
+    /// in a single `local.db` transaction verified against `expected_pin_sync_gen`.
+    ///
+    /// Returns `Ok(None)` if a concurrent Pin/Unpin bumped `pin_sync_gen` before the transaction
+    /// committed (leaving written files safe to retry under the refreshed pin flags), or
+    /// `Ok(Some(newly_inserted_count))` on commit.
+    pub fn write_clean_chunks_batch_if_pin_gen_matches(
+        &self,
+        chunks: &[(ChunkId, Arc<[u8]>, bool)],
+        expected_pin_sync_gen: Option<u64>,
+        now_ns: i64,
+    ) -> Result<Option<usize>, VfsError> {
+        if chunks.is_empty() {
+            return Ok(Some(0));
+        }
+
+        let mut unique_ids = Vec::with_capacity(chunks.len());
+        let mut seen = HashSet::with_capacity(chunks.len());
+        let mut unique_items: Vec<(ChunkId, &Arc<[u8]>, bool)> = Vec::with_capacity(chunks.len());
+        for (cid, data, is_pinned) in chunks {
+            if seen.insert(*cid) {
+                unique_ids.push(*cid);
+                unique_items.push((*cid, data, *is_pinned));
+            }
+        }
+
+        let _in_flight_guard = self.acquire_in_flight_chunks(&unique_ids);
+        let pid = std::process::id();
+
+        let write_one = |chunk_id: ChunkId, data: &Arc<[u8]>| -> Result<(), VfsError> {
+            let dst_path = self.chunk_path(&chunk_id);
+            if !dst_path.exists() {
+                let bucket = chunk_id.as_bytes()[0];
+                let bucket_dir = dst_path.parent().expect("chunk_path has bucket parent");
+                self.ensure_bucket_dir(bucket, bucket_dir)?;
+
+                let seq = self.tmp_seq.fetch_add(1, Ordering::Relaxed);
+                let tmp_path = self
+                    .tmp_dir
+                    .join(format!("hyd-{}-{pid}-{seq}.tmp", chunk_id.to_hex()));
+
+                let mut file = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&tmp_path)
+                    .map_err(|e| VfsError::Io(format!("create temp clean chunk failed: {e}")))?;
+
+                if let Err(e) = file.write_all(data) {
+                    drop(file);
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(VfsError::Io(format!("write temp clean chunk failed: {e}")));
+                }
+                if let Err(e) = file.set_permissions(fs::Permissions::from_mode(0o400)) {
+                    drop(file);
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(VfsError::Io(format!("chmod 0400 clean chunk failed: {e}")));
+                }
+                drop(file);
+
+                match fs::rename(&tmp_path, &dst_path) {
+                    Ok(()) => {}
+                    Err(e) => {
+                        let _ = fs::remove_file(&tmp_path);
+                        if !dst_path.exists() {
+                            return Err(VfsError::Io(format!("rename clean chunk failed: {e}")));
+                        }
+                    }
+                }
+            }
+            Ok(())
+        };
+
+        let worker_count = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(unique_items.len())
+            .min(8);
+
+        if worker_count >= 2 && unique_items.len() >= 8 {
+            let group_size = unique_items.len().div_ceil(worker_count);
+            let results: Vec<Result<(), VfsError>> = std::thread::scope(|s| {
+                let write_one_ref = &write_one;
+                let handles: Vec<_> = unique_items
+                    .chunks(group_size)
+                    .map(|slice| {
+                        s.spawn(move || {
+                            for &(cid, data, _) in slice {
+                                write_one_ref(cid, data)?;
+                            }
+                            Ok(())
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("clean chunk writer panicked"))
+                    .collect()
+            });
+            for r in results {
+                r?;
+            }
+        } else {
+            for &(cid, data, _) in &unique_items {
+                write_one(cid, data)?;
+            }
+        }
+
+        let mut added_unpinned: u64 = 0;
+        let mut added_pinned: u64 = 0;
+        let mut inserted = 0usize;
+        let mut already_present: Vec<ChunkId> = Vec::new();
+        {
+            let mut conn = self.local_db.lock();
+            if let Some(expected_gen) = expected_pin_sync_gen {
+                let current_gen: i64 = conn
+                    .query_row(
+                        "SELECT pin_sync_gen FROM local_state WHERE id = 1",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| VfsError::Io(format!("query pin_sync_gen failed: {e}")))?;
+                if current_gen.max(0) as u64 != expected_gen {
+                    return Ok(None);
+                }
+            }
+            let tx = conn
+                .transaction()
+                .map_err(|e| VfsError::Io(format!("local.db begin clean batch failed: {e}")))?;
+            {
+                let mut stmt = tx
+                    .prepare_cached(
+                        "INSERT OR IGNORE INTO local_chunks
+                         (chunk_id, disk_bytes, state, is_pinned, last_access_ns, dirty_since_ns)
+                         VALUES (?1, ?2, ?3, ?4, ?5, NULL)",
+                    )
+                    .map_err(|e| {
+                        VfsError::Io(format!("local.db prepare clean batch failed: {e}"))
+                    })?;
+                for &(cid, data, is_pinned) in &unique_items {
+                    let disk_bytes = data.len() as u64;
+                    let changed = stmt
+                        .execute(params![
+                            cid.as_bytes().as_slice(),
+                            disk_bytes as i64,
+                            LOCAL_CHUNK_STATE_CLEAN,
+                            i64::from(is_pinned),
+                            now_ns,
+                        ])
+                        .map_err(|e| {
+                            VfsError::Io(format!("local.db insert clean batch failed: {e}"))
+                        })?;
+                    if changed > 0 {
+                        inserted += 1;
+                        if is_pinned {
+                            added_pinned = added_pinned.saturating_add(disk_bytes);
+                        } else {
+                            added_unpinned = added_unpinned.saturating_add(disk_bytes);
+                        }
+                    } else {
+                        already_present.push(cid);
+                    }
+                }
+            }
+            tx.commit()
+                .map_err(|e| VfsError::Io(format!("local.db commit clean batch failed: {e}")))?;
+        }
+
+        // Populate the hot RAM cache strictly AFTER `pin_sync_gen` verification and `local.db`
+        // commit succeed (still protected by `_in_flight_guard`).
+        for &(cid, data, _) in &unique_items {
+            self.data_cache.put_if_gen(cid, data.clone(), None);
+        }
+
+        if let Some(sm) = self.space_manager() {
+            if added_unpinned > 0 {
+                sm.add_clean(added_unpinned, false);
+            }
+            if added_pinned > 0 {
+                sm.add_clean(added_pinned, true);
+            }
+        }
+        for cid in already_present {
+            self.record_chunk_access(cid, now_ns);
+        }
+        Ok(Some(inserted))
     }
 
     fn write_clean_chunk_inner(
@@ -703,15 +1155,9 @@ impl LocalCache {
         let _in_flight_guard = self.acquire_in_flight_chunks(&[chunk_id]);
 
         if !dst_path.exists() {
+            let bucket = chunk_id.as_bytes()[0];
             let bucket_dir = dst_path.parent().expect("chunk_path has bucket parent");
-            if !bucket_dir.exists() {
-                fs::create_dir_all(bucket_dir).map_err(|e| {
-                    VfsError::Io(format!(
-                        "failed to create chunk bucket {}: {e}",
-                        bucket_dir.display()
-                    ))
-                })?;
-            }
+            self.ensure_bucket_dir(bucket, bucket_dir)?;
 
             let seq = self.tmp_seq.fetch_add(1, Ordering::Relaxed);
             let tmp_path = self.tmp_dir.join(format!(
@@ -765,20 +1211,26 @@ impl LocalCache {
                     return Ok(None);
                 }
             }
-            conn.execute(
-                "INSERT OR IGNORE INTO local_chunks
-                 (chunk_id, disk_bytes, state, is_pinned, last_access_ns, dirty_since_ns)
-                 VALUES (?1, ?2, ?3, ?4, ?5, NULL)",
-                params![
-                    chunk_id.as_bytes().as_slice(),
-                    disk_bytes as i64,
-                    LOCAL_CHUNK_STATE_CLEAN,
-                    i64::from(is_pinned),
-                    now_ns,
-                ],
-            )
+            let mut stmt = conn
+                .prepare_cached(
+                    "INSERT OR IGNORE INTO local_chunks
+                     (chunk_id, disk_bytes, state, is_pinned, last_access_ns, dirty_since_ns)
+                     VALUES (?1, ?2, ?3, ?4, ?5, NULL)",
+                )
+                .map_err(|e| VfsError::Io(format!("local.db prepare clean chunk failed: {e}")))?;
+            stmt.execute(params![
+                chunk_id.as_bytes().as_slice(),
+                disk_bytes as i64,
+                LOCAL_CHUNK_STATE_CLEAN,
+                i64::from(is_pinned),
+                now_ns,
+            ])
             .map_err(|e| VfsError::Io(format!("local.db insert clean chunk failed: {e}")))?
         };
+
+        // Populate the hot RAM cache strictly AFTER `pin_sync_gen` verification and `local.db`
+        // insert succeed (still protected by `_in_flight_guard`).
+        self.data_cache.put_if_gen(chunk_id, Arc::from(data), None);
 
         if changed > 0 {
             if let Some(sm) = self.space_manager() {
@@ -883,14 +1335,33 @@ impl LocalCache {
         buf: &mut [u8],
         now_ns: i64,
     ) -> Result<bool, VfsError> {
+        if let Some(cached) = self.data_cache.get(chunk_id) {
+            let start = offset as usize;
+            let end = start.saturating_add(buf.len());
+            if end <= cached.len() {
+                buf.copy_from_slice(&cached[start..end]);
+                self.record_chunk_access(*chunk_id, now_ns);
+                return Ok(true);
+            }
+        }
+
         let _read_guard = self.acquire_chunk_read_guard(*chunk_id);
-        let path = self.chunk_path(chunk_id);
+        let file = match self
+            .fd_cache
+            .get_or_open_with(chunk_id, || self.chunk_path(chunk_id))
+        {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => {
+                return Err(VfsError::Io(format!(
+                    "open chunk {} failed: {e}",
+                    chunk_id.to_hex()
+                )));
+            }
+        };
         let mut filled = 0usize;
         while filled < buf.len() {
-            match self
-                .fd_cache
-                .read_at(chunk_id, &path, offset + filled as u64, &mut buf[filled..])
-            {
+            match file.read_at(&mut buf[filled..], offset + filled as u64) {
                 Ok(0) => {
                     return Err(VfsError::Io(format!(
                         "unexpected EOF reading chunk {} at offset {}",
@@ -899,7 +1370,6 @@ impl LocalCache {
                     )));
                 }
                 Ok(n) => filled += n,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
                 Err(e) => {
                     return Err(VfsError::Io(format!(
                         "read chunk {} failed: {e}",
@@ -921,13 +1391,24 @@ impl LocalCache {
         offset: u64,
         buf: &mut [u8],
     ) -> Result<(), VfsError> {
+        if let Some(cached) = self.data_cache.get(chunk_id) {
+            let start = offset as usize;
+            let end = start.saturating_add(buf.len());
+            if end <= cached.len() {
+                buf.copy_from_slice(&cached[start..end]);
+                return Ok(());
+            }
+        }
+
         let _read_guard = self.acquire_chunk_read_guard(*chunk_id);
-        let path = self.chunk_path(chunk_id);
+        let file = self
+            .fd_cache
+            .get_or_open_with(chunk_id, || self.chunk_path(chunk_id))
+            .map_err(|e| VfsError::Io(format!("read chunk {} failed: {e}", chunk_id.to_hex())))?;
         let mut filled = 0usize;
         while filled < buf.len() {
-            let n = self
-                .fd_cache
-                .read_at(chunk_id, &path, offset + filled as u64, &mut buf[filled..])
+            let n = file
+                .read_at(&mut buf[filled..], offset + filled as u64)
                 .map_err(|e| {
                     VfsError::Io(format!("read chunk {} failed: {e}", chunk_id.to_hex()))
                 })?;
@@ -943,20 +1424,34 @@ impl LocalCache {
         Ok(())
     }
 
-    /// Read the full contents of a cached `Chunk` by opening a direct read-only FD (without
-    /// inserting into `ChunkFdCache` or holding any lock across I/O) and dropping the FD
-    /// immediately after reading. Returns `Ok(None)` if the chunk file was unlinked concurrently.
+    /// Read the full contents of a cached `Chunk` (serving from the hot RAM chunk cache when
+    /// available, or opening a direct read-only FD without inserting into `ChunkFdCache` or
+    /// holding any lock across I/O). Returns `Ok(None)` if the chunk file was unlinked concurrently.
     pub fn read_chunk_all(&self, chunk_id: &ChunkId) -> Result<Option<Vec<u8>>, VfsError> {
-        let path = self.chunk_path(chunk_id);
-        let file = match File::open(&path) {
-            Ok(f) => f,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => {
-                return Err(VfsError::Io(format!(
-                    "open chunk {} failed: {e}",
-                    chunk_id.to_hex()
-                )));
-            }
+        if let Some(cached) = self.data_cache.get(chunk_id) {
+            return Ok(Some(cached.as_ref().to_vec()));
+        }
+        // Hold a narrow active-read guard (blocking concurrent `evict_clean_chunk`) and capture
+        // `seen_gen` + `File::open` under `open_chunk_refs[shard].read()` so `delete_chunks_locked`
+        // / `remove_untracked_orphan_chunk` (`write()` across `data_cache.evict` + `remove_file`)
+        // cannot race and allow a stale RAM cache re-insertion of an unlinked Chunk.
+        let _read_guard = self.acquire_chunk_read_guard(*chunk_id);
+        let (seen_gen, file) = {
+            let ref_shard = &self.open_chunk_refs[Self::ref_shard_index(chunk_id)];
+            let _shard_read = ref_shard.read();
+            let seen_gen = self.data_cache.generation(chunk_id);
+            let path = self.chunk_path(chunk_id);
+            let file = match File::open(&path) {
+                Ok(f) => f,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => {
+                    return Err(VfsError::Io(format!(
+                        "open chunk {} failed: {e}",
+                        chunk_id.to_hex()
+                    )));
+                }
+            };
+            (seen_gen, file)
         };
         let len = file
             .metadata()
@@ -965,20 +1460,26 @@ impl LocalCache {
         let mut buf = vec![0u8; len];
         let mut filled = 0usize;
         while filled < len {
-            let n = file
-                .read_at(&mut buf[filled..], filled as u64)
-                .map_err(|e| {
-                    VfsError::Io(format!("pread chunk {} failed: {e}", chunk_id.to_hex()))
-                })?;
-            if n == 0 {
-                return Err(VfsError::Io(format!(
-                    "unexpected EOF reading chunk {} at offset {filled}",
-                    chunk_id.to_hex()
-                )));
+            match file.read_at(&mut buf[filled..], filled as u64) {
+                Ok(0) => {
+                    return Err(VfsError::Io(format!(
+                        "unexpected EOF reading chunk {} at offset {filled}",
+                        chunk_id.to_hex()
+                    )));
+                }
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    return Err(VfsError::Io(format!(
+                        "pread chunk {} failed: {e}",
+                        chunk_id.to_hex()
+                    )));
+                }
             }
-            filled += n;
         }
         drop(file);
+        self.data_cache
+            .put_if_gen(*chunk_id, Arc::from(buf.as_slice()), Some(seen_gen));
         Ok(Some(buf))
     }
 
@@ -1057,17 +1558,18 @@ impl LocalCache {
 
     /// Durably persist `needs_full_snapshot` in `local.db` (`PRAGMA synchronous = FULL`).
     pub fn set_needs_full_snapshot(&self, needs: bool) -> Result<(), VfsError> {
-        let conn = self.local_db.lock();
-        conn.execute(
-            "UPDATE local_state SET needs_full_snapshot = ?1 WHERE id = 1",
-            params![if needs { 1i64 } else { 0i64 }],
-        )
-        .map_err(|e| {
-            VfsError::Io(format!(
-                "update local_state.needs_full_snapshot failed: {e}"
-            ))
-        })?;
-        Ok(())
+        self.with_full_sync(|conn| {
+            conn.execute(
+                "UPDATE local_state SET needs_full_snapshot = ?1 WHERE id = 1",
+                params![if needs { 1i64 } else { 0i64 }],
+            )
+            .map_err(|e| {
+                VfsError::Io(format!(
+                    "update local_state.needs_full_snapshot failed: {e}"
+                ))
+            })?;
+            Ok(())
+        })
     }
 
     /// Reset WAL shipping cursor after a local `wal_checkpoint(TRUNCATE)` while keeping
@@ -1077,19 +1579,20 @@ impl LocalCache {
         &self,
         checkpoint_ts_ns: i64,
     ) -> Result<(), VfsError> {
-        let conn = self.local_db.lock();
-        conn.execute(
-            "UPDATE local_state
-             SET needs_full_snapshot = 1,
-                 last_shipped_frame = 0,
-                 last_shipped_wal_salt1 = 0,
-                 last_shipped_wal_salt2 = 0,
-                 last_checkpoint_ts_ns = MAX(last_checkpoint_ts_ns, ?1)
-             WHERE id = 1",
-            params![checkpoint_ts_ns],
-        )
-        .map_err(|e| VfsError::Io(format!("reset local_state WAL progress failed: {e}")))?;
-        Ok(())
+        self.with_full_sync(|conn| {
+            conn.execute(
+                "UPDATE local_state
+                 SET needs_full_snapshot = 1,
+                     last_shipped_frame = 0,
+                     last_shipped_wal_salt1 = 0,
+                     last_shipped_wal_salt2 = 0,
+                     last_checkpoint_ts_ns = MAX(last_checkpoint_ts_ns, ?1)
+                 WHERE id = 1",
+                params![checkpoint_ts_ns],
+            )
+            .map_err(|e| VfsError::Io(format!("reset local_state WAL progress failed: {e}")))?;
+            Ok(())
+        })
     }
 
     /// Durably advance the `.bwal` shipping cursor in `local.db` (`PRAGMA synchronous = FULL`)
@@ -1101,42 +1604,46 @@ impl LocalCache {
         salt1: u32,
         salt2: u32,
     ) -> Result<(), VfsError> {
-        let conn = self.local_db.lock();
-        conn.execute(
-            "UPDATE local_state
-             SET last_shipped_bwal_seq = ?1,
-                 last_shipped_frame = ?2,
-                 last_shipped_wal_salt1 = ?3,
-                 last_shipped_wal_salt2 = ?4
-             WHERE id = 1",
-            params![
-                bwal_seq as i64,
-                i64::from(last_frame),
-                i64::from(salt1),
-                i64::from(salt2),
-            ],
-        )
-        .map_err(|e| VfsError::Io(format!("advance local_state bwal progress failed: {e}")))?;
-        Ok(())
+        self.with_full_sync(|conn| {
+            conn.execute(
+                "UPDATE local_state
+                 SET last_shipped_bwal_seq = ?1,
+                     last_shipped_frame = ?2,
+                     last_shipped_wal_salt1 = ?3,
+                     last_shipped_wal_salt2 = ?4
+                 WHERE id = 1",
+                params![
+                    bwal_seq as i64,
+                    i64::from(last_frame),
+                    i64::from(salt1),
+                    i64::from(salt2),
+                ],
+            )
+            .map_err(|e| VfsError::Io(format!("advance local_state bwal progress failed: {e}")))?;
+            Ok(())
+        })
     }
 
     /// Durably clear `needs_full_snapshot = 0` and advance `active_snap_gen` in `local.db`
     /// (`PRAGMA synchronous = FULL`) ONLY AFTER `.manifest.json.enc` is durable remotely.
     pub fn complete_snapshot(&self, snap_gen: u64) -> Result<(), VfsError> {
-        let conn = self.local_db.lock();
-        conn.execute(
-            "UPDATE local_state
-             SET needs_full_snapshot = 0,
-                 active_snap_gen = ?1,
-                 last_shipped_bwal_seq = 0,
-                 last_shipped_frame = 0,
-                 last_shipped_wal_salt1 = 0,
-                 last_shipped_wal_salt2 = 0
-             WHERE id = 1",
-            params![snap_gen as i64],
-        )
-        .map_err(|e| VfsError::Io(format!("complete_snapshot local_state update failed: {e}")))?;
-        Ok(())
+        self.with_full_sync(|conn| {
+            conn.execute(
+                "UPDATE local_state
+                 SET needs_full_snapshot = 0,
+                     active_snap_gen = ?1,
+                     last_shipped_bwal_seq = 0,
+                     last_shipped_frame = 0,
+                     last_shipped_wal_salt1 = 0,
+                     last_shipped_wal_salt2 = 0
+                 WHERE id = 1",
+                params![snap_gen as i64],
+            )
+            .map_err(|e| {
+                VfsError::Io(format!("complete_snapshot local_state update failed: {e}"))
+            })?;
+            Ok(())
+        })
     }
 
     /// Synchronize `local_chunks` Clean/Dirty states in a single `local.db` transaction.
@@ -1560,7 +2067,8 @@ impl LocalCache {
                 _ => return Ok(None),
             };
 
-            // DESIGN.md §6: ALWAYS evict/close from FD cache BEFORE unlink()!
+            // DESIGN.md §6: ALWAYS evict/close from RAM + FD cache BEFORE unlink()!
+            self.data_cache.evict(chunk_id);
             self.fd_cache.evict(chunk_id);
             let path = self.chunk_path(chunk_id);
             match fs::remove_file(&path) {
@@ -1713,6 +2221,7 @@ impl LocalCache {
                             }
                         }
                         None => {
+                            self.data_cache.evict(&cid);
                             self.fd_cache.evict(&cid);
                             let _ = fs::remove_file(&path);
                             stats.orphans_removed += 1;
@@ -1862,7 +2371,8 @@ impl LocalCache {
             // open and re-insert an already-unlinked FD between `evict` and `remove_file`.
             let ref_shard = &self.open_chunk_refs[Self::ref_shard_index(chunk_id)];
             let _refs_guard = ref_shard.write();
-            // DESIGN.md §6: ALWAYS evict/close from FD cache BEFORE unlink()!
+            // DESIGN.md §6: ALWAYS evict/close from RAM + FD cache BEFORE unlink()!
+            self.data_cache.evict(chunk_id);
             self.fd_cache.evict(chunk_id);
             let path = self.chunk_path(chunk_id);
             match fs::remove_file(&path) {
@@ -1939,14 +2449,21 @@ impl LocalCache {
         stage_meta_json: Option<&str>,
     ) -> Result<(), VfsError> {
         let conn = self.local_db.lock();
-        conn.execute(
-            "INSERT INTO active_write_files (inode, rel_path, dirty_since_ns, stage_meta)
-             VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(inode) DO UPDATE SET
-                 rel_path = excluded.rel_path,
-                 stage_meta = excluded.stage_meta",
-            params![inode.0 as i64, rel_path, dirty_since_ns, stage_meta_json],
-        )
+        let mut stmt = conn
+            .prepare_cached(
+                "INSERT INTO active_write_files (inode, rel_path, dirty_since_ns, stage_meta)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(inode) DO UPDATE SET
+                     rel_path = excluded.rel_path,
+                     stage_meta = excluded.stage_meta",
+            )
+            .map_err(|e| VfsError::Io(format!("prepare upsert active_write_files failed: {e}")))?;
+        stmt.execute(params![
+            inode.0 as i64,
+            rel_path,
+            dirty_since_ns,
+            stage_meta_json
+        ])
         .map_err(|e| VfsError::Io(format!("upsert active_write_files failed: {e}")))?;
         Ok(())
     }
@@ -1954,11 +2471,37 @@ impl LocalCache {
     /// Remove an inode's row from `active_write_files`.
     pub fn remove_active_write_file(&self, inode: InodeId) -> Result<(), VfsError> {
         let conn = self.local_db.lock();
-        conn.execute(
-            "DELETE FROM active_write_files WHERE inode = ?1",
-            [inode.0 as i64],
-        )
-        .map_err(|e| VfsError::Io(format!("delete active_write_files failed: {e}")))?;
+        let mut stmt = conn
+            .prepare_cached("DELETE FROM active_write_files WHERE inode = ?1")
+            .map_err(|e| VfsError::Io(format!("prepare delete active_write_files failed: {e}")))?;
+        stmt.execute([inode.0 as i64])
+            .map_err(|e| VfsError::Io(format!("delete active_write_files failed: {e}")))?;
+        Ok(())
+    }
+
+    /// Remove multiple inodes' rows from `active_write_files` in a single `local.db` transaction.
+    pub fn remove_active_write_files_batch(&self, inodes: &[InodeId]) -> Result<(), VfsError> {
+        if inodes.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.local_db.lock();
+        let tx = conn
+            .transaction()
+            .map_err(|e| VfsError::Io(format!("begin delete active_write_files batch: {e}")))?;
+        {
+            let mut stmt = tx
+                .prepare_cached("DELETE FROM active_write_files WHERE inode = ?1")
+                .map_err(|e| {
+                    VfsError::Io(format!("prepare delete active_write_files batch: {e}"))
+                })?;
+            for inode in inodes {
+                stmt.execute([inode.0 as i64]).map_err(|e| {
+                    VfsError::Io(format!("delete active_write_files batch failed: {e}"))
+                })?;
+            }
+        }
+        tx.commit()
+            .map_err(|e| VfsError::Io(format!("commit delete active_write_files batch: {e}")))?;
         Ok(())
     }
 

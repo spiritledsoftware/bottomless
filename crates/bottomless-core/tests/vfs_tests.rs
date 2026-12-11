@@ -1078,3 +1078,35 @@ fn flock_wakeup_on_concurrent_release_and_posix_setlk_deadlock_detection() {
     t1_nondeadlock.join().unwrap();
     vfs.release_posix_locks(file_a.inode, owner2).unwrap();
 }
+
+#[test]
+fn case_only_rename_invalidates_cached_readdir() {
+    let (_dir, _clock, vfs) = setup_vfs(CasePolicy::Insensitive);
+    let owner = PrincipalId { uid: 501, gid: 20 };
+
+    let (_, fh) = vfs
+        .create(ROOT_INODE, b"foo.txt", 0o644, OpenFlags::WRITE, owner)
+        .unwrap();
+    vfs.release(fh.fh).unwrap();
+
+    // Populate `HotCache::dir_shards` via `readdir`.
+    let before: Vec<String> = vfs
+        .readdir(ROOT_INODE, 0)
+        .unwrap()
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
+    assert_eq!(before, vec!["foo.txt"]);
+
+    // Case-only rename in the same directory must invalidate the cached directory listing.
+    vfs.rename(ROOT_INODE, b"foo.txt", ROOT_INODE, b"Foo.TXT")
+        .unwrap();
+
+    let after: Vec<String> = vfs
+        .readdir(ROOT_INODE, 0)
+        .unwrap()
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
+    assert_eq!(after, vec!["Foo.TXT"]);
+}

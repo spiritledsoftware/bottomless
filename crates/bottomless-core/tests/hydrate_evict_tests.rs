@@ -149,16 +149,36 @@ async fn write_pack_evict_and_8way_singleflight_hydrate() {
     assert!(!extents.is_empty());
     let chunk_id = extents[0].chunk_id.expect("non-hole chunk");
 
-    // Populate the FD cache via an inline read, then verify manual Evict removes FD + unlinks file.
+    // Populate the hot RAM + FD caches, then verify manual Evict removes both + unlinks file.
     let open = env.vfs.open(inode, OpenFlags::READ).unwrap();
     let cached_read = env.vfs.try_read_inline(open.fh, 0, 4096).unwrap();
     assert_eq!(cached_read, ReadOutcome::Ready(payload[..4096].to_vec()));
+    assert!(
+        env.vfs
+            .local_cache()
+            .get_cached_chunk_arc(&chunk_id)
+            .is_some()
+            || env.vfs.local_cache().fd_cache().contains(&chunk_id)
+    );
+    let chunk_path = env.vfs.local_cache().chunk_path(&chunk_id);
+    let _ = env
+        .vfs
+        .local_cache()
+        .fd_cache()
+        .get_or_open(&chunk_id, &chunk_path)
+        .unwrap();
     assert!(env.vfs.local_cache().fd_cache().contains(&chunk_id));
 
     let evictor = env.vfs.evictor().unwrap();
     let evict_summary = evictor.evict_inode(inode).unwrap();
     assert!(evict_summary.chunks_evicted >= 1);
     assert!(!env.vfs.local_cache().fd_cache().contains(&chunk_id));
+    assert!(
+        env.vfs
+            .local_cache()
+            .get_cached_chunk_arc(&chunk_id)
+            .is_none()
+    );
     assert!(!env.vfs.local_cache().is_chunk_cached(&chunk_id));
 
     // Inline read now reports NeedsHydrate without touching remote!
@@ -667,8 +687,8 @@ fn coalescing_gap_boundaries_span_cap_and_multi_pack_isolation() {
         2
     );
 
-    // Span exceeding MAX_COALESCED_RANGE_BYTES (8 MiB) splits even with 0-byte gaps.
-    let big_len = 5 * 1024 * 1024u32;
+    // Span exceeding MAX_COALESCED_RANGE_BYTES splits even with 0-byte gaps.
+    let big_len = (MAX_COALESCED_RANGE_BYTES / 2 + 1024 * 1024) as u32;
     let big1 = make_loc(10, pack_a, 32, big_len);
     let big2 = make_loc(11, pack_a, 32 + u64::from(big_len), big_len);
     assert!(u64::from(big_len) * 2 > MAX_COALESCED_RANGE_BYTES);
@@ -948,4 +968,55 @@ async fn append_to_evicted_multichunk_file_hydrates_only_tail_not_prefix() {
     assert_eq!(&full[..initial.len()], &initial[..]);
     assert_eq!(&full[initial.len()..], &tail_extra[..]);
     env.vfs.release(open_r.fh).unwrap();
+}
+
+#[tokio::test]
+async fn half_open_probe_multi_run_hydrate_chunks_succeeds() {
+    let env = setup_runtime_env(
+        16_000 * SEC_NS,
+        BackendProfile::S3,
+        default_space_config(64 * 1024 * 1024),
+    );
+
+    // Put two files in two separate Packs so `hydrate_chunks` produces 2 runs.
+    let p1 = deterministic_bytes(701, 200 * 1024);
+    let ino1 = write_and_seal(&env.vfs, b"probe_a.bin", &p1);
+    env.packer.flush().await.unwrap();
+
+    let p2 = deterministic_bytes(702, 200 * 1024);
+    let ino2 = write_and_seal(&env.vfs, b"probe_b.bin", &p2);
+    env.packer.flush().await.unwrap();
+
+    let cid1 = env.vfs.meta_store().read_extents(ino1).unwrap()[0]
+        .chunk_id
+        .unwrap();
+    let cid2 = env.vfs.meta_store().read_extents(ino2).unwrap()[0]
+        .chunk_id
+        .unwrap();
+
+    env.vfs.evictor().unwrap().evict_inode(ino1).unwrap();
+    env.vfs.evictor().unwrap().evict_inode(ino2).unwrap();
+
+    // Trip the circuit breaker to Open via 3 transient transport failures, then advance the
+    // clock past the cooldown so the breaker allows a single `HalfOpen` probe permit.
+    let hydrator = env.vfs.hydrator().unwrap();
+    let breaker = hydrator.circuit_breaker();
+    env.remote.queue_get_range_errors(vec![
+        RemoteError::Backend("offline 1".into()),
+        RemoteError::Backend("offline 2".into()),
+        RemoteError::Backend("offline 3".into()),
+    ]);
+    for _ in 0..3 {
+        let _ = hydrator.hydrate_chunk(cid1).await;
+    }
+    assert!(matches!(breaker.state(), BreakerState::Open { .. }));
+
+    env.clock.advance_ns(60 * SEC_NS);
+
+    // Hydrating across 2 distinct Packs in `HalfOpen` must await the probe run to close the
+    // breaker and then hydrate the second run cleanly instead of failing with `Offline`.
+    hydrator.hydrate_chunks(&[cid1, cid2]).await.unwrap();
+    assert_eq!(breaker.state(), BreakerState::Closed);
+    assert!(env.vfs.local_cache().is_chunk_cached(&cid1));
+    assert!(env.vfs.local_cache().is_chunk_cached(&cid2));
 }

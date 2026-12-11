@@ -8,11 +8,12 @@
 //! 4. Fixed Trailer (32 B):
 //!    `footer_offset:u64 | footer_enc_len:u32 | chunk_count:u32 | pack_total_len:u64 | "BPACKEND"`
 
+use std::borrow::Cow;
+use std::cell::RefCell;
 use std::fmt;
-use std::io::{Cursor, Read};
 
-use chacha20poly1305::aead::{Aead, KeyInit, Payload};
-use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+use chacha20poly1305::aead::{AeadInPlace, KeyInit};
+use chacha20poly1305::{Tag, XChaCha20Poly1305, XNonce};
 use rand::RngCore;
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
@@ -276,36 +277,132 @@ pub fn footer_aad(
     aad
 }
 
+struct ThreadLocalZstd {
+    probe: zstd::bulk::Compressor<'static>,
+    full: zstd::bulk::Compressor<'static>,
+    decompressor: zstd::bulk::Decompressor<'static>,
+}
+
+impl ThreadLocalZstd {
+    fn new() -> Result<Self, BpackError> {
+        let probe = zstd::bulk::Compressor::new(ZSTD_PROBE_LEVEL)
+            .map_err(|e| BpackError::CompressFailed(e.to_string()))?;
+        let full = zstd::bulk::Compressor::new(ZSTD_COMPRESS_LEVEL)
+            .map_err(|e| BpackError::CompressFailed(e.to_string()))?;
+        let mut decompressor = zstd::bulk::Decompressor::new()
+            .map_err(|e| BpackError::DecompressFailed(e.to_string()))?;
+        // Cap Zstd decompression window to 2 MiB (2^21 bytes) to bound memory allocation.
+        decompressor
+            .window_log_max(21)
+            .map_err(|e| BpackError::DecompressFailed(e.to_string()))?;
+        Ok(Self {
+            probe,
+            full,
+            decompressor,
+        })
+    }
+}
+
+thread_local! {
+    static ZSTD_CTX: RefCell<Option<ThreadLocalZstd>> = const { RefCell::new(None) };
+}
+
+fn with_zstd_ctx<T>(
+    f: impl FnOnce(&mut ThreadLocalZstd) -> Result<T, BpackError>,
+) -> Result<T, BpackError> {
+    ZSTD_CTX.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        if borrow.is_none() {
+            *borrow = Some(ThreadLocalZstd::new()?);
+        }
+        f(borrow.as_mut().expect("initialized"))
+    })
+}
+
+fn compress_chunk_cow<'a>(plaintext: &'a [u8]) -> Result<(Cow<'a, [u8]>, u8), BpackError> {
+    if plaintext.is_empty() {
+        return Ok((Cow::Borrowed(plaintext), COMPRESSION_NONE));
+    }
+
+    with_zstd_ctx(|ctx| {
+        if plaintext.len() >= ZSTD_PROBE_MIN_CHUNK_BYTES {
+            let mut sample = [0u8; ZSTD_PROBE_HALF_BYTES * 2];
+            let mid = plaintext.len() / 2;
+            sample[..ZSTD_PROBE_HALF_BYTES].copy_from_slice(&plaintext[..ZSTD_PROBE_HALF_BYTES]);
+            sample[ZSTD_PROBE_HALF_BYTES..]
+                .copy_from_slice(&plaintext[mid..mid + ZSTD_PROBE_HALF_BYTES]);
+
+            let probe = ctx
+                .probe
+                .compress(&sample)
+                .map_err(|e| BpackError::CompressFailed(e.to_string()))?;
+            if probe.len() * 100 >= 95 * sample.len() {
+                return Ok((Cow::Borrowed(plaintext), COMPRESSION_NONE));
+            }
+        }
+
+        let compressed = ctx
+            .full
+            .compress(plaintext)
+            .map_err(|e| BpackError::CompressFailed(e.to_string()))?;
+        if compressed.len() * 100 >= 95 * plaintext.len() {
+            Ok((Cow::Borrowed(plaintext), COMPRESSION_NONE))
+        } else {
+            Ok((Cow::Owned(compressed), COMPRESSION_ZSTD))
+        }
+    })
+}
+
 /// Compress a Chunk payload using Zstd level 3 with the DESIGN.md §4 compressibility gate:
 /// - For Chunks `>= 32 KiB`, probe-compress an 8 KiB sample (first 4 KiB + middle 4 KiB) at level 1
 ///   and skip full compression if probe output `>= 95%` of 8 KiB.
 /// - Discard full compressed output if `>= 95%` of `raw_len` (store raw with `COMPRESSION_NONE`).
 pub fn compress_chunk_payload(plaintext: &[u8]) -> Result<(Vec<u8>, u8), BpackError> {
-    if plaintext.is_empty() {
-        return Ok((Vec::new(), COMPRESSION_NONE));
-    }
+    let (cow, codec) = compress_chunk_cow(plaintext)?;
+    Ok((cow.into_owned(), codec))
+}
 
-    if plaintext.len() >= ZSTD_PROBE_MIN_CHUNK_BYTES {
-        let mut sample = [0u8; ZSTD_PROBE_HALF_BYTES * 2];
-        let mid = plaintext.len() / 2;
-        sample[..ZSTD_PROBE_HALF_BYTES].copy_from_slice(&plaintext[..ZSTD_PROBE_HALF_BYTES]);
-        sample[ZSTD_PROBE_HALF_BYTES..]
-            .copy_from_slice(&plaintext[mid..mid + ZSTD_PROBE_HALF_BYTES]);
+type CompressedItem<'a> = (Cow<'a, [u8]>, u8);
+type CompressGroupResult<'a> = Result<Vec<CompressedItem<'a>>, BpackError>;
+type EncodeWorkGroup<'a> = (&'a [PackChunkEntry], &'a [CompressedItem<'a>], &'a mut [u8]);
+type DecodeGroupResult = Result<Vec<(ChunkId, Vec<u8>)>, BpackError>;
 
-        let probe = zstd::bulk::compress(&sample, ZSTD_PROBE_LEVEL)
-            .map_err(|e| BpackError::CompressFailed(e.to_string()))?;
-        if probe.len() * 100 >= 95 * sample.len() {
-            return Ok((plaintext.to_vec(), COMPRESSION_NONE));
-        }
-    }
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn encode_chunk_record_into(
+    cipher: &XChaCha20Poly1305,
+    pack_id: PackId,
+    chunk_id: ChunkId,
+    pack_offset: u64,
+    raw_len: u32,
+    compression: u8,
+    payload: &[u8],
+    dst: &mut [u8],
+) -> Result<(), BpackError> {
+    let expected_len = BPACK_CHUNK_RECORD_HEADER_LEN + payload.len() + AEAD_TAG_LEN;
+    debug_assert_eq!(dst.len(), expected_len);
 
-    let compressed = zstd::bulk::compress(plaintext, ZSTD_COMPRESS_LEVEL)
-        .map_err(|e| BpackError::CompressFailed(e.to_string()))?;
-    if compressed.len() * 100 >= 95 * plaintext.len() {
-        Ok((plaintext.to_vec(), COMPRESSION_NONE))
-    } else {
-        Ok((compressed, COMPRESSION_ZSTD))
-    }
+    let mut nonce_bytes = [0u8; AEAD_NONCE_LEN];
+    OsRng.fill_bytes(&mut nonce_bytes);
+    let nonce = XNonce::from_slice(&nonce_bytes);
+    let aad = chunk_record_aad(pack_id, chunk_id, pack_offset, raw_len, compression);
+
+    dst[0..AEAD_NONCE_LEN].copy_from_slice(&nonce_bytes);
+    dst[24..28].copy_from_slice(&raw_len.to_le_bytes());
+    dst[28] = compression;
+    dst[29..32].fill(0);
+
+    let body_end = BPACK_CHUNK_RECORD_HEADER_LEN + payload.len();
+    dst[BPACK_CHUNK_RECORD_HEADER_LEN..body_end].copy_from_slice(payload);
+    let tag = cipher
+        .encrypt_in_place_detached(
+            nonce,
+            &aad,
+            &mut dst[BPACK_CHUNK_RECORD_HEADER_LEN..body_end],
+        )
+        .map_err(|_| BpackError::EncryptFailed)?;
+    dst[body_end..expected_len].copy_from_slice(tag.as_slice());
+    Ok(())
 }
 
 /// Encode one or more `(ChunkId, plaintext)` items into an immutable, encrypted `.bpack` buffer.
@@ -331,67 +428,154 @@ pub fn encode_pack(
         payload_raw_bytes = payload_raw_bytes.saturating_add(data.len() as u64);
     }
 
-    let estimated_cap = BPACK_HEADER_LEN
-        + payload_raw_bytes as usize
-        + chunks.len() * (BPACK_CHUNK_RECORD_OVERHEAD + BPACK_FOOTER_ENTRY_LEN)
-        + AEAD_NONCE_LEN
-        + AEAD_TAG_LEN
-        + BPACK_TRAILER_LEN
-        + 64;
-    let mut out = Vec::with_capacity(estimated_cap);
+    let worker_count = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(chunks.len())
+        .min(8);
+    let use_parallel = worker_count >= 2 && payload_raw_bytes >= 256 * 1024;
 
-    // 1. Header (32 B)
-    out.extend_from_slice(&BPACK_HEADER_MAGIC);
-    out.extend_from_slice(pack_id.as_bytes());
-    out.push(BPACK_CIPHER_SUITE);
-    out.push(0u8); // flags
-    out.extend_from_slice(&[0u8; 6]); // reserved
-    debug_assert_eq!(out.len(), BPACK_HEADER_LEN);
+    // Stage 1: Compress all chunks (reusing thread-local Zstd contexts, zero-copy when incompressible).
+    let compressed_items: Vec<CompressedItem<'_>> = if use_parallel {
+        let chunk_group_size = chunks.len().div_ceil(worker_count);
+        let results: Vec<CompressGroupResult<'_>> = std::thread::scope(|s| {
+            let handles: Vec<_> = chunks
+                .chunks(chunk_group_size)
+                .map(|slice| {
+                    s.spawn(move || {
+                        let mut local = Vec::with_capacity(slice.len());
+                        for &(_, plaintext) in slice {
+                            local.push(compress_chunk_cow(plaintext)?);
+                        }
+                        Ok(local)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("bpack compress worker panicked"))
+                .collect()
+        });
+        let mut flat = Vec::with_capacity(chunks.len());
+        for group in results {
+            flat.extend(group?);
+        }
+        flat
+    } else {
+        let mut flat = Vec::with_capacity(chunks.len());
+        for &(_, plaintext) in chunks {
+            flat.push(compress_chunk_cow(plaintext)?);
+        }
+        flat
+    };
 
-    // 2. Per-Chunk records
-    let cipher = XChaCha20Poly1305::new(keys.pack_enc_key().into());
+    // Compute exact deterministic record offsets and total output length before allocation.
     let mut entries = Vec::with_capacity(chunks.len());
-
-    for &(chunk_id, plaintext) in chunks {
+    let mut cursor = BPACK_HEADER_LEN as u64;
+    for (&(chunk_id, plaintext), (payload, compression)) in chunks.iter().zip(&compressed_items) {
         let raw_len = plaintext.len() as u32;
-        let pack_offset = out.len() as u64;
-        let (payload, compression) = compress_chunk_payload(plaintext)?;
-
-        let mut nonce_bytes = [0u8; AEAD_NONCE_LEN];
-        OsRng.fill_bytes(&mut nonce_bytes);
-        let nonce = XNonce::from_slice(&nonce_bytes);
-        let aad = chunk_record_aad(pack_id, chunk_id, pack_offset, raw_len, compression);
-
-        let ciphertext = cipher
-            .encrypt(
-                nonce,
-                Payload {
-                    msg: &payload,
-                    aad: &aad,
-                },
-            )
-            .map_err(|_| BpackError::EncryptFailed)?;
-
-        out.extend_from_slice(&nonce_bytes);
-        out.extend_from_slice(&raw_len.to_le_bytes());
-        out.push(compression);
-        out.extend_from_slice(&[0u8; 3]); // reserved
-        out.extend_from_slice(&ciphertext);
-
-        let pack_enc_len = u32::try_from(out.len() as u64 - pack_offset)
+        let rec_len_usize = BPACK_CHUNK_RECORD_HEADER_LEN + payload.len() + AEAD_TAG_LEN;
+        let pack_enc_len = u32::try_from(rec_len_usize)
             .map_err(|_| BpackError::InvalidChunkRecord("record length exceeds u32::MAX".into()))?;
         entries.push(PackChunkEntry {
             chunk_id,
-            pack_offset,
+            pack_offset: cursor,
             pack_enc_len,
             raw_len,
-            compression,
+            compression: *compression,
         });
+        cursor = cursor
+            .checked_add(u64::from(pack_enc_len))
+            .ok_or_else(|| BpackError::InvalidChunkRecord("pack offset overflow".into()))?;
+    }
+
+    let footer_offset = cursor;
+    let footer_plain_len = 4 + entries.len() * BPACK_FOOTER_ENTRY_LEN;
+    let footer_enc_len = u32::try_from(AEAD_NONCE_LEN + footer_plain_len + AEAD_TAG_LEN)
+        .map_err(|_| BpackError::InvalidFooter("footer_enc_len exceeds u32::MAX".into()))?;
+    let pack_total_len = footer_offset + u64::from(footer_enc_len) + BPACK_TRAILER_LEN as u64;
+
+    let mut out = vec![0u8; pack_total_len as usize];
+
+    // 1. Header (32 B)
+    out[0..8].copy_from_slice(&BPACK_HEADER_MAGIC);
+    out[8..24].copy_from_slice(pack_id.as_bytes());
+    out[24] = BPACK_CIPHER_SUITE;
+    out[25] = 0;
+    out[26..32].fill(0);
+
+    // 2. Per-Chunk records (in-place AEAD into disjoint slices, parallelized across cores)
+    let cipher = XChaCha20Poly1305::new(keys.pack_enc_key().into());
+    let records_slice = &mut out[BPACK_HEADER_LEN..footer_offset as usize];
+    if use_parallel {
+        let group_count = entries.len().div_ceil(worker_count);
+        let mut work_groups: Vec<EncodeWorkGroup<'_>> = Vec::with_capacity(worker_count);
+        let mut rem_slice = records_slice;
+        let mut idx = 0usize;
+        while idx < entries.len() {
+            let end = (idx + group_count).min(entries.len());
+            let group_entries = &entries[idx..end];
+            let group_bytes: usize = group_entries.iter().map(|e| e.pack_enc_len as usize).sum();
+            let (head, tail) = rem_slice.split_at_mut(group_bytes);
+            rem_slice = tail;
+            work_groups.push((group_entries, &compressed_items[idx..end], head));
+            idx = end;
+        }
+        debug_assert!(rem_slice.is_empty());
+
+        let results: Vec<Result<(), BpackError>> = std::thread::scope(|s| {
+            let cipher_ref = &cipher;
+            let handles: Vec<_> = work_groups
+                .into_iter()
+                .map(|(g_entries, g_payloads, g_buf)| {
+                    s.spawn(move || {
+                        let mut pos = 0usize;
+                        for (entry, (payload, _)) in g_entries.iter().zip(g_payloads) {
+                            let len = entry.pack_enc_len as usize;
+                            encode_chunk_record_into(
+                                cipher_ref,
+                                pack_id,
+                                entry.chunk_id,
+                                entry.pack_offset,
+                                entry.raw_len,
+                                entry.compression,
+                                payload.as_ref(),
+                                &mut g_buf[pos..pos + len],
+                            )?;
+                            pos += len;
+                        }
+                        Ok(())
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("bpack encrypt worker panicked"))
+                .collect()
+        });
+        for r in results {
+            r?;
+        }
+    } else {
+        let mut pos = 0usize;
+        for (entry, (payload, _)) in entries.iter().zip(&compressed_items) {
+            let len = entry.pack_enc_len as usize;
+            encode_chunk_record_into(
+                &cipher,
+                pack_id,
+                entry.chunk_id,
+                entry.pack_offset,
+                entry.raw_len,
+                entry.compression,
+                payload.as_ref(),
+                &mut records_slice[pos..pos + len],
+            )?;
+            pos += len;
+        }
     }
 
     // 3. Encrypted Footer / Index
-    let footer_offset = out.len() as u64;
-    let mut footer_plain = Vec::with_capacity(4 + entries.len() * BPACK_FOOTER_ENTRY_LEN);
+    let mut footer_plain = Vec::with_capacity(footer_plain_len);
     footer_plain.extend_from_slice(&chunk_count.to_le_bytes());
     for entry in &entries {
         footer_plain.extend_from_slice(entry.chunk_id.as_bytes());
@@ -402,22 +586,20 @@ pub fn encode_pack(
         footer_plain.extend_from_slice(&[0u8; 3]); // reserved
     }
 
-    let footer_enc_len = u32::try_from(AEAD_NONCE_LEN + footer_plain.len() + AEAD_TAG_LEN)
-        .map_err(|_| BpackError::InvalidFooter("footer_enc_len exceeds u32::MAX".into()))?;
     let f_aad = footer_aad(pack_id, footer_offset, footer_enc_len, chunk_count);
     let footer_enc = encrypt_aead(keys.pack_enc_key(), &f_aad, &footer_plain)
         .map_err(|_| BpackError::EncryptFailed)?;
     debug_assert_eq!(footer_enc.len(), footer_enc_len as usize);
-    out.extend_from_slice(&footer_enc);
+    let footer_start = footer_offset as usize;
+    let trailer_start = footer_start + footer_enc_len as usize;
+    out[footer_start..trailer_start].copy_from_slice(&footer_enc);
 
     // 4. Fixed Trailer (32 B)
-    let pack_total_len = out.len() as u64 + BPACK_TRAILER_LEN as u64;
-    out.extend_from_slice(&footer_offset.to_le_bytes());
-    out.extend_from_slice(&footer_enc_len.to_le_bytes());
-    out.extend_from_slice(&chunk_count.to_le_bytes());
-    out.extend_from_slice(&pack_total_len.to_le_bytes());
-    out.extend_from_slice(&BPACK_TRAILER_MAGIC);
-    debug_assert_eq!(out.len() as u64, pack_total_len);
+    out[trailer_start..trailer_start + 8].copy_from_slice(&footer_offset.to_le_bytes());
+    out[trailer_start + 8..trailer_start + 12].copy_from_slice(&footer_enc_len.to_le_bytes());
+    out[trailer_start + 12..trailer_start + 16].copy_from_slice(&chunk_count.to_le_bytes());
+    out[trailer_start + 16..trailer_start + 24].copy_from_slice(&pack_total_len.to_le_bytes());
+    out[trailer_start + 24..trailer_start + 32].copy_from_slice(&BPACK_TRAILER_MAGIC);
 
     Ok(EncodedPack {
         pack_id,
@@ -427,10 +609,9 @@ pub fn encode_pack(
     })
 }
 
-/// Decode, authenticate, decompress (bounded to `<= 2 MiB`), and digest-verify a single `.bpack`
-/// Chunk record hydrated via a single Range-GET `[pack_offset .. pack_offset + pack_enc_len]`.
-pub fn decode_chunk_record(
+fn decode_chunk_record_with_cipher(
     keys: &VolumeKeys,
+    cipher: &XChaCha20Poly1305,
     pack_id: PackId,
     chunk_id: ChunkId,
     pack_offset: u64,
@@ -448,20 +629,17 @@ pub fn decode_chunk_record(
     let raw_len = u32::from_le_bytes(record[24..28].try_into().expect("4 bytes"));
     let compression = record[28];
     let reserved = &record[29..32];
-    let ciphertext = &record[BPACK_CHUNK_RECORD_HEADER_LEN..];
+    let body_with_tag = &record[BPACK_CHUNK_RECORD_HEADER_LEN..];
+    let ct_len = body_with_tag.len() - AEAD_TAG_LEN;
+    let tag = Tag::from_slice(&body_with_tag[ct_len..]);
 
     // Authenticate AEAD (including AAD binding pack_id, chunk_id, pack_offset, raw_len, compression)
     // BEFORE branching on any unauthenticated header fields.
     let aad = chunk_record_aad(pack_id, chunk_id, pack_offset, raw_len, compression);
-    let cipher = XChaCha20Poly1305::new(keys.pack_enc_key().into());
-    let decrypted = cipher
-        .decrypt(
-            nonce,
-            Payload {
-                msg: ciphertext,
-                aad: &aad,
-            },
-        )
+    let mut decrypted = Vec::with_capacity(ct_len);
+    decrypted.extend_from_slice(&body_with_tag[..ct_len]);
+    cipher
+        .decrypt_in_place_detached(nonce, &aad, &mut decrypted, tag)
         .map_err(|_| BpackError::AuthFailed)?;
 
     if reserved != [0u8; 3] {
@@ -488,31 +666,38 @@ pub fn decode_chunk_record(
             decrypted
         }
         COMPRESSION_ZSTD => {
-            let mut decoder = zstd::stream::read::Decoder::new(Cursor::new(&decrypted))
-                .map_err(|e| BpackError::DecompressFailed(e.to_string()))?;
-            // Cap Zstd decompression window to 2 MiB (2^21 bytes) to bound memory allocation.
-            decoder
-                .window_log_max(21)
-                .map_err(|e| BpackError::DecompressFailed(e.to_string()))?;
-            let max_limit = u64::from(raw_len).min(u64::from(CHUNK_MAX_BYTES));
-            let mut bounded = decoder.take(max_limit + 1);
-            let mut out = Vec::with_capacity(raw_len as usize);
-            bounded
-                .read_to_end(&mut out)
-                .map_err(|e| BpackError::DecompressFailed(e.to_string()))?;
-            if out.len() > raw_len as usize {
-                return Err(BpackError::DecompressionLimitExceeded {
-                    raw_len,
-                    max_bytes: CHUNK_MAX_BYTES,
-                });
-            }
-            if out.len() != raw_len as usize {
-                return Err(BpackError::RawLengthMismatch {
-                    expected: raw_len as usize,
-                    actual: out.len(),
-                });
-            }
-            out
+            let expected = raw_len as usize;
+            with_zstd_ctx(|ctx| {
+                let mut buf = Vec::with_capacity(expected);
+                match ctx.decompressor.decompress_to_buffer(&decrypted, &mut buf) {
+                    Ok(written) => {
+                        if written > expected {
+                            return Err(BpackError::DecompressionLimitExceeded {
+                                raw_len,
+                                max_bytes: CHUNK_MAX_BYTES,
+                            });
+                        }
+                        if written != expected {
+                            return Err(BpackError::RawLengthMismatch {
+                                expected,
+                                actual: written,
+                            });
+                        }
+                        Ok(buf)
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        if msg.contains("Destination buffer is too small") {
+                            Err(BpackError::DecompressionLimitExceeded {
+                                raw_len,
+                                max_bytes: CHUNK_MAX_BYTES,
+                            })
+                        } else {
+                            Err(BpackError::DecompressFailed(msg))
+                        }
+                    }
+                }
+            })?
         }
         other => return Err(BpackError::UnsupportedCompression(other)),
     };
@@ -523,6 +708,83 @@ pub fn decode_chunk_record(
     }
 
     Ok(plaintext)
+}
+
+/// Decode, authenticate, decompress (bounded to `<= 2 MiB`), and digest-verify a single `.bpack`
+/// Chunk record hydrated via a single Range-GET `[pack_offset .. pack_offset + pack_enc_len]`.
+pub fn decode_chunk_record(
+    keys: &VolumeKeys,
+    pack_id: PackId,
+    chunk_id: ChunkId,
+    pack_offset: u64,
+    record: &[u8],
+) -> Result<Vec<u8>, BpackError> {
+    let cipher = XChaCha20Poly1305::new(keys.pack_enc_key().into());
+    decode_chunk_record_with_cipher(keys, &cipher, pack_id, chunk_id, pack_offset, record)
+}
+
+/// Decode, authenticate, decompress, and digest-verify multiple `.bpack` Chunk records in parallel
+/// across CPU cores while sharing a single AEAD key schedule and thread-local Zstd decompressors.
+pub fn decode_chunk_records_parallel(
+    keys: &VolumeKeys,
+    pack_id: PackId,
+    records: &[(ChunkId, u64, &[u8])],
+) -> Result<Vec<(ChunkId, Vec<u8>)>, BpackError> {
+    if records.is_empty() {
+        return Ok(Vec::new());
+    }
+    let cipher = XChaCha20Poly1305::new(keys.pack_enc_key().into());
+    let worker_count = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(records.len())
+        .min(8);
+    let total_bytes: usize = records.iter().map(|(_, _, r)| r.len()).sum();
+
+    if worker_count < 2 || total_bytes < 128 * 1024 {
+        let mut out = Vec::with_capacity(records.len());
+        for &(cid, pack_offset, rec) in records {
+            let plain =
+                decode_chunk_record_with_cipher(keys, &cipher, pack_id, cid, pack_offset, rec)?;
+            out.push((cid, plain));
+        }
+        return Ok(out);
+    }
+
+    let group_size = records.len().div_ceil(worker_count);
+    let results: Vec<DecodeGroupResult> = std::thread::scope(|s| {
+        let cipher_ref = &cipher;
+        let handles: Vec<_> = records
+            .chunks(group_size)
+            .map(|slice| {
+                s.spawn(move || {
+                    let mut local = Vec::with_capacity(slice.len());
+                    for &(cid, pack_offset, rec) in slice {
+                        let plain = decode_chunk_record_with_cipher(
+                            keys,
+                            cipher_ref,
+                            pack_id,
+                            cid,
+                            pack_offset,
+                            rec,
+                        )?;
+                        local.push((cid, plain));
+                    }
+                    Ok(local)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("bpack decode worker panicked"))
+            .collect()
+    });
+
+    let mut out = Vec::with_capacity(records.len());
+    for group in results {
+        out.extend(group?);
+    }
+    Ok(out)
 }
 
 /// Verify and decode a `.bpack` header, trailer, and encrypted footer index.
