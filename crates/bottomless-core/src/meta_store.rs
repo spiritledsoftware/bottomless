@@ -4097,6 +4097,7 @@ fn op_rename(
             mutations: vec![
                 CacheMutation::UpdateInode(src_parent_entry),
                 CacheMutation::InvalidateInode(src_inode),
+                CacheMutation::UpdateDentry(parent, src_folded, Some((src_inode, src_kind))),
             ],
             dead_chunks: Vec::new(),
             state_sync: None,

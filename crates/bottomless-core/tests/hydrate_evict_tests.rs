@@ -969,3 +969,54 @@ async fn append_to_evicted_multichunk_file_hydrates_only_tail_not_prefix() {
     assert_eq!(&full[initial.len()..], &tail_extra[..]);
     env.vfs.release(open_r.fh).unwrap();
 }
+
+#[tokio::test]
+async fn half_open_probe_multi_run_hydrate_chunks_succeeds() {
+    let env = setup_runtime_env(
+        16_000 * SEC_NS,
+        BackendProfile::S3,
+        default_space_config(64 * 1024 * 1024),
+    );
+
+    // Put two files in two separate Packs so `hydrate_chunks` produces 2 runs.
+    let p1 = deterministic_bytes(701, 200 * 1024);
+    let ino1 = write_and_seal(&env.vfs, b"probe_a.bin", &p1);
+    env.packer.flush().await.unwrap();
+
+    let p2 = deterministic_bytes(702, 200 * 1024);
+    let ino2 = write_and_seal(&env.vfs, b"probe_b.bin", &p2);
+    env.packer.flush().await.unwrap();
+
+    let cid1 = env.vfs.meta_store().read_extents(ino1).unwrap()[0]
+        .chunk_id
+        .unwrap();
+    let cid2 = env.vfs.meta_store().read_extents(ino2).unwrap()[0]
+        .chunk_id
+        .unwrap();
+
+    env.vfs.evictor().unwrap().evict_inode(ino1).unwrap();
+    env.vfs.evictor().unwrap().evict_inode(ino2).unwrap();
+
+    // Trip the circuit breaker to Open via 3 transient transport failures, then advance the
+    // clock past the cooldown so the breaker allows a single `HalfOpen` probe permit.
+    let hydrator = env.vfs.hydrator().unwrap();
+    let breaker = hydrator.circuit_breaker();
+    env.remote.queue_get_range_errors(vec![
+        RemoteError::Backend("offline 1".into()),
+        RemoteError::Backend("offline 2".into()),
+        RemoteError::Backend("offline 3".into()),
+    ]);
+    for _ in 0..3 {
+        let _ = hydrator.hydrate_chunk(cid1).await;
+    }
+    assert!(matches!(breaker.state(), BreakerState::Open { .. }));
+
+    env.clock.advance_ns(60 * SEC_NS);
+
+    // Hydrating across 2 distinct Packs in `HalfOpen` must await the probe run to close the
+    // breaker and then hydrate the second run cleanly instead of failing with `Offline`.
+    hydrator.hydrate_chunks(&[cid1, cid2]).await.unwrap();
+    assert_eq!(breaker.state(), BreakerState::Closed);
+    assert!(env.vfs.local_cache().is_chunk_cached(&cid1));
+    assert!(env.vfs.local_cache().is_chunk_cached(&cid2));
+}

@@ -681,6 +681,9 @@ impl LocalCache {
             }
         }
 
+        let unique_ids: Vec<ChunkId> = unique_chunks.iter().map(|(cid, _)| *cid).collect();
+        let _in_flight_guard = self.acquire_in_flight_chunks(&unique_ids);
+
         let pid = std::process::id();
         let write_one = |chunk_id: ChunkId,
                          data: &[u8]|
@@ -688,7 +691,6 @@ impl LocalCache {
             let dst_path = self.chunk_path(&chunk_id);
             if dst_path.exists() {
                 // Content-addressed local deduplication: immutable file already on disk.
-                self.data_cache.put_if_gen(chunk_id, Arc::from(data), None);
                 return Ok((chunk_id, data.len() as u64, false, None));
             }
 
@@ -737,7 +739,6 @@ impl LocalCache {
                 }
             }
 
-            self.data_cache.put_if_gen(chunk_id, Arc::from(data), None);
             let bucket_out = if sync_mode == ChunkSyncMode::Full {
                 Some(bucket_dir.to_path_buf())
             } else {
@@ -802,6 +803,14 @@ impl LocalCache {
 
         // Sync touched bucket directories on full durability seals (parallelized when many buckets).
         if sync_mode == ChunkSyncMode::Full && !touched_buckets.is_empty() {
+            let sync_bucket_dir = |bucket: &Path| {
+                if let Ok(dir_file) = File::open(bucket) {
+                    #[cfg(target_os = "macos")]
+                    let _ = dir_file.sync_data();
+                    #[cfg(not(target_os = "macos"))]
+                    let _ = dir_file.sync_all();
+                }
+            };
             let buckets: Vec<PathBuf> = touched_buckets.into_iter().collect();
             if buckets.len() >= 4 {
                 let dir_workers = worker_count.min(buckets.len());
@@ -810,18 +819,14 @@ impl LocalCache {
                     for slice in buckets.chunks(group_size) {
                         s.spawn(move || {
                             for bucket in slice {
-                                if let Ok(dir_file) = File::open(bucket) {
-                                    let _ = dir_file.sync_data();
-                                }
+                                sync_bucket_dir(bucket);
                             }
                         });
                     }
                 });
             } else {
                 for bucket in buckets {
-                    if let Ok(dir_file) = File::open(&bucket) {
-                        let _ = dir_file.sync_data();
-                    }
+                    sync_bucket_dir(&bucket);
                 }
             }
         }
@@ -858,6 +863,12 @@ impl LocalCache {
             }
             tx.commit()
                 .map_err(|e| VfsError::Io(format!("local.db commit failed: {e}")))?;
+        }
+
+        // Populate the hot RAM cache strictly AFTER `local.db` commits while `_in_flight_guard`
+        // prevents concurrent eviction/deletion.
+        for &(cid, data) in &unique_chunks {
+            self.data_cache.put_if_gen(cid, Arc::from(data), None);
         }
 
         if newly_inserted_dirty_bytes > 0
@@ -915,6 +926,8 @@ impl LocalCache {
         if in_flight.contains_key(chunk_id) {
             return Ok(false);
         }
+        let ref_shard = &self.open_chunk_refs[Self::ref_shard_index(chunk_id)];
+        let _refs_guard = ref_shard.write();
         let conn = self.local_db.lock();
         let tracked: Option<i64> = conn
             .query_row(
@@ -1011,7 +1024,6 @@ impl LocalCache {
                     }
                 }
             }
-            self.data_cache.put_if_gen(chunk_id, data.clone(), None);
             Ok(())
         };
 
@@ -1110,6 +1122,12 @@ impl LocalCache {
                 .map_err(|e| VfsError::Io(format!("local.db commit clean batch failed: {e}")))?;
         }
 
+        // Populate the hot RAM cache strictly AFTER `pin_sync_gen` verification and `local.db`
+        // commit succeed (still protected by `_in_flight_guard`).
+        for &(cid, data, _) in &unique_items {
+            self.data_cache.put_if_gen(cid, data.clone(), None);
+        }
+
         if let Some(sm) = self.space_manager() {
             if added_unpinned > 0 {
                 sm.add_clean(added_unpinned, false);
@@ -1178,7 +1196,6 @@ impl LocalCache {
                 }
             }
         }
-        self.data_cache.put_if_gen(chunk_id, Arc::from(data), None);
 
         let changed = {
             let conn = self.local_db.lock();
@@ -1210,6 +1227,10 @@ impl LocalCache {
             ])
             .map_err(|e| VfsError::Io(format!("local.db insert clean chunk failed: {e}")))?
         };
+
+        // Populate the hot RAM cache strictly AFTER `pin_sync_gen` verification and `local.db`
+        // insert succeed (still protected by `_in_flight_guard`).
+        self.data_cache.put_if_gen(chunk_id, Arc::from(data), None);
 
         if changed > 0 {
             if let Some(sm) = self.space_manager() {
@@ -1410,17 +1431,27 @@ impl LocalCache {
         if let Some(cached) = self.data_cache.get(chunk_id) {
             return Ok(Some(cached.as_ref().to_vec()));
         }
-        let seen_gen = self.data_cache.generation(chunk_id);
-        let path = self.chunk_path(chunk_id);
-        let file = match File::open(&path) {
-            Ok(f) => f,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => {
-                return Err(VfsError::Io(format!(
-                    "open chunk {} failed: {e}",
-                    chunk_id.to_hex()
-                )));
-            }
+        // Hold a narrow active-read guard (blocking concurrent `evict_clean_chunk`) and capture
+        // `seen_gen` + `File::open` under `open_chunk_refs[shard].read()` so `delete_chunks_locked`
+        // / `remove_untracked_orphan_chunk` (`write()` across `data_cache.evict` + `remove_file`)
+        // cannot race and allow a stale RAM cache re-insertion of an unlinked Chunk.
+        let _read_guard = self.acquire_chunk_read_guard(*chunk_id);
+        let (seen_gen, file) = {
+            let ref_shard = &self.open_chunk_refs[Self::ref_shard_index(chunk_id)];
+            let _shard_read = ref_shard.read();
+            let seen_gen = self.data_cache.generation(chunk_id);
+            let path = self.chunk_path(chunk_id);
+            let file = match File::open(&path) {
+                Ok(f) => f,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => {
+                    return Err(VfsError::Io(format!(
+                        "open chunk {} failed: {e}",
+                        chunk_id.to_hex()
+                    )));
+                }
+            };
+            (seen_gen, file)
         };
         let len = file
             .metadata()
@@ -1429,18 +1460,22 @@ impl LocalCache {
         let mut buf = vec![0u8; len];
         let mut filled = 0usize;
         while filled < len {
-            let n = file
-                .read_at(&mut buf[filled..], filled as u64)
-                .map_err(|e| {
-                    VfsError::Io(format!("pread chunk {} failed: {e}", chunk_id.to_hex()))
-                })?;
-            if n == 0 {
-                return Err(VfsError::Io(format!(
-                    "unexpected EOF reading chunk {} at offset {filled}",
-                    chunk_id.to_hex()
-                )));
+            match file.read_at(&mut buf[filled..], filled as u64) {
+                Ok(0) => {
+                    return Err(VfsError::Io(format!(
+                        "unexpected EOF reading chunk {} at offset {filled}",
+                        chunk_id.to_hex()
+                    )));
+                }
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    return Err(VfsError::Io(format!(
+                        "pread chunk {} failed: {e}",
+                        chunk_id.to_hex()
+                    )));
+                }
             }
-            filled += n;
         }
         drop(file);
         self.data_cache

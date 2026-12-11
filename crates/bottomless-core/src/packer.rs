@@ -11,7 +11,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use parking_lot::RwLock;
 use thiserror::Error;
-use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore, watch};
+use tokio::sync::{Mutex as AsyncMutex, Notify, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::bpack::{BpackError, PackId, encode_pack, pack_remote_path};
@@ -589,69 +589,93 @@ impl Packer {
             return Ok(());
         }
 
-        // Verify lease once before dispatching concurrent Pack builds/uploads.
-        self.ensure_not_fenced().await?;
-        self.verify_lease_for_upload().await?;
-
-        let sem = Arc::new(Semaphore::new(max_uploads));
         let mut join_set: JoinSet<Result<Option<PreparedUploadedPack>, PackerError>> =
             JoinSet::new();
-
-        for batch in batches {
-            let permit =
-                sem.clone().acquire_owned().await.map_err(|_| {
-                    PackerError::Vfs(VfsError::Io("upload semaphore closed".into()))
-                })?;
-            let vfs = self.vfs.clone();
-            let remote = self.remote.clone();
-            let config = self.config.clone();
-            let lease_manager = self.lease_manager.clone();
-            let circuit_breaker = self.circuit_breaker.clone();
-            let auth_error = self.auth_error.clone();
-
-            join_set.spawn(async move {
-                let _permit = permit;
-                let prepared =
-                    spawn_blocking_packer(move || prepare_encoded_pack(&vfs, &batch)).await?;
-                let Some((epoch, encoded)) = prepared else {
-                    return Ok(None);
-                };
-
-                let pack_id = encoded.pack_id;
-                let total_bytes = encoded.bytes.len() as u64;
-                let payload_raw_bytes = encoded.payload_raw_bytes;
-                let entries = encoded.entries;
-                let remote_path = pack_remote_path(epoch, pack_id);
-
-                upload_bytes_with_retries(
-                    &remote,
-                    &config,
-                    lease_manager.as_ref(),
-                    circuit_breaker.as_ref(),
-                    auth_error.as_ref(),
-                    &remote_path,
-                    Bytes::from(encoded.bytes),
-                )
-                .await?;
-
-                Ok(Some(PreparedUploadedPack {
-                    pack_id,
-                    epoch,
-                    total_bytes,
-                    payload_raw_bytes,
-                    entries,
-                }))
-            });
-        }
-
+        let mut batch_iter = batches.into_iter();
         let mut first_err: Option<PackerError> = None;
-        while let Some(joined) = join_set.join_next().await {
+
+        loop {
+            // Refill up to `max_uploads` concurrent Pack builds/uploads, verifying the lease
+            // before every batch so long bursts respect the verification TTL and stop immediately
+            // if fenced or on any upload/commit error.
+            while first_err.is_none() && join_set.len() < max_uploads {
+                let Some(batch) = batch_iter.next() else {
+                    break;
+                };
+                if let Err(err) = self.ensure_not_fenced().await {
+                    first_err = Some(err);
+                    join_set.abort_all();
+                    break;
+                }
+                if let Err(err) = self.verify_lease_for_upload().await {
+                    first_err = Some(err);
+                    join_set.abort_all();
+                    break;
+                }
+
+                let vfs = self.vfs.clone();
+                let remote = self.remote.clone();
+                let config = self.config.clone();
+                let lease_manager = self.lease_manager.clone();
+                let circuit_breaker = self.circuit_breaker.clone();
+                let auth_error = self.auth_error.clone();
+
+                join_set.spawn(async move {
+                    let prepared =
+                        spawn_blocking_packer(move || prepare_encoded_pack(&vfs, &batch)).await?;
+                    let Some((epoch, encoded)) = prepared else {
+                        return Ok(None);
+                    };
+                    if let Some(lm) = lease_manager.as_ref()
+                        && lm.is_fenced()
+                    {
+                        return Err(PackerError::LeaseFenced);
+                    }
+
+                    let pack_id = encoded.pack_id;
+                    let total_bytes = encoded.bytes.len() as u64;
+                    let payload_raw_bytes = encoded.payload_raw_bytes;
+                    let entries = encoded.entries;
+                    let remote_path = pack_remote_path(epoch, pack_id);
+
+                    upload_bytes_with_retries(
+                        &remote,
+                        &config,
+                        lease_manager.as_ref(),
+                        circuit_breaker.as_ref(),
+                        auth_error.as_ref(),
+                        &remote_path,
+                        Bytes::from(encoded.bytes),
+                    )
+                    .await?;
+
+                    Ok(Some(PreparedUploadedPack {
+                        pack_id,
+                        epoch,
+                        total_bytes,
+                        payload_raw_bytes,
+                        entries,
+                    }))
+                });
+            }
+
+            let Some(joined) = join_set.join_next().await else {
+                break;
+            };
+
             match joined {
                 Ok(Ok(Some(uploaded))) => {
+                    if let Err(err) = self.ensure_not_fenced().await {
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                        join_set.abort_all();
+                        continue;
+                    }
                     let vfs = self.vfs.clone();
                     let pack_id = uploaded.pack_id;
                     let total_bytes = uploaded.total_bytes;
-                    let commit_outcome = spawn_blocking_vfs(move || {
+                    match spawn_blocking_vfs(move || {
                         let now_ns = vfs.clock().now_ns();
                         vfs.meta_store().commit_pack(CommitPackRequest {
                             pack_id: uploaded.pack_id,
@@ -662,25 +686,46 @@ impl Packer {
                             entries: uploaded.entries,
                         })
                     })
-                    .await?;
-
-                    summary.packs_uploaded += 1;
-                    summary.chunks_packed += commit_outcome.packed_chunk_ids.len();
-                    summary.bytes_uploaded = summary.bytes_uploaded.saturating_add(total_bytes);
-                    summary.promoted_inodes += commit_outcome.promoted_inodes.len();
-                    summary.pack_ids.push(pack_id);
-                    if let Some(notify) = &self.pack_commit_notify {
-                        notify.notify_one();
+                    .await
+                    {
+                        Ok(commit_outcome) => {
+                            summary.packs_uploaded += 1;
+                            summary.chunks_packed += commit_outcome.packed_chunk_ids.len();
+                            summary.bytes_uploaded =
+                                summary.bytes_uploaded.saturating_add(total_bytes);
+                            summary.promoted_inodes += commit_outcome.promoted_inodes.len();
+                            summary.pack_ids.push(pack_id);
+                            if let Some(notify) = &self.pack_commit_notify {
+                                notify.notify_one();
+                            }
+                        }
+                        Err(err) => {
+                            if first_err.is_none() {
+                                first_err = Some(err);
+                            }
+                            join_set.abort_all();
+                        }
                     }
                 }
                 Ok(Ok(None)) => {}
                 Ok(Err(err)) => {
+                    let should_abort = matches!(
+                        err,
+                        PackerError::LeaseFenced
+                            | PackerError::ChunkDigestMismatch(_)
+                            | PackerError::Remote(
+                                RemoteError::InvalidGrant(_) | RemoteError::Unsupported(_)
+                            )
+                    );
                     if first_err.is_none() {
                         first_err = Some(err);
                     }
+                    if should_abort {
+                        join_set.abort_all();
+                    }
                 }
                 Err(join_err) => {
-                    if first_err.is_none() {
+                    if !join_err.is_cancelled() && first_err.is_none() {
                         first_err = Some(PackerError::Vfs(VfsError::Io(format!(
                             "pack upload task panicked: {join_err}"
                         ))));
@@ -725,6 +770,8 @@ impl Packer {
             Bytes::from(encoded.bytes),
         )
         .await?;
+
+        self.ensure_not_fenced().await?;
 
         let vfs = self.vfs.clone();
         let commit_outcome = spawn_blocking_vfs(move || {
@@ -838,6 +885,24 @@ async fn upload_bytes_with_retries(
     let max_retries = config.max_upload_retries;
 
     loop {
+        // Re-verify the lease on retries (after `invalidate_verify_cache`) so transient upload
+        // failures immediately detect fencing or `invalid_grant` before re-uploading.
+        if attempt > 0
+            && let Some(lm) = lease_manager
+        {
+            if lm.is_fenced() {
+                return Err(PackerError::LeaseFenced);
+            }
+            lm.verify_lease_for_upload().await.map_err(|err| {
+                if let LeaseError::Remote(RemoteError::InvalidGrant(ref msg)) = err
+                    && let Some(slot) = auth_error
+                {
+                    *slot.write() = Some(format!("invalid_grant: {msg}"));
+                }
+                map_lease_error(err)
+            })?;
+        }
+
         // `Bytes::clone()` is an O(1) atomic refcount bump (zero data copy across retries).
         let payload = immutable_pack_bytes.clone();
 
@@ -866,6 +931,9 @@ async fn upload_bytes_with_retries(
                 }
                 if let Some(lm) = lease_manager {
                     lm.invalidate_verify_cache();
+                    if lm.is_fenced() {
+                        return Err(PackerError::LeaseFenced);
+                    }
                 }
                 if attempt >= max_retries {
                     return Err(PackerError::Remote(err));

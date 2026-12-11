@@ -1732,10 +1732,20 @@ impl HttpTransport for MockGdriveV3Transport {
         let mut st = self.state.lock();
         st.http_requests += 1;
 
-        // Resumable upload PUT
+        // Resumable upload PUT (new file or PATCH overwrite)
         if method == Method::PUT && uri.contains("mock-resumable/") {
             let sid = uri.rsplit('/').next().unwrap().to_string();
             let (parent, name) = st.resumable.remove(&sid).unwrap();
+            if let Some(patch_id) = name.strip_prefix("__patch__:") {
+                if let Some(entry) = st.files.get_mut(patch_id) {
+                    entry.3 = body.to_vec();
+                    return Ok(Self::json_resp(
+                        StatusCode::OK,
+                        format!(r#"{{"id":"{patch_id}"}}"#),
+                    ));
+                }
+                return Ok(Self::json_resp(StatusCode::NOT_FOUND, "{}".to_string()));
+            }
             st.next_id += 1;
             let id = format!("f{}", st.next_id);
             st.files.insert(
@@ -1830,10 +1840,34 @@ impl HttpTransport for MockGdriveV3Transport {
             ));
         }
 
-        // Media PATCH overwrite
+        // Media or Resumable PATCH overwrite
         if method == Method::PATCH && uri.contains("upload/drive/v3/files/") {
             let after = uri.split("upload/drive/v3/files/").nth(1).unwrap();
             let id = after.split('?').next().unwrap();
+            if uri.contains("uploadType=resumable") {
+                if !st.files.contains_key(id) {
+                    return Ok(Self::json_resp(StatusCode::NOT_FOUND, "{}".to_string()));
+                }
+                st.next_id += 1;
+                let sid = format!("psess{}", st.next_id);
+                st.resumable
+                    .insert(sid.clone(), (String::new(), format!("__patch__:{id}")));
+                let http_body = HttpBody::new(
+                    futures::stream::iter(std::iter::once(Ok(Buffer::new()))),
+                    Some(0),
+                );
+                return Ok(Response::builder()
+                    .status(StatusCode::OK)
+                    .header(
+                        http::header::LOCATION,
+                        HeaderValue::from_str(&format!(
+                            "https://www.googleapis.com/upload/drive/v3/mock-resumable/{sid}"
+                        ))
+                        .unwrap(),
+                    )
+                    .body(http_body)
+                    .unwrap());
+            }
             if let Some(entry) = st.files.get_mut(id) {
                 entry.3 = body.to_vec();
                 return Ok(Self::json_resp(
@@ -2026,7 +2060,7 @@ async fn direct_gdrive_client_uses_1rtt_multipart_2rtt_resumable_and_persistent_
     assert_eq!(slice, &big_pack[1024..2048]);
     assert_eq!(state.lock().http_requests - reqs_before, 1);
 
-    // 4. Fresh client listing `packs/` warms its ID cache so subsequent Range-GET is 1 RTT.
+    // 4. Fresh client listing `packs/` populates its ID cache so subsequent Range-GET is 1 RTT.
     let fresh_store = make_store();
     let mut listed = fresh_store.list("packs/").await.unwrap();
     listed.sort();
@@ -2045,10 +2079,64 @@ async fn direct_gdrive_client_uses_1rtt_multipart_2rtt_resumable_and_persistent_
     assert_eq!(slice2, &small_pack[0..64]);
     assert_eq!(state.lock().http_requests - reqs_before, 1);
 
-    // 5. Mutable overwrite uses PATCH + delete cleans up and exists reflects deletion.
+    // 5. Mutable overwrite uses PATCH (and resumable PATCH for > 5 MiB), re-resolving stale IDs
+    // without creating duplicate files; delete cleans up and exists reflects deletion.
     store.put("meta/volume.json", b"v1".to_vec()).await.unwrap();
     store.put("meta/volume.json", b"v2".to_vec()).await.unwrap();
     assert_eq!(store.get("meta/volume.json").await.unwrap(), b"v2");
+
+    // Simulate another client replacing `meta/volume.json` under a brand-new Drive file ID so
+    // `store`'s cached ID becomes stale (404 on first PATCH): `put` must re-resolve and PATCH
+    // the new ID rather than POSTing a duplicate file!
+    {
+        let mut st = state.lock();
+        let old_id = st
+            .files
+            .iter()
+            .find_map(|(id, (_, name, _, _))| (name == "volume.json").then(|| id.clone()))
+            .unwrap();
+        let (parent, name, mime, _) = st.files.remove(&old_id).unwrap();
+        st.files.insert(
+            "f_replaced".to_string(),
+            (parent, name, mime, b"v2".to_vec()),
+        );
+    }
+    let big_mutable = vec![0x5Au8; 5 * 1024 * 1024 + 128];
+    store
+        .put("meta/volume.json", big_mutable.clone())
+        .await
+        .unwrap();
+    assert_eq!(store.get("meta/volume.json").await.unwrap(), big_mutable);
+    let vol_json_count = state
+        .lock()
+        .files
+        .values()
+        .filter(|(_, name, _, _)| name == "volume.json")
+        .count();
+    assert_eq!(
+        vol_json_count, 1,
+        "stale-ID 404 on mutable PATCH must re-resolve and overwrite in place without duplicates"
+    );
+
+    // 6. Immutable `.db.zst.enc` snapshots also upload in 1 RTT (<= 5 MiB) without files.list.
+    store
+        .create_dir("meta/epochs/000001_h1/snapshots/")
+        .await
+        .unwrap();
+    let reqs_before = state.lock().http_requests;
+    store
+        .put(
+            "meta/epochs/000001_h1/snapshots/000000000001.db.zst.enc",
+            vec![0x77u8; 64 * 1024],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        state.lock().http_requests - reqs_before,
+        1,
+        "immutable .db.zst.enc snapshot <= 5 MiB must upload in 1 HTTP request"
+    );
+
     assert!(store.exists("meta/volume.json").await.unwrap());
     store.delete("meta/volume.json").await.unwrap();
     assert!(!store.exists("meta/volume.json").await.unwrap());

@@ -24,7 +24,7 @@ use opendal::{
     services,
 };
 use opendal_http_transport_reqwest::ReqwestTransport;
-use parking_lot::{Mutex, RwLock};
+use parking_lot::Mutex;
 use thiserror::Error;
 use tokio::sync::oneshot;
 use url::Url;
@@ -53,7 +53,6 @@ fn build_fast_http_transporter() -> HttpTransporter {
         .pool_max_idle_per_host(64)
         .pool_idle_timeout(Duration::from_secs(90))
         .connect_timeout(Duration::from_secs(10))
-        .http2_adaptive_window(true)
         .http2_initial_stream_window_size(4 * 1024 * 1024)
         .http2_initial_connection_window_size(32 * 1024 * 1024)
         .build();
@@ -766,10 +765,15 @@ pub trait RemoteStore: Send + Sync {
 
 /// High-speed direct POSIX `file://` backend avoiding OpenDAL `services::Fs` multi-hop async
 /// read loops by using direct `pread` (`FileExt::read_at`) with a bounded read-only FD cache.
+struct DirectFsFdCache {
+    lru: LruCache<String, Arc<File>>,
+    evict_gen: u64,
+}
+
 struct DirectFsBackend {
     root: PathBuf,
     root_display: String,
-    fd_cache: RwLock<LruCache<String, Arc<File>>>,
+    fd_cache: Mutex<DirectFsFdCache>,
     tmp_seq: AtomicU64,
 }
 
@@ -788,7 +792,10 @@ impl DirectFsBackend {
         Ok(Self {
             root: root.to_path_buf(),
             root_display,
-            fd_cache: RwLock::new(LruCache::new(NonZeroUsize::new(128).expect("128 > 0"))),
+            fd_cache: Mutex::new(DirectFsFdCache {
+                lru: LruCache::new(NonZeroUsize::new(128).expect("128 > 0")),
+                evict_gen: 0,
+            }),
             tmp_seq: AtomicU64::new(1),
         })
     }
@@ -805,14 +812,20 @@ impl DirectFsBackend {
 
     fn evict_fd(&self, rel: &str) {
         let key = rel.trim_start_matches('/');
-        self.fd_cache.write().pop(key);
+        let mut cache = self.fd_cache.lock();
+        cache.lru.pop(key);
+        cache.evict_gen = cache.evict_gen.wrapping_add(1);
     }
 
     fn open_cached_ro(&self, rel: &str) -> Result<Arc<File>, RemoteError> {
         let key = rel.trim_start_matches('/');
-        if let Some(f) = self.fd_cache.read().peek(key) {
-            return Ok(f.clone());
-        }
+        let seen_gen = {
+            let mut cache = self.fd_cache.lock();
+            if let Some(f) = cache.lru.get(key) {
+                return Ok(f.clone());
+            }
+            cache.evict_gen
+        };
         let full = self.resolve_path(key)?;
         let file = match File::open(&full) {
             Ok(f) => Arc::new(f),
@@ -826,9 +839,13 @@ impl DirectFsBackend {
                 )));
             }
         };
-        // Cache immutable `.bpack` objects (skip mutable metadata files so overwrites stay fresh).
+        // Cache immutable `.bpack` objects only if no concurrent `evict_fd` ran while opening
+        // (skip mutable metadata files so overwrites stay fresh).
         if key.starts_with("packs/") && key.ends_with(".bpack") {
-            self.fd_cache.write().put(key.to_string(), file.clone());
+            let mut cache = self.fd_cache.lock();
+            if cache.evict_gen == seen_gen {
+                cache.lru.put(key.to_string(), file.clone());
+            }
         }
         Ok(file)
     }
@@ -860,6 +877,7 @@ impl DirectFsBackend {
             let _ = fs::remove_file(&tmp);
             RemoteError::Backend(format!("rename remote file {} failed: {e}", full.display()))
         })?;
+        self.evict_fd(rel);
         Ok(())
     }
 
@@ -913,14 +931,19 @@ impl DirectFsBackend {
         let mut buf = vec![0u8; len];
         let mut filled = 0usize;
         while filled < len {
-            let n = file
-                .read_at(&mut buf[filled..], range.start + filled as u64)
-                .map_err(|e| RemoteError::Backend(format!("pread remote '{rel}' failed: {e}")))?;
-            if n == 0 {
-                buf.truncate(filled);
-                break;
+            match file.read_at(&mut buf[filled..], range.start + filled as u64) {
+                Ok(0) => {
+                    buf.truncate(filled);
+                    break;
+                }
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    return Err(RemoteError::Backend(format!(
+                        "pread remote '{rel}' failed: {e}"
+                    )));
+                }
             }
-            filled += n;
         }
         Ok(buf)
     }
@@ -983,14 +1006,16 @@ impl DirectFsBackend {
     fn delete_sync(&self, rel: &str) -> Result<(), RemoteError> {
         self.evict_fd(rel);
         let full = self.resolve_path(rel)?;
-        match fs::remove_file(&full) {
+        let res = match fs::remove_file(&full) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(RemoteError::Backend(format!(
                 "delete remote file {} failed: {e}",
                 full.display()
             ))),
-        }
+        };
+        self.evict_fd(rel);
+        res
     }
 }
 

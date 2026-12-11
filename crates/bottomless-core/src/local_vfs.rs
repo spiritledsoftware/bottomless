@@ -788,6 +788,7 @@ fn seal_inodes_batched(
         let mut remove_active_rows: Vec<InodeId> = Vec::new();
         let mut freed_dirty_bytes: u64 = 0;
         let now_ns = shared.clock.now_ns();
+        let mut batch_err: Option<VfsError> = None;
 
         for (inode, slot) in &slots {
             let mut guard = slot.lock();
@@ -815,13 +816,16 @@ fn seal_inodes_batched(
                         freed_dirty_bytes =
                             freed_dirty_bytes.saturating_add(staged_dirty_bytes(&s));
                         s.remove_work_file();
-                        remove_active_rows.push(*inode);
+                        let _ = shared.local_cache.remove_active_write_file(*inode);
                     }
                     drop(guard);
                     prune_later.push(*inode);
                     continue;
                 }
-                Err(e) => return Err(e),
+                Err(e) => {
+                    batch_err = Some(e);
+                    break;
+                }
             };
             if entry.attr.nlink == 0 {
                 continue;
@@ -829,7 +833,7 @@ fn seal_inodes_batched(
             guards.push((*inode, guard));
         }
 
-        if !guards.is_empty() {
+        if batch_err.is_none() && !guards.is_empty() {
             // Compute all `SealPlan`s in parallel across CPU cores.
             let worker_count = std::thread::available_parallelism()
                 .map(|n| n.get())
@@ -842,50 +846,66 @@ fn seal_inodes_batched(
                 .map(|(_, g)| g.stage.as_ref().expect("checked Some"))
                 .collect();
 
-            let plans: Vec<SealPlan> = if worker_count >= 2 && stage_refs.len() >= 4 {
+            let plans_res: Result<Vec<SealPlan>, VfsError> = if worker_count >= 2
+                && stage_refs.len() >= 4
+            {
                 let group_size = stage_refs.len().div_ceil(worker_count);
                 let results: Vec<Result<Vec<SealPlan>, VfsError>> = std::thread::scope(|s| {
                     let handles: Vec<_> = stage_refs
-                        .chunks(group_size)
-                        .map(|slice| {
-                            s.spawn(move || {
-                                let mut local = Vec::with_capacity(slice.len());
-                                for stage in slice {
-                                    let plan = compute_sealed_extents_with_hydrate(
-                                        stage,
-                                        &shared.local_cache,
-                                        &shared.keys,
-                                        &|cid| {
-                                            let hydrator =
-                                                shared.hydrator.read().clone().ok_or_else(|| {
-                                                    VfsError::Io(
-                                                        "base chunk evicted before seal and no Hydrator attached"
-                                                            .into(),
-                                                    )
-                                                })?;
-                                            hydrate_chunks_blocking(&hydrator, &[cid])
-                                        },
-                                    )?;
-                                    local.push(plan);
-                                }
-                                Ok(local)
+                            .chunks(group_size)
+                            .map(|slice| {
+                                s.spawn(move || {
+                                    let mut local = Vec::with_capacity(slice.len());
+                                    for stage in slice {
+                                        let plan = compute_sealed_extents_with_hydrate(
+                                            stage,
+                                            &shared.local_cache,
+                                            &shared.keys,
+                                            &|cid| {
+                                                let hydrator =
+                                                    shared.hydrator.read().clone().ok_or_else(
+                                                        || {
+                                                            VfsError::Io(
+                                                                "base chunk evicted before seal and no Hydrator attached"
+                                                                    .into(),
+                                                            )
+                                                        },
+                                                    )?;
+                                                hydrate_chunks_blocking(&hydrator, &[cid])
+                                            },
+                                        )?;
+                                        local.push(plan);
+                                    }
+                                    Ok(local)
+                                })
                             })
-                        })
-                        .collect();
+                            .collect();
                     handles
                         .into_iter()
                         .map(|h| h.join().expect("seal worker panicked"))
                         .collect()
                 });
                 let mut flat = Vec::with_capacity(stage_refs.len());
+                let mut err_opt = None;
                 for group in results {
-                    flat.extend(group?);
+                    match group {
+                        Ok(v) => flat.extend(v),
+                        Err(e) => {
+                            if err_opt.is_none() {
+                                err_opt = Some(e);
+                            }
+                        }
+                    }
                 }
-                flat
+                match err_opt {
+                    Some(e) => Err(e),
+                    None => Ok(flat),
+                }
             } else {
                 let mut flat = Vec::with_capacity(stage_refs.len());
+                let mut err_opt = None;
                 for stage in &stage_refs {
-                    let plan = compute_sealed_extents_with_hydrate(
+                    match compute_sealed_extents_with_hydrate(
                         stage,
                         &shared.local_cache,
                         &shared.keys,
@@ -898,185 +918,194 @@ fn seal_inodes_batched(
                             })?;
                             hydrate_chunks_blocking(&hydrator, &[cid])
                         },
-                    )?;
-                    flat.push(plan);
+                    ) {
+                        Ok(plan) => flat.push(plan),
+                        Err(e) => {
+                            err_opt = Some(e);
+                            break;
+                        }
+                    }
                 }
-                flat
+                match err_opt {
+                    Some(e) => Err(e),
+                    None => Ok(flat),
+                }
             };
 
-            let any_fsynced = stage_refs.iter().any(|s| s.was_fsynced);
-            let batch_sync = if any_fsynced {
-                ChunkSyncMode::Full
-            } else {
-                sync_mode
-            };
-
-            // Collect all new Dirty Chunks across the batch and write them in ONE batched flush.
-            let mut all_chunk_ids: Vec<crate::crypto::ChunkId> = Vec::new();
-            let mut all_slices: Vec<(crate::crypto::ChunkId, &[u8])> = Vec::new();
-            for plan in &plans {
-                if let SealPlan::Chunks { new_chunks, .. } = plan {
-                    for (cid, bytes) in new_chunks {
-                        all_chunk_ids.push(*cid);
-                        all_slices.push((*cid, bytes.as_slice()));
-                    }
+            match plans_res {
+                Err(err) => {
+                    batch_err = Some(err);
                 }
-            }
+                Ok(plans) => {
+                    let any_fsynced = stage_refs.iter().any(|s| s.was_fsynced);
+                    let batch_sync = if any_fsynced {
+                        ChunkSyncMode::Full
+                    } else {
+                        sync_mode
+                    };
 
-            let in_flight_guard = if all_chunk_ids.is_empty() {
-                None
-            } else {
-                Some(shared.local_cache.acquire_in_flight_chunks(&all_chunk_ids))
-            };
-
-            if !all_slices.is_empty()
-                && let Err(err) =
-                    shared
-                        .local_cache
-                        .write_dirty_chunks_batch(&all_slices, batch_sync, now_ns)
-            {
-                if let Some(guard) = in_flight_guard {
-                    let _ = shared.local_cache.release_guard_and_delete_unreferenced(
-                        guard,
-                        &all_chunk_ids,
-                        |cands| shared.meta.filter_unreferenced_chunks(cands),
-                    );
-                }
-                return Err(err);
-            }
-
-            // Build batched WriteOps so MetaStore commits the entire batch in one transaction.
-            let mut ops: Vec<WriteOp> = Vec::with_capacity(plans.len());
-            let mut per_op_chunk_ids: Vec<Vec<crate::crypto::ChunkId>> =
-                Vec::with_capacity(plans.len());
-            {
-                let handles_r = shared.handles.read();
-                for ((inode, guard), plan) in guards.iter().zip(plans) {
-                    let stage = guard.stage.as_ref().expect("checked Some");
-                    let mark_uncommitted = handles_r.is_freshly_created(*inode);
-                    match plan {
-                        SealPlan::Inline(data) => {
-                            per_op_chunk_ids.push(Vec::new());
-                            ops.push(WriteOp::SealInline {
-                                inode: *inode,
-                                data,
-                                mtime_ns: stage.mtime_ns,
-                                ctime_ns: stage.ctime_ns,
-                                fdatasync_wal: stage.was_fsynced,
-                            });
-                        }
-                        SealPlan::Chunks {
-                            extents,
-                            new_chunks,
-                        } => {
-                            let cids: Vec<_> = new_chunks.iter().map(|(cid, _)| *cid).collect();
-                            let chunk_raw_lens: Vec<_> = new_chunks
-                                .iter()
-                                .map(|(cid, bytes)| (*cid, bytes.len() as u64))
-                                .collect();
-                            per_op_chunk_ids.push(cids);
-                            ops.push(WriteOp::SealChunks {
-                                inode: *inode,
-                                size: stage.staged_size,
-                                mtime_ns: stage.mtime_ns,
-                                ctime_ns: stage.ctime_ns,
-                                now_ns,
-                                extents,
-                                chunk_raw_lens,
-                                fdatasync_wal: stage.was_fsynced,
-                                mark_uncommitted,
-                            });
+                    // Collect all new Dirty Chunks across the batch and write them in ONE batched flush.
+                    let mut all_chunk_ids: Vec<crate::crypto::ChunkId> = Vec::new();
+                    let mut all_slices: Vec<(crate::crypto::ChunkId, &[u8])> = Vec::new();
+                    for plan in &plans {
+                        if let SealPlan::Chunks { new_chunks, .. } = plan {
+                            for (cid, bytes) in new_chunks {
+                                all_chunk_ids.push(*cid);
+                                all_slices.push((*cid, bytes.as_slice()));
+                            }
                         }
                     }
-                }
-            }
 
-            let results = shared.meta.submit_batch(ops);
+                    let in_flight_guard = if all_chunk_ids.is_empty() {
+                        None
+                    } else {
+                        Some(shared.local_cache.acquire_in_flight_chunks(&all_chunk_ids))
+                    };
 
-            let mut cleanup_cids: Vec<crate::crypto::ChunkId> = Vec::new();
-            let mut committed_inodes: Vec<InodeId> = Vec::new();
-            let mut first_err: Option<VfsError> = None;
-
-            for (((inode, guard), cids), res) in
-                guards.iter_mut().zip(per_op_chunk_ids).zip(results)
-            {
-                match res {
-                    Ok(WriteOutcome::SkippedUnlinked) => {
-                        cleanup_cids.extend(cids);
-                    }
-                    Ok(_) => {
-                        committed_inodes.push(*inode);
-                        if let Some(done_stage) = guard.stage.take() {
-                            freed_dirty_bytes =
-                                freed_dirty_bytes.saturating_add(staged_dirty_bytes(&done_stage));
-                            done_stage.remove_work_file();
-                            remove_active_rows.push(*inode);
-                            prune_later.push(*inode);
+                    if !all_slices.is_empty()
+                        && let Err(err) = shared.local_cache.write_dirty_chunks_batch(
+                            &all_slices,
+                            batch_sync,
+                            now_ns,
+                        )
+                    {
+                        if let Some(guard) = in_flight_guard {
+                            let _ = shared.local_cache.release_guard_and_delete_unreferenced(
+                                guard,
+                                &all_chunk_ids,
+                                |cands| shared.meta.filter_unreferenced_chunks(cands),
+                            );
                         }
-                        total_sealed += 1;
-                    }
-                    Err(err) => {
-                        cleanup_cids.extend(cids);
-                        if first_err.is_none() {
-                            first_err = Some(err);
+                        batch_err = Some(err);
+                    } else {
+                        // Build batched WriteOps so MetaStore commits the entire batch in one transaction.
+                        let mut ops: Vec<WriteOp> = Vec::with_capacity(plans.len());
+                        let mut per_op_chunk_ids: Vec<Vec<crate::crypto::ChunkId>> =
+                            Vec::with_capacity(plans.len());
+                        {
+                            let handles_r = shared.handles.read();
+                            for ((inode, guard), plan) in guards.iter().zip(plans) {
+                                let stage = guard.stage.as_ref().expect("checked Some");
+                                let mark_uncommitted = handles_r.is_freshly_created(*inode);
+                                match plan {
+                                    SealPlan::Inline(data) => {
+                                        per_op_chunk_ids.push(Vec::new());
+                                        ops.push(WriteOp::SealInline {
+                                            inode: *inode,
+                                            data,
+                                            mtime_ns: stage.mtime_ns,
+                                            ctime_ns: stage.ctime_ns,
+                                            fdatasync_wal: stage.was_fsynced,
+                                        });
+                                    }
+                                    SealPlan::Chunks {
+                                        extents,
+                                        new_chunks,
+                                    } => {
+                                        let cids: Vec<_> =
+                                            new_chunks.iter().map(|(cid, _)| *cid).collect();
+                                        let chunk_raw_lens: Vec<_> = new_chunks
+                                            .iter()
+                                            .map(|(cid, bytes)| (*cid, bytes.len() as u64))
+                                            .collect();
+                                        per_op_chunk_ids.push(cids);
+                                        ops.push(WriteOp::SealChunks {
+                                            inode: *inode,
+                                            size: stage.staged_size,
+                                            mtime_ns: stage.mtime_ns,
+                                            ctime_ns: stage.ctime_ns,
+                                            now_ns,
+                                            extents,
+                                            chunk_raw_lens,
+                                            fdatasync_wal: stage.was_fsynced,
+                                            mark_uncommitted,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+
+                        let results = shared.meta.submit_batch(ops);
+
+                        let mut cleanup_cids: Vec<crate::crypto::ChunkId> = Vec::new();
+                        let mut committed_inodes: Vec<InodeId> = Vec::new();
+
+                        for (((inode, guard), cids), res) in
+                            guards.iter_mut().zip(per_op_chunk_ids).zip(results)
+                        {
+                            match res {
+                                Ok(WriteOutcome::SkippedUnlinked) => {
+                                    cleanup_cids.extend(cids);
+                                }
+                                Ok(_) => {
+                                    committed_inodes.push(*inode);
+                                    if let Some(done_stage) = guard.stage.take() {
+                                        freed_dirty_bytes = freed_dirty_bytes
+                                            .saturating_add(staged_dirty_bytes(&done_stage));
+                                        done_stage.remove_work_file();
+                                        remove_active_rows.push(*inode);
+                                        prune_later.push(*inode);
+                                    }
+                                    total_sealed += 1;
+                                }
+                                Err(err) => {
+                                    cleanup_cids.extend(cids);
+                                    if batch_err.is_none() {
+                                        batch_err = Some(err);
+                                    }
+                                }
+                            }
+                        }
+
+                        if let Some(guard) = in_flight_guard {
+                            if cleanup_cids.is_empty() {
+                                drop(guard);
+                            } else {
+                                let _ = shared.local_cache.release_guard_and_delete_unreferenced(
+                                    guard,
+                                    &cleanup_cids,
+                                    |cands| shared.meta.filter_unreferenced_chunks(cands),
+                                );
+                            }
+                        }
+
+                        if !committed_inodes.is_empty() {
+                            let mut handles_w = shared.handles.write();
+                            for inode in &committed_inodes {
+                                handles_w.clear_freshly_created(*inode);
+                            }
                         }
                     }
                 }
-            }
-
-            if let Some(guard) = in_flight_guard {
-                if cleanup_cids.is_empty() {
-                    drop(guard);
-                } else {
-                    let _ = shared.local_cache.release_guard_and_delete_unreferenced(
-                        guard,
-                        &cleanup_cids,
-                        |cands| shared.meta.filter_unreferenced_chunks(cands),
-                    );
-                }
-            }
-
-            if !committed_inodes.is_empty() {
-                let mut handles_w = shared.handles.write();
-                for inode in &committed_inodes {
-                    handles_w.clear_freshly_created(*inode);
-                }
-            }
-
-            drop(guards);
-
-            if !remove_active_rows.is_empty() {
-                shared
-                    .local_cache
-                    .remove_active_write_files_batch(&remove_active_rows)?;
-            }
-            if freed_dirty_bytes > 0
-                && let Some(sm) = shared.local_cache.space_manager()
-            {
-                sm.sub_dirty(freed_dirty_bytes);
-            }
-            for inode in prune_later {
-                shared.staging.prune_if_idle(inode);
-            }
-
-            if let Some(err) = first_err {
-                return Err(err);
-            }
-        } else {
-            if !remove_active_rows.is_empty() {
-                shared
-                    .local_cache
-                    .remove_active_write_files_batch(&remove_active_rows)?;
-            }
-            if freed_dirty_bytes > 0
-                && let Some(sm) = shared.local_cache.space_manager()
-            {
-                sm.sub_dirty(freed_dirty_bytes);
-            }
-            for inode in prune_later {
-                shared.staging.prune_if_idle(inode);
             }
         }
+
+        // Remove `active_write_files` rows BEFORE releasing `guards` (preserving `InodeStageSlot ->
+        // local_db` lock order) so a concurrent writer cannot upsert a fresh working-file row and
+        // have it deleted post-unlock. Always flush `freed_dirty_bytes` and `prune_later` even on error.
+        let remove_res = if !remove_active_rows.is_empty() {
+            shared
+                .local_cache
+                .remove_active_write_files_batch(&remove_active_rows)
+        } else {
+            Ok(())
+        };
+
+        drop(guards);
+
+        if freed_dirty_bytes > 0
+            && let Some(sm) = shared.local_cache.space_manager()
+        {
+            sm.sub_dirty(freed_dirty_bytes);
+        }
+        for inode in prune_later {
+            shared.staging.prune_if_idle(inode);
+        }
+
+        if let Some(err) = batch_err {
+            return Err(err);
+        }
+        remove_res?;
     }
 
     Ok(total_sealed)

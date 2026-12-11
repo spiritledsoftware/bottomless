@@ -968,8 +968,14 @@ impl Filesystem for BottomlessFs {
                     }
                 }
                 self.record_parent(attr.inode, parent_id);
-                self.write_gen_tracker
-                    .record(attr.inode, opened.write_generation);
+                let keep_cache = self
+                    .write_gen_tracker
+                    .should_keep_cache(attr.inode, opened.write_generation);
+                let open_flags = if keep_cache {
+                    FopenFlags::FOPEN_KEEP_CACHE
+                } else {
+                    FopenFlags::empty()
+                };
                 let fuse_attr = self.fuse_attr(&attr);
                 reply.created_with_ttls(
                     &self.attr_ttl,
@@ -977,7 +983,7 @@ impl Filesystem for BottomlessFs {
                     &fuse_attr,
                     Generation(attr.generation),
                     FuseFileHandle(opened.fh.0),
-                    FopenFlags::FOPEN_KEEP_CACHE,
+                    open_flags,
                 );
             }
             Err(err) => reply.error(vfs_error_to_errno(&err)),

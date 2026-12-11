@@ -592,7 +592,7 @@ impl Hydrator {
             for run in runs {
                 let mut claimed_locs = Vec::with_capacity(run.chunks.len());
                 let mut senders = Vec::with_capacity(run.chunks.len());
-                let permit = {
+                let (permit, cleanup) = {
                     let mut map = self.in_flight.lock();
                     for loc in run.chunks {
                         if let Some(existing) = map.get(&loc.chunk_id) {
@@ -608,13 +608,16 @@ impl Hydrator {
                         Ok(p) => p,
                         Err(_) => return Err(HydrateError::Offline),
                     };
+                    let mut claimed_ids = Vec::with_capacity(claimed_locs.len());
                     for loc in &claimed_locs {
                         let (tx, rx) = watch::channel(None);
                         map.insert(loc.chunk_id, rx.clone());
                         receivers.push((loc.chunk_id, rx));
                         senders.push((loc.chunk_id, tx));
+                        claimed_ids.push(loc.chunk_id);
                     }
-                    permit
+                    let cleanup = InFlightCleanup::new(self.in_flight.clone(), claimed_ids);
+                    (permit, cleanup)
                 };
 
                 let run_start = claimed_locs
@@ -627,8 +630,6 @@ impl Hydrator {
                     .map(|l| l.pack_offset.saturating_add(u64::from(l.pack_enc_len)))
                     .max()
                     .unwrap_or(run.range_end);
-                let claimed_ids: Vec<ChunkId> = claimed_locs.iter().map(|l| l.chunk_id).collect();
-                let cleanup = InFlightCleanup::new(self.in_flight.clone(), claimed_ids);
 
                 let meta = self.meta.clone();
                 let local_cache = self.local_cache.clone();
@@ -642,8 +643,9 @@ impl Hydrator {
                 let auth_error = self.auth_error.clone();
                 let pack_id = run.pack_id;
                 let created_epoch = run.created_epoch;
+                let is_probe = permit.is_probe();
 
-                spawn_handle.spawn(async move {
+                let run_task = spawn_handle.spawn(async move {
                     execute_coalesced_run(
                         pack_id,
                         created_epoch,
@@ -666,6 +668,13 @@ impl Hydrator {
                     )
                     .await;
                 });
+
+                // In `HalfOpen`, only 1 probe permit exists concurrently: await the probe run so
+                // a successful probe transitions the breaker back to `Closed` before acquiring
+                // permits for subsequent runs.
+                if is_probe {
+                    let _ = run_task.await;
+                }
             }
         }
 
@@ -1049,24 +1058,38 @@ fn write_hydrated_chunks_batch_pin_safe(
         .collect();
     let all_ids: Vec<ChunkId> = arc_chunks.iter().map(|(cid, _)| *cid).collect();
 
+    let clone_err = |e: &VfsError| -> VfsError {
+        match e {
+            VfsError::NoSpace => VfsError::NoSpace,
+            VfsError::NotFound => VfsError::NotFound,
+            VfsError::WouldBlock => VfsError::WouldBlock,
+            VfsError::ReadOnly => VfsError::ReadOnly,
+            other => VfsError::Io(other.to_string()),
+        }
+    };
+
     for attempt in 0..PIN_SYNC_GEN_MAX_RETRIES {
         let gen_before = match local_cache.pin_sync_gen() {
             Ok(g) => g,
             Err(e) => {
-                let msg = e.to_string();
+                for cid in &all_ids {
+                    let _ = local_cache.remove_untracked_orphan_chunk(cid);
+                }
                 return all_ids
                     .into_iter()
-                    .map(|cid| (cid, Err(VfsError::Io(msg.clone()))))
+                    .map(|cid| (cid, Err(clone_err(&e))))
                     .collect();
             }
         };
         let loc_map = match meta.get_chunk_locations_batch(&all_ids) {
             Ok(m) => m,
             Err(e) => {
-                let msg = e.to_string();
+                for cid in &all_ids {
+                    let _ = local_cache.remove_untracked_orphan_chunk(cid);
+                }
                 return all_ids
                     .into_iter()
-                    .map(|cid| (cid, Err(VfsError::Io(msg.clone()))))
+                    .map(|cid| (cid, Err(clone_err(&e))))
                     .collect();
             }
         };
@@ -1103,10 +1126,12 @@ fn write_hydrated_chunks_batch_pin_safe(
             }
             Ok(None) => continue,
             Err(e) => {
-                let msg = e.to_string();
+                for cid in &all_ids {
+                    let _ = local_cache.remove_untracked_orphan_chunk(cid);
+                }
                 return all_ids
                     .into_iter()
-                    .map(|cid| (cid, Err(VfsError::Io(msg.clone()))))
+                    .map(|cid| (cid, Err(clone_err(&e))))
                     .collect();
             }
         }
@@ -1225,6 +1250,10 @@ async fn execute_single_hydrate(
                     if map.contains_key(&nloc.chunk_id) {
                         continue;
                     }
+                    // Preserve `max_gap` even if an earlier neighbor was skipped as already in-flight.
+                    if nloc.pack_offset.saturating_sub(range_end) > max_gap {
+                        break;
+                    }
                     let (tx, rx) = watch::channel(None);
                     map.insert(nloc.chunk_id, rx);
                     let n_end = nloc
@@ -1235,9 +1264,9 @@ async fn execute_single_hydrate(
                     extra_locs.push(nloc);
                     extra_senders.push((nloc.chunk_id, tx));
                 }
-            }
-            if !claimed_ids.is_empty() {
-                extra_cleanup = Some(InFlightCleanup::new(in_flight, claimed_ids));
+                if !claimed_ids.is_empty() {
+                    extra_cleanup = Some(InFlightCleanup::new(in_flight.clone(), claimed_ids));
+                }
             }
         }
     }

@@ -21,7 +21,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use url::form_urlencoded;
 
 use crate::gdrive_auth::{GdriveCredentials, is_invalid_grant_error};
-use crate::remote::{RemoteError, RemoteLane, with_default_remote_lane};
+use crate::remote::{RemoteError, RemoteLane, with_default_remote_lane, with_remote_lane};
 
 const OAUTH_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const DRIVE_FILES_API: &str = "https://www.googleapis.com/drive/v3/files";
@@ -128,6 +128,7 @@ fn is_immutable_path(rel_path: &str) -> bool {
         || (rel_path.starts_with("meta/epochs/")
             && (rel_path.ends_with(".bwal")
                 || rel_path.ends_with(".bsnap")
+                || rel_path.ends_with(".db.zst.enc")
                 || rel_path.ends_with(".manifest.json.enc")))
 }
 
@@ -157,14 +158,18 @@ impl DirectGdriveClient {
         &self.root_display
     }
 
-    async fn access_token(&self, force_refresh: bool) -> Result<String, RemoteError> {
+    async fn access_token(&self, failed_token: Option<&str>) -> Result<String, RemoteError> {
         let mut guard = self.token.lock().await;
-        if !force_refresh
-            && let Some((ref tok, expires_at)) = *guard
+        if let Some((ref tok, expires_at)) = *guard
             && Instant::now() < expires_at
+            && failed_token.is_none_or(|failed| failed != tok.as_str())
         {
             return Ok(tok.clone());
         }
+
+        // Clear any rejected or expired token before refreshing so a failed refresh (e.g.
+        // `invalid_grant`) never leaves a known-dead token cached for subsequent callers.
+        *guard = None;
 
         let form_body = form_urlencoded::Serializer::new(String::new())
             .append_pair("client_id", &self.credentials.client_id)
@@ -180,7 +185,12 @@ impl DirectGdriveClient {
             .body(Buffer::from(Bytes::from(form_body)))
             .map_err(|e| RemoteError::Backend(format!("build OAuth token request failed: {e}")))?;
 
-        let resp = self.transport.send(req).await.map_err(RemoteError::from)?;
+        // Always execute OAuth2 token refreshes in the Foreground lane so a background upload
+        // holding `self.token.lock()` cannot priority-invert foreground requests behind
+        // background rate-limit waiters.
+        let resp = with_remote_lane(RemoteLane::Foreground, self.transport.send(req))
+            .await
+            .map_err(RemoteError::from)?;
         let status = resp.status();
         let body_bytes = resp.into_body().to_bytes();
 
@@ -219,9 +229,9 @@ impl DirectGdriveClient {
         extra_headers: &[(&str, String)],
         body: Buffer,
     ) -> Result<(StatusCode, http::HeaderMap, Bytes), RemoteError> {
-        let mut force_refresh = false;
+        let mut failed_token: Option<String> = None;
         for attempt in 0..2 {
-            let tok = self.access_token(force_refresh).await?;
+            let tok = self.access_token(failed_token.as_deref()).await?;
             let mut builder = Request::builder()
                 .method(method.clone())
                 .uri(uri)
@@ -239,7 +249,7 @@ impl DirectGdriveClient {
             let bytes = resp.into_body().to_bytes();
 
             if status == StatusCode::UNAUTHORIZED && attempt == 0 {
-                force_refresh = true;
+                failed_token = Some(tok);
                 continue;
             }
             return Ok((status, headers, bytes));
@@ -285,24 +295,37 @@ impl DirectGdriveClient {
             None => {}
         }
 
-        let qs = form_urlencoded::Serializer::new(String::new())
-            .append_pair("q", &q)
-            .append_pair("pageSize", "10")
-            .append_pair("fields", "files(id,name,mimeType)")
-            .append_pair("supportsAllDrives", "true")
-            .append_pair("includeItemsFromAllDrives", "true")
-            .finish();
-        let uri = format!("{DRIVE_FILES_API}?{qs}");
+        let mut all_files = Vec::new();
+        let mut page_token: Option<String> = None;
+        loop {
+            let uri = {
+                let mut ser = form_urlencoded::Serializer::new(String::new());
+                ser.append_pair("q", &q)
+                    .append_pair("pageSize", "100")
+                    .append_pair("fields", "nextPageToken,files(id,name,mimeType)")
+                    .append_pair("supportsAllDrives", "true")
+                    .append_pair("includeItemsFromAllDrives", "true");
+                if let Some(ref tok) = page_token {
+                    ser.append_pair("pageToken", tok);
+                }
+                format!("{DRIVE_FILES_API}?{}", ser.finish())
+            };
 
-        let (status, _, bytes) = self
-            .send_authed(Method::GET, &uri, &[], Buffer::new())
-            .await?;
-        if !status.is_success() {
-            return Err(Self::map_http_error(status, &bytes, "drive files.list"));
+            let (status, _, bytes) = self
+                .send_authed(Method::GET, &uri, &[], Buffer::new())
+                .await?;
+            if !status.is_success() {
+                return Err(Self::map_http_error(status, &bytes, "drive files.list"));
+            }
+            let parsed: DriveFileList = serde_json::from_slice(&bytes)
+                .map_err(|e| RemoteError::Backend(format!("parse drive files.list failed: {e}")))?;
+            all_files.extend(parsed.files);
+            match parsed.next_page_token {
+                Some(tok) if !tok.is_empty() => page_token = Some(tok),
+                _ => break,
+            }
         }
-        let parsed: DriveFileList = serde_json::from_slice(&bytes)
-            .map_err(|e| RemoteError::Backend(format!("parse drive files.list failed: {e}")))?;
-        Ok(parsed.files)
+        Ok(all_files)
     }
 
     async fn create_folder_in_parent(
@@ -476,6 +499,100 @@ impl DirectGdriveClient {
         .await
     }
 
+    async fn patch_existing_file(
+        &self,
+        existing_id: &str,
+        data: Bytes,
+    ) -> Result<Option<StatusCode>, RemoteError> {
+        if data.len() <= MULTIPART_UPLOAD_MAX_BYTES {
+            let uri = format!(
+                "{DRIVE_UPLOAD_API}/{existing_id}?uploadType=media&fields=id&supportsAllDrives=true"
+            );
+            let (status, _, bytes) = self
+                .send_authed(
+                    Method::PATCH,
+                    &uri,
+                    &[(
+                        CONTENT_TYPE.as_str(),
+                        "application/octet-stream".to_string(),
+                    )],
+                    Buffer::from(data),
+                )
+                .await?;
+            if status.is_success() {
+                return Ok(None);
+            }
+            if status == StatusCode::NOT_FOUND {
+                return Ok(Some(StatusCode::NOT_FOUND));
+            }
+            return Err(Self::map_http_error(status, &bytes, "drive media PATCH"));
+        }
+
+        // Payloads > 5 MiB must use resumable PATCH (Google Drive v3 5 MiB `uploadType=media` cap).
+        let total_len = data.len();
+        let init_uri = format!(
+            "{DRIVE_UPLOAD_API}/{existing_id}?uploadType=resumable&fields=id&supportsAllDrives=true"
+        );
+        let (init_status, init_headers, init_bytes) = self
+            .send_authed(
+                Method::PATCH,
+                &init_uri,
+                &[
+                    (
+                        "x-upload-content-type",
+                        "application/octet-stream".to_string(),
+                    ),
+                    ("x-upload-content-length", total_len.to_string()),
+                ],
+                Buffer::new(),
+            )
+            .await?;
+        if init_status == StatusCode::NOT_FOUND {
+            return Ok(Some(StatusCode::NOT_FOUND));
+        }
+        if !init_status.is_success() {
+            return Err(Self::map_http_error(
+                init_status,
+                &init_bytes,
+                "drive resumable PATCH initiate",
+            ));
+        }
+        let location = init_headers
+            .get(LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(|| {
+                RemoteError::Backend(
+                    "drive resumable PATCH initiate missing Location header".into(),
+                )
+            })?
+            .to_string();
+        let put_req = Request::builder()
+            .method(Method::PUT)
+            .uri(&location)
+            .header(CONTENT_TYPE, "application/octet-stream")
+            .header(CONTENT_LENGTH, total_len.to_string())
+            .body(Buffer::from(data))
+            .map_err(|e| RemoteError::Backend(format!("build resumable PATCH PUT failed: {e}")))?;
+        let resp = self
+            .transport
+            .send(put_req)
+            .await
+            .map_err(RemoteError::from)?;
+        let status = resp.status();
+        let resp_bytes = resp.into_body().to_bytes();
+        if status.is_success() {
+            return Ok(None);
+        }
+        if status == StatusCode::NOT_FOUND {
+            return Ok(Some(StatusCode::NOT_FOUND));
+        }
+        Err(Self::map_http_error(
+            status,
+            &resp_bytes,
+            "drive resumable PATCH PUT",
+        ))
+    }
+
     pub(crate) async fn put_bytes(&self, path: &str, data: Bytes) -> Result<(), RemoteError> {
         with_default_remote_lane(RemoteLane::Background, async {
             let rel = normalize_rel_path(path);
@@ -487,31 +604,27 @@ impl DirectGdriveClient {
             }
             let parent_id = self.ensure_folder(parent).await?;
 
-            // For mutable paths (e.g. `meta/volume.json`), overwrite existing file in 1 RTT via PATCH.
-            if !is_immutable_path(&rel)
-                && let Some(existing_id) = self.resolve_file_id(&rel, false).await?
-            {
-                let uri = format!(
-                    "{DRIVE_UPLOAD_API}/{existing_id}?uploadType=media&fields=id&supportsAllDrives=true"
-                );
-                let (status, _, bytes) = self
-                    .send_authed(
-                        Method::PATCH,
-                        &uri,
-                        &[(
-                            CONTENT_TYPE.as_str(),
-                            "application/octet-stream".to_string(),
-                        )],
-                        Buffer::from(data.clone()),
-                    )
-                    .await?;
-                if status.is_success() {
-                    return Ok(());
-                }
-                if status == StatusCode::NOT_FOUND {
-                    self.path_cache.write().remove(&rel);
-                } else {
-                    return Err(Self::map_http_error(status, &bytes, "drive media PATCH"));
+            // For mutable paths (e.g. `meta/volume.json`), overwrite existing file via PATCH.
+            // If a cached file ID returns 404, re-resolve once bypassing cache before falling
+            // back to POST so we never create duplicate same-named files on Google Drive.
+            if !is_immutable_path(&rel) {
+                let mut bypass_cache = false;
+                for attempt in 0..2 {
+                    let Some(existing_id) = self.resolve_file_id(&rel, bypass_cache).await? else {
+                        break;
+                    };
+                    match self.patch_existing_file(&existing_id, data.clone()).await? {
+                        None => return Ok(()),
+                        Some(StatusCode::NOT_FOUND) => {
+                            self.path_cache.write().remove(&rel);
+                            if attempt == 0 && !bypass_cache {
+                                bypass_cache = true;
+                                continue;
+                            }
+                            break;
+                        }
+                        Some(_) => break,
+                    }
                 }
             }
 
@@ -737,66 +850,82 @@ impl DirectGdriveClient {
     pub(crate) async fn list(&self, prefix: &str) -> Result<Vec<String>, RemoteError> {
         with_default_remote_lane(RemoteLane::Foreground, async {
             let rel_dir = normalize_rel_path(prefix);
-            let Some(folder_id) = self.resolve_existing_folder(&rel_dir).await? else {
-                return Ok(Vec::new());
-            };
-
-            let q = format!(
-                "'{}' in parents and trashed = false",
-                escape_drive_query(&folder_id)
-            );
-            let mut out = Vec::new();
-            let mut seen = HashSet::new();
-            let mut page_token: Option<String> = None;
+            let mut attempt = 0usize;
 
             loop {
-                let uri = {
-                    let mut ser = form_urlencoded::Serializer::new(String::new());
-                    ser.append_pair("q", &q)
-                        .append_pair("pageSize", "1000")
-                        .append_pair("fields", "nextPageToken,files(id,name,mimeType)")
-                        .append_pair("supportsAllDrives", "true")
-                        .append_pair("includeItemsFromAllDrives", "true");
-                    if let Some(ref tok) = page_token {
-                        ser.append_pair("pageToken", tok);
-                    }
-                    format!("{DRIVE_FILES_API}?{}", ser.finish())
+                let Some(folder_id) = self.resolve_existing_folder(&rel_dir).await? else {
+                    return Ok(Vec::new());
                 };
 
-                let (status, _, bytes) = self
-                    .send_authed(Method::GET, &uri, &[], Buffer::new())
-                    .await?;
-                if status == StatusCode::NOT_FOUND {
-                    self.path_cache.write().remove(&rel_dir);
-                    return Ok(Vec::new());
-                }
-                if !status.is_success() {
-                    return Err(Self::map_http_error(status, &bytes, "drive list"));
-                }
+                let q = format!(
+                    "'{}' in parents and trashed = false",
+                    escape_drive_query(&folder_id)
+                );
+                let mut out = Vec::new();
+                let mut seen = HashSet::new();
+                let mut page_token: Option<String> = None;
+                let mut retry_stale_folder = false;
 
-                let parsed: DriveFileList = serde_json::from_slice(&bytes)
-                    .map_err(|e| RemoteError::Backend(format!("parse drive list failed: {e}")))?;
-                {
-                    let mut cache = self.path_cache.write();
-                    for item in parsed.files {
-                        let child_rel = if rel_dir.is_empty() {
-                            item.name
-                        } else {
-                            format!("{rel_dir}/{}", item.name)
-                        };
-                        cache.insert(child_rel.clone(), item.id);
-                        if item.mime_type != FOLDER_MIME_TYPE && seen.insert(child_rel.clone()) {
-                            out.push(child_rel);
+                loop {
+                    let uri = {
+                        let mut ser = form_urlencoded::Serializer::new(String::new());
+                        ser.append_pair("q", &q)
+                            .append_pair("pageSize", "1000")
+                            .append_pair("fields", "nextPageToken,files(id,name,mimeType)")
+                            .append_pair("supportsAllDrives", "true")
+                            .append_pair("includeItemsFromAllDrives", "true");
+                        if let Some(ref tok) = page_token {
+                            ser.append_pair("pageToken", tok);
                         }
+                        format!("{DRIVE_FILES_API}?{}", ser.finish())
+                    };
+
+                    let (status, _, bytes) = self
+                        .send_authed(Method::GET, &uri, &[], Buffer::new())
+                        .await?;
+                    if status == StatusCode::NOT_FOUND {
+                        self.path_cache.write().remove(&rel_dir);
+                        if attempt == 0 {
+                            retry_stale_folder = true;
+                            break;
+                        }
+                        return Ok(Vec::new());
+                    }
+                    if !status.is_success() {
+                        return Err(Self::map_http_error(status, &bytes, "drive list"));
+                    }
+
+                    let parsed: DriveFileList = serde_json::from_slice(&bytes).map_err(|e| {
+                        RemoteError::Backend(format!("parse drive list failed: {e}"))
+                    })?;
+                    {
+                        let mut cache = self.path_cache.write();
+                        for item in parsed.files {
+                            let child_rel = if rel_dir.is_empty() {
+                                item.name
+                            } else {
+                                format!("{rel_dir}/{}", item.name)
+                            };
+                            cache.insert(child_rel.clone(), item.id);
+                            if item.mime_type != FOLDER_MIME_TYPE && seen.insert(child_rel.clone())
+                            {
+                                out.push(child_rel);
+                            }
+                        }
+                    }
+
+                    match parsed.next_page_token {
+                        Some(tok) if !tok.is_empty() => page_token = Some(tok),
+                        _ => break,
                     }
                 }
 
-                match parsed.next_page_token {
-                    Some(tok) if !tok.is_empty() => page_token = Some(tok),
-                    _ => break,
+                if retry_stale_folder {
+                    attempt += 1;
+                    continue;
                 }
+                return Ok(out);
             }
-            Ok(out)
         })
         .await
     }
@@ -812,7 +941,9 @@ impl DirectGdriveClient {
             let Some(parent_id) = self.resolve_existing_folder(parent).await? else {
                 return Ok(());
             };
-            let matches = self.find_child_in_parent(&parent_id, name, None).await?;
+            let matches = self
+                .find_child_in_parent(&parent_id, name, Some(false))
+                .await?;
             for item in matches {
                 let uri = format!("{DRIVE_FILES_API}/{}?supportsAllDrives=true", item.id);
                 let (status, _, bytes) = self
