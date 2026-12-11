@@ -1080,6 +1080,26 @@ fn parse_s3_uri(
     endpoint_override: Option<&str>,
     region_override: Option<&str>,
 ) -> Result<S3StoreConfig, RemoteError> {
+    parse_s3_uri_with_env_fallbacks(
+        uri,
+        default_profile,
+        is_b2,
+        endpoint_override,
+        region_override,
+        None,
+        None,
+    )
+}
+
+fn parse_s3_uri_with_env_fallbacks(
+    uri: &str,
+    default_profile: BackendProfile,
+    is_b2: bool,
+    endpoint_override: Option<&str>,
+    region_override: Option<&str>,
+    env_endpoint_fallback: Option<&str>,
+    env_region_fallback: Option<&str>,
+) -> Result<S3StoreConfig, RemoteError> {
     let parsed = Url::parse(uri)
         .map_err(|e| RemoteError::Unsupported(format!("invalid S3/B2 URI '{uri}': {e}")))?;
     if !parsed.username().is_empty() || parsed.password().is_some() {
@@ -1106,14 +1126,26 @@ fn parse_s3_uri(
     }
 
     let explicit_region = region_override
+        .filter(|s| !s.is_empty())
         .map(str::to_string)
         .or(query_region)
+        .or_else(|| {
+            env_region_fallback
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
         .or_else(|| env_non_empty("AWS_REGION"))
         .or_else(|| env_non_empty("AWS_DEFAULT_REGION"));
 
     let mut endpoint = endpoint_override
+        .filter(|s| !s.is_empty())
         .map(str::to_string)
         .or(query_endpoint)
+        .or_else(|| {
+            env_endpoint_fallback
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
         .or_else(|| env_non_empty("AWS_ENDPOINT_URL"));
 
     let region = if is_b2 {
@@ -1328,9 +1360,51 @@ impl OpenDalRemoteStore {
         )
     }
 
-    /// Construct an [`OpenDalRemoteStore`] from a [`VolumeConfig`] with optional explicit S3/B2
-    /// credentials/region/endpoint overrides and optional local `file://` directory override
-    /// (used by the sandboxed FSKit `.appex` after bootstrap secret handoff).
+    /// Resolve an [`S3StoreConfig`] from a [`VolumeConfig`] with optional bootstrapped shell
+    /// credentials and `AWS_*` env fallbacks, preserving strict precedence:
+    /// `vol_cfg` > URI `?region=`/`?endpoint=` > bootstrapped shell env > process env.
+    pub fn resolve_s3_config_with_fallbacks(
+        vol_cfg: &VolumeConfig,
+        s3_access_key_id: Option<&str>,
+        s3_secret_access_key: Option<&str>,
+        s3_session_token: Option<&str>,
+        env_region_fallback: Option<&str>,
+        env_endpoint_fallback: Option<&str>,
+    ) -> Result<S3StoreConfig, RemoteError> {
+        let uri = &vol_cfg.remote_uri;
+        let is_b2 = uri.starts_with("b2://");
+        let profile = if is_b2 {
+            BackendProfile::B2
+        } else {
+            BackendProfile::S3
+        };
+        let mut cfg = parse_s3_uri_with_env_fallbacks(
+            uri,
+            profile,
+            is_b2,
+            vol_cfg.s3_endpoint.as_deref(),
+            vol_cfg.s3_region.as_deref(),
+            env_endpoint_fallback,
+            env_region_fallback,
+        )?;
+        if let Some(ak) = s3_access_key_id.filter(|s| !s.is_empty()) {
+            cfg.access_key_id = Some(ak.to_owned());
+            cfg.disable_config_load = true;
+        }
+        if let Some(sk) = s3_secret_access_key.filter(|s| !s.is_empty()) {
+            cfg.secret_access_key = Some(sk.to_owned());
+            cfg.disable_config_load = true;
+        }
+        if let Some(st) = s3_session_token.filter(|s| !s.is_empty()) {
+            cfg.session_token = Some(st.to_owned());
+        }
+        Ok(cfg)
+    }
+
+    /// Construct an [`OpenDalRemoteStore`] from a [`VolumeConfig`] with optional bootstrapped S3/B2
+    /// credentials and shell env fallbacks (`vol_cfg` > URI `?region=`/`?endpoint=` > bootstrapped
+    /// shell env) plus optional local `file://` directory override (used by the sandboxed FSKit
+    /// `.appex` after bootstrap secret handoff).
     #[allow(clippy::too_many_arguments)]
     pub fn from_config_with_s3_overrides(
         vol_cfg: &VolumeConfig,
@@ -1339,48 +1413,31 @@ impl OpenDalRemoteStore {
         s3_access_key_id: Option<&str>,
         s3_secret_access_key: Option<&str>,
         s3_session_token: Option<&str>,
-        s3_region_override: Option<&str>,
-        s3_endpoint_override: Option<&str>,
+        s3_region_env_fallback: Option<&str>,
+        s3_endpoint_env_fallback: Option<&str>,
         file_remote_override: Option<&Path>,
     ) -> Result<Self, RemoteError> {
         if let Some(dir) = file_remote_override {
             return Self::from_fs(dir);
         }
         let uri = &vol_cfg.remote_uri;
-        let eff_endpoint = s3_endpoint_override
-            .filter(|s| !s.is_empty())
-            .or(vol_cfg.s3_endpoint.as_deref());
-        let eff_region = s3_region_override
-            .filter(|s| !s.is_empty())
-            .or(vol_cfg.s3_region.as_deref());
-
         if uri.starts_with("s3://") || uri.starts_with("b2://") {
-            let is_b2 = uri.starts_with("b2://");
-            let profile = if is_b2 {
-                BackendProfile::B2
-            } else {
-                BackendProfile::S3
-            };
-            let mut cfg = parse_s3_uri(uri, profile, is_b2, eff_endpoint, eff_region)?;
-            if let Some(ak) = s3_access_key_id.filter(|s| !s.is_empty()) {
-                cfg.access_key_id = Some(ak.to_owned());
-                cfg.disable_config_load = true;
-            }
-            if let Some(sk) = s3_secret_access_key.filter(|s| !s.is_empty()) {
-                cfg.secret_access_key = Some(sk.to_owned());
-                cfg.disable_config_load = true;
-            }
-            if let Some(st) = s3_session_token.filter(|s| !s.is_empty()) {
-                cfg.session_token = Some(st.to_owned());
-            }
+            let cfg = Self::resolve_s3_config_with_fallbacks(
+                vol_cfg,
+                s3_access_key_id,
+                s3_secret_access_key,
+                s3_session_token,
+                s3_region_env_fallback,
+                s3_endpoint_env_fallback,
+            )?;
             return Self::from_s3_config(cfg);
         }
 
         Self::from_uri_with_keystore(
             uri,
             keystore,
-            eff_endpoint,
-            eff_region,
+            vol_cfg.s3_endpoint.as_deref(),
+            vol_cfg.s3_region.as_deref(),
             vol_cfg.gdrive_account.as_deref(),
             Some(volume_name),
         )

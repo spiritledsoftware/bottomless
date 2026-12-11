@@ -837,6 +837,8 @@ impl BottomlessSession {
             let _ = tokio::time::timeout(Duration::from_secs(10), async {
                 loop {
                     let notified = self.in_flight_notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
                     if self.in_flight_ops.load(Ordering::Acquire) == 0 {
                         break;
                     }

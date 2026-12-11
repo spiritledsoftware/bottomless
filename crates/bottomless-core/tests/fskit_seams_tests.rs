@@ -756,3 +756,101 @@ async fn lookup_with_name_preserves_nfd_spelling_on_case_sensitive_volume() {
         "must preserve exact stored NFD spelling"
     );
 }
+
+#[test]
+fn s3_b2_config_and_uri_query_beat_bootstrapped_aws_env_fallbacks() {
+    use bottomless_core::config::{KeyStoreConfig, VolumeConfig};
+    use bottomless_core::crypto::VolumeId;
+
+    // 1. Explicit `vol_cfg.s3_region` / `s3_endpoint` beat both URI query params and bootstrapped env.
+    let vol_cfg = VolumeConfig {
+        volume_id: VolumeId::new_v4(),
+        remote_uri: "b2://my-b2-bucket/prefix?region=eu-central-003".into(),
+        data_dir: std::path::PathBuf::from("/tmp/vol"),
+        case_policy: CasePolicy::Sensitive,
+        key_store: KeyStoreConfig::Keychain,
+        s3_endpoint: None,
+        s3_region: Some("us-west-004".into()),
+        gdrive_account: None,
+        default_backend: None,
+    };
+    let resolved = OpenDalRemoteStore::resolve_s3_config_with_fallbacks(
+        &vol_cfg,
+        Some("AKIA_TEST"),
+        Some("SECRET_TEST"),
+        None,
+        Some("us-east-1"),
+        Some("https://override-from-shell.invalid"),
+    )
+    .unwrap();
+    assert_eq!(resolved.region.as_deref(), Some("us-west-004"));
+    // Explicit `vol_cfg.s3_region` won, while `vol_cfg.s3_endpoint` and URI `?endpoint=` were absent
+    // so bootstrapped `AWS_ENDPOINT_URL` acts as fallback when present:
+    assert_eq!(
+        resolved.endpoint.as_deref(),
+        Some("https://override-from-shell.invalid")
+    );
+
+    // Without bootstrapped `AWS_ENDPOINT_URL`, B2 synthesizes the endpoint from `vol_cfg.s3_region`
+    // (NOT from bootstrapped `AWS_REGION=us-east-1`!).
+    let resolved_b2 = OpenDalRemoteStore::resolve_s3_config_with_fallbacks(
+        &vol_cfg,
+        Some("AKIA_TEST"),
+        Some("SECRET_TEST"),
+        None,
+        Some("us-east-1"),
+        None,
+    )
+    .unwrap();
+    assert_eq!(resolved_b2.region.as_deref(), Some("us-west-004"));
+    assert_eq!(
+        resolved_b2.endpoint.as_deref(),
+        Some("https://s3.us-west-004.backblazeb2.com")
+    );
+
+    // 2. URI `?region=` and `?endpoint=` beat bootstrapped shell env when `vol_cfg` omits them.
+    let uri_cfg = VolumeConfig {
+        s3_region: None,
+        s3_endpoint: None,
+        remote_uri:
+            "s3://r2-bucket/root?region=auto&endpoint=https://acct.r2.cloudflarestorage.com".into(),
+        ..vol_cfg.clone()
+    };
+    let resolved_uri = OpenDalRemoteStore::resolve_s3_config_with_fallbacks(
+        &uri_cfg,
+        Some("AKIA_R2"),
+        Some("SECRET_R2"),
+        Some("TOK"),
+        Some("us-east-1"),
+        Some("https://wrong-shell-endpoint.invalid"),
+    )
+    .unwrap();
+    assert_eq!(resolved_uri.region.as_deref(), Some("auto"));
+    assert_eq!(
+        resolved_uri.endpoint.as_deref(),
+        Some("https://acct.r2.cloudflarestorage.com")
+    );
+    assert!(resolved_uri.disable_config_load);
+
+    // 3. Bootstrapped shell env applies cleanly when neither `vol_cfg` nor URI specifies them.
+    let bare_cfg = VolumeConfig {
+        s3_region: None,
+        s3_endpoint: None,
+        remote_uri: "s3://plain-bucket/root".into(),
+        ..vol_cfg
+    };
+    let resolved_env = OpenDalRemoteStore::resolve_s3_config_with_fallbacks(
+        &bare_cfg,
+        Some("AKIA_PLAIN"),
+        Some("SECRET_PLAIN"),
+        None,
+        Some("ap-northeast-1"),
+        Some("https://minio.local:9000"),
+    )
+    .unwrap();
+    assert_eq!(resolved_env.region.as_deref(), Some("ap-northeast-1"));
+    assert_eq!(
+        resolved_env.endpoint.as_deref(),
+        Some("https://minio.local:9000")
+    );
+}

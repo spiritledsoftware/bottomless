@@ -849,8 +849,12 @@ pub unsafe extern "C" fn bottomless_vfs_read_cold_async(
         let in_flight = sess.track_in_flight();
         let rt_handle = sess.remote_rt_handle.clone();
         rt_handle.spawn(async move {
+            // Bind in LIFO drop order so `guard` fires `cb` before `_in_flight` wakes `close()`
+            // and before `_sess` releases the `Arc` even on panic or cancellation.
+            let _sess = sess;
             let _in_flight = in_flight;
-            let res = sess.vfs.read_async(FileHandle(fh), offset, size).await;
+            let guard = guard;
+            let res = _sess.vfs.read_async(FileHandle(fh), offset, size).await;
             match res {
                 Ok(data) => guard.finish(0, data.as_ptr(), data.len()),
                 Err(e) => guard.finish(vfs_err_to_errno(&e), ptr::null(), 0),
