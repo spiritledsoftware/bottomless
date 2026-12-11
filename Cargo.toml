@@ -11,6 +11,11 @@ members = [
 version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/spiritledsoftware/bottomless"
+homepage = "https://bottomless.spiritledsoftware.com"
+readme = "README.md"
+keywords = ["filesystem", "fuse", "s3", "storage", "encryption"]
+categories = ["filesystem", "command-line-utilities"]
 
 [workspace.dependencies]
 argon2 = "0.5"
@@ -55,3 +60,4 @@ zstd = "0.13"
 opt-level = 3
 lto = "thin"
 codegen-units = 1
+strip = true

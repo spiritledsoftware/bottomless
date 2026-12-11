@@ -1,0 +1,35 @@
+---
+import BrandMark from "../BrandMark.astro";
+---
+
+<a href="/" class="bm-site-title" aria-label="bottomless home">
+  <BrandMark size={26} />
+  <span class="bm-wordmark">bottomless</span>
+</a>
+<a href="/docs/" class="bm-docs-link">Docs</a>
+
+<style>
+  .bm-site-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.55rem;
+    text-decoration: none;
+    color: var(--sl-color-white);
+    font-weight: 700;
+    font-size: 1.2rem;
+    letter-spacing: -0.03em;
+    line-height: 1;
+  }
+  .bm-docs-link {
+    margin-left: 0.7rem;
+    padding-left: 0.7rem;
+    border-left: 1px solid var(--sl-color-hairline);
+    font-size: 0.875rem;
+    font-weight: 500;
+    color: var(--sl-color-gray-2);
+    text-decoration: none;
+  }
+  .bm-docs-link:hover {
+    color: var(--bm-accent);
+  }
+</style>

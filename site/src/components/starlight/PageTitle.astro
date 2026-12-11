@@ -1,0 +1,84 @@
+---
+import Default from "@astrojs/starlight/components/PageTitle.astro";
+import type { StarlightRouteData } from "@astrojs/starlight/route-data";
+
+const { entry } = (Astro.locals as unknown as { starlightRoute: StarlightRouteData }).starlightRoute;
+const rawBody = typeof entry.body === "string" ? entry.body : "";
+const title = entry.data.title ?? "bottomless";
+const desc = entry.data.description ? `${entry.data.description}\n\n` : "";
+const markdownSource = `# ${title}\n\n${desc}${rawBody.trim()}\n`;
+---
+
+<div class="bm-page-title-row">
+  <Default />
+  <button
+    type="button"
+    class="bm-copy-md"
+    data-copy-md
+    aria-label="Copy page as Markdown"
+  >
+    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <rect x="5" y="5" width="8.5" height="9" rx="1.5" stroke="currentColor" stroke-width="1.35" />
+      <path d="M11 5V3.5A1.5 1.5 0 0 0 9.5 2H3.5A1.5 1.5 0 0 0 2 3.5V9.5A1.5 1.5 0 0 0 3.5 11H5" stroke="currentColor" stroke-width="1.35" />
+    </svg>
+    <span data-copy-md-label>Copy Markdown</span>
+  </button>
+  <script type="text/plain" data-page-md set:html={markdownSource.replaceAll("</script>", "<\\/script>")} />
+</div>
+
+<script>
+  document.querySelectorAll("[data-copy-md]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const container = btn.closest(".bm-page-title-row");
+      const src = container?.querySelector("[data-page-md]")?.textContent ?? "";
+      const label = btn.querySelector("[data-copy-md-label]");
+      try {
+        await navigator.clipboard.writeText(src);
+        if (label) label.textContent = "Copied";
+      } catch {
+        const ta = document.createElement("textarea");
+        ta.value = src;
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand("copy");
+        document.body.removeChild(ta);
+        if (label) label.textContent = "Copied";
+      }
+      window.setTimeout(() => {
+        if (label) label.textContent = "Copy Markdown";
+      }, 1800);
+    });
+  });
+</script>
+
+<style>
+  .bm-page-title-row {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 1rem;
+    flex-wrap: wrap;
+  }
+  .bm-copy-md {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.42rem;
+    margin-top: 0.35rem;
+    padding: 0.38rem 0.68rem;
+    border-radius: 6px;
+    border: 1px solid var(--sl-color-hairline);
+    background: var(--sl-color-bg);
+    color: var(--sl-color-gray-2);
+    font-family: var(--font-mono);
+    font-size: 0.8125rem;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: border-color 140ms ease, color 140ms ease;
+  }
+  .bm-copy-md:hover {
+    border-color: var(--bm-accent);
+    color: var(--bm-accent);
+  }
+</style>

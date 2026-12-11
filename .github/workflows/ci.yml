@@ -54,3 +54,37 @@ jobs:
           else
             echo "::notice::Skipping macOS 27+ FSKit .appex assembly on SDK ${SDK_VER} (requires macOS 27.0+ SDK)"
           fi
+
+  site:
+    name: Site build & verify
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: "12.29.0"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          cache: "pnpm"
+          cache-dependency-path: site/pnpm-lock.yaml
+
+      - name: Install site dependencies
+        working-directory: site
+        run: pnpm install --frozen-lockfile
+
+      - name: Build site
+        working-directory: site
+        run: pnpm build
+
+      - name: Astro check & typecheck
+        working-directory: site
+        run: pnpm check && pnpm typecheck
+
+      - name: Verify dist artifacts
+        working-directory: site
+        run: pnpm test

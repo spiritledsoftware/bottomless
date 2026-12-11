@@ -1,0 +1,80 @@
+---
+title: Daemon & Service Templates
+description: Run Volumes in the background with --daemon or auto-mount at login with launchd (macOS) and systemd --user (Linux).
+---
+
+## Detached daemon mode (`--daemon`)
+
+Run any **Volume** in the background without holding open a terminal:
+
+```sh
+bottomless mount work ~/work --daemon
+```
+
+What `--daemon` does:
+
+1. Re-executes `bottomless` in a new session (`setsid`) with stdin redirected to `/dev/null`.
+2. Creates the daemon log file with `0700` directory / `0600` file permissions (default `<volume_data_dir>/daemon.log`, override with `--log-file <path>`).
+3. Polls the Volume's IPC socket for up to 15 seconds until `status` responds, or exits non-zero with the daemon log tail if startup fails.
+
+Stop the daemon cleanly at any time:
+
+```sh
+bottomless unmount work
+```
+
+---
+
+## Auto-mount at login (`bottomless service template`)
+
+Generate a ready-to-install service definition for **launchd** (macOS) or **systemd --user** (Linux):
+
+### macOS (`launchd`)
+
+```sh
+bottomless service template \
+  --platform macos \
+  --volume work \
+  --mountpoint "$HOME/work" \
+  --output "$HOME/Library/LaunchAgents/com.bottomless.mount.work.plist"
+
+launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.bottomless.mount.work.plist"
+```
+
+Check or unload the LaunchAgent:
+
+```sh
+launchctl print "gui/$(id -u)/com.bottomless.mount.work"
+launchctl bootout "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.bottomless.mount.work.plist"
+```
+
+### Linux (`systemd --user`)
+
+```sh
+mkdir -p "$HOME/.config/systemd/user"
+
+bottomless service template \
+  --platform linux \
+  --volume work \
+  --mountpoint "$HOME/work" \
+  --output "$HOME/.config/systemd/user/bottomless-work.service"
+
+systemctl --user daemon-reload
+systemctl --user enable --now bottomless-work.service
+```
+
+Check logs with `journalctl`:
+
+```sh
+journalctl --user -u bottomless-work.service -f
+```
+
+### Service template options
+
+- `--backend auto|fskit|fuse`: pin a specific mount backend inside the generated service.
+- `--readonly`: mount read-only.
+- `--binary <path>`: override the `bottomless` executable path embedded in the unit/plist.
+- `--config-dir <path>`: embed `--config-dir` if you store `config.toml` outside the default location.
+- `--log-file <path>`: customize the daemon log path (macOS `launchd`).
+
+Static reference templates are also checked into the repository under `contrib/launchd/com.bottomless.mount.plist` and `contrib/systemd/bottomless@.service`.

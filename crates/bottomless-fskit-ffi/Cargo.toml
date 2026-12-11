@@ -1,8 +1,11 @@
 [package]
 name = "bottomless-fskit-ffi"
+description = "C-ABI FFI bridge between bottomless-core and the native macOS FSKit V3 extension"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
 
 [lib]
 crate-type = ["staticlib", "rlib"]

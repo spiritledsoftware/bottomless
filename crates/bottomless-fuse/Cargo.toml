@@ -1,8 +1,11 @@
 [package]
 name = "bottomless-fuse"
+description = "FUSE3 (Linux) and macFUSE 5.5+ FSKit (macOS) mount adapter for Bottomless"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
 
 [dependencies]
 bottomless-core = { path = "../bottomless-core" }

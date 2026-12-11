@@ -1,0 +1,90 @@
+:root {
+  --sl-font: var(--font-sans);
+  --sl-font-mono: var(--font-mono);
+  --sl-content-width: 48rem;
+  --sl-shadow-sm: none;
+  --sl-shadow-md: none;
+  --sl-shadow-lg: none;
+}
+
+:root[data-theme="light"] {
+  --sl-color-bg: var(--bm-paper);
+  --sl-color-bg-nav: var(--bm-paper);
+  --sl-color-bg-sidebar: #eff4f8;
+  --sl-color-bg-inline-code: #e7eef4;
+  --sl-color-bg-accent: var(--bm-accent);
+  --sl-color-hairline-light: var(--bm-rule);
+  --sl-color-hairline: var(--bm-rule);
+  --sl-color-white: var(--bm-ink);
+  --sl-color-gray-1: #16202a;
+  --sl-color-gray-2: #334150;
+  --sl-color-gray-3: #4d5d6e;
+  --sl-color-gray-4: #7e8f9f;
+  --sl-color-gray-5: #d0dae4;
+  --sl-color-gray-6: #e6edf3;
+  --sl-color-gray-7: #f1f5f9;
+  --sl-color-black: #ffffff;
+  --sl-color-accent-low: var(--bm-accent-soft);
+  --sl-color-accent: var(--bm-accent);
+  --sl-color-accent-high: #072c66;
+}
+
+:root[data-theme="dark"] {
+  --sl-color-bg: var(--bm-paper);
+  --sl-color-bg-nav: var(--bm-paper);
+  --sl-color-bg-sidebar: #0a121b;
+  --sl-color-bg-inline-code: #12202f;
+  --sl-color-bg-accent: var(--bm-accent);
+  --sl-color-hairline-light: var(--bm-rule);
+  --sl-color-hairline: var(--bm-rule);
+  --sl-color-white: var(--bm-ink);
+  --sl-color-gray-1: #e4edf5;
+  --sl-color-gray-2: #b9cad9;
+  --sl-color-gray-3: #8a9fb3;
+  --sl-color-gray-4: #54697d;
+  --sl-color-gray-5: #1f3142;
+  --sl-color-gray-6: #13202e;
+  --sl-color-gray-7: #0c1520;
+  --sl-color-black: #050a10;
+  --sl-color-accent-low: var(--bm-accent-soft);
+  --sl-color-accent: var(--bm-accent);
+  --sl-color-accent-high: #c9e6ff;
+}
+
+.sl-markdown-content {
+  font-size: 1rem;
+  line-height: 1.66;
+}
+
+.sl-markdown-content h1,
+.sl-markdown-content h2,
+.sl-markdown-content h3 {
+  letter-spacing: -0.025em;
+}
+
+.sl-markdown-content table {
+  display: block;
+  overflow-x: auto;
+  border-collapse: collapse;
+  font-variant-numeric: tabular-nums;
+}
+
+.sl-markdown-content :not(pre) > code {
+  border-radius: 4px;
+  border: 1px solid var(--sl-color-hairline-light);
+  font-size: 0.875em;
+}
+
+.starlight-aside--note,
+.starlight-aside--tip {
+  --sl-color-asides-text-accent: var(--bm-accent);
+  border-color: var(--bm-accent);
+  background-color: var(--bm-accent-soft);
+}
+
+.starlight-aside--caution,
+.starlight-aside--danger {
+  --sl-color-asides-text-accent: var(--bm-warn);
+  border-color: var(--bm-warn);
+  background-color: var(--bm-warn-soft);
+}

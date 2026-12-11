@@ -1,0 +1,33 @@
+{
+  "name": "bottomless-site",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "astro dev",
+    "build": "astro build",
+    "preview": "astro preview",
+    "check": "astro check",
+    "typecheck": "tsc --noEmit",
+    "deploy": "alchemy deploy",
+    "destroy": "alchemy destroy",
+    "test": "node scripts/verify-dist.mjs"
+  },
+  "dependencies": {
+    "@astrojs/starlight": "^0.43.2",
+    "@fontsource/jetbrains-mono": "^5.2.8",
+    "@fontsource/space-grotesk": "^5.3.1",
+    "astro": "^7.4.14",
+    "sharp": "^0.34.0"
+  },
+  "devDependencies": {
+    "@alchemy.run/cloudflare": "^2.0.0-beta.87",
+    "@alchemy.run/frontend-frameworks": "^2.0.0-beta.87",
+    "@astrojs/check": "^0.9.4",
+    "@types/node": "^24.0.0",
+    "alchemy": "^2.0.0-beta.87",
+    "effect": "^4.1.4",
+    "typescript": "^5.8.0"
+  },
+  "packageManager": "pnpm@12.29.0"
+}
