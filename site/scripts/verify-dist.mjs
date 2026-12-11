@@ -35,7 +35,13 @@ for (const rel of [
   "sitemap-index.xml",
   "sitemap-0.xml",
   "favicon.svg",
+  "apple-touch-icon.png",
   "og-image.png",
+  "brand/bottomless-icon.png",
+  "plates/hero-strata-light.webp",
+  "plates/hero-strata-light.png",
+  "plates/hero-strata-dark.webp",
+  "plates/hero-strata-dark.png",
   "_headers",
 ]) {
   assert.ok(existsSync(resolve(distDir, rel)), `Missing built artifact: ${rel}`);
@@ -66,12 +72,28 @@ assert.ok(
   "Landing page must include canonical link, llms.txt alternate link, and SoftwareApplication + FAQPage JSON-LD",
 );
 
-// Verify canonical GLOSSARY.md compliance on landing page text (no _Avoid_ terms).
+// Verify canonical GLOSSARY.md compliance and zero em-dashes on landing page text.
 const indexText = indexHtml
   .replace(/<script[\s\S]*?<\/script>/gi, " ")
   .replace(/<style[\s\S]*?<\/style>/gi, " ")
   .replace(/<[^>]+>/g, " ")
   .replace(/\s+/g, " ");
+
+assert.ok(!indexText.includes("—") && !indexText.includes("&mdash;"), "Landing page must not contain em-dashes");
+
+const bodyOnlyHtml = indexHtml
+  .replace(/<script[\s\S]*?<\/script>/gi, " ")
+  .replace(/<style[\s\S]*?<\/style>/gi, " ")
+  .replace(/<pre[\s\S]*?<\/pre>/gi, " ");
+const gluedInlineMatches = [
+  ...bodyOnlyHtml.matchAll(/[A-Za-z0-9]<(?:a|code|strong)\b/g),
+  ...bodyOnlyHtml.matchAll(/<\/(?:a|code|strong)>[A-Za-z]/g),
+];
+assert.equal(
+  gluedInlineMatches.length,
+  0,
+  `Landing page must not strip whitespace around inline tags (found: ${gluedInlineMatches.map((m) => m[0]).join(", ")})`,
+);
 
 for (const forbidden of [
   /\bpackfiles?\b/i,
@@ -168,5 +190,5 @@ assert.ok(
 );
 
 console.log(
-  "verify-dist: all static artifacts, install.sh parity, GLOSSARY invariants, robots.txt, sitemap, and llms endpoints verified.",
+  "verify-dist: all static artifacts, brand/plate assets, install.sh parity, GLOSSARY invariants, robots.txt, sitemap, and llms endpoints verified.",
 );

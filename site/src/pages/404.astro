@@ -5,88 +5,114 @@ import BrandMark from "../components/BrandMark.astro";
 ---
 
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="light">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>404 — bottomless</title>
+    <title>404: Page not found | bottomless</title>
     <meta name="robots" content="noindex, nofollow" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <script is:inline>
+      (() => {
+        let stored = null;
+        try {
+          stored = localStorage.getItem("starlight-theme");
+        } catch {
+          stored = null;
+        }
+        const pref =
+          stored === "dark" || stored === "light"
+            ? stored
+            : window.matchMedia("(prefers-color-scheme: dark)").matches
+              ? "dark"
+              : "light";
+        document.documentElement.dataset.theme = pref;
+      })();
+    </script>
   </head>
   <body>
     <main class="wrap">
-      <div class="card">
+      <div class="sheet">
         <a href="/" class="brand">
-          <BrandMark size={24} />
+          <BrandMark size={28} />
           <span>bottomless</span>
         </a>
-        <h1>404 &mdash; Page not found</h1>
+        <h1>Page not found</h1>
         <p>The page you requested does not exist on this site.</p>
         <div class="links">
           <a href="/" class="btn-primary">Return home</a>
-          <a href="/docs/" class="btn-secondary">Browse documentation</a>
+          <a href="/docs/" class="link-secondary">Browse documentation &rarr;</a>
         </div>
       </div>
     </main>
     <style>
-      body {
+      * {
+        box-sizing: border-box;
         margin: 0;
+        padding: 0;
+      }
+      body {
         min-height: 100vh;
         display: grid;
         place-items: center;
-        background: var(--bt-paper);
-        color: var(--bt-ink);
+        background: var(--bm-paper);
+        color: var(--bm-ink);
         font-family: var(--font-sans);
       }
       .wrap {
-        width: min(520px, calc(100% - 2rem));
+        width: min(500px, calc(100% - 2rem));
       }
-      .card {
-        padding: 2rem;
-        border: 1px solid var(--bt-rule);
-        border-radius: var(--bt-radius-md);
-        background: var(--bt-surface);
+      .sheet {
+        padding: 2.25rem;
+        border: 1px solid var(--bm-rule);
+        border-radius: var(--radius-md);
+        background: var(--bm-surface);
       }
       .brand {
         display: inline-flex;
         align-items: center;
-        gap: 0.5rem;
-        color: var(--bt-ink);
+        gap: 0.55rem;
+        color: var(--bm-ink);
         text-decoration: none;
         font-weight: 700;
-        margin-bottom: 1.25rem;
+        font-size: 1.2rem;
+        letter-spacing: -0.03em;
+        margin-bottom: 1.5rem;
       }
       h1 {
-        margin: 0 0 0.5rem;
-        font-size: 1.65rem;
-        letter-spacing: -0.025em;
+        font-size: var(--text-heading);
+        line-height: 1.1;
+        letter-spacing: -0.03em;
+        margin-bottom: 0.65rem;
       }
       p {
-        margin: 0 0 1.5rem;
-        color: var(--bt-muted);
+        color: var(--bm-muted);
+        margin-bottom: 1.75rem;
       }
       .links {
         display: flex;
-        gap: 0.75rem;
+        align-items: center;
+        gap: 1.25rem;
         flex-wrap: wrap;
       }
       .btn-primary {
-        padding: 0.6rem 1.05rem;
-        border-radius: var(--bt-radius-md);
-        background: var(--bt-teal-ink);
-        color: #ffffff;
+        display: inline-flex;
+        align-items: center;
+        min-height: 44px;
+        padding: 0.6rem 1.15rem;
+        border-radius: var(--radius-md);
+        background: var(--bm-accent);
+        color: var(--bm-accent-fg);
         text-decoration: none;
         font-weight: 600;
-        font-size: 0.92rem;
       }
-      .btn-secondary {
-        padding: 0.6rem 1.05rem;
-        border-radius: var(--bt-radius-md);
-        border: 1px solid var(--bt-rule);
-        color: var(--bt-ink);
+      .link-secondary {
+        color: var(--bm-accent);
         text-decoration: none;
-        font-weight: 500;
-        font-size: 0.92rem;
+        font-weight: 600;
+      }
+      .link-secondary:hover {
+        text-decoration: underline;
       }
     </style>
   </body>

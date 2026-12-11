@@ -188,11 +188,11 @@ importers:
       '@astrojs/starlight':
         specifier: ^0.43.2
         version: 0.43.2(astro@7.5.0(@types/node@24.19.5)(esbuild@0.28.2)(yaml@2.9.1))(typescript@5.9.3)
-      '@fontsource/ibm-plex-sans':
-        specifier: ^5.2.8
-        version: 5.3.1
       '@fontsource/jetbrains-mono':
         specifier: ^5.2.8
+        version: 5.3.1
+      '@fontsource/space-grotesk':
+        specifier: ^5.3.1
         version: 5.3.1
       astro:
         specifier: ^7.4.14
@@ -965,11 +965,11 @@ packages:
   '@expressive-code/plugin-text-markers@0.44.4':
     resolution: {integrity: sha512-cfjqsNh4oYikxFeylXKhZ0BxvrwIIztu+g5JFFObYMO3YTmHwv66DrHCh91wTgTGz0q4+Tj/iTIYkngqCpX0Cg==}
 
-  '@fontsource/ibm-plex-sans@5.3.1':
-    resolution: {integrity: sha512-hoPG0UApEs3Ih291ylTaf0nRsX8XJOC6xixDJrjyycEUtsNaEG7u4d2YSljBtxfeMtyBJYITGZXq2ssa1J4nQA==}
-
   '@fontsource/jetbrains-mono@5.3.1':
     resolution: {integrity: sha512-3OfoLKmS/+uhTMWUhJRlrzkw/1L0fFQ76nMa6KEa4XooF2vI1h8kFIf2G7LOt9GMiYnXWHBfFKwDjrpjqy/5bQ==}
+
+  '@fontsource/space-grotesk@5.3.1':
+    resolution: {integrity: sha512-z5zh+8Ik923J2wJy51NxiDVcGEV5PAkYCXKJ4PMle6m6A6p4nIYKdTcN+MWxxRvsQG25/8Cg3FzY7gn0V9Xsnw==}
 
   '@img/colour@1.1.0':
     resolution: {integrity: sha512-Td76q7j57o/tLVdgS746cYARfSyxk8iEfRxewL9h4OMzYhbW4TAcppl0mT4eyqXddh6L/jwoM75mo7ixa/pCeQ==}
@@ -3651,9 +3651,9 @@ snapshots:
     dependencies:
       '@expressive-code/core': 0.44.4
 
-  '@fontsource/ibm-plex-sans@5.3.1': {}
-
   '@fontsource/jetbrains-mono@5.3.1': {}
+
+  '@fontsource/space-grotesk@5.3.1': {}
 
   '@img/colour@1.1.0': {}
 

@@ -1,6 +1,7 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" fill="none">
-  <rect width="32" height="32" rx="6" fill="#092e38"/>
-  <rect x="4.5" y="4.5" width="23" height="23" rx="3" stroke="#3ec4d6" stroke-width="2"/>
-  <rect x="8.5" y="8.5" width="15" height="15" rx="2" stroke="#3ec4d6" stroke-opacity="0.72" stroke-width="1.75"/>
-  <rect x="12.5" y="12.5" width="7" height="7" rx="1" fill="#e06224"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <rect width="64" height="64" rx="14" fill="#0a2540"/>
+  <path fill-rule="evenodd" clip-rule="evenodd" d="M16 9H48L55 16V55H49.5V18.3L45.7 14.5H18.3L14.5 18.3V55H9V16L16 9Z" fill="#f5f9fc"/>
+  <path fill-rule="evenodd" clip-rule="evenodd" d="M21.5 18H42.5L47.5 23V51H43V24.9L40.6 22.5H23.4L21 24.9V51H16.5V23L21.5 18Z" fill="#58b4ff"/>
+  <path fill-rule="evenodd" clip-rule="evenodd" d="M26 27H38L41.5 30.5V47.5H38V32L36.5 30.5H27.5L26 32V47.5H22.5V30.5L26 27Z" fill="#1d5f99"/>
+  <path d="M29.5 36.5H34.5L36.5 38.5V45H27.5V38.5L29.5 36.5Z" fill="#050d16"/>
 </svg>

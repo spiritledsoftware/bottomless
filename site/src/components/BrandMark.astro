@@ -1,24 +1,17 @@
 ---
 interface Props {
   size?: number;
-  inverted?: boolean;
 }
 
-const { size = 24, inverted = false } = Astro.props;
-const outer = inverted ? "#3ec4d6" : "var(--bt-teal-ink)";
-const inner = inverted ? "#e06224" : "var(--bt-copper)";
+const { size = 28 } = Astro.props;
 ---
 
-<svg
-  xmlns="http://www.w3.org/2000/svg"
+<img
+  src="/brand/bottomless-icon.png"
+  alt=""
   width={size}
   height={size}
-  viewBox="0 0 32 32"
-  fill="none"
   aria-hidden="true"
-  class="bt-brand-mark"
->
-  <rect x="2.5" y="2.5" width="27" height="27" rx="4" stroke={outer} stroke-width="2.2" />
-  <rect x="7.5" y="7.5" width="17" height="17" rx="2.5" stroke={outer} stroke-opacity="0.72" stroke-width="1.9" />
-  <rect x="12.25" y="12.25" width="7.5" height="7.5" rx="1.25" fill={inner} />
-</svg>
+  class="bm-brand-icon"
+  style={`width: ${size}px; height: ${size}px; border-radius: ${Math.max(5, Math.round(size * 0.22))}px; display: block; flex-shrink: 0;`}
+/>
