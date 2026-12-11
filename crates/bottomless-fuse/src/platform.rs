@@ -215,6 +215,7 @@ pub fn build_linux_mount_options(volume_name: &str, read_only: bool) -> Vec<Moun
         MountOption::DefaultPermissions,
         MountOption::NoDev,
         MountOption::NoSuid,
+        MountOption::NoAtime,
     ];
     if read_only {
         opts.push(MountOption::RO);
@@ -239,6 +240,8 @@ pub fn build_macos_mount_options(
         MountOption::CUSTOM(format!("volname={volume_name}")),
         MountOption::CUSTOM("local".to_string()),
         MountOption::CUSTOM(format!("daemon_timeout={MACOS_DAEMON_TIMEOUT_SECS}")),
+        MountOption::CUSTOM("negative_vncache".to_string()),
+        MountOption::NoAtime,
     ];
     if macfuse_version >= NOAPPLEDOUBLE_MACFUSE_VERSION {
         opts.push(MountOption::CUSTOM("noappledouble".to_string()));

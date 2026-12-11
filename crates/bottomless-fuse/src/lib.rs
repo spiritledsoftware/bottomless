@@ -55,13 +55,17 @@ pub struct MountConfig {
 
 impl MountConfig {
     pub fn new(volume_name: impl Into<String>) -> Self {
+        let default_remote_threads = std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(4)
+            .clamp(4, 8);
         Self {
             volume_name: volume_name.into(),
             data_dir: None,
             read_only: false,
             fenced_flag: None,
             worker_threads: None,
-            remote_worker_threads: 2,
+            remote_worker_threads: default_remote_threads,
             entry_ttl: DEFAULT_TTL,
             attr_ttl: DEFAULT_TTL,
             space_budget: None,

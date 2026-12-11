@@ -10,6 +10,7 @@ pub mod db;
 pub mod evictor;
 pub mod gc;
 pub mod gdrive_auth;
+mod gdrive_direct;
 pub mod hot_cache;
 pub mod hydrate;
 pub mod init;

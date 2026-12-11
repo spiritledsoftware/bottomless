@@ -301,6 +301,8 @@ pub fn open_local_db(path: &Path) -> Result<Connection, DbError> {
         "PRAGMA page_size = 4096;
          PRAGMA journal_mode = WAL;
          PRAGMA synchronous = FULL;
+         PRAGMA cache_size = -16384;
+         PRAGMA mmap_size = 67108864;
          PRAGMA temp_store = MEMORY;
          PRAGMA busy_timeout = 5000;",
     )?;

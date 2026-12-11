@@ -8,10 +8,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use bytes::Bytes;
 use parking_lot::RwLock;
 use thiserror::Error;
-use tokio::sync::{Mutex as AsyncMutex, Notify, watch};
-use tokio::task::JoinHandle;
+use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore, watch};
+use tokio::task::{JoinHandle, JoinSet};
 
 use crate::bpack::{BpackError, PackId, encode_pack, pack_remote_path};
 use crate::circuit_breaker::CircuitBreaker;
@@ -554,6 +555,7 @@ impl Packer {
         allow_partial_tail: bool,
         summary: &mut PackerRunSummary,
     ) -> Result<(), PackerError> {
+        let mut batches: Vec<Vec<DirtyCandidate>> = Vec::new();
         let mut idx = 0usize;
         while idx < candidates.len() {
             let mut batch: Vec<DirtyCandidate> = Vec::new();
@@ -572,132 +574,308 @@ impl Packer {
             if !allow_partial_tail && idx == candidates.len() && batch_raw_bytes < pack_target {
                 break;
             }
+            batches.push(batch);
+        }
 
-            // Read chunk bytes via direct read-only FDs, verify keyed BLAKE3 digest, and encode
-            // the immutable `.bpack` buffer ONCE on a blocking thread (no lock held across PUT).
+        if batches.is_empty() {
+            return Ok(());
+        }
+
+        let max_uploads = self.remote.profile().max_uploads.clamp(1, 16);
+        if batches.len() == 1 || max_uploads == 1 {
+            for batch in batches {
+                self.encode_upload_and_commit_one(batch, summary).await?;
+            }
+            return Ok(());
+        }
+
+        // Verify lease once before dispatching concurrent Pack builds/uploads.
+        self.ensure_not_fenced().await?;
+        self.verify_lease_for_upload().await?;
+
+        let sem = Arc::new(Semaphore::new(max_uploads));
+        let mut join_set: JoinSet<Result<Option<PreparedUploadedPack>, PackerError>> =
+            JoinSet::new();
+
+        for batch in batches {
+            let permit =
+                sem.clone().acquire_owned().await.map_err(|_| {
+                    PackerError::Vfs(VfsError::Io("upload semaphore closed".into()))
+                })?;
             let vfs = self.vfs.clone();
-            let batch_for_encode = batch;
-            let prepared = spawn_blocking_packer(move || {
-                let mut loaded: Vec<(ChunkId, Vec<u8>)> =
-                    Vec::with_capacity(batch_for_encode.len());
-                for c in &batch_for_encode {
-                    if let Some(bytes) = vfs.local_cache().read_chunk_all(&c.chunk_id)? {
-                        if vfs.keys().chunk_id(&bytes) != c.chunk_id {
-                            return Err(PackerError::ChunkDigestMismatch(c.chunk_id));
-                        }
-                        loaded.push((c.chunk_id, bytes));
-                    }
-                }
-                if loaded.is_empty() {
+            let remote = self.remote.clone();
+            let config = self.config.clone();
+            let lease_manager = self.lease_manager.clone();
+            let circuit_breaker = self.circuit_breaker.clone();
+            let auth_error = self.auth_error.clone();
+
+            join_set.spawn(async move {
+                let _permit = permit;
+                let prepared =
+                    spawn_blocking_packer(move || prepare_encoded_pack(&vfs, &batch)).await?;
+                let Some((epoch, encoded)) = prepared else {
                     return Ok(None);
-                }
+                };
 
-                let pack_id = PackId::new_v7_at_ns(vfs.clock().now_ns());
-                let slices: Vec<(ChunkId, &[u8])> = loaded
-                    .iter()
-                    .map(|(cid, bytes)| (*cid, bytes.as_slice()))
-                    .collect();
-                let encoded = encode_pack(vfs.keys(), pack_id, &slices)?;
-                let epoch = vfs.local_cache().lease_epoch()?;
-                Ok(Some((epoch, encoded)))
-            })
-            .await?;
+                let pack_id = encoded.pack_id;
+                let total_bytes = encoded.bytes.len() as u64;
+                let payload_raw_bytes = encoded.payload_raw_bytes;
+                let entries = encoded.entries;
+                let remote_path = pack_remote_path(epoch, pack_id);
 
-            let Some((epoch, encoded)) = prepared else {
-                continue;
-            };
-
-            self.ensure_not_fenced().await?;
-            self.verify_lease_for_upload().await?;
-
-            let pack_id = encoded.pack_id;
-            let total_bytes = encoded.bytes.len() as u64;
-            let payload_raw_bytes = encoded.payload_raw_bytes;
-            let entries = encoded.entries;
-            let remote_path = pack_remote_path(epoch, pack_id);
-
-            self.upload_with_retries(&remote_path, encoded.bytes)
+                upload_bytes_with_retries(
+                    &remote,
+                    &config,
+                    lease_manager.as_ref(),
+                    circuit_breaker.as_ref(),
+                    auth_error.as_ref(),
+                    &remote_path,
+                    Bytes::from(encoded.bytes),
+                )
                 .await?;
 
-            let vfs = self.vfs.clone();
-            let commit_outcome = spawn_blocking_vfs(move || {
-                let now_ns = vfs.clock().now_ns();
-                vfs.meta_store().commit_pack(CommitPackRequest {
+                Ok(Some(PreparedUploadedPack {
                     pack_id,
-                    created_epoch: epoch,
+                    epoch,
                     total_bytes,
                     payload_raw_bytes,
-                    created_at_ns: now_ns,
                     entries,
-                })
-            })
-            .await?;
+                }))
+            });
+        }
 
-            summary.packs_uploaded += 1;
-            summary.chunks_packed += commit_outcome.packed_chunk_ids.len();
-            summary.bytes_uploaded = summary.bytes_uploaded.saturating_add(total_bytes);
-            summary.promoted_inodes += commit_outcome.promoted_inodes.len();
-            summary.pack_ids.push(pack_id);
-            if let Some(notify) = &self.pack_commit_notify {
-                notify.notify_one();
+        let mut first_err: Option<PackerError> = None;
+        while let Some(joined) = join_set.join_next().await {
+            match joined {
+                Ok(Ok(Some(uploaded))) => {
+                    let vfs = self.vfs.clone();
+                    let pack_id = uploaded.pack_id;
+                    let total_bytes = uploaded.total_bytes;
+                    let commit_outcome = spawn_blocking_vfs(move || {
+                        let now_ns = vfs.clock().now_ns();
+                        vfs.meta_store().commit_pack(CommitPackRequest {
+                            pack_id: uploaded.pack_id,
+                            created_epoch: uploaded.epoch,
+                            total_bytes: uploaded.total_bytes,
+                            payload_raw_bytes: uploaded.payload_raw_bytes,
+                            created_at_ns: now_ns,
+                            entries: uploaded.entries,
+                        })
+                    })
+                    .await?;
+
+                    summary.packs_uploaded += 1;
+                    summary.chunks_packed += commit_outcome.packed_chunk_ids.len();
+                    summary.bytes_uploaded = summary.bytes_uploaded.saturating_add(total_bytes);
+                    summary.promoted_inodes += commit_outcome.promoted_inodes.len();
+                    summary.pack_ids.push(pack_id);
+                    if let Some(notify) = &self.pack_commit_notify {
+                        notify.notify_one();
+                    }
+                }
+                Ok(Ok(None)) => {}
+                Ok(Err(err)) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+                Err(join_err) => {
+                    if first_err.is_none() {
+                        first_err = Some(PackerError::Vfs(VfsError::Io(format!(
+                            "pack upload task panicked: {join_err}"
+                        ))));
+                    }
+                }
             }
         }
 
+        if let Some(err) = first_err {
+            return Err(err);
+        }
         Ok(())
     }
 
-    async fn upload_with_retries(
+    async fn encode_upload_and_commit_one(
         &self,
-        remote_path: &str,
-        immutable_pack_bytes: Vec<u8>,
+        batch: Vec<DirtyCandidate>,
+        summary: &mut PackerRunSummary,
     ) -> Result<(), PackerError> {
-        let mut attempt = 0usize;
-        let max_retries = self.config.max_upload_retries;
-        let mut buf = Some(immutable_pack_bytes);
+        let vfs = self.vfs.clone();
+        let prepared = spawn_blocking_packer(move || prepare_encoded_pack(&vfs, &batch)).await?;
+        let Some((epoch, encoded)) = prepared else {
+            return Ok(());
+        };
 
-        loop {
-            let payload = if attempt < max_retries {
-                buf.as_ref().expect("buffer present").clone()
-            } else {
-                buf.take().expect("buffer present on final attempt")
-            };
+        self.ensure_not_fenced().await?;
+        self.verify_lease_for_upload().await?;
 
-            match self.remote.put(remote_path, payload).await {
-                Ok(()) => {
-                    if let Some(ref cb) = self.circuit_breaker {
-                        cb.record_external_success();
-                    }
-                    if let Some(ref slot) = self.auth_error {
-                        *slot.write() = None;
-                    }
-                    return Ok(());
+        let pack_id = encoded.pack_id;
+        let total_bytes = encoded.bytes.len() as u64;
+        let payload_raw_bytes = encoded.payload_raw_bytes;
+        let entries = encoded.entries;
+        let remote_path = pack_remote_path(epoch, pack_id);
+
+        upload_bytes_with_retries(
+            &self.remote,
+            &self.config,
+            self.lease_manager.as_ref(),
+            self.circuit_breaker.as_ref(),
+            self.auth_error.as_ref(),
+            &remote_path,
+            Bytes::from(encoded.bytes),
+        )
+        .await?;
+
+        let vfs = self.vfs.clone();
+        let commit_outcome = spawn_blocking_vfs(move || {
+            let now_ns = vfs.clock().now_ns();
+            vfs.meta_store().commit_pack(CommitPackRequest {
+                pack_id,
+                created_epoch: epoch,
+                total_bytes,
+                payload_raw_bytes,
+                created_at_ns: now_ns,
+                entries,
+            })
+        })
+        .await?;
+
+        summary.packs_uploaded += 1;
+        summary.chunks_packed += commit_outcome.packed_chunk_ids.len();
+        summary.bytes_uploaded = summary.bytes_uploaded.saturating_add(total_bytes);
+        summary.promoted_inodes += commit_outcome.promoted_inodes.len();
+        summary.pack_ids.push(pack_id);
+        if let Some(notify) = &self.pack_commit_notify {
+            notify.notify_one();
+        }
+        Ok(())
+    }
+}
+
+struct PreparedUploadedPack {
+    pack_id: PackId,
+    epoch: u64,
+    total_bytes: u64,
+    payload_raw_bytes: u64,
+    entries: Vec<crate::bpack::PackChunkEntry>,
+}
+
+fn prepare_encoded_pack(
+    vfs: &LocalVfs,
+    batch: &[DirtyCandidate],
+) -> Result<Option<(u64, crate::bpack::EncodedPack)>, PackerError> {
+    let mut loaded: Vec<(ChunkId, Arc<[u8]>)> = Vec::with_capacity(batch.len());
+    for c in batch {
+        if let Some(cached) = vfs.local_cache().get_cached_chunk_arc(&c.chunk_id) {
+            loaded.push((c.chunk_id, cached));
+        } else if let Some(bytes) = vfs.local_cache().read_chunk_all(&c.chunk_id)? {
+            loaded.push((c.chunk_id, Arc::from(bytes)));
+        }
+    }
+    if loaded.is_empty() {
+        return Ok(None);
+    }
+
+    // Verify keyed BLAKE3 digests across CPU cores before encoding.
+    let worker_count = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(loaded.len())
+        .min(8);
+    if worker_count >= 2 && loaded.len() >= 4 {
+        let group_size = loaded.len().div_ceil(worker_count);
+        let keys = vfs.keys();
+        let results: Vec<Result<(), PackerError>> = std::thread::scope(|s| {
+            let handles: Vec<_> = loaded
+                .chunks(group_size)
+                .map(|slice| {
+                    s.spawn(move || {
+                        for (cid, bytes) in slice {
+                            if keys.chunk_id(bytes) != *cid {
+                                return Err(PackerError::ChunkDigestMismatch(*cid));
+                            }
+                        }
+                        Ok(())
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("digest verify worker panicked"))
+                .collect()
+        });
+        for r in results {
+            r?;
+        }
+    } else {
+        for (cid, bytes) in &loaded {
+            if vfs.keys().chunk_id(bytes) != *cid {
+                return Err(PackerError::ChunkDigestMismatch(*cid));
+            }
+        }
+    }
+
+    let pack_id = PackId::new_v7_at_ns(vfs.clock().now_ns());
+    let slices: Vec<(ChunkId, &[u8])> = loaded
+        .iter()
+        .map(|(cid, bytes)| (*cid, bytes.as_ref()))
+        .collect();
+    let encoded = encode_pack(vfs.keys(), pack_id, &slices)?;
+    let epoch = vfs.local_cache().lease_epoch()?;
+    Ok(Some((epoch, encoded)))
+}
+
+async fn upload_bytes_with_retries(
+    remote: &Arc<dyn RemoteStore>,
+    config: &PackerConfig,
+    lease_manager: Option<&Arc<LeaseManager>>,
+    circuit_breaker: Option<&Arc<CircuitBreaker>>,
+    auth_error: Option<&Arc<RwLock<Option<String>>>>,
+    remote_path: &str,
+    immutable_pack_bytes: Bytes,
+) -> Result<(), PackerError> {
+    let mut attempt = 0usize;
+    let max_retries = config.max_upload_retries;
+
+    loop {
+        // `Bytes::clone()` is an O(1) atomic refcount bump (zero data copy across retries).
+        let payload = immutable_pack_bytes.clone();
+
+        match remote.put_bytes(remote_path, payload).await {
+            Ok(()) => {
+                if let Some(cb) = circuit_breaker {
+                    cb.record_external_success();
                 }
-                Err(RemoteError::Unsupported(msg)) => {
-                    return Err(PackerError::Remote(RemoteError::Unsupported(msg)));
+                if let Some(slot) = auth_error {
+                    *slot.write() = None;
                 }
-                Err(RemoteError::InvalidGrant(msg)) => {
-                    if let Some(ref slot) = self.auth_error {
-                        *slot.write() = Some(format!("invalid_grant: {msg}"));
-                    }
-                    return Err(PackerError::Remote(RemoteError::InvalidGrant(msg)));
+                return Ok(());
+            }
+            Err(RemoteError::Unsupported(msg)) => {
+                return Err(PackerError::Remote(RemoteError::Unsupported(msg)));
+            }
+            Err(RemoteError::InvalidGrant(msg)) => {
+                if let Some(slot) = auth_error {
+                    *slot.write() = Some(format!("invalid_grant: {msg}"));
                 }
-                Err(err) => {
-                    if let Some(ref cb) = self.circuit_breaker {
-                        cb.record_external_remote_error(&err);
-                    }
-                    if let Some(lm) = &self.lease_manager {
-                        lm.invalidate_verify_cache();
-                    }
-                    if attempt >= max_retries {
-                        return Err(PackerError::Remote(err));
-                    }
-                    let shift = attempt.min(10) as u32;
-                    let delay = self.config.retry_base_backoff.saturating_mul(1u32 << shift);
-                    if !delay.is_zero() {
-                        tokio::time::sleep(delay).await;
-                    }
-                    attempt += 1;
+                return Err(PackerError::Remote(RemoteError::InvalidGrant(msg)));
+            }
+            Err(err) => {
+                if let Some(cb) = circuit_breaker {
+                    cb.record_external_remote_error(&err);
                 }
+                if let Some(lm) = lease_manager {
+                    lm.invalidate_verify_cache();
+                }
+                if attempt >= max_retries {
+                    return Err(PackerError::Remote(err));
+                }
+                let shift = attempt.min(10) as u32;
+                let delay = config.retry_base_backoff.saturating_mul(1u32 << shift);
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                attempt += 1;
             }
         }
     }

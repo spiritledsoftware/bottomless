@@ -4,20 +4,27 @@
 use std::collections::VecDeque;
 use std::error::Error as StdError;
 use std::fmt;
+use std::fs::{self, File, OpenOptions};
 use std::future::Future;
+use std::io::{self, Write};
+use std::num::NonZeroUsize;
 use std::ops::Range;
-use std::path::Path;
+use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Once};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
+use bytes::Bytes;
 use http::{Method, Request, Response, StatusCode};
+use lru::LruCache;
 use opendal::{
     Buffer, ErrorKind, HttpBody, HttpTransport, HttpTransporter, OperationContext, Operator,
     services,
 };
-use parking_lot::Mutex;
+use opendal_http_transport_reqwest::ReqwestTransport;
+use parking_lot::{Mutex, RwLock};
 use thiserror::Error;
 use tokio::sync::oneshot;
 use url::Url;
@@ -28,12 +35,32 @@ use crate::gdrive_auth::{
     GDRIVE_SCOPE, GdriveCredentials, gdrive_keystore_account, is_invalid_grant_error,
     load_gdrive_credentials,
 };
+use crate::gdrive_direct::DirectGdriveClient;
 use crate::keystore::KeyStore;
 
 /// Ensure OpenDAL's global registry and default `reqwest` (`rustls`) HTTP transport are installed.
 pub fn ensure_opendal_defaults() {
     static INIT: Once = Once::new();
     INIT.call_once(opendal::install_default);
+}
+
+/// Build a tuned high-throughput `reqwest` HTTP transport with TCP_NODELAY, generous per-host
+/// connection pooling, and large HTTP/2 flow-control windows (4 MiB stream / 32 MiB connection)
+/// so cloud Pack transfers saturate link bandwidth instead of stalling on 64 KiB default windows.
+fn build_fast_http_transporter() -> HttpTransporter {
+    let client = reqwest::Client::builder()
+        .tcp_nodelay(true)
+        .pool_max_idle_per_host(64)
+        .pool_idle_timeout(Duration::from_secs(90))
+        .connect_timeout(Duration::from_secs(10))
+        .http2_adaptive_window(true)
+        .http2_initial_stream_window_size(4 * 1024 * 1024)
+        .http2_initial_connection_window_size(32 * 1024 * 1024)
+        .build();
+    match client {
+        Ok(c) => HttpTransporter::new(ReqwestTransport::new(c)),
+        Err(_) => HttpTransporter::default(),
+    }
 }
 
 /// Per-backend tuning profile per DESIGN.md §7.
@@ -51,41 +78,41 @@ impl BackendProfile {
     /// Profile for `file://` and `memory://` remotes (`pack_target = 8 MiB`).
     pub const LOCAL_OR_MEMORY: Self = Self {
         pack_target_bytes: 8 * 1024 * 1024,
-        max_hydrates: 32,
-        max_uploads: 8,
+        max_hydrates: 64,
+        max_uploads: 16,
         if_not_exists: true,
         max_prefetch_window: 4,
-        max_coalesce_gap_bytes: 128 * 1024,
+        max_coalesce_gap_bytes: 256 * 1024,
     };
 
     /// Profile for S3-compatible remotes (AWS S3, Cloudflare R2, MinIO; `pack_target = 16 MiB`).
     pub const S3: Self = Self {
         pack_target_bytes: 16 * 1024 * 1024,
-        max_hydrates: 16,
-        max_uploads: 4,
+        max_hydrates: 32,
+        max_uploads: 12,
         if_not_exists: true,
         max_prefetch_window: 4,
-        max_coalesce_gap_bytes: 128 * 1024,
+        max_coalesce_gap_bytes: 256 * 1024,
     };
 
     /// Profile for Backblaze B2 S3-compatible remotes (`pack_target = 16 MiB`, `if_not_exists = false`).
     pub const B2: Self = Self {
         pack_target_bytes: 16 * 1024 * 1024,
-        max_hydrates: 16,
-        max_uploads: 4,
+        max_hydrates: 32,
+        max_uploads: 12,
         if_not_exists: false,
         max_prefetch_window: 4,
-        max_coalesce_gap_bytes: 128 * 1024,
+        max_coalesce_gap_bytes: 256 * 1024,
     };
 
     /// Profile for Google Drive remotes (`pack_target = 24 MiB`, `if_not_exists = false`).
     pub const GDRIVE: Self = Self {
         pack_target_bytes: 24 * 1024 * 1024,
-        max_hydrates: 4,
-        max_uploads: 2,
+        max_hydrates: 16,
+        max_uploads: 6,
         if_not_exists: false,
         max_prefetch_window: 8,
-        max_coalesce_gap_bytes: 256 * 1024,
+        max_coalesce_gap_bytes: 512 * 1024,
     };
 }
 
@@ -218,7 +245,10 @@ pub async fn with_remote_lane<F: Future>(lane: RemoteLane, fut: F) -> F::Output 
 }
 
 /// Execute `fut` with `default_lane` unless an outer caller has already scoped a [`RemoteLane`].
-async fn with_default_remote_lane<F: Future>(default_lane: RemoteLane, fut: F) -> F::Output {
+pub(crate) async fn with_default_remote_lane<F: Future>(
+    default_lane: RemoteLane,
+    fut: F,
+) -> F::Output {
     if REMOTE_LANE.try_with(|_| ()).is_ok() {
         fut.await
     } else {
@@ -253,18 +283,20 @@ pub struct PriorityLimiterConfig {
 }
 
 impl PriorityLimiterConfig {
-    /// Default rate limiter profile for Google Drive (`8 HTTP req/s` per DESIGN.md §7).
+    /// Default adaptive rate-limiter ceiling for Google Drive (AIMD halves on `429`/`403
+    /// rateLimitExceeded` and smoothly recovers back toward `requests_per_sec` on `2xx`).
     pub const GDRIVE_DEFAULT: Self = Self {
-        requests_per_sec: 8.0,
-        burst_capacity: 8.0,
-        max_retries: 4,
-        base_backoff: Duration::from_millis(500),
+        requests_per_sec: 40.0,
+        burst_capacity: 32.0,
+        max_retries: 5,
+        base_backoff: Duration::from_millis(250),
         max_backoff: Duration::from_secs(30),
     };
 }
 
 struct SchedulerState {
     tokens: f64,
+    current_rate: f64,
     last_refill: Instant,
     cooldown_until: Option<Instant>,
     fg_waiters: VecDeque<oneshot::Sender<()>>,
@@ -273,20 +305,24 @@ struct SchedulerState {
 }
 
 struct PriorityScheduler {
-    rate_per_sec: f64,
+    max_rate_per_sec: f64,
+    min_rate_per_sec: f64,
     burst_capacity: f64,
     state: Mutex<SchedulerState>,
 }
 
 impl PriorityScheduler {
     fn new(rate_per_sec: f64, burst_capacity: f64) -> Arc<Self> {
-        let rate = rate_per_sec.max(0.1);
+        let max_rate = rate_per_sec.max(0.1);
+        let min_rate = (max_rate * 0.2).max(2.0).min(max_rate);
         let burst = burst_capacity.max(1.0);
         Arc::new(Self {
-            rate_per_sec: rate,
+            max_rate_per_sec: max_rate,
+            min_rate_per_sec: min_rate,
             burst_capacity: burst,
             state: Mutex::new(SchedulerState {
                 tokens: burst,
+                current_rate: max_rate,
                 last_refill: Instant::now(),
                 cooldown_until: None,
                 fg_waiters: VecDeque::new(),
@@ -296,15 +332,22 @@ impl PriorityScheduler {
         })
     }
 
-    fn set_cooldown(&self, delay: Duration) {
-        if delay.is_zero() {
-            return;
-        }
-        let target = Instant::now() + delay;
+    fn on_rate_limit(&self, delay: Duration) {
         let mut st = self.state.lock();
-        match st.cooldown_until {
-            Some(existing) if existing >= target => {}
-            _ => st.cooldown_until = Some(target),
+        st.current_rate = (st.current_rate * 0.5).max(self.min_rate_per_sec);
+        if !delay.is_zero() {
+            let target = Instant::now() + delay;
+            match st.cooldown_until {
+                Some(existing) if existing >= target => {}
+                _ => st.cooldown_until = Some(target),
+            }
+        }
+    }
+
+    fn on_success(&self) {
+        let mut st = self.state.lock();
+        if st.current_rate < self.max_rate_per_sec {
+            st.current_rate = (st.current_rate + 0.5).min(self.max_rate_per_sec);
         }
     }
 
@@ -316,7 +359,7 @@ impl PriorityScheduler {
         }
         let elapsed = now.saturating_duration_since(st.last_refill).as_secs_f64();
         if elapsed > 0.0 {
-            st.tokens = (st.tokens + elapsed * self.rate_per_sec).min(self.burst_capacity);
+            st.tokens = (st.tokens + elapsed * st.current_rate).min(self.burst_capacity);
             st.last_refill = now;
         }
     }
@@ -330,7 +373,7 @@ impl PriorityScheduler {
             Duration::ZERO
         } else {
             let missing = 1.0 - st.tokens;
-            let secs = (missing / self.rate_per_sec).max(0.001);
+            let secs = (missing / st.current_rate).max(0.001);
             Duration::from_secs_f64(secs)
         };
         cooldown_wait.max(token_wait)
@@ -579,7 +622,7 @@ impl HttpTransport for PriorityHttpTransport {
             if status == StatusCode::TOO_MANY_REQUESTS {
                 let retry_after = parse_retry_after(resp.headers());
                 let delay = self.compute_backoff(retry_after, attempt);
-                self.scheduler.set_cooldown(delay);
+                self.scheduler.on_rate_limit(delay);
                 if attempt < self.config.max_retries {
                     attempt += 1;
                     if !delay.is_zero() {
@@ -597,7 +640,7 @@ impl HttpTransport for PriorityHttpTransport {
                 if is_gdrive_rate_limit_body(&bytes) {
                     let retry_after = parse_retry_after(&parts.headers);
                     let delay = self.compute_backoff(retry_after, attempt);
-                    self.scheduler.set_cooldown(delay);
+                    self.scheduler.on_rate_limit(delay);
                     if attempt < self.config.max_retries {
                         attempt += 1;
                         if !delay.is_zero() {
@@ -614,6 +657,10 @@ impl HttpTransport for PriorityHttpTransport {
                     Some(len),
                 );
                 return Ok(Response::from_parts(parts, replay_body));
+            }
+
+            if status.is_success() {
+                self.scheduler.on_success();
             }
 
             return Ok(resp);
@@ -699,12 +746,16 @@ pub struct GdriveStoreConfig {
     pub custom_transport: Option<HttpTransporter>,
 }
 
-/// Explicit object-storage seam implemented via Apache OpenDAL.
+/// Explicit object-storage seam implemented via Apache OpenDAL and the direct Google Drive client.
 #[async_trait]
 pub trait RemoteStore: Send + Sync {
     fn profile(&self) -> BackendProfile;
     async fn create_dir(&self, path: &str) -> Result<(), RemoteError>;
     async fn put(&self, path: &str, data: Vec<u8>) -> Result<(), RemoteError>;
+    /// Zero-copy [`Bytes`] upload (allows O(1) retry clones without copying multi-MiB Packs).
+    async fn put_bytes(&self, path: &str, data: Bytes) -> Result<(), RemoteError> {
+        self.put(path, data.to_vec()).await
+    }
     async fn put_if_not_exists(&self, path: &str, data: Vec<u8>) -> Result<bool, RemoteError>;
     async fn get(&self, path: &str) -> Result<Vec<u8>, RemoteError>;
     async fn get_range(&self, path: &str, range: Range<u64>) -> Result<Vec<u8>, RemoteError>;
@@ -713,18 +764,261 @@ pub trait RemoteStore: Send + Sync {
     async fn delete(&self, path: &str) -> Result<(), RemoteError>;
 }
 
-/// [`RemoteStore`] implementation backed by an Apache OpenDAL [`Operator`].
+/// High-speed direct POSIX `file://` backend avoiding OpenDAL `services::Fs` multi-hop async
+/// read loops by using direct `pread` (`FileExt::read_at`) with a bounded read-only FD cache.
+struct DirectFsBackend {
+    root: PathBuf,
+    root_display: String,
+    fd_cache: RwLock<LruCache<String, Arc<File>>>,
+    tmp_seq: AtomicU64,
+}
+
+impl DirectFsBackend {
+    fn new(root: &Path) -> Result<Self, RemoteError> {
+        fs::create_dir_all(root)
+            .map_err(|e| RemoteError::Backend(format!("failed to create remote root: {e}")))?;
+        let raw = root
+            .to_str()
+            .ok_or_else(|| RemoteError::Unsupported("non-UTF-8 local remote path".into()))?;
+        let root_display = if raw.ends_with('/') {
+            raw.to_string()
+        } else {
+            format!("{raw}/")
+        };
+        Ok(Self {
+            root: root.to_path_buf(),
+            root_display,
+            fd_cache: RwLock::new(LruCache::new(NonZeroUsize::new(128).expect("128 > 0"))),
+            tmp_seq: AtomicU64::new(1),
+        })
+    }
+
+    fn resolve_path(&self, rel: &str) -> Result<PathBuf, RemoteError> {
+        let trimmed = rel.trim_start_matches('/');
+        if trimmed.split('/').any(|s| s == "..") {
+            return Err(RemoteError::Permanent(format!(
+                "path traversal rejected in file:// remote: '{rel}'"
+            )));
+        }
+        Ok(self.root.join(trimmed))
+    }
+
+    fn evict_fd(&self, rel: &str) {
+        let key = rel.trim_start_matches('/');
+        self.fd_cache.write().pop(key);
+    }
+
+    fn open_cached_ro(&self, rel: &str) -> Result<Arc<File>, RemoteError> {
+        let key = rel.trim_start_matches('/');
+        if let Some(f) = self.fd_cache.read().peek(key) {
+            return Ok(f.clone());
+        }
+        let full = self.resolve_path(key)?;
+        let file = match File::open(&full) {
+            Ok(f) => Arc::new(f),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Err(RemoteError::NotFound(rel.to_string()));
+            }
+            Err(e) => {
+                return Err(RemoteError::Backend(format!(
+                    "open remote file {} failed: {e}",
+                    full.display()
+                )));
+            }
+        };
+        // Cache immutable `.bpack` objects (skip mutable metadata files so overwrites stay fresh).
+        if key.starts_with("packs/") && key.ends_with(".bpack") {
+            self.fd_cache.write().put(key.to_string(), file.clone());
+        }
+        Ok(file)
+    }
+
+    fn put_sync(&self, rel: &str, data: &[u8]) -> Result<(), RemoteError> {
+        let full = self.resolve_path(rel)?;
+        if let Some(parent) = full.parent() {
+            fs::create_dir_all(parent).map_err(|e| {
+                RemoteError::Backend(format!("create_dir_all {} failed: {e}", parent.display()))
+            })?;
+        }
+        let seq = self.tmp_seq.fetch_add(1, Ordering::Relaxed);
+        let tmp = full.with_extension(format!("tmp.{}.{seq}", std::process::id()));
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| RemoteError::Backend(format!("create temp remote file failed: {e}")))?;
+        if let Err(e) = f.write_all(data) {
+            drop(f);
+            let _ = fs::remove_file(&tmp);
+            return Err(RemoteError::Backend(format!(
+                "write temp remote file failed: {e}"
+            )));
+        }
+        drop(f);
+        self.evict_fd(rel);
+        fs::rename(&tmp, &full).map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            RemoteError::Backend(format!("rename remote file {} failed: {e}", full.display()))
+        })?;
+        Ok(())
+    }
+
+    fn put_if_not_exists_sync(&self, rel: &str, data: &[u8]) -> Result<bool, RemoteError> {
+        let full = self.resolve_path(rel)?;
+        if let Some(parent) = full.parent() {
+            fs::create_dir_all(parent).map_err(|e| {
+                RemoteError::Backend(format!("create_dir_all {} failed: {e}", parent.display()))
+            })?;
+        }
+        let seq = self.tmp_seq.fetch_add(1, Ordering::Relaxed);
+        let tmp = full.with_extension(format!("excl.{}.{seq}", std::process::id()));
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| RemoteError::Backend(format!("create temp excl file failed: {e}")))?;
+        if let Err(e) = f.write_all(data) {
+            drop(f);
+            let _ = fs::remove_file(&tmp);
+            return Err(RemoteError::Backend(format!(
+                "write temp excl file failed: {e}"
+            )));
+        }
+        drop(f);
+        match fs::hard_link(&tmp, &full) {
+            Ok(()) => {
+                let _ = fs::remove_file(&tmp);
+                Ok(true)
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                let _ = fs::remove_file(&tmp);
+                Ok(false)
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&tmp);
+                Err(RemoteError::Backend(format!(
+                    "atomic create remote file {} failed: {e}",
+                    full.display()
+                )))
+            }
+        }
+    }
+
+    fn get_range_sync(&self, rel: &str, range: Range<u64>) -> Result<Vec<u8>, RemoteError> {
+        if range.start >= range.end {
+            return Ok(Vec::new());
+        }
+        let file = self.open_cached_ro(rel)?;
+        let len = (range.end - range.start) as usize;
+        let mut buf = vec![0u8; len];
+        let mut filled = 0usize;
+        while filled < len {
+            let n = file
+                .read_at(&mut buf[filled..], range.start + filled as u64)
+                .map_err(|e| RemoteError::Backend(format!("pread remote '{rel}' failed: {e}")))?;
+            if n == 0 {
+                buf.truncate(filled);
+                break;
+            }
+            filled += n;
+        }
+        Ok(buf)
+    }
+
+    fn get_sync(&self, rel: &str) -> Result<Vec<u8>, RemoteError> {
+        let full = self.resolve_path(rel)?;
+        match fs::read(&full) {
+            Ok(bytes) => Ok(bytes),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                Err(RemoteError::NotFound(rel.to_string()))
+            }
+            Err(e) => Err(RemoteError::Backend(format!(
+                "read remote file {} failed: {e}",
+                full.display()
+            ))),
+        }
+    }
+
+    fn list_sync(&self, prefix: &str) -> Result<Vec<String>, RemoteError> {
+        let trimmed = prefix.trim_matches('/');
+        let dir = if trimmed.is_empty() {
+            self.root.clone()
+        } else {
+            self.resolve_path(trimmed)?
+        };
+        let entries = match fs::read_dir(&dir) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => {
+                return Err(RemoteError::Backend(format!(
+                    "read_dir {} failed: {e}",
+                    dir.display()
+                )));
+            }
+        };
+        let mut out = Vec::new();
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if !ft.is_file() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            // Skip our own in-flight atomic temp files.
+            if name.contains(".tmp.") || name.contains(".excl.") {
+                continue;
+            }
+            if trimmed.is_empty() {
+                out.push(name);
+            } else {
+                out.push(format!("{trimmed}/{name}"));
+            }
+        }
+        Ok(out)
+    }
+
+    fn delete_sync(&self, rel: &str) -> Result<(), RemoteError> {
+        self.evict_fd(rel);
+        let full = self.resolve_path(rel)?;
+        match fs::remove_file(&full) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(RemoteError::Backend(format!(
+                "delete remote file {} failed: {e}",
+                full.display()
+            ))),
+        }
+    }
+}
+
+#[derive(Clone)]
+enum RemoteBackend {
+    OpenDal(Operator),
+    Gdrive(Arc<DirectGdriveClient>),
+    LocalFs(Arc<DirectFsBackend>),
+}
+
+/// [`RemoteStore`] implementation backed by Apache OpenDAL (`s3`, `b2`, `memory`), direct
+/// POSIX `pread` (`file://`), and our high-throughput direct Google Drive API v3 client (`gdrive`).
 #[derive(Clone)]
 pub struct OpenDalRemoteStore {
-    op: Operator,
+    backend: RemoteBackend,
     profile: BackendProfile,
     if_not_exists_latched_off: Arc<AtomicBool>,
 }
 
 impl fmt::Debug for OpenDalRemoteStore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let scheme = match &self.backend {
+            RemoteBackend::OpenDal(op) => op.info().scheme(),
+            RemoteBackend::Gdrive(_) => "gdrive",
+            RemoteBackend::LocalFs(_) => "fs",
+        };
         f.debug_struct("OpenDalRemoteStore")
-            .field("scheme", &self.op.info().scheme())
+            .field("scheme", &scheme)
             .field("profile", &self.profile())
             .finish()
     }
@@ -859,21 +1153,15 @@ fn parse_gdrive_uri(uri: &str) -> Result<(String, Option<String>), RemoteError> 
 }
 
 impl OpenDalRemoteStore {
-    /// Construct a `file://` remote rooted at `root` (creating `root` if missing).
+    /// Construct a `file://` remote rooted at `root` (creating `root` if missing), backed by
+    /// direct POSIX `pread` + read-only Pack FD caching for minimal local Range-GET latency.
     pub fn from_fs(root: &Path) -> Result<Self, RemoteError> {
         ensure_opendal_defaults();
-        std::fs::create_dir_all(root)
-            .map_err(|e| RemoteError::Backend(format!("failed to create remote root: {e}")))?;
-        let root_str = root
-            .to_str()
-            .ok_or_else(|| RemoteError::Unsupported("non-UTF-8 local remote path".into()))?;
-        let builder = services::Fs::default().root(root_str);
-        let op = Operator::new(builder)?;
-        let supports_if_not_exists = op.info().capability().write_with_if_not_exists();
+        let backend = Arc::new(DirectFsBackend::new(root)?);
         Ok(Self {
-            op,
+            backend: RemoteBackend::LocalFs(backend),
             profile: BackendProfile {
-                if_not_exists: supports_if_not_exists,
+                if_not_exists: true,
                 ..BackendProfile::LOCAL_OR_MEMORY
             },
             if_not_exists_latched_off: Arc::new(AtomicBool::new(false)),
@@ -887,7 +1175,7 @@ impl OpenDalRemoteStore {
         let op = Operator::new(builder)?;
         let supports_if_not_exists = op.info().capability().write_with_if_not_exists();
         Ok(Self {
-            op,
+            backend: RemoteBackend::OpenDal(op),
             profile: BackendProfile {
                 if_not_exists: supports_if_not_exists,
                 ..BackendProfile::LOCAL_OR_MEMORY
@@ -925,15 +1213,17 @@ impl OpenDalRemoteStore {
             builder = builder.skip_signature();
         }
 
-        let mut op = Operator::new(builder)?;
-        if let Some(transport) = &cfg.custom_transport {
-            op = op.with_context(OperationContext::new().with_http_transport(transport.clone()));
-        }
+        let transport = cfg
+            .custom_transport
+            .clone()
+            .unwrap_or_else(build_fast_http_transporter);
+        let op = Operator::new(builder)?
+            .with_context(OperationContext::new().with_http_transport(transport));
 
         let supports_if_not_exists =
             cfg.profile.if_not_exists && op.info().capability().write_with_if_not_exists();
         Ok(Self {
-            op,
+            backend: RemoteBackend::OpenDal(op),
             profile: BackendProfile {
                 if_not_exists: supports_if_not_exists,
                 ..cfg.profile
@@ -942,27 +1232,24 @@ impl OpenDalRemoteStore {
         })
     }
 
-    /// Construct a Google Drive remote store backed by OpenDAL `services-gdrive`
-    /// (relying directly on OpenDAL's `GdrivePathIndex` and OAuth2 token refresh) wrapped
-    /// with [`PriorityHttpTransport`] enforcing the two-lane rate limiter.
+    /// Construct a high-throughput Google Drive remote store backed by [`DirectGdriveClient`]
+    /// wrapped with [`PriorityHttpTransport`] enforcing the two-lane adaptive rate controller.
     pub fn from_gdrive_config(cfg: GdriveStoreConfig) -> Result<Self, RemoteError> {
         ensure_opendal_defaults();
-        let builder = services::Gdrive::default()
-            .root(&cfg.root)
-            .client_id(&cfg.credentials.client_id)
-            .client_secret(&cfg.credentials.client_secret)
-            .refresh_token(&cfg.credentials.refresh_token)
-            .scope(GDRIVE_SCOPE);
-
-        let base_transport = cfg.custom_transport.unwrap_or_default();
+        let _ = GDRIVE_SCOPE;
+        let base_transport = cfg
+            .custom_transport
+            .unwrap_or_else(build_fast_http_transporter);
         let priority_transport =
             HttpTransporter::new(PriorityHttpTransport::new(base_transport, cfg.limiter));
-
-        let op = Operator::new(builder)?
-            .with_context(OperationContext::new().with_http_transport(priority_transport));
+        let client = Arc::new(DirectGdriveClient::new(
+            &cfg.root,
+            cfg.credentials,
+            priority_transport,
+        ));
 
         Ok(Self {
-            op,
+            backend: RemoteBackend::Gdrive(client),
             profile: BackendProfile::GDRIVE,
             if_not_exists_latched_off: Arc::new(AtomicBool::new(true)),
         })
@@ -1078,9 +1365,13 @@ impl OpenDalRemoteStore {
         self.if_not_exists_latched_off.load(Ordering::Acquire)
     }
 
-    /// Configured root path of the underlying OpenDAL operator (useful for tests/diagnostics).
+    /// Configured root path of the underlying backend (useful for tests/diagnostics).
     pub fn root(&self) -> String {
-        self.op.info().root()
+        match &self.backend {
+            RemoteBackend::OpenDal(op) => op.info().root(),
+            RemoteBackend::Gdrive(gd) => gd.root().to_string(),
+            RemoteBackend::LocalFs(fs) => fs.root_display.clone(),
+        }
     }
 }
 
@@ -1095,18 +1386,59 @@ impl RemoteStore for OpenDalRemoteStore {
     }
 
     async fn create_dir(&self, path: &str) -> Result<(), RemoteError> {
-        let normalized = if path.ends_with('/') {
-            path.to_string()
-        } else {
-            format!("{path}/")
-        };
-        with_default_remote_lane(RemoteLane::Background, self.op.create_dir(&normalized)).await?;
-        Ok(())
+        match &self.backend {
+            RemoteBackend::OpenDal(op) => {
+                let normalized = if path.ends_with('/') {
+                    path.to_string()
+                } else {
+                    format!("{path}/")
+                };
+                with_default_remote_lane(RemoteLane::Background, op.create_dir(&normalized))
+                    .await?;
+                Ok(())
+            }
+            RemoteBackend::Gdrive(gd) => gd.create_dir(path).await,
+            RemoteBackend::LocalFs(fs) => {
+                let fs = fs.clone();
+                let p = path.to_string();
+                tokio::task::spawn_blocking(move || {
+                    let full = fs.resolve_path(&p)?;
+                    fs::create_dir_all(&full).map_err(|e| {
+                        RemoteError::Backend(format!(
+                            "create_dir_all {} failed: {e}",
+                            full.display()
+                        ))
+                    })
+                })
+                .await
+                .map_err(|e| RemoteError::Backend(format!("fs create_dir join failed: {e}")))?
+            }
+        }
     }
 
     async fn put(&self, path: &str, data: Vec<u8>) -> Result<(), RemoteError> {
-        with_default_remote_lane(RemoteLane::Background, self.op.write(path, data)).await?;
-        Ok(())
+        self.put_bytes(path, Bytes::from(data)).await
+    }
+
+    async fn put_bytes(&self, path: &str, data: Bytes) -> Result<(), RemoteError> {
+        match &self.backend {
+            RemoteBackend::OpenDal(op) => {
+                with_default_remote_lane(
+                    RemoteLane::Background,
+                    op.write(path, Buffer::from(data)),
+                )
+                .await?;
+                Ok(())
+            }
+            RemoteBackend::Gdrive(gd) => gd.put_bytes(path, data).await,
+            RemoteBackend::LocalFs(fs) => {
+                let fs = fs.clone();
+                let p = path.to_string();
+                tokio::task::spawn_blocking(move || fs.put_sync(&p, &data))
+                    .await
+                    .map_err(|e| RemoteError::Backend(format!("fs put join failed: {e}")))?
+            }
+        }
     }
 
     async fn put_if_not_exists(&self, path: &str, data: Vec<u8>) -> Result<bool, RemoteError> {
@@ -1115,54 +1447,130 @@ impl RemoteStore for OpenDalRemoteStore {
                 "backend does not support conditional if_not_exists writes".into(),
             ));
         }
-        match with_default_remote_lane(RemoteLane::Background, async {
-            self.op.write_with(path, data).if_not_exists(true).await
-        })
-        .await
-        {
-            Ok(_) => Ok(true),
-            Err(e) if is_conditional_conflict(&e) => Ok(false),
-            Err(e) if is_http_501_not_implemented(&e) => {
-                self.if_not_exists_latched_off
-                    .store(true, Ordering::Release);
-                Err(RemoteError::Unsupported(format!(
-                    "backend returned 501/Unsupported for if_not_exists (latched off): {e}"
-                )))
+        match &self.backend {
+            RemoteBackend::Gdrive(_) => Err(RemoteError::Unsupported(
+                "backend does not support conditional if_not_exists writes".into(),
+            )),
+            RemoteBackend::LocalFs(fs) => {
+                let fs = fs.clone();
+                let p = path.to_string();
+                tokio::task::spawn_blocking(move || fs.put_if_not_exists_sync(&p, &data))
+                    .await
+                    .map_err(|e| {
+                        RemoteError::Backend(format!("fs put_if_not_exists join failed: {e}"))
+                    })?
             }
-            Err(e) => Err(e.into()),
+            RemoteBackend::OpenDal(op) => {
+                match with_default_remote_lane(RemoteLane::Background, async {
+                    op.write_with(path, data).if_not_exists(true).await
+                })
+                .await
+                {
+                    Ok(_) => Ok(true),
+                    Err(e) if is_conditional_conflict(&e) => Ok(false),
+                    Err(e) if is_http_501_not_implemented(&e) => {
+                        self.if_not_exists_latched_off
+                            .store(true, Ordering::Release);
+                        Err(RemoteError::Unsupported(format!(
+                            "backend returned 501/Unsupported for if_not_exists (latched off): {e}"
+                        )))
+                    }
+                    Err(e) => Err(e.into()),
+                }
+            }
         }
     }
 
     async fn get(&self, path: &str) -> Result<Vec<u8>, RemoteError> {
-        let buf = with_default_remote_lane(RemoteLane::Foreground, self.op.read(path)).await?;
-        Ok(buf.to_vec())
+        match &self.backend {
+            RemoteBackend::OpenDal(op) => {
+                let buf = with_default_remote_lane(RemoteLane::Foreground, op.read(path)).await?;
+                Ok(buf.to_vec())
+            }
+            RemoteBackend::Gdrive(gd) => gd.get(path).await,
+            RemoteBackend::LocalFs(fs) => {
+                let fs = fs.clone();
+                let p = path.to_string();
+                tokio::task::spawn_blocking(move || fs.get_sync(&p))
+                    .await
+                    .map_err(|e| RemoteError::Backend(format!("fs get join failed: {e}")))?
+            }
+        }
     }
 
     async fn get_range(&self, path: &str, range: Range<u64>) -> Result<Vec<u8>, RemoteError> {
-        let buf = with_default_remote_lane(RemoteLane::Foreground, async {
-            self.op.read_with(path).range(range).await
-        })
-        .await?;
-        Ok(buf.to_vec())
+        match &self.backend {
+            RemoteBackend::OpenDal(op) => {
+                let buf = with_default_remote_lane(RemoteLane::Foreground, async {
+                    op.read_with(path).range(range).await
+                })
+                .await?;
+                Ok(buf.to_vec())
+            }
+            RemoteBackend::Gdrive(gd) => gd.get_range(path, range).await,
+            RemoteBackend::LocalFs(fs) => {
+                let fs = fs.clone();
+                let p = path.to_string();
+                tokio::task::spawn_blocking(move || fs.get_range_sync(&p, range))
+                    .await
+                    .map_err(|e| RemoteError::Backend(format!("fs get_range join failed: {e}")))?
+            }
+        }
     }
 
     async fn exists(&self, path: &str) -> Result<bool, RemoteError> {
-        Ok(with_default_remote_lane(RemoteLane::Foreground, self.op.exists(path)).await?)
+        match &self.backend {
+            RemoteBackend::OpenDal(op) => {
+                Ok(with_default_remote_lane(RemoteLane::Foreground, op.exists(path)).await?)
+            }
+            RemoteBackend::Gdrive(gd) => gd.exists(path).await,
+            RemoteBackend::LocalFs(fs) => {
+                let fs = fs.clone();
+                let p = path.to_string();
+                tokio::task::spawn_blocking(move || Ok(fs.resolve_path(&p)?.exists()))
+                    .await
+                    .map_err(|e| RemoteError::Backend(format!("fs exists join failed: {e}")))?
+            }
+        }
     }
 
     async fn list(&self, prefix: &str) -> Result<Vec<String>, RemoteError> {
-        let entries =
-            with_default_remote_lane(RemoteLane::Foreground, self.op.list(prefix)).await?;
-        Ok(entries
-            .into_iter()
-            .filter(|e| e.metadata().is_file())
-            .map(|e| e.path().to_string())
-            .collect())
+        match &self.backend {
+            RemoteBackend::OpenDal(op) => {
+                let entries =
+                    with_default_remote_lane(RemoteLane::Foreground, op.list(prefix)).await?;
+                Ok(entries
+                    .into_iter()
+                    .filter(|e| e.metadata().is_file())
+                    .map(|e| e.path().to_string())
+                    .collect())
+            }
+            RemoteBackend::Gdrive(gd) => gd.list(prefix).await,
+            RemoteBackend::LocalFs(fs) => {
+                let fs = fs.clone();
+                let p = prefix.to_string();
+                tokio::task::spawn_blocking(move || fs.list_sync(&p))
+                    .await
+                    .map_err(|e| RemoteError::Backend(format!("fs list join failed: {e}")))?
+            }
+        }
     }
 
     async fn delete(&self, path: &str) -> Result<(), RemoteError> {
-        with_default_remote_lane(RemoteLane::Background, self.op.delete(path)).await?;
-        Ok(())
+        match &self.backend {
+            RemoteBackend::OpenDal(op) => {
+                with_default_remote_lane(RemoteLane::Background, op.delete(path)).await?;
+                Ok(())
+            }
+            RemoteBackend::Gdrive(gd) => gd.delete(path).await,
+            RemoteBackend::LocalFs(fs) => {
+                let fs = fs.clone();
+                let p = path.to_string();
+                tokio::task::spawn_blocking(move || fs.delete_sync(&p))
+                    .await
+                    .map_err(|e| RemoteError::Backend(format!("fs delete join failed: {e}")))?
+            }
+        }
     }
 }
 
