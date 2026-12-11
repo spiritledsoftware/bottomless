@@ -1,0 +1,63 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleDisplayName</key>
+    <string>BottomlessFS</string>
+    <key>CFBundleExecutable</key>
+    <string>BottomlessFS</string>
+    <key>CFBundleIdentifier</key>
+    <string>${EXT_BUNDLE_ID}</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>BottomlessFS</string>
+    <key>CFBundlePackageType</key>
+    <string>XPC!</string>
+    <key>CFBundleShortVersionString</key>
+    <string>${APP_VERSION}</string>
+    <key>CFBundleVersion</key>
+    <string>${APP_BUILD_VERSION}</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>27.0</string>
+    <key>EXAppExtensionAttributes</key>
+    <dict>
+        <key>EXExtensionPointIdentifier</key>
+        <string>com.apple.fskit.fsmodule</string>
+        <key>FSShortName</key>
+        <string>bottomless</string>
+        <key>FSSupportsPathURLs</key>
+        <true/>
+        <key>FSRequiresSecurityScopedPathURLResources</key>
+        <true/>
+        <key>FSSupportsGenericURLResources</key>
+        <false/>
+        <key>FSSupportsBlockResources</key>
+        <false/>
+        <key>FSActivateOptionSyntax</key>
+        <dict>
+            <key>shortOptions</key>
+            <string>v:b:g:k:o:m:c:r:</string>
+            <key>pathOptions</key>
+            <dict>
+                <key>c</key>
+                <string>file</string>
+                <key>r</key>
+                <string>directory</string>
+            </dict>
+        </dict>
+        <key>FSPersonalities</key>
+        <dict>
+            <key>Bottomless</key>
+            <dict>
+                <key>FSName</key>
+                <string>Bottomless</string>
+                <key>FSSubType</key>
+                <integer>0</integer>
+            </dict>
+        </dict>
+    </dict>
+</dict>
+</plist>

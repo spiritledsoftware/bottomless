@@ -218,6 +218,25 @@ impl ChunkDataCache {
             guard.bytes_used = guard.bytes_used.saturating_sub(removed.len());
         }
     }
+
+    fn trim(&self, aggressive: bool) {
+        for shard in &self.shards {
+            let mut guard = shard.write();
+            if aggressive {
+                guard.cache.clear();
+                guard.bytes_used = 0;
+            } else {
+                let to_evict = guard.cache.len() / 2;
+                for _ in 0..to_evict {
+                    if let Some((_, evicted)) = guard.cache.pop_lru() {
+                        guard.bytes_used = guard.bytes_used.saturating_sub(evicted.len());
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+    }
 }
 
 struct FdShardInner {
@@ -322,6 +341,14 @@ impl ChunkFdCache {
     /// Return a cached read-only `File` handle for `chunk_id`, opening `path` on cache miss.
     pub fn get_or_open(&self, chunk_id: &ChunkId, path: &Path) -> io::Result<Arc<File>> {
         self.get_or_open_with(chunk_id, || path.to_path_buf())
+    }
+
+    /// Clear all idle cached file descriptors across every shard (used under critical memory pressure).
+    pub fn clear_idle(&self) {
+        for shard in &self.shards {
+            let mut guard = shard.write();
+            guard.cache.clear();
+        }
     }
 
     /// Perform a positional `pread` on a cached `Chunk` file, computing the path lazily on miss.
@@ -606,6 +633,15 @@ impl LocalCache {
 
     pub fn fd_cache(&self) -> &ChunkFdCache {
         &self.fd_cache
+    }
+
+    /// Trim rebuildable RAM caches (`ChunkDataCache` and, when `aggressive`, idle `ChunkFdCache`
+    /// descriptors) in response to host memory pressure.
+    pub fn trim_memory(&self, aggressive: bool) {
+        self.data_cache.trim(aggressive);
+        if aggressive {
+            self.fd_cache.clear_idle();
+        }
     }
 
     /// Relative path stored in `active_write_files.rel_path` (`work/<inode>.dat`).

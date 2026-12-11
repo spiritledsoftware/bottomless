@@ -574,6 +574,7 @@ pub async fn restore_volume(
                 s3_endpoint: opts.s3_endpoint.clone(),
                 s3_region: opts.s3_region.clone(),
                 gdrive_account: opts.gdrive_account.clone(),
+                default_backend: None,
             },
         );
         app_config.save(&config_path)?;

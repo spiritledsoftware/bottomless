@@ -6,11 +6,12 @@ Local-first, object-storage-backed virtual filesystem in Rust for macOS and Linu
 
 - **System design:** `docs/DESIGN.md`
 - **Canonical vocabulary (mandatory; avoid listed `_Avoid_` terms):** `GLOSSARY.md`
-- **Architecture decisions:** `docs/adr/0001`–`0009`
+- **Architecture decisions:** `docs/adr/0001`–`0011`
 - **Primary-source API/OS research:** `docs/research/`
 - **Workspace crates:**
   - `crates/bottomless-core` — crypto/KDF, SQLite (`meta.db` + `local.db`), hot cache, `LocalVfs`, chunking/cache/packing/replication, and the 4 explicit seams (`Vfs`, `RemoteStore`, `KeyStore`, `Clock`).
   - `crates/bottomless-fuse` — `fuser` mount adapter (Linux FUSE3 + macOS macFUSE `5.5+` FSKit via `MFMount.framework`).
+  - `crates/bottomless-fskit-ffi` & `macos/` — native macOS 27.0+ FSKit V3 `.appex` (`BottomlessFS.appex`) with `FSVolumeDataCacheHandler` `WriteBack` caching (`docs/adr/0010`–`0011`, `docs/research/0003-macos-fskit-and-fileprovider-appex.md`, assembled via `scripts/build-macos-app.sh`).
   - `crates/bottomless-cli` — `bottomless` CLI binary and local IPC client.
 
 ## Verified Platform & Dependency Gotchas

@@ -38,3 +38,19 @@ jobs:
 
       - name: Test
         run: cargo test --workspace
+
+      - name: Swift FSKit core tests (macOS)
+        if: runner.os == 'macOS'
+        run: swift test --package-path macos
+
+      - name: Unsigned macOS .app/.appex bundle assembly (macOS 27+ SDK)
+        if: runner.os == 'macOS'
+        run: |
+          SDK_VER="$(xcrun --show-sdk-version)"
+          SDK_MAJOR="${SDK_VER%%.*}"
+          echo "Detected macOS SDK version: ${SDK_VER} (major=${SDK_MAJOR})"
+          if [ "${SDK_MAJOR}" -ge 27 ]; then
+            ./scripts/build-macos-app.sh --unsigned --out-dir /tmp/bottomless-ci-app
+          else
+            echo "::notice::Skipping macOS 27+ FSKit .appex assembly on SDK ${SDK_VER} (requires macOS 27.0+ SDK)"
+          fi

@@ -49,6 +49,8 @@ pub struct StagedFile {
     /// Whether `fsync()` was called on this staged file (requires `fdatasync(meta.db-wal)` on seal).
     pub was_fsynced: bool,
     pub dirty_since_ns: i64,
+    /// Timestamp of the most recent write into this working file (for writeback-idle sealing).
+    pub last_write_ns: i64,
     pub mtime_ns: i64,
     pub ctime_ns: i64,
     /// Deadline (`now_ns + debounce`) after last writable handle closes; `None` while open for write.
@@ -257,6 +259,7 @@ impl StagedFile {
             dirty_ranges,
             was_fsynced: false,
             dirty_since_ns: now_ns,
+            last_write_ns: now_ns,
             mtime_ns: now_ns,
             ctime_ns: now_ns,
             seal_after_ns: None,
@@ -357,6 +360,7 @@ impl StagedFile {
             dirty_ranges,
             was_fsynced: true,
             dirty_since_ns,
+            last_write_ns: dirty_since_ns,
             mtime_ns,
             ctime_ns,
             seal_after_ns: Some(0),
@@ -366,6 +370,18 @@ impl StagedFile {
     /// Write `data` at `offset` into `work/<inode>.dat` and record `[offset, offset + data.len())`
     /// as dirty.
     pub fn write_at(&mut self, offset: u64, data: &[u8], now_ns: i64) -> Result<(), VfsError> {
+        self.write_at_with_options(offset, data, now_ns, false)
+    }
+
+    /// Write `data` at `offset` into `work/<inode>.dat`, optionally preserving `mtime_ns`
+    /// (used for deferred kernel writeback page flushes so `utimensat` timestamps are not clobbered).
+    pub fn write_at_with_options(
+        &mut self,
+        offset: u64,
+        data: &[u8],
+        now_ns: i64,
+        preserve_mtime: bool,
+    ) -> Result<(), VfsError> {
         if data.is_empty() {
             return Ok(());
         }
@@ -381,7 +397,10 @@ impl StagedFile {
         if end > self.staged_size {
             self.staged_size = end;
         }
-        self.mtime_ns = now_ns;
+        self.last_write_ns = now_ns;
+        if !preserve_mtime {
+            self.mtime_ns = now_ns;
+        }
         self.ctime_ns = now_ns;
         self.seal_after_ns = None;
         Ok(())

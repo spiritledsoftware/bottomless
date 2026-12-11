@@ -508,4 +508,33 @@ impl HotCache {
         drop(guard);
         self.invalidate_dir_listing(parent);
     }
+
+    /// Trim rebuildable in-memory metadata caches in response to host memory pressure.
+    ///
+    /// When `aggressive` is `false`, evicts the older half of each shard's LRU entries;
+    /// when `aggressive` is `true`, clears all shards completely.
+    pub fn trim(&self, aggressive: bool) {
+        fn trim_lru_shards<K: Eq + Hash, V>(shards: &[RwLock<LruCache<K, V>>], aggressive: bool) {
+            for shard in shards {
+                let mut guard = shard.write();
+                if aggressive {
+                    guard.clear();
+                } else {
+                    let to_evict = guard.len() / 2;
+                    for _ in 0..to_evict {
+                        if guard.pop_lru().is_none() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        trim_lru_shards(&self.inode_shards, aggressive);
+        trim_lru_shards(&self.dentry_shards, aggressive);
+        trim_lru_shards(&self.extent_shards, aggressive);
+        trim_lru_shards(&self.inline_payload_shards, aggressive);
+        trim_lru_shards(&self.symlink_shards, aggressive);
+        trim_lru_shards(&self.dir_shards, aggressive);
+    }
 }

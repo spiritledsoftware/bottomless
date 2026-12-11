@@ -311,6 +311,7 @@ pub enum WriteOp {
         append: bool,
         data: Vec<u8>,
         now_ns: i64,
+        preserve_mtime: bool,
     },
     Unlink {
         parent: InodeId,
@@ -412,6 +413,7 @@ pub enum WriteOp {
     },
     FsyncWal,
     CheckpointTruncate,
+    ShrinkMemory,
 }
 
 /// Result payload returned by the writer thread.
@@ -424,6 +426,10 @@ pub enum WriteOutcome {
         is_new: bool,
     },
     Written(u32),
+    WrittenWithAttr {
+        written: u32,
+        attr: FileAttr,
+    },
     /// Sealing was skipped because the inode was unlinked (`nlink == 0`) or deleted before commit.
     SkippedUnlinked,
     /// Optional inode hard-deleted during `Unlink` / `Rename` (so callers can clean up any
@@ -459,7 +465,10 @@ struct WriteTask {
 
 impl WriteTask {
     fn is_barrier(&self) -> bool {
-        matches!(self.op, WriteOp::FsyncWal | WriteOp::CheckpointTruncate)
+        matches!(
+            self.op,
+            WriteOp::FsyncWal | WriteOp::CheckpointTruncate | WriteOp::ShrinkMemory
+        )
     }
 
     fn needs_post_commit_wal_sync(&self) -> bool {
@@ -731,6 +740,67 @@ impl MetaStore {
             self.cache
                 .insert_dentry_if_epoch_matches(parent, name_folded.to_owned(), value, epoch);
         Ok(value)
+    }
+
+    /// Look up `(parent, name_folded)` and return the canonical stored `dentries.name`.
+    ///
+    /// On [`CasePolicy::Sensitive`] Volumes with pure-ASCII names this reuses `HotCache` without
+    /// an extra SQLite query (since NFC normalization is the identity on ASCII); on
+    /// [`CasePolicy::Insensitive`] Volumes or non-ASCII names (where NFD vs NFC canonical spelling
+    /// may differ from `name_folded`) it reads the exact stored `dentries.name` from SQLite while
+    /// still short-circuiting cached `ENOENT`.
+    pub fn lookup_dentry_with_name(
+        &self,
+        parent: InodeId,
+        name_folded: &str,
+    ) -> Result<Option<(InodeId, NodeKind, String)>, VfsError> {
+        if self.case_policy == CasePolicy::Sensitive && name_folded.is_ascii() {
+            return Ok(self
+                .lookup_dentry(parent, name_folded)?
+                .map(|(id, kind)| (id, kind, name_folded.to_owned())));
+        }
+
+        if let Some(None) = self.cache.get_dentry(parent, name_folded) {
+            return Ok(None);
+        }
+        let epoch = self.cache.dentry_epoch(parent, name_folded);
+        let conn = self.read_pool.checkout();
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT child_inode, child_kind, name FROM dentries WHERE parent_inode = ?1 AND name_folded = ?2",
+            )
+            .map_err(sqlite_err)?;
+        let row: Option<(i64, i64, String)> = stmt
+            .query_row(params![parent.0 as i64, name_folded], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .optional()
+            .map_err(sqlite_err)?;
+        drop(stmt);
+        drop(conn);
+
+        match row {
+            Some((child_id, child_kind, canonical_name)) => {
+                let id = InodeId(child_id as u64);
+                let kind = NodeKind::try_from_db_i64(child_kind)?;
+                let _ = self.cache.insert_dentry_if_epoch_matches(
+                    parent,
+                    name_folded.to_owned(),
+                    Some((id, kind)),
+                    epoch,
+                );
+                Ok(Some((id, kind, canonical_name)))
+            }
+            None => {
+                let _ = self.cache.insert_dentry_if_epoch_matches(
+                    parent,
+                    name_folded.to_owned(),
+                    None,
+                    epoch,
+                );
+                Ok(None)
+            }
+        }
     }
 
     pub fn readdir(&self, parent: InodeId, offset: u64) -> Result<Vec<DirEntry>, VfsError> {
@@ -1264,6 +1334,13 @@ impl MetaStore {
                 "unexpected writer outcome for fsync_wal".into(),
             )),
         }
+    }
+
+    /// Release rebuildable SQLite page-cache memory (`PRAGMA shrink_memory` on the writer
+    /// connection) and trim [`HotCache`] entries in response to memory pressure.
+    pub fn shrink_memory(&self, aggressive: bool) {
+        let _ = self.submit(WriteOp::ShrinkMemory);
+        self.cache.trim(aggressive);
     }
 
     /// Execute the DESIGN.md §8 quiesced `PRAGMA wal_checkpoint(TRUNCATE)` barrier:
@@ -1922,6 +1999,10 @@ fn execute_barrier_task(
                 }
             })
         }
+        WriteOp::ShrinkMemory => {
+            let _ = conn.execute_batch("PRAGMA shrink_memory");
+            Ok(WriteOutcome::Unit)
+        }
         _ => Err(VfsError::Io(
             "unexpected non-barrier op in barrier handler".into(),
         )),
@@ -2513,7 +2594,16 @@ fn execute_write_op(
             append,
             data,
             now_ns,
-        } => no_dead(op_write_inline(conn, inode, offset, append, &data, now_ns)),
+            preserve_mtime,
+        } => no_dead(op_write_inline(
+            conn,
+            inode,
+            offset,
+            append,
+            &data,
+            now_ns,
+            preserve_mtime,
+        )),
         WriteOp::Unlink {
             parent,
             name,
@@ -2670,7 +2760,7 @@ fn execute_write_op(
         WriteOp::DrainPinPropagationBatch { max_inodes } => {
             op_drain_pin_propagation_batch(conn, max_inodes)
         }
-        WriteOp::FsyncWal | WriteOp::CheckpointTruncate => {
+        WriteOp::FsyncWal | WriteOp::CheckpointTruncate | WriteOp::ShrinkMemory => {
             unreachable!("barrier ops are handled outside batch execution")
         }
     }
@@ -3750,11 +3840,18 @@ fn op_write_inline(
     append: bool,
     data: &[u8],
     now_ns: i64,
+    preserve_mtime: bool,
 ) -> Result<(WriteOutcome, Vec<CacheMutation>), VfsError> {
     let mut entry = query_inode(conn, inode)?.ok_or(VfsError::NotFound)?;
     require_regular_file(entry.attr.kind, "write to")?;
     if data.is_empty() {
-        return Ok((WriteOutcome::Written(0), Vec::new()));
+        return Ok((
+            WriteOutcome::WrittenWithAttr {
+                written: 0,
+                attr: entry.attr,
+            },
+            Vec::new(),
+        ));
     }
 
     let mut payload: Vec<u8> = conn
@@ -3786,8 +3883,13 @@ fn op_write_inline(
         .map_err(sqlite_err)?;
 
     let new_size = payload.len() as u64;
+    let new_mtime_ns = if preserve_mtime {
+        entry.attr.mtime_ns
+    } else {
+        now_ns
+    };
     entry.attr.size = new_size;
-    entry.attr.mtime_ns = now_ns;
+    entry.attr.mtime_ns = new_mtime_ns;
     entry.attr.ctime_ns = now_ns;
     entry.write_generation += 1;
 
@@ -3795,21 +3897,26 @@ fn op_write_inline(
         "UPDATE inodes
          SET size = ?1, committed_size = ?1, committed_mtime_ns = ?2,
              committed_storage_kind = ?3, ever_committed = 1,
-             write_generation = ?4, mtime_ns = ?2, ctime_ns = ?2
-         WHERE inode = ?5",
+             write_generation = ?4, mtime_ns = ?2, ctime_ns = ?5
+         WHERE inode = ?6",
     )
     .map_err(sqlite_err)?
     .execute(params![
         new_size as i64,
-        now_ns,
+        new_mtime_ns,
         STORAGE_KIND_INLINE,
         entry.write_generation as i64,
+        now_ns,
         inode.0 as i64,
     ])
     .map_err(sqlite_err)?;
 
+    let attr = entry.attr.clone();
     Ok((
-        WriteOutcome::Written(data.len() as u32),
+        WriteOutcome::WrittenWithAttr {
+            written: data.len() as u32,
+            attr,
+        },
         vec![
             CacheMutation::UpdateInode(entry),
             CacheMutation::UpdateInlinePayload(inode, payload.into()),

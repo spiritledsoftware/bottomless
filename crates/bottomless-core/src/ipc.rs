@@ -38,7 +38,7 @@ use crate::packer::{Packer, PackerError};
 use crate::pin::PinPropagator;
 use crate::remote::RemoteError;
 use crate::replicator::{Replicator, ReplicatorError};
-use crate::vfs::VfsError;
+use crate::vfs::{InodeId, VfsError};
 
 /// Maximum `sun_path` length accepted by [`IpcServer::bind`] (`< 104 B` macOS limit).
 const MAX_UNIX_SUN_PATH_BYTES: usize = 103;
@@ -363,6 +363,10 @@ pub struct ProgressSender {
 }
 
 impl ProgressSender {
+    pub fn new(tx: mpsc::UnboundedSender<IpcMessage>) -> Self {
+        Self { tx }
+    }
+
     pub fn send(
         &self,
         stage: impl Into<String>,
@@ -394,6 +398,16 @@ pub trait IpcHandler: Send + Sync + 'static {
     ) -> Result<serde_json::Value, IpcHandlerError>;
 }
 
+/// Platform-neutral kernel page-cache coherency callbacks used by mount adapters with
+/// kernel writeback caching (e.g., native macOS FSKit `FSVolumeDataCacheHandler`).
+#[async_trait]
+pub trait KernelCacheCallbacks: Send + Sync + 'static {
+    /// Push dirty kernel writeback pages into `LocalVfs` before sealing/flushing.
+    async fn push_all_dirty(&self, cancel: CancellationToken) -> Result<(), String>;
+    /// Push and invalidate kernel page caches for explicitly evicted inodes.
+    async fn invalidate_inodes(&self, inodes: Vec<InodeId>) -> Result<(), String>;
+}
+
 /// Live Volume IPC handler wired to [`LocalVfs`], [`PinPropagator`], [`Packer`], [`Replicator`],
 /// and [`LeaseManager`].
 pub struct VolumeIpcHandler {
@@ -407,6 +421,7 @@ pub struct VolumeIpcHandler {
     pack_gc: Option<Arc<PackGc>>,
     lease_manager: Option<Arc<LeaseManager>>,
     unmount_tx: Option<UnmountRequestSender>,
+    kernel_cache: Option<Arc<dyn KernelCacheCallbacks>>,
     auth_error: Arc<RwLock<Option<String>>>,
 }
 
@@ -437,8 +452,16 @@ impl VolumeIpcHandler {
             pack_gc: None,
             lease_manager,
             unmount_tx,
+            kernel_cache: None,
             auth_error,
         }
+    }
+
+    /// Attach kernel page-cache coherency callbacks so `flush` pushes dirty writeback pages
+    /// before packing and path-scoped `evict` invalidates kernel page caches for evicted inodes.
+    pub fn with_kernel_cache(mut self, cb: Arc<dyn KernelCacheCallbacks>) -> Self {
+        self.kernel_cache = Some(cb);
+        self
     }
 
     /// Attach a [`Replicator`] so live IPC `flush` also ships metadata `.bwal`/snapshots after
@@ -869,11 +892,9 @@ impl VolumeIpcHandler {
             let meta = self.vfs.meta_store().clone();
             let p_clone = p.clone();
             let cancel_flag = cancel.flag();
-            let chunks = tokio::task::spawn_blocking(move || {
+            let (evicted_inodes, chunks) = tokio::task::spawn_blocking(move || {
                 let (inode, _) = meta.resolve_path(&p_clone)?;
-                let (_, chunks) =
-                    meta.list_subtree_inodes_and_chunks_cancellable(inode, &cancel_flag)?;
-                Ok::<_, VfsError>(chunks)
+                meta.list_subtree_inodes_and_chunks_cancellable(inode, &cancel_flag)
             })
             .await
             .map_err(|e| IpcHandlerError::new("EIO", format!("evict scan failed: {e}")))?
@@ -950,6 +971,15 @@ impl VolumeIpcHandler {
                 chunks_skipped += b_skipped;
                 processed += batch.len();
                 progress.send("evict", processed as u64, total, bytes_freed, 0, None);
+            }
+
+            if chunks_evicted > 0
+                && !evicted_inodes.is_empty()
+                && let Some(ref cb) = self.kernel_cache
+            {
+                // Best-effort kernel page-cache invalidation; ignore benign stale-inode misses
+                // after the Local Cache eviction has already completed.
+                let _ = cb.invalidate_inodes(evicted_inodes).await;
             }
 
             let report = EvictReport {
@@ -1030,6 +1060,29 @@ impl VolumeIpcHandler {
         };
         if cancel.is_cancelled() {
             return Err(IpcHandlerError::new("ECANCELED", "flush cancelled"));
+        }
+        if let Some(ref cb) = self.kernel_cache {
+            progress.send(
+                "flush",
+                0,
+                1,
+                0,
+                0,
+                Some("pushing dirty kernel writeback pages".into()),
+            );
+            let push_res = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    return Err(IpcHandlerError::new("ECANCELED", "flush cancelled"));
+                }
+                r = cb.push_all_dirty(cancel.clone()) => r,
+            };
+            if let Err(err) = push_res {
+                if cancel.is_cancelled() {
+                    return Err(IpcHandlerError::new("ECANCELED", "flush cancelled"));
+                }
+                return Err(IpcHandlerError::new("EIO", err));
+            }
         }
         progress.send(
             "flush",

@@ -493,6 +493,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "bottomless-fskit-ffi"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "bottomless-core",
+ "hex",
+ "libc",
+ "parking_lot",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "zeroize",
+]
+
+[[package]]
 name = "bottomless-fuse"
 version = "0.1.0"
 dependencies = [
