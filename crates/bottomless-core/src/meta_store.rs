@@ -744,15 +744,17 @@ impl MetaStore {
 
     /// Look up `(parent, name_folded)` and return the canonical stored `dentries.name`.
     ///
-    /// On [`CasePolicy::Sensitive`] Volumes this reuses `HotCache` without an extra SQLite query
-    /// (returning `name_folded`); on [`CasePolicy::Insensitive`] Volumes it fetches the canonical
-    /// stored spelling from `dentries.name` in SQLite (still short-circuiting cached `ENOENT`).
+    /// On [`CasePolicy::Sensitive`] Volumes with pure-ASCII names this reuses `HotCache` without
+    /// an extra SQLite query (since NFC normalization is the identity on ASCII); on
+    /// [`CasePolicy::Insensitive`] Volumes or non-ASCII names (where NFD vs NFC canonical spelling
+    /// may differ from `name_folded`) it reads the exact stored `dentries.name` from SQLite while
+    /// still short-circuiting cached `ENOENT`.
     pub fn lookup_dentry_with_name(
         &self,
         parent: InodeId,
         name_folded: &str,
     ) -> Result<Option<(InodeId, NodeKind, String)>, VfsError> {
-        if self.case_policy == CasePolicy::Sensitive {
+        if self.case_policy == CasePolicy::Sensitive && name_folded.is_ascii() {
             return Ok(self
                 .lookup_dentry(parent, name_folded)?
                 .map(|(id, kind)| (id, kind, name_folded.to_owned())));

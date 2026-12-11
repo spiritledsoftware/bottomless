@@ -2,8 +2,10 @@
 import BottomlessFSKitCore
 import CBottomlessFSKit
 import Darwin
+import Dispatch
 import FSKit
 import Foundation
+import os
 
 /// FSKit `FSItem` subclass carrying the `bottomless-core` inode number and kind.
 @available(macOS 27.0, *)
@@ -76,6 +78,82 @@ final class LiveFFIVolumeBackend: VolumeBackend, @unchecked Sendable {
 // MARK: - Async FFI Callback Contexts
 
 @available(macOS 27.0, *)
+private final class VolumeOpenContext: @unchecked Sendable {
+    let volume: BottomlessVolume
+    let volumeName: String?
+    let hooksContext: CacheHooksContext
+    let hooksRetainedPtr: UnsafeMutableRawPointer
+    let activateScopedURLs: [URL]
+    let reply: OnceResultReply<FSActivateResult>
+
+    init(
+        volume: BottomlessVolume,
+        volumeName: String?,
+        hooksContext: CacheHooksContext,
+        hooksRetainedPtr: UnsafeMutableRawPointer,
+        activateScopedURLs: [URL],
+        reply: OnceResultReply<FSActivateResult>
+    ) {
+        self.volume = volume
+        self.volumeName = volumeName
+        self.hooksContext = hooksContext
+        self.hooksRetainedPtr = hooksRetainedPtr
+        self.activateScopedURLs = activateScopedURLs
+        self.reply = reply
+    }
+}
+
+@available(macOS 27.0, *)
+private func bottomlessVolumeOpenCallback(
+    _ ctxPtr: UnsafeMutableRawPointer?,
+    _ errnoCode: Int32,
+    _ session: OpaquePointer?
+) {
+    guard let ctxPtr else { return }
+    let box = Unmanaged<VolumeOpenContext>.fromOpaque(ctxPtr).takeRetainedValue()
+    box.volume.finishActivate(
+        errnoCode: errnoCode,
+        session: session,
+        volumeName: box.volumeName,
+        hooksContext: box.hooksContext,
+        hooksRetainedPtr: box.hooksRetainedPtr,
+        activateScopedURLs: box.activateScopedURLs,
+        reply: box.reply
+    )
+}
+
+@available(macOS 27.0, *)
+private final class VolumeCloseContext: @unchecked Sendable {
+    let volume: BottomlessVolume
+    let hooksRetainedPtr: UnsafeMutableRawPointer
+    let activateScopedURLs: [URL]
+
+    init(
+        volume: BottomlessVolume,
+        hooksRetainedPtr: UnsafeMutableRawPointer,
+        activateScopedURLs: [URL]
+    ) {
+        self.volume = volume
+        self.hooksRetainedPtr = hooksRetainedPtr
+        self.activateScopedURLs = activateScopedURLs
+    }
+}
+
+@available(macOS 27.0, *)
+private func bottomlessVolumeCloseCallback(
+    _ ctxPtr: UnsafeMutableRawPointer?,
+    _ errnoCode: Int32
+) {
+    guard let ctxPtr else { return }
+    let box = Unmanaged<VolumeCloseContext>.fromOpaque(ctxPtr).takeRetainedValue()
+    box.volume.finishTeardown(
+        errnoCode: errnoCode,
+        hooksRetainedPtr: box.hooksRetainedPtr,
+        activateScopedURLs: box.activateScopedURLs
+    )
+}
+
+@available(macOS 27.0, *)
 private final class SyncCallbackContext: @unchecked Sendable {
     let onComplete: @Sendable (Int32) -> Void
 
@@ -95,6 +173,10 @@ private func bottomlessSyncCallback(_ ctxPtr: UnsafeMutableRawPointer?, _ errnoC
 private final class ColdReadCallbackContext: @unchecked Sendable {
     let session: OpaquePointer
     let inode: UInt64
+    let mountUid: UInt32
+    let mountGid: UInt32
+    let pinnedHandle: UInt64?
+    let coordinator: WriteBackCoordinator<BottomlessFSItem>?
     let transientHandleToRelease: UInt64?
     let buffer: FSMutableFileDataBuffer
     let reply: OnceResultReply<FSReadFileResult>
@@ -102,12 +184,20 @@ private final class ColdReadCallbackContext: @unchecked Sendable {
     init(
         session: OpaquePointer,
         inode: UInt64,
+        mountUid: UInt32,
+        mountGid: UInt32,
+        pinnedHandle: UInt64?,
+        coordinator: WriteBackCoordinator<BottomlessFSItem>?,
         transientHandleToRelease: UInt64?,
         buffer: FSMutableFileDataBuffer,
         reply: OnceResultReply<FSReadFileResult>
     ) {
         self.session = session
         self.inode = inode
+        self.mountUid = mountUid
+        self.mountGid = mountGid
+        self.pinnedHandle = pinnedHandle
+        self.coordinator = coordinator
         self.transientHandleToRelease = transientHandleToRelease
         self.buffer = buffer
         self.reply = reply
@@ -124,7 +214,9 @@ private func bottomlessColdReadCallback(
     guard let ctxPtr else { return }
     let box = Unmanaged<ColdReadCallbackContext>.fromOpaque(ctxPtr).takeRetainedValue()
     defer {
-        if let fh = box.transientHandleToRelease {
+        if let pinned = box.pinnedHandle, let coord = box.coordinator {
+            coord.releaseReadHandle(fh: pinned)
+        } else if let fh = box.transientHandleToRelease {
             _ = bottomless_vfs_release(box.session, fh)
         }
     }
@@ -148,7 +240,11 @@ private func bottomlessColdReadCallback(
         box.reply.fail(PosixErrno(attrRc).nsError)
         return
     }
-    let attrs = makeFSAttributes(from: rawAttr)
+    let attrs = makeFSAttributes(
+        from: rawAttr,
+        mountUid: box.mountUid,
+        mountGid: box.mountGid
+    )
     guard let result = FSReadFileResult(bytesRead: copiedBytes, itemAttributes: attrs) else {
         box.reply.fail(PosixErrno(EIO).nsError)
         return
@@ -173,40 +269,93 @@ final class BottomlessVolume: FSVolume,
 {
     private static let rootCoreInode: UInt64 = 1
 
-    private let session: OpaquePointer
-    private let backend: LiveFFIVolumeBackend
-    private let coordinator: WriteBackCoordinator<BottomlessFSItem>
+    private struct ActiveSessionState: @unchecked Sendable {
+        let session: OpaquePointer
+        let backend: LiveFFIVolumeBackend
+        let coordinator: WriteBackCoordinator<BottomlessFSItem>
+        let hooksContext: CacheHooksContext
+        let hooksRetainedPtr: UnsafeMutableRawPointer
+        let memoryPressureSource: any DispatchSourceMemoryPressure
+        let activateScopedURLs: [URL]
+        var mounted: Bool = false
+    }
+
+    private struct LifecycleState: @unchecked Sendable {
+        var active: ActiveSessionState? = nil
+        var isClosing: Bool = false
+        var closeWaiters: [OnceErrorReply] = []
+        var resourceScopeActive: Bool
+        var releaseResourceScopeOnClose: Bool = false
+    }
+
+    private weak var fileSystem: BottomlessFileSystem?
+    private let pathResource: FSPathURLResource
+    private let loadReadOnly: Bool
+    private let mountUid: UInt32
+    private let mountGid: UInt32
+    private let sessionLock: OSAllocatedUnfairLock<LifecycleState>
+    private let parentMap = OSAllocatedUnfairLock<[UInt64: UInt64]>(initialState: [1: 1])
 
     init(
-        session: OpaquePointer,
+        fileSystem: BottomlessFileSystem,
+        pathResource: FSPathURLResource,
+        resourceSecurityScopedAccessed: Bool,
+        loadReadOnly: Bool,
         volumeID: FSVolume.Identifier,
         volumeName: FSFileName
     ) {
-        self.session = session
-        self.backend = LiveFFIVolumeBackend(session: session)
-        self.coordinator = WriteBackCoordinator<BottomlessFSItem>(backend: backend)
+        self.fileSystem = fileSystem
+        self.pathResource = pathResource
+        self.loadReadOnly = loadReadOnly
+        self.mountUid = geteuid()
+        self.mountGid = getegid()
+        self.sessionLock = OSAllocatedUnfairLock(
+            initialState: LifecycleState(resourceScopeActive: resourceSecurityScopedAccessed)
+        )
         super.init(volumeID: volumeID, volumeName: volumeName)
-        self.coordinator.attachCacheController(self)
+    }
+
+    private func activeSession() -> (session: OpaquePointer, coordinator: WriteBackCoordinator<BottomlessFSItem>)? {
+        sessionLock.withLockUnchecked { state in
+            guard let active = state.active else { return nil }
+            return (active.session, active.coordinator)
+        }
+    }
+
+    private func recordParent(child: UInt64, parent: UInt64) {
+        guard child != 0, parent != 0 else { return }
+        parentMap.withLock { $0[child] = parent }
+    }
+
+    private func parentInode(for inode: UInt64) -> UInt64 {
+        if inode == Self.rootCoreInode {
+            return Self.rootCoreInode
+        }
+        return parentMap.withLock { $0[inode] ?? Self.rootCoreInode }
     }
 
     // MARK: - Cache Control & Memory Pressure Entrypoints
 
     @discardableResult
     func pushAllDirtyCaches() -> Int32 {
-        coordinator.pushAllDirtyCaches()
+        guard let active = activeSession() else { return 0 }
+        return active.coordinator.pushAllDirtyCaches()
     }
 
     @discardableResult
     func invalidateEvictedInodes(_ inodes: [UInt64]) -> Int32 {
-        coordinator.invalidateEvictedInodes(inodes)
+        guard let active = activeSession() else { return 0 }
+        return active.coordinator.invalidateEvictedInodes(inodes)
     }
 
     func handleLeaseFenced() {
-        coordinator.handleLeaseFenced()
+        guard let active = activeSession() else { return }
+        active.coordinator.handleLeaseFenced()
     }
 
     func trimMemory(aggressive: Bool) {
-        _ = bottomless_session_trim_memory(session, aggressive)
+        guard let active = activeSession() else { return }
+        _ = bottomless_session_trim_memory(active.session, aggressive)
     }
 
     // MARK: - KernelCacheController
@@ -217,7 +366,8 @@ final class BottomlessVolume: FSVolume,
         coherencyType: BottomlessFSKitCore.CacheCoherencyType,
         action: BottomlessFSKitCore.CacheCoherencyAction
     ) -> Int32 {
-        guard let item = coordinator.item(for: inode) else {
+        guard let active = activeSession(),
+              let item = active.coordinator.item(for: inode) else {
             return 0
         }
         let err = self.setCacheState(
@@ -245,17 +395,21 @@ final class BottomlessVolume: FSVolume,
         caps.supports2TBFiles = true
         caps.supportsHiddenFiles = true
         caps.supports64BitObjectIDs = true
-        let policy = bottomless_session_case_policy(session)
-        caps.caseFormat = (policy == UInt8(BOTTOMLESS_CASE_INSENSITIVE))
-            ? .insensitiveCasePreserving
-            : .sensitive
+        if let active = activeSession() {
+            let policy = bottomless_session_case_policy(active.session)
+            caps.caseFormat = (policy == UInt8(BOTTOMLESS_CASE_INSENSITIVE))
+                ? .insensitiveCasePreserving
+                : .sensitive
+        } else {
+            caps.caseFormat = .sensitive
+        }
         return caps
     }
 
     var volumeStatistics: FSStatFSResult {
         let result = FSStatFSResult(fileSystemTypeName: "bottomless")
         var st = BottomlessStatFs()
-        if bottomless_vfs_statfs(session, &st) == 0 {
+        if let active = activeSession(), bottomless_vfs_statfs(active.session, &st) == 0 {
             let blockSize = max(Int(st.bsize), 4096)
             result.blockSize = blockSize
             result.ioSize = max(Int(st.frsize), blockSize)
@@ -277,7 +431,10 @@ final class BottomlessVolume: FSVolume,
     }
 
     var requestedMountOptions: FSVolume.MountOptions {
-        bottomless_session_is_readonly(session) ? [.readOnly] : []
+        if let active = activeSession() {
+            return bottomless_session_is_readonly(active.session) ? [.readOnly] : []
+        }
+        return loadReadOnly ? [.readOnly] : []
     }
 
     // MARK: - FSVolume.PathConfOperations
@@ -295,39 +452,339 @@ final class BottomlessVolume: FSVolume,
         replyHandler reply: @escaping (FSActivateResult?, (any Error)?) -> Void
     ) {
         let onceReply = OnceResultReply(reply)
+
+        if let active = activeSession() {
+            let rootItem = active.coordinator.getOrInsertItem(inode: Self.rootCoreInode) {
+                BottomlessFSItem(inode: Self.rootCoreInode, kind: UInt8(BOTTOMLESS_NODE_DIRECTORY))
+            }
+            guard let result = FSActivateResult(rootItem: rootItem) else {
+                onceReply.fail(PosixErrno(EIO).nsError)
+                return
+            }
+            onceReply.succeed(result)
+            return
+        }
+
+        let parsed = ActivateOptionsParser.parse(
+            taskOptions: options.taskOptions,
+            urlForOption: { options.url(forOption: $0) }
+        )
+
+        var activateScopedURLs: [URL] = []
+        if let cfgURL = parsed.configURL, cfgURL.startAccessingSecurityScopedResource() {
+            activateScopedURLs.append(cfgURL)
+        }
+        if let remURL = parsed.remoteURL, remURL.startAccessingSecurityScopedResource() {
+            activateScopedURLs.append(remURL)
+        }
+
+        let stopActivateURLs = {
+            for url in activateScopedURLs {
+                url.stopAccessingSecurityScopedResource()
+            }
+        }
+
+        var containerURL: URL? = nil
+        if let groupId = parsed.appGroupId {
+            containerURL = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: groupId)
+        }
+
+        var bootstrapSocketPath: String? = nil
+        if let bootstrapId = parsed.bootstrapId {
+            guard parsed.appGroupId != nil else {
+                stopActivateURLs()
+                onceReply.fail(PosixErrno(EINVAL).nsError)
+                return
+            }
+            guard let resolvedContainer = containerURL else {
+                stopActivateURLs()
+                onceReply.fail(PosixErrno(ENOENT).nsError)
+                return
+            }
+            do {
+                bootstrapSocketPath = try AppGroupSocketPath.bootstrapSocketPath(
+                    containerURL: resolvedContainer,
+                    bootstrapId: bootstrapId
+                )
+            } catch AppGroupSocketPathError.pathTooLong {
+                stopActivateURLs()
+                onceReply.fail(PosixErrno(ENAMETOOLONG).nsError)
+                return
+            } catch {
+                stopActivateURLs()
+                onceReply.fail(PosixErrno(EINVAL).nsError)
+                return
+            }
+        }
+
+        let dataDirPath = pathResource.url.path
+        let readOnly = loadReadOnly || parsed.readOnly
+        let keychainAccessGroup = parsed.keychainAccessGroup ?? parsed.appGroupId
+        let appGroupContainerDir = containerURL?.path
+
+        let hooksContext = CacheHooksContext()
+        let hooksRetainedPtr = Unmanaged.passRetained(hooksContext).toOpaque()
+        var hooks = BottomlessCacheHooks(
+            user_data: hooksRetainedPtr,
+            push_all_dirty: bottomlessPushAllDirtyCallback,
+            invalidate_inodes: bottomlessInvalidateInodesCallback,
+            on_lease_fenced: bottomlessOnLeaseFencedCallback
+        )
+
+        let openCtx = VolumeOpenContext(
+            volume: self,
+            volumeName: parsed.volumeName,
+            hooksContext: hooksContext,
+            hooksRetainedPtr: hooksRetainedPtr,
+            activateScopedURLs: activateScopedURLs,
+            reply: onceReply
+        )
+        let openCtxPtr = Unmanaged.passRetained(openCtx).toOpaque()
+
+        withOptionalCString(dataDirPath) { cDataDir in
+            withOptionalCString(parsed.volumeName) { cVolumeName in
+                withOptionalCString(parsed.configPath) { cConfigPath in
+                    withOptionalCString(parsed.remoteDirOverride) { cRemoteDir in
+                        withOptionalCString(parsed.mountpoint) { cMountpoint in
+                            withOptionalCString(parsed.appGroupId) { cAppGroupId in
+                                withOptionalCString(appGroupContainerDir) { cContainerDir in
+                                    withOptionalCString(keychainAccessGroup) { cKeychainGroup in
+                                        withOptionalCString(bootstrapSocketPath) { cBootstrapSock in
+                                            // Pass bootstrap_nonce = nil; Rust session.rs automatically
+                                            // reads and unlinks the sibling 0600 `b-<id>.n` file.
+                                            var cfg = BottomlessOpenConfig(
+                                                data_dir: cDataDir,
+                                                volume_name: cVolumeName,
+                                                config_path: cConfigPath,
+                                                remote_dir_override: cRemoteDir,
+                                                mountpoint: cMountpoint,
+                                                app_group_id: cAppGroupId,
+                                                app_group_container_dir: cContainerDir,
+                                                keychain_access_group: cKeychainGroup,
+                                                bootstrap_socket_path: cBootstrapSock,
+                                                bootstrap_nonce: nil,
+                                                read_only: readOnly
+                                            )
+                                            bottomless_session_open_async(
+                                                &cfg,
+                                                &hooks,
+                                                openCtxPtr,
+                                                bottomlessVolumeOpenCallback
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    func finishActivate(
+        errnoCode: Int32,
+        session: OpaquePointer?,
+        volumeName: String?,
+        hooksContext: CacheHooksContext,
+        hooksRetainedPtr: UnsafeMutableRawPointer,
+        activateScopedURLs: [URL],
+        reply: OnceResultReply<FSActivateResult>
+    ) {
+        if errnoCode != 0 || session == nil {
+            for url in activateScopedURLs {
+                url.stopAccessingSecurityScopedResource()
+            }
+            Unmanaged<CacheHooksContext>.fromOpaque(hooksRetainedPtr).release()
+            let code = errnoCode != 0 ? errnoCode : EIO
+            let err = PosixErrno(code).nsError
+            fileSystem?.containerStatus = .notReady(status: err)
+            reply.fail(err)
+            return
+        }
+
+        let sessionPtr = session!
+        let backend = LiveFFIVolumeBackend(session: sessionPtr)
+        let coordinator = WriteBackCoordinator<BottomlessFSItem>(backend: backend)
+        coordinator.attachCacheController(self)
+        hooksContext.attach(volume: self)
+
+        let pressureSource = DispatchSource.makeMemoryPressureSource(
+            eventMask: [.warning, .critical],
+            queue: hooksContext.queue
+        )
+        pressureSource.setEventHandler { [weak self] in
+            guard let self else { return }
+            let aggressive = pressureSource.data.contains(.critical)
+            self.trimMemory(aggressive: aggressive)
+        }
+        pressureSource.resume()
+
+        let activeState = ActiveSessionState(
+            session: sessionPtr,
+            backend: backend,
+            coordinator: coordinator,
+            hooksContext: hooksContext,
+            hooksRetainedPtr: hooksRetainedPtr,
+            memoryPressureSource: pressureSource,
+            activateScopedURLs: activateScopedURLs,
+            mounted: false
+        )
+        sessionLock.withLockUnchecked { state in
+            state.active = activeState
+        }
+
+        if let volumeName, !volumeName.isEmpty {
+            self.name = FSFileName(string: volumeName)
+        }
+
         let rootItem = coordinator.getOrInsertItem(inode: Self.rootCoreInode) {
             BottomlessFSItem(inode: Self.rootCoreInode, kind: UInt8(BOTTOMLESS_NODE_DIRECTORY))
         }
         guard let result = FSActivateResult(rootItem: rootItem) else {
-            onceReply.fail(PosixErrno(EIO).nsError)
+            reply.fail(PosixErrno(EIO).nsError)
             return
         }
-        onceReply.succeed(result)
+        reply.succeed(result)
     }
 
     func deactivateVolume(
         options: FSDeactivateOptions,
         replyHandler reply: @escaping ((any Error)?) -> Void
     ) {
-        // Per FSKit contract, avoid I/O here; unmount/synchronize already flushed state.
-        OnceErrorReply(reply).callOnce(nil)
+        teardownSession(releaseResourceScope: false, reply: OnceErrorReply(reply))
+    }
+
+    /// Idempotently tears down the active `BottomlessSession` (invoked by `deactivateVolume`
+    /// and/or `BottomlessFileSystem.unloadResource`).
+    func teardownSession(releaseResourceScope: Bool, reply: OnceErrorReply) {
+        enum Action {
+            case close(ActiveSessionState)
+            case waiting
+            case alreadyClosed(stopResourceScope: Bool)
+        }
+
+        let action: Action = sessionLock.withLockUnchecked { state in
+            if let active = state.active {
+                state.active = nil
+                state.isClosing = true
+                state.closeWaiters = [reply]
+                if releaseResourceScope {
+                    state.releaseResourceScopeOnClose = true
+                }
+                return .close(active)
+            }
+            if state.isClosing {
+                state.closeWaiters.append(reply)
+                if releaseResourceScope {
+                    state.releaseResourceScopeOnClose = true
+                }
+                return .waiting
+            }
+            var stopResource = false
+            if releaseResourceScope && state.resourceScopeActive {
+                state.resourceScopeActive = false
+                stopResource = true
+            }
+            return .alreadyClosed(stopResourceScope: stopResource)
+        }
+
+        switch action {
+        case .waiting:
+            return
+        case .alreadyClosed(let stopResourceScope):
+            if stopResourceScope {
+                pathResource.url.stopAccessingSecurityScopedResource()
+            }
+            reply.callOnce(nil)
+            return
+        case .close(let active):
+            // 1. Cancel memory pressure notifications.
+            active.memoryPressureSource.cancel()
+            // 2. Detach cache hooks so no new callbacks can resolve `self`.
+            active.hooksContext.detach()
+            // 3. Barrier-drain all queued hook/memory-pressure blocks so zero concurrent
+            //    blocks can touch `active.session` after close begins.
+            active.hooksContext.queue.sync(flags: .barrier) {}
+            // 4. Push dirty caches if the Volume is still mounted.
+            if active.mounted {
+                _ = active.coordinator.pushAllDirtyCaches()
+            }
+
+            let closeCtx = VolumeCloseContext(
+                volume: self,
+                hooksRetainedPtr: active.hooksRetainedPtr,
+                activateScopedURLs: active.activateScopedURLs
+            )
+            let closeCtxPtr = Unmanaged.passRetained(closeCtx).toOpaque()
+            bottomless_session_close_async(active.session, closeCtxPtr, bottomlessVolumeCloseCallback)
+        }
+    }
+
+    func finishTeardown(
+        errnoCode: Int32,
+        hooksRetainedPtr: UnsafeMutableRawPointer,
+        activateScopedURLs: [URL]
+    ) {
+        for url in activateScopedURLs {
+            url.stopAccessingSecurityScopedResource()
+        }
+
+        let (waiters, stopResourceScope): ([OnceErrorReply], Bool) = sessionLock.withLockUnchecked { state in
+            state.isClosing = false
+            let pending = state.closeWaiters
+            state.closeWaiters = []
+            var stopResource = false
+            if state.releaseResourceScopeOnClose && state.resourceScopeActive {
+                state.resourceScopeActive = false
+                stopResource = true
+            }
+            state.releaseResourceScopeOnClose = false
+            return (pending, stopResource)
+        }
+
+        if stopResourceScope {
+            pathResource.url.stopAccessingSecurityScopedResource()
+        }
+        Unmanaged<CacheHooksContext>.fromOpaque(hooksRetainedPtr).release()
+
+        let err: NSError? = errnoCode == 0 ? nil : PosixErrno(errnoCode).nsError
+        if let err {
+            fileSystem?.containerStatus = .notReady(status: err)
+        }
+        for waiter in waiters {
+            waiter.callOnce(err)
+        }
     }
 
     func mount(
         options: FSTaskOptions,
         replyHandler reply: @escaping ((any Error)?) -> Void
     ) {
+        sessionLock.withLockUnchecked { state in
+            state.active?.mounted = true
+        }
         OnceErrorReply(reply).callOnce(nil)
     }
 
     func unmount(replyHandler reply: @escaping () -> Void) {
         let onceReply = OnceVoidReply(reply)
-        _ = coordinator.pushAllDirtyCaches()
+        let active: (session: OpaquePointer, coordinator: WriteBackCoordinator<BottomlessFSItem>)? =
+            sessionLock.withLockUnchecked { state in
+                state.active?.mounted = false
+                guard let a = state.active else { return nil }
+                return (a.session, a.coordinator)
+            }
+        guard let active else {
+            onceReply.callOnce()
+            return
+        }
+        _ = active.coordinator.pushAllDirtyCaches()
         let syncCtx = SyncCallbackContext { _ in
             onceReply.callOnce()
         }
         let ctxPtr = Unmanaged.passRetained(syncCtx).toOpaque()
-        bottomless_session_synchronize_async(session, ctxPtr, bottomlessSyncCallback)
+        bottomless_session_synchronize_async(active.session, ctxPtr, bottomlessSyncCallback)
     }
 
     func synchronize(
@@ -335,13 +792,17 @@ final class BottomlessVolume: FSVolume,
         replyHandler reply: @escaping ((any Error)?) -> Void
     ) {
         let onceReply = OnceErrorReply(reply)
-        _ = coordinator.pushAllDirtyCaches()
+        guard let active = activeSession() else {
+            onceReply.callOnce(nil)
+            return
+        }
+        _ = active.coordinator.pushAllDirtyCaches()
         let syncCtx = SyncCallbackContext { rc in
             let err: NSError? = rc == 0 ? nil : PosixErrno(rc).nsError
             onceReply.callOnce(err)
         }
         let ctxPtr = Unmanaged.passRetained(syncCtx).toOpaque()
-        bottomless_session_synchronize_async(session, ctxPtr, bottomlessSyncCallback)
+        bottomless_session_synchronize_async(active.session, ctxPtr, bottomlessSyncCallback)
     }
 
     // MARK: - FSVolume.Handler Namespace & Metadata
@@ -353,6 +814,10 @@ final class BottomlessVolume: FSVolume,
         replyHandler reply: @escaping (FSLookupItemResult?, (any Error)?) -> Void
     ) {
         let onceReply = OnceResultReply(reply)
+        guard let active = activeSession() else {
+            onceReply.fail(PosixErrno(ENXIO).nsError)
+            return
+        }
         guard let dirItem = directory as? BottomlessFSItem else {
             onceReply.fail(PosixErrno(EINVAL).nsError)
             return
@@ -363,7 +828,7 @@ final class BottomlessVolume: FSVolume,
         let nameData = name.data
         let rc: Int32 = nameData.withUnsafeBytes { raw in
             bottomless_vfs_lookup(
-                session,
+                active.session,
                 dirItem.inode,
                 raw.bindMemory(to: UInt8.self).baseAddress,
                 raw.count,
@@ -380,7 +845,8 @@ final class BottomlessVolume: FSVolume,
             return
         }
 
-        let foundItem = coordinator.getOrInsertItem(inode: rawAttr.inode) {
+        recordParent(child: rawAttr.inode, parent: dirItem.inode)
+        let foundItem = active.coordinator.getOrInsertItem(inode: rawAttr.inode) {
             BottomlessFSItem(inode: rawAttr.inode, kind: rawAttr.kind)
         }
         let canonicalName: FSFileName
@@ -389,7 +855,12 @@ final class BottomlessVolume: FSVolume,
         } else {
             canonicalName = name
         }
-        let attrs = makeFSAttributes(from: rawAttr, parentCoreInode: dirItem.inode)
+        let attrs = makeFSAttributes(
+            from: rawAttr,
+            mountUid: mountUid,
+            mountGid: mountGid,
+            parentCoreInode: dirItem.inode
+        )
         guard let result = FSLookupItemResult(
             foundItem: foundItem,
             itemName: canonicalName,
@@ -406,11 +877,12 @@ final class BottomlessVolume: FSVolume,
         replyHandler reply: @escaping ((any Error)?) -> Void
     ) {
         let onceReply = OnceErrorReply(reply)
-        guard let fsItem = item as? BottomlessFSItem else {
+        guard let active = activeSession(),
+              let fsItem = item as? BottomlessFSItem else {
             onceReply.callOnce(nil)
             return
         }
-        _ = coordinator.reclaim(inode: fsItem.inode) { candidate in
+        _ = active.coordinator.reclaim(inode: fsItem.inode) { candidate in
             candidate.tryReclaim {
                 // Cleanup runs atomically while itemTable lock prevents concurrent lookup.
             }
@@ -427,6 +899,10 @@ final class BottomlessVolume: FSVolume,
         replyHandler reply: @escaping (FSCreateItemResult?, (any Error)?) -> Void
     ) {
         let onceReply = OnceResultReply(reply)
+        guard let active = activeSession() else {
+            onceReply.fail(PosixErrno(ENXIO).nsError)
+            return
+        }
         guard let dirItem = directory as? BottomlessFSItem else {
             onceReply.fail(PosixErrno(EINVAL).nsError)
             return
@@ -448,9 +924,9 @@ final class BottomlessVolume: FSVolume,
             let ptr = raw.bindMemory(to: UInt8.self).baseAddress
             switch type {
             case .file:
-                return bottomless_vfs_create(session, dirItem.inode, ptr, raw.count, mode, uid, gid, &rawAttr)
+                return bottomless_vfs_create(active.session, dirItem.inode, ptr, raw.count, mode, uid, gid, &rawAttr)
             case .directory:
-                return bottomless_vfs_mkdir(session, dirItem.inode, ptr, raw.count, mode, uid, gid, &rawAttr)
+                return bottomless_vfs_mkdir(active.session, dirItem.inode, ptr, raw.count, mode, uid, gid, &rawAttr)
             default:
                 return ENOTSUP
             }
@@ -461,24 +937,46 @@ final class BottomlessVolume: FSVolume,
             return
         }
 
-        var consumed: FSItem.Attribute = [.mode, .uid, .gid]
-        if let extraSetAttr = buildExtraSetAttr(from: newAttributes, excludingModeOwner: true, consumed: &consumed) {
+        var consumed: FSItem.Attribute = []
+        if newAttributes.isValid(.mode) { consumed.insert(.mode) }
+        if newAttributes.isValid(.uid) { consumed.insert(.uid) }
+        if newAttributes.isValid(.gid) { consumed.insert(.gid) }
+
+        if let extraSetAttr = buildExtraSetAttr(
+            from: newAttributes,
+            excludingModeOwner: true,
+            ignoreSize: type != .file,
+            consumed: &consumed
+        ) {
             var mutableSet = extraSetAttr
             var updatedAttr = BottomlessFileAttr()
-            if bottomless_vfs_setattr(session, rawAttr.inode, &mutableSet, &updatedAttr) == 0 {
-                rawAttr = updatedAttr
+            let setRc = bottomless_vfs_setattr(active.session, rawAttr.inode, &mutableSet, &updatedAttr)
+            if setRc != 0 {
+                onceReply.fail(PosixErrno(setRc).nsError)
+                return
             }
+            rawAttr = updatedAttr
         }
         newAttributes.consumedAttributes = consumed
 
-        let newItem = coordinator.getOrInsertItem(inode: rawAttr.inode) {
+        recordParent(child: rawAttr.inode, parent: dirItem.inode)
+        let newItem = active.coordinator.getOrInsertItem(inode: rawAttr.inode) {
             BottomlessFSItem(inode: rawAttr.inode, kind: rawAttr.kind)
         }
-        let itemAttrs = makeFSAttributes(from: rawAttr, parentCoreInode: dirItem.inode)
+        let itemAttrs = makeFSAttributes(
+            from: rawAttr,
+            mountUid: mountUid,
+            mountGid: mountGid,
+            parentCoreInode: dirItem.inode
+        )
 
         var dirRawAttr = BottomlessFileAttr()
-        _ = bottomless_vfs_getattr(session, dirItem.inode, &dirRawAttr)
-        let dirAttrs = makeFSAttributes(from: dirRawAttr)
+        let dirAttrRc = bottomless_vfs_getattr(active.session, dirItem.inode, &dirRawAttr)
+        if dirAttrRc != 0 {
+            onceReply.fail(PosixErrno(dirAttrRc).nsError)
+            return
+        }
+        let dirAttrs = makeFSAttributes(from: dirRawAttr, mountUid: mountUid, mountGid: mountGid)
 
         guard let result = FSCreateItemResult(
             newItem: newItem,
@@ -502,6 +1000,10 @@ final class BottomlessVolume: FSVolume,
         replyHandler reply: @escaping (FSCreateSymlinkResult?, (any Error)?) -> Void
     ) {
         let onceReply = OnceResultReply(reply)
+        guard let active = activeSession() else {
+            onceReply.fail(PosixErrno(ENXIO).nsError)
+            return
+        }
         guard let dirItem = directory as? BottomlessFSItem else {
             onceReply.fail(PosixErrno(EINVAL).nsError)
             return
@@ -520,7 +1022,7 @@ final class BottomlessVolume: FSVolume,
         let rc: Int32 = nameData.withUnsafeBytes { nameRaw in
             targetData.withUnsafeBytes { targetRaw in
                 bottomless_vfs_symlink(
-                    session,
+                    active.session,
                     dirItem.inode,
                     nameRaw.bindMemory(to: UInt8.self).baseAddress,
                     nameRaw.count,
@@ -538,15 +1040,29 @@ final class BottomlessVolume: FSVolume,
             return
         }
 
-        newAttributes.consumedAttributes = [.uid, .gid]
-        let newItem = coordinator.getOrInsertItem(inode: rawAttr.inode) {
+        var consumed: FSItem.Attribute = []
+        if newAttributes.isValid(.uid) { consumed.insert(.uid) }
+        if newAttributes.isValid(.gid) { consumed.insert(.gid) }
+        newAttributes.consumedAttributes = consumed
+
+        recordParent(child: rawAttr.inode, parent: dirItem.inode)
+        let newItem = active.coordinator.getOrInsertItem(inode: rawAttr.inode) {
             BottomlessFSItem(inode: rawAttr.inode, kind: rawAttr.kind)
         }
-        let itemAttrs = makeFSAttributes(from: rawAttr, parentCoreInode: dirItem.inode)
+        let itemAttrs = makeFSAttributes(
+            from: rawAttr,
+            mountUid: mountUid,
+            mountGid: mountGid,
+            parentCoreInode: dirItem.inode
+        )
 
         var dirRawAttr = BottomlessFileAttr()
-        _ = bottomless_vfs_getattr(session, dirItem.inode, &dirRawAttr)
-        let dirAttrs = makeFSAttributes(from: dirRawAttr)
+        let dirAttrRc = bottomless_vfs_getattr(active.session, dirItem.inode, &dirRawAttr)
+        if dirAttrRc != 0 {
+            onceReply.fail(PosixErrno(dirAttrRc).nsError)
+            return
+        }
+        let dirAttrs = makeFSAttributes(from: dirRawAttr, mountUid: mountUid, mountGid: mountGid)
 
         guard let result = FSCreateSymlinkResult(
             newItem: newItem,
@@ -569,6 +1085,10 @@ final class BottomlessVolume: FSVolume,
         replyHandler reply: @escaping (FSCreateLinkResult?, (any Error)?) -> Void
     ) {
         let onceReply = OnceResultReply(reply)
+        guard let active = activeSession() else {
+            onceReply.fail(PosixErrno(ENXIO).nsError)
+            return
+        }
         guard let targetItem = item as? BottomlessFSItem,
               let dirItem = directory as? BottomlessFSItem else {
             onceReply.fail(PosixErrno(EINVAL).nsError)
@@ -579,7 +1099,7 @@ final class BottomlessVolume: FSVolume,
         let nameData = name.data
         let rc: Int32 = nameData.withUnsafeBytes { raw in
             bottomless_vfs_link(
-                session,
+                active.session,
                 targetItem.inode,
                 dirItem.inode,
                 raw.bindMemory(to: UInt8.self).baseAddress,
@@ -593,12 +1113,21 @@ final class BottomlessVolume: FSVolume,
         }
 
         var dirRawAttr = BottomlessFileAttr()
-        _ = bottomless_vfs_getattr(session, dirItem.inode, &dirRawAttr)
+        let dirAttrRc = bottomless_vfs_getattr(active.session, dirItem.inode, &dirRawAttr)
+        if dirAttrRc != 0 {
+            onceReply.fail(PosixErrno(dirAttrRc).nsError)
+            return
+        }
 
         guard let result = FSCreateLinkResult(
             linkName: name,
-            linkAttributes: makeFSAttributes(from: rawAttr, parentCoreInode: dirItem.inode),
-            directoryAttributes: makeFSAttributes(from: dirRawAttr),
+            linkAttributes: makeFSAttributes(
+                from: rawAttr,
+                mountUid: mountUid,
+                mountGid: mountGid,
+                parentCoreInode: dirItem.inode
+            ),
+            directoryAttributes: makeFSAttributes(from: dirRawAttr, mountUid: mountUid, mountGid: mountGid),
             freeSpace: .noUpdate
         ) else {
             onceReply.fail(PosixErrno(EIO).nsError)
@@ -618,6 +1147,10 @@ final class BottomlessVolume: FSVolume,
         replyHandler reply: @escaping (FSRenameItemResult?, (any Error)?) -> Void
     ) {
         let onceReply = OnceResultReply(reply)
+        guard let active = activeSession() else {
+            onceReply.fail(PosixErrno(ENXIO).nsError)
+            return
+        }
         guard let fsItem = item as? BottomlessFSItem,
               let srcDir = sourceDirectory as? BottomlessFSItem,
               let dstDir = destinationDirectory as? BottomlessFSItem else {
@@ -625,12 +1158,19 @@ final class BottomlessVolume: FSVolume,
             return
         }
 
+        // Snapshot overItem attributes BEFORE rename so hard-deleted targets still yield complete attributes.
+        var overPreAttr = BottomlessFileAttr()
+        var hasOverPreAttr = false
+        if let overFS = overItem as? BottomlessFSItem {
+            hasOverPreAttr = (bottomless_vfs_getattr(active.session, overFS.inode, &overPreAttr) == 0)
+        }
+
         let srcData = sourceName.data
         let dstData = destinationName.data
         let rc: Int32 = srcData.withUnsafeBytes { srcRaw in
             dstData.withUnsafeBytes { dstRaw in
                 bottomless_vfs_rename(
-                    session,
+                    active.session,
                     srcDir.inode,
                     srcRaw.bindMemory(to: UInt8.self).baseAddress,
                     srcRaw.count,
@@ -646,31 +1186,58 @@ final class BottomlessVolume: FSVolume,
             return
         }
 
+        recordParent(child: fsItem.inode, parent: dstDir.inode)
+
         var itemRaw = BottomlessFileAttr()
-        _ = bottomless_vfs_getattr(session, fsItem.inode, &itemRaw)
+        let itemRc = bottomless_vfs_getattr(active.session, fsItem.inode, &itemRaw)
+        if itemRc != 0 {
+            onceReply.fail(PosixErrno(itemRc).nsError)
+            return
+        }
         var srcDirRaw = BottomlessFileAttr()
-        _ = bottomless_vfs_getattr(session, srcDir.inode, &srcDirRaw)
+        let srcDirRc = bottomless_vfs_getattr(active.session, srcDir.inode, &srcDirRaw)
+        if srcDirRc != 0 {
+            onceReply.fail(PosixErrno(srcDirRc).nsError)
+            return
+        }
         var dstDirRaw = BottomlessFileAttr()
-        _ = bottomless_vfs_getattr(session, dstDir.inode, &dstDirRaw)
+        let dstDirRc = bottomless_vfs_getattr(active.session, dstDir.inode, &dstDirRaw)
+        if dstDirRc != 0 {
+            onceReply.fail(PosixErrno(dstDirRc).nsError)
+            return
+        }
 
         var overAttrs: FSItem.Attributes? = nil
         if let overFS = overItem as? BottomlessFSItem {
             var overRaw = BottomlessFileAttr()
-            if bottomless_vfs_getattr(session, overFS.inode, &overRaw) == 0 {
-                overAttrs = makeFSAttributes(from: overRaw)
-            } else {
+            let overRc = bottomless_vfs_getattr(active.session, overFS.inode, &overRaw)
+            if overRc == 0 {
+                overAttrs = makeFSAttributes(from: overRaw, mountUid: mountUid, mountGid: mountGid)
+            } else if overRc == ENOENT && hasOverPreAttr {
+                overPreAttr.nlink = 0
+                overAttrs = makeFSAttributes(from: overPreAttr, mountUid: mountUid, mountGid: mountGid)
+            } else if overRc == ENOENT {
                 let attrs = FSItem.Attributes()
                 attrs.fileID = fsItemIdentifier(forCoreInode: overFS.inode)
+                attrs.type = toFSItemType(overFS.kind)
                 attrs.linkCount = 0
                 overAttrs = attrs
+            } else {
+                onceReply.fail(PosixErrno(overRc).nsError)
+                return
             }
         }
 
         guard let result = FSRenameItemResult(
             newName: destinationName,
-            renamedItemAttributes: makeFSAttributes(from: itemRaw, parentCoreInode: dstDir.inode),
-            sourceDirectoryAttributes: makeFSAttributes(from: srcDirRaw),
-            destinationDirectoryAttributes: makeFSAttributes(from: dstDirRaw),
+            renamedItemAttributes: makeFSAttributes(
+                from: itemRaw,
+                mountUid: mountUid,
+                mountGid: mountGid,
+                parentCoreInode: dstDir.inode
+            ),
+            sourceDirectoryAttributes: makeFSAttributes(from: srcDirRaw, mountUid: mountUid, mountGid: mountGid),
+            destinationDirectoryAttributes: makeFSAttributes(from: dstDirRaw, mountUid: mountUid, mountGid: mountGid),
             overItemAttributes: overAttrs,
             freeSpace: .noUpdate
         ) else {
@@ -688,19 +1255,28 @@ final class BottomlessVolume: FSVolume,
         replyHandler reply: @escaping (FSRemoveItemResult?, (any Error)?) -> Void
     ) {
         let onceReply = OnceResultReply(reply)
+        guard let active = activeSession() else {
+            onceReply.fail(PosixErrno(ENXIO).nsError)
+            return
+        }
         guard let fsItem = item as? BottomlessFSItem,
               let dirItem = directory as? BottomlessFSItem else {
             onceReply.fail(PosixErrno(EINVAL).nsError)
             return
         }
 
+        // Snapshot attributes BEFORE unlink/rmdir so hard-deleted items (nlink == 1 -> ENOENT)
+        // still return complete FSItem.Attributes with linkCount = 0.
+        var preAttr = BottomlessFileAttr()
+        let hasPreAttr = (bottomless_vfs_getattr(active.session, fsItem.inode, &preAttr) == 0)
+
         let nameData = name.data
         let rc: Int32 = nameData.withUnsafeBytes { raw in
             let ptr = raw.bindMemory(to: UInt8.self).baseAddress
             if fsItem.kind == UInt8(BOTTOMLESS_NODE_DIRECTORY) {
-                return bottomless_vfs_rmdir(session, dirItem.inode, ptr, raw.count)
+                return bottomless_vfs_rmdir(active.session, dirItem.inode, ptr, raw.count)
             } else {
-                return bottomless_vfs_unlink(session, dirItem.inode, ptr, raw.count)
+                return bottomless_vfs_unlink(active.session, dirItem.inode, ptr, raw.count)
             }
         }
         if rc != 0 {
@@ -710,21 +1286,33 @@ final class BottomlessVolume: FSVolume,
 
         var itemRaw = BottomlessFileAttr()
         let itemAttrs: FSItem.Attributes
-        if bottomless_vfs_getattr(session, fsItem.inode, &itemRaw) == 0 {
-            itemAttrs = makeFSAttributes(from: itemRaw)
-        } else {
+        let postItemRc = bottomless_vfs_getattr(active.session, fsItem.inode, &itemRaw)
+        if postItemRc == 0 {
+            itemAttrs = makeFSAttributes(from: itemRaw, mountUid: mountUid, mountGid: mountGid)
+        } else if postItemRc == ENOENT && hasPreAttr {
+            preAttr.nlink = 0
+            itemAttrs = makeFSAttributes(from: preAttr, mountUid: mountUid, mountGid: mountGid)
+        } else if postItemRc == ENOENT {
             let synthetic = FSItem.Attributes()
             synthetic.fileID = fsItemIdentifier(forCoreInode: fsItem.inode)
+            synthetic.type = toFSItemType(fsItem.kind)
             synthetic.linkCount = 0
             itemAttrs = synthetic
+        } else {
+            onceReply.fail(PosixErrno(postItemRc).nsError)
+            return
         }
 
         var dirRaw = BottomlessFileAttr()
-        _ = bottomless_vfs_getattr(session, dirItem.inode, &dirRaw)
+        let dirAttrRc = bottomless_vfs_getattr(active.session, dirItem.inode, &dirRaw)
+        if dirAttrRc != 0 {
+            onceReply.fail(PosixErrno(dirAttrRc).nsError)
+            return
+        }
 
         guard let result = FSRemoveItemResult(
             itemAttributes: itemAttrs,
-            directoryAttributes: makeFSAttributes(from: dirRaw),
+            directoryAttributes: makeFSAttributes(from: dirRaw, mountUid: mountUid, mountGid: mountGid),
             freeSpace: .noUpdate
         ) else {
             onceReply.fail(PosixErrno(EIO).nsError)
@@ -740,19 +1328,23 @@ final class BottomlessVolume: FSVolume,
         replyHandler reply: @escaping (FSGetAttributesResult?, (any Error)?) -> Void
     ) {
         let onceReply = OnceResultReply(reply)
+        guard let active = activeSession() else {
+            onceReply.fail(PosixErrno(ENXIO).nsError)
+            return
+        }
         guard let fsItem = item as? BottomlessFSItem else {
             onceReply.fail(PosixErrno(EINVAL).nsError)
             return
         }
 
         var rawAttr = BottomlessFileAttr()
-        let rc = bottomless_vfs_getattr(session, fsItem.inode, &rawAttr)
+        let rc = bottomless_vfs_getattr(active.session, fsItem.inode, &rawAttr)
         if rc != 0 {
             onceReply.fail(PosixErrno(rc).nsError)
             return
         }
 
-        let attrs = makeFSAttributes(from: rawAttr)
+        let attrs = makeFSAttributes(from: rawAttr, mountUid: mountUid, mountGid: mountGid)
         guard let result = FSGetAttributesResult(attributes: attrs) else {
             onceReply.fail(PosixErrno(EIO).nsError)
             return
@@ -767,24 +1359,43 @@ final class BottomlessVolume: FSVolume,
         replyHandler reply: @escaping (FSSetAttributesResult?, (any Error)?) -> Void
     ) {
         let onceReply = OnceResultReply(reply)
+        guard let active = activeSession() else {
+            onceReply.fail(PosixErrno(ENXIO).nsError)
+            return
+        }
         guard let fsItem = item as? BottomlessFSItem else {
             onceReply.fail(PosixErrno(EINVAL).nsError)
             return
         }
 
+        // Per FSVolume.h:987, ignore `.size` on directories and symlinks without error.
+        let ignoreSize = (fsItem.kind == UInt8(BOTTOMLESS_NODE_DIRECTORY)
+            || fsItem.kind == UInt8(BOTTOMLESS_NODE_SYMLINK))
+
         var consumed: FSItem.Attribute = []
-        var req = buildExtraSetAttr(from: newAttributes, excludingModeOwner: false, consumed: &consumed)
-            ?? BottomlessSetAttr()
         var outAttr = BottomlessFileAttr()
-        let rc = bottomless_vfs_setattr(session, fsItem.inode, &req, &outAttr)
-        if rc != 0 {
-            onceReply.fail(PosixErrno(rc).nsError)
-            return
+        if var req = buildExtraSetAttr(
+            from: newAttributes,
+            excludingModeOwner: false,
+            ignoreSize: ignoreSize,
+            consumed: &consumed
+        ) {
+            let rc = bottomless_vfs_setattr(active.session, fsItem.inode, &req, &outAttr)
+            if rc != 0 {
+                onceReply.fail(PosixErrno(rc).nsError)
+                return
+            }
+        } else {
+            let rc = bottomless_vfs_getattr(active.session, fsItem.inode, &outAttr)
+            if rc != 0 {
+                onceReply.fail(PosixErrno(rc).nsError)
+                return
+            }
         }
 
         newAttributes.consumedAttributes = consumed
         guard let result = FSSetAttributesResult(
-            attributes: makeFSAttributes(from: outAttr),
+            attributes: makeFSAttributes(from: outAttr, mountUid: mountUid, mountGid: mountGid),
             freeSpace: .noUpdate
         ) else {
             onceReply.fail(PosixErrno(EIO).nsError)
@@ -803,17 +1414,73 @@ final class BottomlessVolume: FSVolume,
         replyHandler reply: @escaping (FSEnumerateDirectoryResult?, (any Error)?) -> Void
     ) {
         let onceReply = OnceResultReply(reply)
+        guard let active = activeSession() else {
+            onceReply.fail(PosixErrno(ENXIO).nsError)
+            return
+        }
         guard let dirItem = directory as? BottomlessFSItem else {
             onceReply.fail(PosixErrno(EINVAL).nsError)
             return
         }
 
+        var dirAttr = BottomlessFileAttr()
+        let dirAttrRc = bottomless_vfs_getattr(active.session, dirItem.inode, &dirAttr)
+        if dirAttrRc != 0 {
+            onceReply.fail(PosixErrno(dirAttrRc).nsError)
+            return
+        }
+        let rawVerifier = UInt64(bitPattern: dirAttr.mtime_ns) ^ dirAttr.generation
+        let dirVerifier: UInt64 = rawVerifier == 0 ? 1 : rawVerifier
+
+        let includeDots = (attributes == nil)
+        let startCookie = cookie.rawValue
+
+        if includeDots {
+            if startCookie == 0 {
+                let packedDot = packer.packEntry(
+                    name: FSFileName(string: "."),
+                    itemType: .directory,
+                    itemID: fsItemIdentifier(forCoreInode: dirItem.inode),
+                    nextCookie: FSDirectoryCookie(rawValue: 1),
+                    attributes: nil
+                )
+                if !packedDot {
+                    guard let result = FSEnumerateDirectoryResult(verifier: dirVerifier) else {
+                        onceReply.fail(PosixErrno(EIO).nsError)
+                        return
+                    }
+                    onceReply.succeed(result)
+                    return
+                }
+            }
+            if startCookie <= 1 {
+                let parent = parentInode(for: dirItem.inode)
+                let packedDotDot = packer.packEntry(
+                    name: FSFileName(string: ".."),
+                    itemType: .directory,
+                    itemID: fsItemIdentifier(forCoreInode: parent),
+                    nextCookie: FSDirectoryCookie(rawValue: 2),
+                    attributes: nil
+                )
+                if !packedDotDot {
+                    guard let result = FSEnumerateDirectoryResult(verifier: dirVerifier) else {
+                        onceReply.fail(PosixErrno(EIO).nsError)
+                        return
+                    }
+                    onceReply.succeed(result)
+                    return
+                }
+            }
+        }
+
+        let vfsOffset: UInt64 = includeDots ? (startCookie > 2 ? startCookie - 2 : 0) : startCookie
+
         var packedBuf = BottomlessByteBuf(ptr: nil, len: 0, cap: 0)
         var entryCount: Int = 0
         let rc = bottomless_vfs_readdirplus(
-            session,
+            active.session,
             dirItem.inode,
-            cookie.rawValue,
+            vfsOffset,
             &packedBuf,
             &entryCount
         )
@@ -838,19 +1505,25 @@ final class BottomlessVolume: FSVolume,
             entries = []
         }
 
-        let includeDots = (attributes == nil)
         for entry in entries {
-            if !includeDots {
-                if let nameStr = entry.nameString, (nameStr == "." || nameStr == "..") {
-                    continue
-                }
+            if let nameStr = entry.nameString, (nameStr == "." || nameStr == "..") {
+                continue
             }
+            recordParent(child: entry.attr.inode, parent: dirItem.inode)
             let fsName = FSFileName(data: entry.nameBytes)
             let itemType = toFSItemType(entry.attr.kind)
             let itemID = fsItemIdentifier(forCoreInode: entry.attr.inode)
-            let nextCookie = FSDirectoryCookie(rawValue: entry.cookie)
+            let nextCookieRaw: UInt64 = includeDots
+                ? (entry.cookie <= UInt64.max - 2 ? entry.cookie + 2 : UInt64.max)
+                : entry.cookie
+            let nextCookie = FSDirectoryCookie(rawValue: nextCookieRaw)
             let entryAttrs: FSItem.Attributes? = attributes != nil
-                ? makeFSAttributes(from: entry.attr, parentCoreInode: dirItem.inode)
+                ? makeFSAttributes(
+                    from: entry.attr,
+                    mountUid: mountUid,
+                    mountGid: mountGid,
+                    parentCoreInode: dirItem.inode
+                )
                 : nil
             let packed = packer.packEntry(
                 name: fsName,
@@ -864,7 +1537,7 @@ final class BottomlessVolume: FSVolume,
             }
         }
 
-        guard let result = FSEnumerateDirectoryResult(verifier: 1) else {
+        guard let result = FSEnumerateDirectoryResult(verifier: dirVerifier) else {
             onceReply.fail(PosixErrno(EIO).nsError)
             return
         }
@@ -877,13 +1550,17 @@ final class BottomlessVolume: FSVolume,
         replyHandler reply: @escaping (FSReadSymlinkResult?, (any Error)?) -> Void
     ) {
         let onceReply = OnceResultReply(reply)
+        guard let active = activeSession() else {
+            onceReply.fail(PosixErrno(ENXIO).nsError)
+            return
+        }
         guard let fsItem = item as? BottomlessFSItem else {
             onceReply.fail(PosixErrno(EINVAL).nsError)
             return
         }
 
         var targetBuf = BottomlessByteBuf(ptr: nil, len: 0, cap: 0)
-        let rc = bottomless_vfs_readlink(session, fsItem.inode, &targetBuf)
+        let rc = bottomless_vfs_readlink(active.session, fsItem.inode, &targetBuf)
         defer {
             bottomless_byte_buf_free(targetBuf)
         }
@@ -900,7 +1577,7 @@ final class BottomlessVolume: FSVolume,
         }
 
         var rawAttr = BottomlessFileAttr()
-        let attrRc = bottomless_vfs_getattr(session, fsItem.inode, &rawAttr)
+        let attrRc = bottomless_vfs_getattr(active.session, fsItem.inode, &rawAttr)
         if attrRc != 0 {
             onceReply.fail(PosixErrno(attrRc).nsError)
             return
@@ -908,7 +1585,7 @@ final class BottomlessVolume: FSVolume,
 
         guard let result = FSReadSymlinkResult(
             contents: FSFileName(data: targetData),
-            symlinkAttributes: makeFSAttributes(from: rawAttr)
+            symlinkAttributes: makeFSAttributes(from: rawAttr, mountUid: mountUid, mountGid: mountGid)
         ) else {
             onceReply.fail(PosixErrno(EIO).nsError)
             return
@@ -926,19 +1603,25 @@ final class BottomlessVolume: FSVolume,
         replyHandler reply: @escaping (FSReadFileResult?, (any Error)?) -> Void
     ) {
         let onceReply = OnceResultReply(reply)
+        guard let active = activeSession() else {
+            onceReply.fail(PosixErrno(ENXIO).nsError)
+            return
+        }
         guard let fsItem = item as? BottomlessFSItem, offset >= 0, length >= 0 else {
             onceReply.fail(PosixErrno(EINVAL).nsError)
             return
         }
 
+        var pinnedHandle: UInt64? = nil
         var transientHandle: UInt64? = nil
         let fh: UInt64
-        if let existing = coordinator.activeHandle(for: fsItem.inode) {
-            fh = existing
+        if let pinned = active.coordinator.acquireReadHandle(for: fsItem.inode) {
+            fh = pinned
+            pinnedHandle = pinned
         } else {
             var openedFh: UInt64 = 0
             var gen: UInt64 = 0
-            let openRc = bottomless_vfs_open(session, fsItem.inode, BOTTOMLESS_OPEN_READ, &openedFh, &gen)
+            let openRc = bottomless_vfs_open(active.session, fsItem.inode, BOTTOMLESS_OPEN_READ, &openedFh, &gen)
             if openRc != 0 {
                 onceReply.fail(PosixErrno(openRc).nsError)
                 return
@@ -953,7 +1636,7 @@ final class BottomlessVolume: FSVolume,
             let copyLen = min(requestedLen, rawBuf.count)
             let basePtr = rawBuf.bindMemory(to: UInt8.self).baseAddress
             return bottomless_vfs_try_read_inline_into(
-                session,
+                active.session,
                 fh,
                 UInt64(offset),
                 basePtr,
@@ -963,10 +1646,15 @@ final class BottomlessVolume: FSVolume,
         }
 
         if inlineRc == BOTTOMLESS_READ_NEEDS_HYDRATE {
-            // Buffer pointer did NOT escape withUnsafeMutableBytes; hydrate asynchronously.
+            // Buffer pointer did NOT escape withUnsafeMutableBytes; Hydrate asynchronously.
+            // Ownership of pinnedHandle / transientHandle transfers to ColdReadCallbackContext.
             let coldCtx = ColdReadCallbackContext(
-                session: session,
+                session: active.session,
                 inode: fsItem.inode,
+                mountUid: mountUid,
+                mountGid: mountGid,
+                pinnedHandle: pinnedHandle,
+                coordinator: pinnedHandle != nil ? active.coordinator : nil,
                 transientHandleToRelease: transientHandle,
                 buffer: buffer,
                 reply: onceReply
@@ -974,7 +1662,7 @@ final class BottomlessVolume: FSVolume,
             let ctxPtr = Unmanaged.passRetained(coldCtx).toOpaque()
             let readSize = UInt32(clamping: requestedLen)
             bottomless_vfs_read_cold_async(
-                session,
+                active.session,
                 fh,
                 UInt64(offset),
                 readSize,
@@ -984,8 +1672,10 @@ final class BottomlessVolume: FSVolume,
             return
         }
 
-        if let tempFh = transientHandle {
-            _ = bottomless_vfs_release(session, tempFh)
+        if let pinned = pinnedHandle {
+            active.coordinator.releaseReadHandle(fh: pinned)
+        } else if let tempFh = transientHandle {
+            _ = bottomless_vfs_release(active.session, tempFh)
         }
 
         if inlineRc != 0 {
@@ -994,7 +1684,7 @@ final class BottomlessVolume: FSVolume,
         }
 
         var rawAttr = BottomlessFileAttr()
-        let attrRc = bottomless_vfs_getattr(session, fsItem.inode, &rawAttr)
+        let attrRc = bottomless_vfs_getattr(active.session, fsItem.inode, &rawAttr)
         if attrRc != 0 {
             onceReply.fail(PosixErrno(attrRc).nsError)
             return
@@ -1002,7 +1692,7 @@ final class BottomlessVolume: FSVolume,
 
         guard let result = FSReadFileResult(
             bytesRead: bytesRead,
-            itemAttributes: makeFSAttributes(from: rawAttr)
+            itemAttributes: makeFSAttributes(from: rawAttr, mountUid: mountUid, mountGid: mountGid)
         ) else {
             onceReply.fail(PosixErrno(EIO).nsError)
             return
@@ -1017,24 +1707,26 @@ final class BottomlessVolume: FSVolume,
         replyHandler reply: @escaping (FSWriteFileResult?, (any Error)?) -> Void
     ) {
         let onceReply = OnceResultReply(reply)
+        guard let active = activeSession() else {
+            onceReply.fail(PosixErrno(ENXIO).nsError)
+            return
+        }
         guard let fsItem = item as? BottomlessFSItem, offset >= 0 else {
             onceReply.fail(PosixErrno(EINVAL).nsError)
             return
         }
 
-        let isFenced = bottomless_session_is_fenced(session)
-        switch coordinator.write(
+        switch active.coordinator.write(
             inode: fsItem.inode,
             offset: UInt64(offset),
-            data: contents,
-            isFenced: isFenced
+            data: contents
         ) {
         case .failure(let errno):
             onceReply.fail(errno.nsError)
         case .success(let writeRes):
             guard let result = FSWriteFileResult(
                 bytesWritten: Int(writeRes.bytesWritten),
-                itemAttributes: makeFSAttributes(from: writeRes.attr),
+                itemAttributes: makeFSAttributes(from: writeRes.attr, mountUid: mountUid, mountGid: mountGid),
                 freeSpace: .noUpdate
             ) else {
                 onceReply.fail(PosixErrno(EIO).nsError)
@@ -1054,14 +1746,18 @@ final class BottomlessVolume: FSVolume,
         replyHandler reply: @escaping (FSOpenItemResult?, (any Error)?) -> Void
     ) {
         let onceReply = OnceResultReply(reply)
+        guard let active = activeSession() else {
+            onceReply.fail(PosixErrno(ENXIO).nsError)
+            return
+        }
         guard let fsItem = item as? BottomlessFSItem else {
             onceReply.fail(PosixErrno(EINVAL).nsError)
             return
         }
 
-        let wantWrite = modes.contains(.write) || cacheMode == .readWriteWithCache
-        let isReadOnly = bottomless_session_is_readonly(session)
-        switch coordinator.openItem(
+        let wantWrite = modes.contains(.write)
+        let isReadOnly = bottomless_session_is_readonly(active.session)
+        switch active.coordinator.openItem(
             inode: fsItem.inode,
             wantWrite: wantWrite,
             requestedCacheMode: fromFSDataCacheMode(cacheMode),
@@ -1081,8 +1777,8 @@ final class BottomlessVolume: FSVolume,
         replyHandler reply: @escaping () -> Void
     ) {
         let onceReply = OnceVoidReply(reply)
-        if let fsItem = item as? BottomlessFSItem {
-            coordinator.closeItem(inode: fsItem.inode)
+        if let active = activeSession(), let fsItem = item as? BottomlessFSItem {
+            active.coordinator.closeItem(inode: fsItem.inode)
         }
         onceReply.callOnce()
     }
@@ -1094,14 +1790,18 @@ final class BottomlessVolume: FSVolume,
         replyHandler reply: @escaping (FSUpgradeItemResult?, (any Error)?) -> Void
     ) {
         let onceReply = OnceResultReply(reply)
+        guard let active = activeSession() else {
+            onceReply.fail(PosixErrno(ENXIO).nsError)
+            return
+        }
         guard let fsItem = item as? BottomlessFSItem else {
             onceReply.fail(PosixErrno(EINVAL).nsError)
             return
         }
 
         let wantWrite = (cacheMode == .readWriteWithCache)
-        let isReadOnly = bottomless_session_is_readonly(session)
-        switch coordinator.upgradeItem(
+        let isReadOnly = bottomless_session_is_readonly(active.session)
+        switch active.coordinator.upgradeItem(
             inode: fsItem.inode,
             wantWrite: wantWrite,
             requestedCacheMode: fromFSDataCacheMode(cacheMode),
@@ -1124,6 +1824,10 @@ final class BottomlessVolume: FSVolume,
         replyHandler reply: @escaping (FSGetXattrResult?, (any Error)?) -> Void
     ) {
         let onceReply = OnceResultReply(reply)
+        guard let active = activeSession() else {
+            onceReply.fail(PosixErrno(ENXIO).nsError)
+            return
+        }
         guard let fsItem = item as? BottomlessFSItem else {
             onceReply.fail(PosixErrno(EINVAL).nsError)
             return
@@ -1133,7 +1837,7 @@ final class BottomlessVolume: FSVolume,
         let nameData = name.data
         let rc: Int32 = nameData.withUnsafeBytes { raw in
             bottomless_vfs_getxattr(
-                session,
+                active.session,
                 fsItem.inode,
                 raw.bindMemory(to: UInt8.self).baseAddress,
                 raw.count,
@@ -1170,6 +1874,10 @@ final class BottomlessVolume: FSVolume,
         replyHandler reply: @escaping (FSSetXattrResult?, (any Error)?) -> Void
     ) {
         let onceReply = OnceResultReply(reply)
+        guard let active = activeSession() else {
+            onceReply.fail(PosixErrno(ENXIO).nsError)
+            return
+        }
         guard let fsItem = item as? BottomlessFSItem else {
             onceReply.fail(PosixErrno(EINVAL).nsError)
             return
@@ -1180,7 +1888,7 @@ final class BottomlessVolume: FSVolume,
         if policy == .delete {
             rc = nameData.withUnsafeBytes { raw in
                 bottomless_vfs_removexattr(
-                    session,
+                    active.session,
                     fsItem.inode,
                     raw.bindMemory(to: UInt8.self).baseAddress,
                     raw.count
@@ -1202,7 +1910,7 @@ final class BottomlessVolume: FSVolume,
             rc = nameData.withUnsafeBytes { nameRaw in
                 payload.withUnsafeBytes { valRaw in
                     bottomless_vfs_setxattr(
-                        session,
+                        active.session,
                         fsItem.inode,
                         nameRaw.bindMemory(to: UInt8.self).baseAddress,
                         nameRaw.count,
@@ -1232,13 +1940,17 @@ final class BottomlessVolume: FSVolume,
         replyHandler reply: @escaping (FSListXattrsResult?, (any Error)?) -> Void
     ) {
         let onceReply = OnceResultReply(reply)
+        guard let active = activeSession() else {
+            onceReply.fail(PosixErrno(ENXIO).nsError)
+            return
+        }
         guard let fsItem = item as? BottomlessFSItem else {
             onceReply.fail(PosixErrno(EINVAL).nsError)
             return
         }
 
         var listBuf = BottomlessByteBuf(ptr: nil, len: 0, cap: 0)
-        let rc = bottomless_vfs_listxattr(session, fsItem.inode, &listBuf)
+        let rc = bottomless_vfs_listxattr(active.session, fsItem.inode, &listBuf)
         defer {
             bottomless_byte_buf_free(listBuf)
         }
@@ -1290,6 +2002,10 @@ final class BottomlessVolume: FSVolume,
         replyHandler reply: @escaping (FSCheckAccessResult?, (any Error)?) -> Void
     ) {
         let onceReply = OnceResultReply(reply)
+        guard let active = activeSession() else {
+            onceReply.fail(PosixErrno(ENXIO).nsError)
+            return
+        }
         guard let fsItem = theItem as? BottomlessFSItem else {
             onceReply.fail(PosixErrno(EINVAL).nsError)
             return
@@ -1305,19 +2021,25 @@ final class BottomlessVolume: FSVolume,
             .writeSecurity,
             .takeOwnership,
         ]
-        if !access.intersection(writeMask).isEmpty && bottomless_session_is_readonly(session) {
+        if !access.intersection(writeMask).isEmpty && bottomless_session_is_readonly(active.session) {
             onceReply.fail(PosixErrno(EROFS).nsError)
             return
         }
 
         var rawAttr = BottomlessFileAttr()
-        let rc = bottomless_vfs_getattr(session, fsItem.inode, &rawAttr)
+        let rc = bottomless_vfs_getattr(active.session, fsItem.inode, &rawAttr)
         if rc != 0 {
             onceReply.fail(PosixErrno(rc).nsError)
             return
         }
 
-        let allowed = evaluatePosixAccess(attr: rawAttr, access: access, context: context)
+        let allowed = evaluatePosixAccess(
+            attr: rawAttr,
+            mountUid: mountUid,
+            mountGid: mountGid,
+            access: access,
+            context: context
+        )
         guard let result = FSCheckAccessResult(accessAllowed: allowed) else {
             onceReply.fail(PosixErrno(EIO).nsError)
             return
@@ -1333,7 +2055,11 @@ final class BottomlessVolume: FSVolume,
         replyHandler reply: @escaping (FSVolumeRenameResult?, (any Error)?) -> Void
     ) {
         let onceReply = OnceResultReply(reply)
-        if bottomless_session_is_readonly(session) {
+        guard let active = activeSession() else {
+            onceReply.fail(PosixErrno(ENXIO).nsError)
+            return
+        }
+        if bottomless_session_is_readonly(active.session) {
             onceReply.fail(PosixErrno(EROFS).nsError)
             return
         }
@@ -1350,6 +2076,9 @@ final class BottomlessVolume: FSVolume,
 
 @available(macOS 27.0, *)
 private func fsItemIdentifier(forCoreInode inode: UInt64) -> FSItem.Identifier {
+    if inode == 0 {
+        return .invalid
+    }
     if inode == 1 {
         return .rootDirectory
     }
@@ -1370,6 +2099,18 @@ private func toFSItemType(_ kind: UInt8) -> FSItem.ItemType {
     }
 }
 
+private func remapSeededOwner(
+    uid: UInt32,
+    gid: UInt32,
+    mountUid: UInt32,
+    mountGid: UInt32
+) -> (uid: UInt32, gid: UInt32) {
+    if mountUid != 0 && uid == 0 && gid == 0 {
+        return (mountUid, mountGid)
+    }
+    return (uid, gid)
+}
+
 private func timespecFromNanoseconds(_ ns: Int64) -> timespec {
     let sec: Int64
     if ns >= 0 {
@@ -1377,28 +2118,49 @@ private func timespecFromNanoseconds(_ ns: Int64) -> timespec {
     } else {
         sec = ((ns + 1) / 1_000_000_000) - 1
     }
-    let nsec = ns - sec * 1_000_000_000
-    return timespec(tv_sec: Int(sec), tv_nsec: Int(nsec))
+    let (secNs, mulOverflow) = sec.multipliedReportingOverflow(by: 1_000_000_000)
+    let nsec: Int64
+    if mulOverflow {
+        nsec = 0
+    } else {
+        let (diff, subOverflow) = ns.subtractingReportingOverflow(secNs)
+        nsec = subOverflow ? 0 : diff
+    }
+    return timespec(tv_sec: Int(clamping: sec), tv_nsec: Int(clamping: nsec))
 }
 
 private func nanosecondsFromTimespec(_ ts: timespec) -> Int64 {
-    Int64(ts.tv_sec) * 1_000_000_000 + Int64(ts.tv_nsec)
+    let sec64 = Int64(ts.tv_sec)
+    let (secNs, mulOverflow) = sec64.multipliedReportingOverflow(by: 1_000_000_000)
+    if mulOverflow {
+        return sec64 >= 0 ? Int64.max : Int64.min
+    }
+    let nsec64 = Int64(ts.tv_nsec)
+    let (total, addOverflow) = secNs.addingReportingOverflow(nsec64)
+    if addOverflow {
+        return nsec64 >= 0 ? Int64.max : Int64.min
+    }
+    return total
 }
 
 @available(macOS 27.0, *)
 private func makeFSAttributes(
     from raw: BottomlessFileAttr,
+    mountUid: UInt32,
+    mountGid: UInt32,
     parentCoreInode: UInt64? = nil
 ) -> FSItem.Attributes {
     let attrs = FSItem.Attributes()
+    let owner = remapSeededOwner(uid: raw.uid, gid: raw.gid, mountUid: mountUid, mountGid: mountGid)
     attrs.type = toFSItemType(raw.kind)
     attrs.mode = raw.mode
     attrs.linkCount = raw.nlink
-    attrs.uid = raw.uid
-    attrs.gid = raw.gid
-    attrs.flags = raw.flags
+    attrs.uid = owner.uid
+    attrs.gid = owner.gid
+    attrs.flags = inodeFlagsToBsdFlags(raw.flags)
     attrs.size = raw.size
-    attrs.allocSize = ((raw.size + 4095) / 4096) * 4096
+    let (rounded, allocOverflow) = raw.size.addingReportingOverflow(4095)
+    attrs.allocSize = allocOverflow ? (UInt64.max & ~4095) : ((rounded / 4096) * 4096)
     attrs.fileID = fsItemIdentifier(forCoreInode: raw.inode)
     if let parent = parentCoreInode {
         attrs.parentID = fsItemIdentifier(forCoreInode: parent)
@@ -1416,6 +2178,7 @@ private func makeFSAttributes(
 private func buildExtraSetAttr(
     from req: FSItem.SetAttributesRequest,
     excludingModeOwner: Bool,
+    ignoreSize: Bool = false,
     consumed: inout FSItem.Attribute
 ) -> BottomlessSetAttr? {
     var out = BottomlessSetAttr()
@@ -1438,7 +2201,7 @@ private func buildExtraSetAttr(
             consumed.insert(.gid)
         }
     }
-    if req.isValid(.size) {
+    if req.isValid(.size) && !ignoreSize {
         out.size = req.size
         mask |= BOTTOMLESS_SETATTR_SIZE
         consumed.insert(.size)
@@ -1464,7 +2227,7 @@ private func buildExtraSetAttr(
         consumed.insert(.birthTime)
     }
     if req.isValid(.flags) {
-        out.flags = req.flags
+        out.flags = bsdFlagsToInodeFlags(req.flags)
         mask |= BOTTOMLESS_SETATTR_FLAGS
         consumed.insert(.flags)
     }
@@ -1479,6 +2242,8 @@ private func buildExtraSetAttr(
 @available(macOS 27.0, *)
 private func evaluatePosixAccess(
     attr: BottomlessFileAttr,
+    mountUid: UInt32,
+    mountGid: UInt32,
     access: FSVolume.AccessMask,
     context: FSContext
 ) -> Bool {
@@ -1487,11 +2252,12 @@ private func evaluatePosixAccess(
         return true
     }
 
+    let owner = remapSeededOwner(uid: attr.uid, gid: attr.gid, mountUid: mountUid, mountGid: mountGid)
     let mode = attr.mode
     let shift: UInt32
-    if UInt32(clamping: euid) == attr.uid {
+    if UInt32(clamping: euid) == owner.uid {
         shift = 6
-    } else if UInt32(clamping: context.effectiveGroupID) == attr.gid {
+    } else if UInt32(clamping: context.effectiveGroupID) == owner.gid {
         shift = 3
     } else {
         shift = 0
@@ -1565,6 +2331,18 @@ private func toFSCoherencyAction(_ action: CacheCoherencyAction) -> FSVolume.Ker
         return .update
     case .revoke:
         return .revoke
+    }
+}
+
+private func withOptionalCString<R>(
+    _ string: String?,
+    _ body: (UnsafePointer<CChar>?) -> R
+) -> R {
+    guard let string else {
+        return body(nil)
+    }
+    return string.withCString { ptr in
+        body(ptr)
     }
 }
 #endif

@@ -41,6 +41,35 @@ pub fn resolve_app_group_id(team_id: Option<&str>) -> Option<String> {
         .map(|tid| format!("{tid}.{DEFAULT_APP_GROUP_SUFFIX}"))
 }
 
+/// Compute the deterministic macOS App Group Unix domain socket path for a Volume inside an
+/// already-resolved App Group container directory (ADR-0011):
+/// `<container_dir>/<8-hex-blake3(volume_name)>.s`
+///
+/// Validates that the resulting path is valid UTF-8 and fits within macOS's `103`-byte `sun_path`
+/// ceiling.
+pub fn fskit_ipc_socket_path_in_container(
+    container_dir: &Path,
+    volume_name: &str,
+) -> Result<PathBuf, ConfigError> {
+    let hash = blake3::hash(volume_name.as_bytes()).to_hex();
+    let short_hex = &hash.as_str()[..8];
+    let candidate = container_dir.join(format!("{short_hex}.s"));
+    let Some(utf8) = candidate.to_str() else {
+        return Err(ConfigError::InvalidAppGroupId(
+            "App Group socket path is not valid UTF-8".into(),
+        ));
+    };
+    let len = utf8.len();
+    if len > MAX_FSKIT_SOCKET_PATH_BYTES {
+        return Err(ConfigError::SocketPathTooLong {
+            path: candidate,
+            len,
+            max: MAX_FSKIT_SOCKET_PATH_BYTES,
+        });
+    }
+    Ok(candidate)
+}
+
 /// Compute the deterministic macOS App Group Unix domain socket path for a Volume (ADR-0011):
 /// `<home_dir>/Library/Group Containers/<app_group_id>/<8-hex-blake3(volume_name)>.s`
 ///
@@ -60,27 +89,11 @@ pub fn fskit_app_group_socket_path(
     {
         return Err(ConfigError::InvalidAppGroupId(app_group_id.to_owned()));
     }
-    let hash = blake3::hash(volume_name.as_bytes()).to_hex();
-    let short_hex = &hash.as_str()[..8];
-    let candidate = home_dir
+    let container_dir = home_dir
         .join("Library")
         .join("Group Containers")
-        .join(app_group_id)
-        .join(format!("{short_hex}.s"));
-    let Some(utf8) = candidate.to_str() else {
-        return Err(ConfigError::InvalidAppGroupId(
-            "App Group socket path is not valid UTF-8".into(),
-        ));
-    };
-    let len = utf8.len();
-    if len > MAX_FSKIT_SOCKET_PATH_BYTES {
-        return Err(ConfigError::SocketPathTooLong {
-            path: candidate,
-            len,
-            max: MAX_FSKIT_SOCKET_PATH_BYTES,
-        });
-    }
-    Ok(candidate)
+        .join(app_group_id);
+    fskit_ipc_socket_path_in_container(&container_dir, volume_name)
 }
 
 /// Derive a deterministic, lowercase, filesystem-safe short identifier `<vol_short>` from a

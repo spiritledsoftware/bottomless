@@ -2,6 +2,8 @@ use std::ffi::{CString, c_void};
 use std::mem::{offset_of, size_of};
 use std::process::Command;
 use std::ptr;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -76,6 +78,8 @@ int main(void) {{
 
     CHECK(sizeof(BottomlessOpenConfig) == {s_open});
     CHECK(offsetof(BottomlessOpenConfig, data_dir) == {o_open_data});
+    CHECK(offsetof(BottomlessOpenConfig, app_group_container_dir) == {o_open_container});
+    CHECK(offsetof(BottomlessOpenConfig, keychain_access_group) == {o_open_kc_group});
     CHECK(offsetof(BottomlessOpenConfig, read_only) == {o_open_ro});
 
     CHECK(sizeof(BottomlessCacheHooks) == {s_hooks});
@@ -110,6 +114,8 @@ int main(void) {{
         o_buf_cap = offset_of!(BottomlessByteBuf, cap),
         s_open = size_of::<BottomlessOpenConfig>(),
         o_open_data = offset_of!(BottomlessOpenConfig, data_dir),
+        o_open_container = offset_of!(BottomlessOpenConfig, app_group_container_dir),
+        o_open_kc_group = offset_of!(BottomlessOpenConfig, keychain_access_group),
         o_open_ro = offset_of!(BottomlessOpenConfig, read_only),
         s_hooks = size_of::<BottomlessCacheHooks>(),
         o_hooks_ud = offset_of!(BottomlessCacheHooks, user_data),
@@ -188,25 +194,20 @@ fn full_c_abi_round_trip_lifecycle() {
     assert_eq!(unsafe { bottomless_probe_data_dir(data_c.as_ptr()) }, 0);
     assert!(!data_dir.join("volume.lock").exists());
 
-    // 3. Open session via test helper
-    let remote_c = CString::new(remote_dir.to_str().unwrap()).unwrap();
-    let vol_c = CString::new("ffi-vol").unwrap();
-    let vol_id_c = CString::new(init.volume_id.to_string()).unwrap();
-    let mut session: *mut BottomlessSession = ptr::null_mut();
-    let open_rc = unsafe {
-        bottomless_session_open_local_for_test(
-            data_c.as_ptr(),
-            remote_c.as_ptr(),
-            vol_c.as_ptr(),
-            vol_id_c.as_ptr(),
-            master_key.as_bytes().as_ptr(),
-            ptr::null(),
+    // 3. Open session via pure-Rust test helper (zero test C symbols exported in staticlib)
+    let session = BottomlessSession::into_raw(Arc::new(
+        BottomlessSession::open_local_for_test(
+            &data_dir,
+            &remote_dir,
+            "ffi-vol".into(),
+            init.volume_id,
+            master_key,
+            None,
             false,
-            ptr::null(),
-            &raw mut session,
+            OwnedCacheHooks::default(),
         )
-    };
-    assert_eq!(open_rc, 0);
+        .unwrap(),
+    ));
     assert!(!session.is_null());
     assert!(!unsafe { bottomless_session_is_fenced(session) });
     assert!(!unsafe { bottomless_session_is_readonly(session) });
@@ -376,7 +377,7 @@ fn full_c_abi_round_trip_lifecycle() {
             remote_for_pack,
             bottomless_core::packer::PackerConfig::for_data_dir(&data_dir),
         );
-        sess_ref.remote_rt.block_on(packer.flush()).unwrap();
+        sess_ref.remote_rt_handle.block_on(packer.flush()).unwrap();
         let evictor = vfs.evictor().unwrap();
         for ext in vfs
             .meta_store()
@@ -621,5 +622,324 @@ fn full_c_abi_round_trip_lifecycle() {
             status_cb,
         );
     }
+    assert_eq!(ctx_rx.recv_timeout(Duration::from_secs(15)).unwrap(), 0);
+}
+
+#[test]
+fn fenced_session_allows_draining_fence_write_then_returns_erofs_after_downgrade() {
+    let tmp = TempDir::new().unwrap();
+    let remote_dir = tmp.path().join("remote");
+    std::fs::create_dir_all(&remote_dir).unwrap();
+    let data_dir = tmp.path().join("data");
+    let config_dir = tmp.path().join("config");
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let remote = OpenDalRemoteStore::from_fs(&remote_dir).unwrap();
+    let ks = InMemoryKeyStore::new();
+    let clock = SystemClock::new();
+    let init = rt
+        .block_on(init_volume(
+            InitOptions {
+                name: "fence-vol".into(),
+                remote_uri: format!("file://{}", remote_dir.display()),
+                config_dir: Some(config_dir),
+                data_dir: Some(data_dir.clone()),
+                case_policy: CasePolicy::Sensitive,
+                allow_spotlight: false,
+                key_store_config: KeyStoreConfig::Env,
+                s3_endpoint: None,
+                s3_region: None,
+                gdrive_account: None,
+            },
+            &remote,
+            Some(&ks),
+            &clock,
+        ))
+        .unwrap();
+    let master_key = MasterKey::from_recovery_key(&init.recovery_key).unwrap();
+
+    let session = BottomlessSession::into_raw(Arc::new(
+        BottomlessSession::open_local_for_test(
+            &data_dir,
+            &remote_dir,
+            "fence-vol".into(),
+            init.volume_id,
+            master_key,
+            None,
+            false,
+            OwnedCacheHooks::default(),
+        )
+        .unwrap(),
+    ));
+
+    let mut file_attr = BottomlessFileAttr::default();
+    assert_eq!(
+        unsafe {
+            bottomless_vfs_create(
+                session,
+                ROOT_INODE.0,
+                b"drain.bin".as_ptr(),
+                9,
+                0o644,
+                501,
+                20,
+                &raw mut file_attr,
+            )
+        },
+        0
+    );
+
+    let mut fh = 0u64;
+    assert_eq!(
+        unsafe {
+            bottomless_vfs_open(
+                session,
+                file_attr.inode,
+                bottomless_core::vfs::OpenFlags::READ
+                    .union(bottomless_core::vfs::OpenFlags::WRITE)
+                    .bits(),
+                &raw mut fh,
+                ptr::null_mut(),
+            )
+        },
+        0
+    );
+
+    // Simulate mid-session Lease fencing.
+    unsafe { (&*session).lease_fenced.store(true, Ordering::Release) };
+    assert!(unsafe { bottomless_session_is_fenced(session) });
+    assert!(unsafe { bottomless_session_is_readonly(session) });
+
+    // During DrainingFence, writes on an already-open writable handle MUST succeed locally
+    // so pre-fence dirty kernel pages drain to LocalVfs staging cleanly.
+    let mut written = 0u32;
+    assert_eq!(
+        unsafe {
+            bottomless_vfs_write(
+                session,
+                fh,
+                0,
+                b"pre-fence-dirty-pages".as_ptr(),
+                21,
+                true,
+                &raw mut written,
+                ptr::null_mut(),
+            )
+        },
+        0
+    );
+    assert_eq!(written, 21);
+
+    // Once downgraded to read-only, writes on the open handle MUST fail with EROFS.
+    assert_eq!(unsafe { bottomless_vfs_downgrade_readonly(session, fh) }, 0);
+    assert_eq!(
+        unsafe {
+            bottomless_vfs_write(
+                session,
+                fh,
+                21,
+                b"after-downgrade".as_ptr(),
+                15,
+                false,
+                &raw mut written,
+                ptr::null_mut(),
+            )
+        },
+        libc::EROFS
+    );
+
+    // Reads on the downgraded handle still succeed.
+    let mut read_buf = [0u8; 32];
+    let mut n = 0usize;
+    assert_eq!(
+        unsafe {
+            bottomless_vfs_try_read_inline_into(
+                session,
+                fh,
+                0,
+                read_buf.as_mut_ptr(),
+                read_buf.len(),
+                &raw mut n,
+            )
+        },
+        0
+    );
+    assert_eq!(&read_buf[..n], b"pre-fence-dirty-pages");
+
+    assert_eq!(unsafe { bottomless_vfs_release(session, fh) }, 0);
+
+    let (ctx_tx, ctx_rx) = mpsc::channel::<i32>();
+    unsafe {
+        bottomless_session_close_async(
+            session,
+            Box::into_raw(Box::new(ctx_tx)).cast::<c_void>(),
+            status_cb,
+        );
+    }
+    assert_eq!(ctx_rx.recv_timeout(Duration::from_secs(15)).unwrap(), 0);
+}
+
+#[test]
+fn close_async_completes_cleanly_with_in_flight_read_cold_async() {
+    let tmp = TempDir::new().unwrap();
+    let remote_dir = tmp.path().join("remote");
+    std::fs::create_dir_all(&remote_dir).unwrap();
+    let data_dir = tmp.path().join("data");
+    let config_dir = tmp.path().join("config");
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let remote = OpenDalRemoteStore::from_fs(&remote_dir).unwrap();
+    let ks = InMemoryKeyStore::new();
+    let clock = SystemClock::new();
+    let init = rt
+        .block_on(init_volume(
+            InitOptions {
+                name: "inflight-vol".into(),
+                remote_uri: format!("file://{}", remote_dir.display()),
+                config_dir: Some(config_dir),
+                data_dir: Some(data_dir.clone()),
+                case_policy: CasePolicy::Sensitive,
+                allow_spotlight: false,
+                key_store_config: KeyStoreConfig::Env,
+                s3_endpoint: None,
+                s3_region: None,
+                gdrive_account: None,
+            },
+            &remote,
+            Some(&ks),
+            &clock,
+        ))
+        .unwrap();
+    let master_key = MasterKey::from_recovery_key(&init.recovery_key).unwrap();
+
+    let session = BottomlessSession::into_raw(Arc::new(
+        BottomlessSession::open_local_for_test(
+            &data_dir,
+            &remote_dir,
+            "inflight-vol".into(),
+            init.volume_id,
+            master_key,
+            None,
+            false,
+            OwnedCacheHooks::default(),
+        )
+        .unwrap(),
+    ));
+
+    let mut file_attr = BottomlessFileAttr::default();
+    assert_eq!(
+        unsafe {
+            bottomless_vfs_create(
+                session,
+                ROOT_INODE.0,
+                b"cold.bin".as_ptr(),
+                8,
+                0o644,
+                501,
+                20,
+                &raw mut file_attr,
+            )
+        },
+        0
+    );
+    let mut fh = 0u64;
+    assert_eq!(
+        unsafe {
+            bottomless_vfs_open(
+                session,
+                file_attr.inode,
+                bottomless_core::vfs::OpenFlags::READ
+                    .union(bottomless_core::vfs::OpenFlags::WRITE)
+                    .bits(),
+                &raw mut fh,
+                ptr::null_mut(),
+            )
+        },
+        0
+    );
+    let payload: Vec<u8> = (0..16_384).map(|i| (i % 241) as u8).collect();
+    let mut written = 0u32;
+    assert_eq!(
+        unsafe {
+            bottomless_vfs_write(
+                session,
+                fh,
+                0,
+                payload.as_ptr(),
+                payload.len(),
+                false,
+                &raw mut written,
+                ptr::null_mut(),
+            )
+        },
+        0
+    );
+    assert_eq!(unsafe { bottomless_vfs_release(session, fh) }, 0);
+
+    // Pack and evict so `read_cold_async` must Hydrate from remote.
+    {
+        let sess_ref = unsafe { &*session };
+        let vfs = sess_ref.vfs.clone();
+        let remote_for_pack = Arc::new(OpenDalRemoteStore::from_fs(&remote_dir).unwrap());
+        let packer = bottomless_core::packer::Packer::new(
+            vfs.clone(),
+            remote_for_pack,
+            bottomless_core::packer::PackerConfig::for_data_dir(&data_dir),
+        );
+        sess_ref.remote_rt_handle.block_on(packer.flush()).unwrap();
+        let evictor = vfs.evictor().unwrap();
+        for ext in vfs
+            .meta_store()
+            .read_extents(bottomless_core::vfs::InodeId(file_attr.inode))
+            .unwrap()
+        {
+            if let Some(cid) = ext.chunk_id {
+                evictor.evict_chunk(cid).unwrap();
+            }
+        }
+    }
+
+    let mut ro_fh = 0u64;
+    assert_eq!(
+        unsafe {
+            bottomless_vfs_open(
+                session,
+                file_attr.inode,
+                bottomless_core::vfs::OpenFlags::READ.bits(),
+                &raw mut ro_fh,
+                ptr::null_mut(),
+            )
+        },
+        0
+    );
+
+    // Fire `read_cold_async` and immediately race `close_async` without waiting for read first.
+    let (rtx, rrx) = mpsc::channel::<(i32, Vec<u8>)>();
+    let (ctx_tx, ctx_rx) = mpsc::channel::<i32>();
+    unsafe {
+        bottomless_vfs_read_cold_async(
+            session,
+            ro_fh,
+            0,
+            payload.len() as u32,
+            Box::into_raw(Box::new(rtx)).cast::<c_void>(),
+            read_cb,
+        );
+        bottomless_session_close_async(
+            session,
+            Box::into_raw(Box::new(ctx_tx)).cast::<c_void>(),
+            status_cb,
+        );
+    }
+
+    let (cold_errno, cold_bytes) = rrx.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!(cold_errno, 0);
+    assert_eq!(cold_bytes, payload);
     assert_eq!(ctx_rx.recv_timeout(Duration::from_secs(15)).unwrap(), 0);
 }

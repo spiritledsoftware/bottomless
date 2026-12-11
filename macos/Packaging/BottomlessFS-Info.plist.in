@@ -39,7 +39,7 @@
         <key>FSActivateOptionSyntax</key>
         <dict>
             <key>shortOptions</key>
-            <string>v:b:n:g:o:m:</string>
+            <string>v:b:g:k:o:m:c:r:</string>
             <key>pathOptions</key>
             <dict>
                 <key>c</key>

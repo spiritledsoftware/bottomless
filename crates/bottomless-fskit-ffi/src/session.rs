@@ -4,26 +4,28 @@ use std::ffi::c_void;
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use parking_lot::Mutex;
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
+use zeroize::{Zeroize, Zeroizing};
 
 use bottomless_core::circuit_breaker::ProbeHandle;
 use bottomless_core::clock::SystemClock;
 use bottomless_core::config::{
     AppConfig, KeyStoreConfig, PlatformPaths, VolumeConfig, fskit_app_group_socket_path,
+    fskit_ipc_socket_path_in_container,
 };
-use bottomless_core::crypto::{MasterKey, VolumeKeys};
+use bottomless_core::crypto::{MasterKey, VolumeId, VolumeKeys};
 use bottomless_core::evictor::EvictorHandle;
 use bottomless_core::gc::{GcConfig, PackGc, PackGcHandle};
 use bottomless_core::ipc::{
     CancellationToken, IpcServer, IpcServerHandle, KernelCacheCallbacks, VolumeIpcHandler,
 };
 use bottomless_core::keystore::{
-    InMemoryKeyStore, KeyStore, OsKeychainKeyStore, RECOVERY_KEY_ENV_VAR,
+    InMemoryKeyStore, KeyStore, KeyStoreError, OsKeychainKeyStore, RECOVERY_KEY_ENV_VAR,
 };
 use bottomless_core::lease::{LeaseError, LeaseManager};
 use bottomless_core::local_vfs::{DEFAULT_SEAL_DEBOUNCE_NS, LocalVfs};
@@ -31,7 +33,7 @@ use bottomless_core::macos_sandbox::{BootstrapClient, BootstrapSecretPayload};
 use bottomless_core::manifest::{MANIFEST_REMOTE_PATH, VolumeManifest};
 use bottomless_core::packer::{Packer, PackerConfig, PackerHandle};
 use bottomless_core::pin::PinPropagatorHandle;
-use bottomless_core::remote::{BackendProfile, OpenDalRemoteStore, RemoteStore, S3StoreConfig};
+use bottomless_core::remote::{OpenDalRemoteStore, RemoteStore};
 use bottomless_core::replicator::{Replicator, ReplicatorConfig, ReplicatorHandle};
 use bottomless_core::space_manager::SpaceManagerConfig;
 use bottomless_core::vfs::{CasePolicy, InodeId, Vfs};
@@ -178,6 +180,8 @@ pub struct OpenParams {
     pub remote_dir_override: Option<PathBuf>,
     pub mountpoint: Option<PathBuf>,
     pub app_group_id: Option<String>,
+    pub app_group_container_dir: Option<PathBuf>,
+    pub keychain_access_group: Option<String>,
     pub bootstrap_socket_path: Option<PathBuf>,
     pub bootstrap_nonce: Option<String>,
     pub read_only: bool,
@@ -191,30 +195,102 @@ struct BgWriters {
     pack_gc_handle: PackGcHandle,
 }
 
-/// Live mounted Volume session held behind an opaque pointer by the FSKit `.appex`.
-pub struct BottomlessSession {
-    pub vfs: Arc<LocalVfs>,
-    pub remote_rt: tokio::runtime::Runtime,
-    pub io_attr_locks: Box<[Mutex<()>; IO_ATTR_LOCK_SHARDS]>,
-    pub read_only: bool,
-    pub lease_fenced: Arc<AtomicBool>,
-    pub case_policy: CasePolicy,
-    pub hooks: OwnedCacheHooks,
+struct SessionLifecycle {
     ipc_handle: Option<IpcServerHandle>,
     evictor_handle: Option<EvictorHandle>,
     pin_handle: Option<PinPropagatorHandle>,
     probe_handle: Option<ProbeHandle>,
     bg_writers: Option<BgWriters>,
     idle_stop_tx: Option<oneshot::Sender<()>>,
+    idle_handle: Option<tokio::task::JoinHandle<()>>,
     fence_stop_tx: Option<oneshot::Sender<()>>,
-    _volume_lock: VolumeLock,
+    fence_mon_handle: Option<tokio::task::JoinHandle<()>>,
+    remote_rt: tokio::runtime::Runtime,
+    volume_lock: VolumeLock,
+}
+
+/// RAII guard tracking an in-flight async FFI operation (`read_cold_async`, `synchronize_async`)
+/// so [`BottomlessSession::close`] can wait cleanly for completion before shutting down the
+/// Tokio runtime.
+pub struct InFlightOpGuard {
+    session: Arc<BottomlessSession>,
+}
+
+impl Drop for InFlightOpGuard {
+    fn drop(&mut self) {
+        if self.session.in_flight_ops.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.session.in_flight_notify.notify_waiters();
+        }
+    }
+}
+
+/// Live mounted Volume session held behind an opaque `Arc` raw pointer by the FSKit `.appex`.
+pub struct BottomlessSession {
+    pub vfs: Arc<LocalVfs>,
+    pub remote_rt_handle: tokio::runtime::Handle,
+    pub io_attr_locks: Box<[Mutex<()>; IO_ATTR_LOCK_SHARDS]>,
+    pub read_only: bool,
+    pub lease_fenced: Arc<AtomicBool>,
+    pub case_policy: CasePolicy,
+    pub hooks: OwnedCacheHooks,
+    in_flight_ops: AtomicUsize,
+    in_flight_notify: Notify,
+    lifecycle: Mutex<Option<SessionLifecycle>>,
 }
 
 impl BottomlessSession {
+    /// Convert an `Arc<BottomlessSession>` into an opaque C-ABI handle pointer.
+    pub fn into_raw(self: Arc<Self>) -> *mut Self {
+        Arc::into_raw(self).cast_mut()
+    }
+
+    /// Borrow a live C-ABI session pointer and clone an owned `Arc<BottomlessSession>` so async
+    /// tasks keep the allocation alive even if `bottomless_session_close_async` runs concurrently.
+    ///
+    /// # Safety
+    /// `ptr` must either be null or a live pointer previously returned by [`Self::into_raw`]
+    /// whose caller has not yet transferred ownership to `bottomless_session_close_async`.
+    pub unsafe fn clone_arc_from_raw(ptr: *const Self) -> Option<Arc<Self>> {
+        if ptr.is_null() {
+            return None;
+        }
+        // SAFETY: Caller guarantees `ptr` points to a live `Arc<BottomlessSession>`.
+        unsafe {
+            Arc::increment_strong_count(ptr);
+            Some(Arc::from_raw(ptr))
+        }
+    }
+
+    /// Reclaim ownership of a C-ABI session pointer created by [`Self::into_raw`].
+    ///
+    /// # Safety
+    /// `ptr` must either be null or a live pointer previously returned by [`Self::into_raw`],
+    /// and must never be used again after this call.
+    pub unsafe fn from_raw(ptr: *mut Self) -> Option<Arc<Self>> {
+        if ptr.is_null() {
+            return None;
+        }
+        // SAFETY: Caller transfers ownership of the `Arc` raw pointer.
+        Some(unsafe { Arc::from_raw(ptr) })
+    }
+
+    /// Register an in-flight async operation tied to this session.
+    pub fn track_in_flight(self: &Arc<Self>) -> InFlightOpGuard {
+        self.in_flight_ops.fetch_add(1, Ordering::AcqRel);
+        InFlightOpGuard {
+            session: Arc::clone(self),
+        }
+    }
+
     #[inline]
     pub fn io_attr_lock(&self, inode: InodeId) -> &Mutex<()> {
         let idx = ((inode.0.wrapping_mul(0x9e37_79b9_7f4a_7c15)) >> 58) as usize;
         &self.io_attr_locks[idx]
+    }
+
+    #[inline]
+    pub fn is_mount_readonly(&self) -> bool {
+        self.read_only
     }
 
     #[inline]
@@ -236,49 +312,101 @@ impl BottomlessSession {
                 let payload = BootstrapClient::exchange(sock, nonce).map_err(|_| libc::EACCES)?;
                 Some(payload)
             }
+            (Some(sock), None) => {
+                let payload =
+                    BootstrapClient::exchange_with_nonce_file(sock).map_err(|_| libc::EACCES)?;
+                Some(payload)
+            }
             _ => None,
         };
 
-        let effective_config_path = params
-            .config_path
-            .clone()
-            .or_else(|| bootstrap.as_ref().and_then(|b| b.config_path.clone()))
-            .or_else(|| {
-                PlatformPaths::resolve(None, None)
-                    .ok()
-                    .map(|p| p.config_file())
-            })
-            .ok_or(libc::ENOENT)?;
-
-        let app_cfg = AppConfig::load(&effective_config_path).map_err(|_| libc::EIO)?;
-        let (volume_name, vol_cfg) = resolve_volume_config(
-            &app_cfg,
-            params
+        let (volume_name, vol_cfg) = if let Some(json) = bootstrap
+            .as_ref()
+            .and_then(|b| b.volume_config_json.as_ref())
+        {
+            let vol_cfg: VolumeConfig = serde_json::from_str(json).map_err(|_| libc::EINVAL)?;
+            let name = params
                 .volume_name
-                .as_deref()
-                .or_else(|| bootstrap.as_ref().and_then(|b| b.volume_name.as_deref())),
-            &params.data_dir,
-        )
-        .ok_or(libc::ENOENT)?;
+                .clone()
+                .or_else(|| bootstrap.as_ref().and_then(|b| b.volume_name.clone()))
+                .or_else(|| {
+                    params
+                        .data_dir
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .map(str::to_owned)
+                })
+                .ok_or(libc::EINVAL)?;
+            (name, vol_cfg)
+        } else {
+            let effective_config_path = params
+                .config_path
+                .clone()
+                .or_else(|| bootstrap.as_ref().and_then(|b| b.config_path.clone()))
+                .or_else(|| {
+                    PlatformPaths::resolve(None, None)
+                        .ok()
+                        .map(|p| p.config_file())
+                })
+                .ok_or(libc::ENOENT)?;
 
+            let app_cfg = AppConfig::load(&effective_config_path).map_err(|_| libc::EIO)?;
+            resolve_volume_config(
+                &app_cfg,
+                params
+                    .volume_name
+                    .as_deref()
+                    .or_else(|| bootstrap.as_ref().and_then(|b| b.volume_name.as_deref())),
+                &params.data_dir,
+            )
+            .ok_or(libc::ENOENT)?
+        };
+
+        let kc_group = params
+            .keychain_access_group
+            .as_deref()
+            .or(params.app_group_id.as_deref());
         let keystore =
-            build_session_keystore(&vol_cfg, params.app_group_id.as_deref(), bootstrap.as_ref())?;
+            build_session_keystore(&vol_cfg, &volume_name, kc_group, bootstrap.as_ref())?;
         let master_key = load_master_key(&vol_cfg, keystore.as_ref(), bootstrap.as_ref())?;
         let keys = VolumeKeys::derive(&master_key, &vol_cfg.volume_id);
 
-        let remote = Arc::new(build_remote_store(
-            &vol_cfg,
-            &volume_name,
-            params.remote_dir_override.as_deref(),
-            keystore.as_ref(),
-            bootstrap.as_ref(),
-        )?);
+        let remote = Arc::new(
+            OpenDalRemoteStore::from_config_with_s3_overrides(
+                &vol_cfg,
+                &volume_name,
+                Some(keystore.as_ref()),
+                bootstrap
+                    .as_ref()
+                    .and_then(|b| b.s3_access_key_id.as_deref()),
+                bootstrap
+                    .as_ref()
+                    .and_then(|b| b.s3_secret_access_key.as_deref()),
+                bootstrap
+                    .as_ref()
+                    .and_then(|b| b.s3_session_token.as_deref()),
+                bootstrap.as_ref().and_then(|b| b.s3_region.as_deref()),
+                bootstrap.as_ref().and_then(|b| b.s3_endpoint.as_deref()),
+                params.remote_dir_override.as_deref(),
+            )
+            .map_err(|_| libc::EIO)?,
+        );
 
         let read_only = params.read_only || bootstrap.as_ref().is_some_and(|b| b.read_only);
         let mountpoint = params
             .mountpoint
             .or_else(|| bootstrap.as_ref().and_then(|b| b.mountpoint.clone()));
-        let ipc_socket_path = resolve_ipc_socket_path(params.app_group_id.as_deref(), &volume_name);
+        let (ipc_socket_path, ipc_required) =
+            if let Some(ref container_dir) = params.app_group_container_dir {
+                let path = fskit_ipc_socket_path_in_container(container_dir, &volume_name)
+                    .map_err(|_| libc::ENAMETOOLONG)?;
+                (Some(path), true)
+            } else {
+                (
+                    resolve_ipc_socket_path(params.app_group_id.as_deref(), &volume_name),
+                    false,
+                )
+            };
 
         Self::open_with_components(
             volume_lock,
@@ -289,6 +417,7 @@ impl BottomlessSession {
             remote,
             mountpoint,
             ipc_socket_path,
+            ipc_required,
             read_only,
             hooks,
         )
@@ -301,7 +430,7 @@ impl BottomlessSession {
         data_dir: &Path,
         remote_dir: &Path,
         volume_name: String,
-        volume_id: bottomless_core::crypto::VolumeId,
+        volume_id: VolumeId,
         master_key: MasterKey,
         ipc_socket_path: Option<PathBuf>,
         read_only: bool,
@@ -319,6 +448,7 @@ impl BottomlessSession {
             remote,
             None,
             ipc_socket_path,
+            false,
             read_only,
             hooks,
         )
@@ -329,11 +459,12 @@ impl BottomlessSession {
         volume_lock: VolumeLock,
         data_dir: &Path,
         volume_name: String,
-        volume_id: bottomless_core::crypto::VolumeId,
+        volume_id: VolumeId,
         keys: VolumeKeys,
         remote: Arc<OpenDalRemoteStore>,
         mountpoint: Option<PathBuf>,
         ipc_socket_path: Option<PathBuf>,
+        ipc_required: bool,
         requested_readonly: bool,
         hooks: OwnedCacheHooks,
     ) -> Result<Self, i32> {
@@ -415,184 +546,203 @@ impl BottomlessSession {
 
         let lease_fenced = lease_manager.fenced_flag();
 
-        let (probe_handle, evictor_handle, pin_handle, bg_writers, ipc_handle, idle_stop_tx, fence_stop_tx) =
-            remote_rt.block_on(async {
-                let probe_handle = circuit_breaker.as_ref().map(|cb| {
-                    let lm_probe = Arc::clone(&lease_manager);
-                    let auth_probe = auth_error_slot.clone();
-                    cb.clone().spawn_background_probe(move || {
-                        let lm = Arc::clone(&lm_probe);
-                        let auth = auth_probe.clone();
-                        async move {
-                            match lm.verify_lease_uncached().await {
-                                Ok(_) => {
-                                    if let Some(slot) = auth {
-                                        *slot.write() = None;
-                                    }
-                                    Ok(())
+        let (
+            probe_handle,
+            evictor_handle,
+            pin_handle,
+            bg_writers,
+            ipc_handle,
+            idle_stop_tx,
+            idle_handle,
+            fence_stop_tx,
+            fence_mon_handle,
+        ) = remote_rt.block_on(async {
+            let probe_handle = circuit_breaker.as_ref().map(|cb| {
+                let lm_probe = Arc::clone(&lease_manager);
+                let auth_probe = auth_error_slot.clone();
+                cb.clone().spawn_background_probe(move || {
+                    let lm = Arc::clone(&lm_probe);
+                    let auth = auth_probe.clone();
+                    async move {
+                        match lm.verify_lease_uncached().await {
+                            Ok(_) => {
+                                if let Some(slot) = auth {
+                                    *slot.write() = None;
                                 }
-                                Err(LeaseError::Remote(err)) => {
-                                    if let bottomless_core::remote::RemoteError::InvalidGrant(
-                                        ref msg,
-                                    ) = err
-                                        && let Some(slot) = auth
-                                    {
-                                        *slot.write() = Some(format!("invalid_grant: {msg}"));
-                                    }
-                                    Err(err)
-                                }
-                                Err(_) => Ok(()),
+                                Ok(())
                             }
+                            Err(LeaseError::Remote(err)) => {
+                                if let bottomless_core::remote::RemoteError::InvalidGrant(
+                                    ref msg,
+                                ) = err
+                                    && let Some(slot) = auth
+                                {
+                                    *slot.write() = Some(format!("invalid_grant: {msg}"));
+                                }
+                                Err(err)
+                            }
+                            Err(_) => Ok(()),
                         }
-                    })
-                });
+                    }
+                })
+            });
 
-                let evictor_handle = local_vfs.evictor().map(|ev| ev.spawn_background());
-                let pin_propagator = local_vfs.pin_propagator();
-                let pin_handle = Some(pin_propagator.clone().spawn_background());
+            let evictor_handle = local_vfs.evictor().map(|ev| ev.spawn_background());
+            let pin_propagator = local_vfs.pin_propagator();
+            let pin_handle = Some(pin_propagator.clone().spawn_background());
 
-                let (bg_writers, packer_for_ipc, replicator_for_ipc, gc_for_ipc) =
-                    if !effective_readonly {
-                        let replicator = Arc::new(Replicator::new(
-                            local_vfs.clone(),
-                            remote.clone(),
-                            Arc::clone(&lease_manager),
-                            ReplicatorConfig::default(),
-                        ));
-                        let mut packer = Packer::new(
-                            local_vfs.clone(),
-                            remote.clone(),
-                            PackerConfig::for_data_dir(data_dir),
-                        )
-                        .with_lease_manager(Arc::clone(&lease_manager))
-                        .with_pack_commit_notify(replicator.pack_commit_notifier());
-                        if let Some(ref cb) = circuit_breaker {
-                            packer = packer.with_circuit_breaker(Arc::clone(cb));
-                        }
-                        if let Some(ref auth) = auth_error_slot {
-                            packer = packer.with_auth_error(Arc::clone(auth));
-                        }
-                        let packer = Arc::new(packer);
-                        let mut pack_gc = PackGc::new(
-                            local_vfs.clone(),
-                            remote.clone(),
-                            Arc::clone(&lease_manager),
-                            Arc::clone(&replicator),
-                            GcConfig::default(),
-                        );
-                        if let Some(ref cb) = circuit_breaker {
-                            pack_gc = pack_gc.with_circuit_breaker(Arc::clone(cb));
-                        }
-                        if let Some(ref auth) = auth_error_slot {
-                            pack_gc = pack_gc.with_auth_error(Arc::clone(auth));
-                        }
-                        let pack_gc = Arc::new(pack_gc);
-
-                        let packer_handle = packer.clone().spawn_background();
-                        let replicator_handle = replicator.clone().spawn_background();
-                        let pack_gc_handle = pack_gc.clone().spawn_background();
-
-                        let p_ipc = Arc::clone(&packer);
-                        let r_ipc = Arc::clone(&replicator);
-                        let g_ipc = Arc::clone(&pack_gc);
-                        (
-                            Some(BgWriters {
-                                packer,
-                                packer_handle,
-                                replicator,
-                                replicator_handle,
-                                pack_gc_handle,
-                            }),
-                            Some(p_ipc),
-                            Some(r_ipc),
-                            Some(g_ipc),
-                        )
-                    } else {
-                        (None, None, None, None)
-                    };
-
-                let ipc_handle = if let Some(sock_path) = ipc_socket_path {
-                    let mut handler = VolumeIpcHandler::new(
-                        volume_name,
-                        mountpoint,
-                        effective_readonly,
+            let (bg_writers, packer_for_ipc, replicator_for_ipc, gc_for_ipc) =
+                if !effective_readonly {
+                    let replicator = Arc::new(Replicator::new(
                         local_vfs.clone(),
-                        pin_propagator,
-                        packer_for_ipc,
-                        Some(Arc::clone(&lease_manager)),
-                        None,
+                        remote.clone(),
+                        Arc::clone(&lease_manager),
+                        ReplicatorConfig::default(),
+                    ));
+                    let mut packer = Packer::new(
+                        local_vfs.clone(),
+                        remote.clone(),
+                        PackerConfig::for_data_dir(data_dir),
                     )
-                    .with_kernel_cache(Arc::new(FfiKernelCacheCallbacks { hooks }));
-                    if let Some(rep) = replicator_for_ipc {
-                        handler = handler.with_replicator(rep);
+                    .with_lease_manager(Arc::clone(&lease_manager))
+                    .with_pack_commit_notify(replicator.pack_commit_notifier());
+                    if let Some(ref cb) = circuit_breaker {
+                        packer = packer.with_circuit_breaker(Arc::clone(cb));
                     }
-                    if let Some(gc) = gc_for_ipc {
-                        handler = handler.with_pack_gc(gc);
+                    if let Some(ref auth) = auth_error_slot {
+                        packer = packer.with_auth_error(Arc::clone(auth));
                     }
-                    IpcServer::bind(&sock_path, Arc::new(handler)).ok()
+                    let packer = Arc::new(packer);
+                    let mut pack_gc = PackGc::new(
+                        local_vfs.clone(),
+                        remote.clone(),
+                        Arc::clone(&lease_manager),
+                        Arc::clone(&replicator),
+                        GcConfig::default(),
+                    );
+                    if let Some(ref cb) = circuit_breaker {
+                        pack_gc = pack_gc.with_circuit_breaker(Arc::clone(cb));
+                    }
+                    if let Some(ref auth) = auth_error_slot {
+                        pack_gc = pack_gc.with_auth_error(Arc::clone(auth));
+                    }
+                    let pack_gc = Arc::new(pack_gc);
+
+                    let packer_handle = packer.clone().spawn_background();
+                    let replicator_handle = replicator.clone().spawn_background();
+                    let pack_gc_handle = pack_gc.clone().spawn_background();
+
+                    let p_ipc = Arc::clone(&packer);
+                    let r_ipc = Arc::clone(&replicator);
+                    let g_ipc = Arc::clone(&pack_gc);
+                    (
+                        Some(BgWriters {
+                            packer,
+                            packer_handle,
+                            replicator,
+                            replicator_handle,
+                            pack_gc_handle,
+                        }),
+                        Some(p_ipc),
+                        Some(r_ipc),
+                        Some(g_ipc),
+                    )
                 } else {
-                    None
+                    (None, None, None, None)
                 };
 
-                // Periodic 10s writeback-idle push + seal_idle_staged task (ADR-0010).
-                let (idle_stop_tx, mut idle_stop_rx) = oneshot::channel::<()>();
-                if !effective_readonly {
-                    let vfs_idle = local_vfs.clone();
-                    let fenced_idle = lease_fenced.clone();
-                    tokio::spawn(async move {
-                        let mut interval = tokio::time::interval(WRITEBACK_IDLE_INTERVAL);
-                        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                        interval.tick().await;
-                        loop {
-                            tokio::select! {
-                                _ = &mut idle_stop_rx => break,
-                                _ = interval.tick() => {
-                                    if fenced_idle.load(Ordering::Acquire) {
-                                        break;
-                                    }
-                                    let _ = tokio::task::spawn_blocking(move || hooks.call_push_all_dirty()).await;
-                                    let vfs_seal = vfs_idle.clone();
-                                    let _ = tokio::task::spawn_blocking(move || {
-                                        let _ = vfs_seal.seal_idle_staged(WRITEBACK_IDLE_NS);
-                                    }).await;
-                                }
-                            }
-                        }
-                    });
-                }
-
-                // Lease fencing monitor: calls `hooks.on_lease_fenced` once on false -> true transition.
-                let (fence_stop_tx, mut fence_stop_rx) = oneshot::channel::<()>();
-                if !effective_readonly {
-                    let fenced_mon = lease_fenced.clone();
-                    tokio::spawn(async move {
-                        let mut interval = tokio::time::interval(FENCE_MONITOR_INTERVAL);
-                        loop {
-                            tokio::select! {
-                                _ = &mut fence_stop_rx => break,
-                                _ = interval.tick() => {
-                                    if fenced_mon.load(Ordering::Acquire) {
-                                        let _ = tokio::task::spawn_blocking(move || {
-                                            hooks.call_on_lease_fenced();
-                                        }).await;
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    });
-                }
-
-                (
-                    probe_handle,
-                    evictor_handle,
-                    pin_handle,
-                    bg_writers,
-                    ipc_handle,
-                    Some(idle_stop_tx),
-                    Some(fence_stop_tx),
+            let ipc_handle = if let Some(sock_path) = ipc_socket_path {
+                let mut handler = VolumeIpcHandler::new(
+                    volume_name,
+                    mountpoint,
+                    effective_readonly,
+                    local_vfs.clone(),
+                    pin_propagator,
+                    packer_for_ipc,
+                    Some(Arc::clone(&lease_manager)),
+                    None,
                 )
-            });
+                .with_kernel_cache(Arc::new(FfiKernelCacheCallbacks { hooks }));
+                if let Some(rep) = replicator_for_ipc {
+                    handler = handler.with_replicator(rep);
+                }
+                if let Some(gc) = gc_for_ipc {
+                    handler = handler.with_pack_gc(gc);
+                }
+                match IpcServer::bind(&sock_path, Arc::new(handler)) {
+                    Ok(h) => Some(h),
+                    Err(_) if ipc_required => return Err(libc::EIO),
+                    Err(_) => None,
+                }
+            } else {
+                None
+            };
+
+            // Periodic 10s writeback-idle push + seal_idle_staged task (ADR-0010).
+            let (idle_stop_tx, mut idle_stop_rx) = oneshot::channel::<()>();
+            let idle_handle = if !effective_readonly {
+                let vfs_idle = local_vfs.clone();
+                let fenced_idle = lease_fenced.clone();
+                Some(tokio::spawn(async move {
+                    let mut interval = tokio::time::interval(WRITEBACK_IDLE_INTERVAL);
+                    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                    interval.tick().await;
+                    loop {
+                        tokio::select! {
+                            _ = &mut idle_stop_rx => break,
+                            _ = interval.tick() => {
+                                if fenced_idle.load(Ordering::Acquire) {
+                                    break;
+                                }
+                                let _ = tokio::task::spawn_blocking(move || hooks.call_push_all_dirty()).await;
+                                let vfs_seal = vfs_idle.clone();
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    let _ = vfs_seal.seal_idle_staged(WRITEBACK_IDLE_NS);
+                                }).await;
+                            }
+                        }
+                    }
+                }))
+            } else {
+                None
+            };
+
+            // Lease fencing monitor: calls `hooks.on_lease_fenced` once on false -> true transition.
+            let (fence_stop_tx, mut fence_stop_rx) = oneshot::channel::<()>();
+            let fence_mon_handle = if !effective_readonly {
+                let fenced_mon = lease_fenced.clone();
+                Some(tokio::spawn(async move {
+                    let mut interval = tokio::time::interval(FENCE_MONITOR_INTERVAL);
+                    loop {
+                        tokio::select! {
+                            _ = &mut fence_stop_rx => break,
+                            _ = interval.tick() => {
+                                if fenced_mon.load(Ordering::Acquire) {
+                                    let _ = tokio::task::spawn_blocking(move || {
+                                        hooks.call_on_lease_fenced();
+                                    }).await;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }))
+            } else {
+                None
+            };
+
+            Ok((
+                probe_handle,
+                evictor_handle,
+                pin_handle,
+                bg_writers,
+                ipc_handle,
+                Some(idle_stop_tx),
+                idle_handle,
+                Some(fence_stop_tx),
+                fence_mon_handle,
+            ))
+        })?;
 
         let io_attr_locks: Box<[Mutex<()>; IO_ATTR_LOCK_SHARDS]> = (0..IO_ATTR_LOCK_SHARDS)
             .map(|_| Mutex::new(()))
@@ -601,31 +751,47 @@ impl BottomlessSession {
             .try_into()
             .expect("exact IO_ATTR_LOCK_SHARDS length");
 
+        let remote_rt_handle = remote_rt.handle().clone();
+
         Ok(Self {
             vfs: local_vfs,
-            remote_rt,
+            remote_rt_handle,
             io_attr_locks,
             read_only: effective_readonly,
             lease_fenced,
             case_policy,
             hooks,
-            ipc_handle,
-            evictor_handle,
-            pin_handle,
-            probe_handle,
-            bg_writers,
-            idle_stop_tx,
-            fence_stop_tx,
-            _volume_lock: volume_lock,
+            in_flight_ops: AtomicUsize::new(0),
+            in_flight_notify: Notify::new(),
+            lifecycle: Mutex::new(Some(SessionLifecycle {
+                ipc_handle,
+                evictor_handle,
+                pin_handle,
+                probe_handle,
+                bg_writers,
+                idle_stop_tx,
+                idle_handle,
+                fence_stop_tx,
+                fence_mon_handle,
+                remote_rt,
+                volume_lock,
+            })),
         })
     }
 
     /// Cleanly flush and shut down all background tasks, IPC server, runtime, and Volume lock.
-    pub fn close(mut self) -> i32 {
-        if let Some(tx) = self.idle_stop_tx.take() {
+    ///
+    /// Releases `VolumeLock` before returning so the caller can invoke the completion callback
+    /// and drop the final `Arc` without racing against a subsequent re-mount.
+    pub fn close(&self) -> i32 {
+        let Some(mut lc) = self.lifecycle.lock().take() else {
+            return 0;
+        };
+
+        if let Some(tx) = lc.idle_stop_tx.take() {
             let _ = tx.send(());
         }
-        if let Some(tx) = self.fence_stop_tx.take() {
+        if let Some(tx) = lc.fence_stop_tx.take() {
             let _ = tx.send(());
         }
 
@@ -633,14 +799,20 @@ impl BottomlessSession {
         let is_writable = !self.read_only && !self.is_fenced();
         let hooks = self.hooks;
 
-        self.remote_rt.block_on(async {
-            if let Some(ipc) = self.ipc_handle.take() {
+        lc.remote_rt.block_on(async {
+            if let Some(ipc) = lc.ipc_handle.take() {
                 ipc.shutdown().await;
             }
-            if let Some(pin) = self.pin_handle.take() {
+            if let Some(h) = lc.idle_handle.take() {
+                let _ = h.await;
+            }
+            if let Some(h) = lc.fence_mon_handle.take() {
+                let _ = h.await;
+            }
+            if let Some(pin) = lc.pin_handle.take() {
                 pin.shutdown().await;
             }
-            if let Some(bg) = self.bg_writers.take() {
+            if let Some(bg) = lc.bg_writers.take() {
                 bg.pack_gc_handle.shutdown().await;
                 if is_writable {
                     let _ = tokio::task::spawn_blocking(move || hooks.call_push_all_dirty()).await;
@@ -654,16 +826,71 @@ impl BottomlessSession {
                 bg.packer_handle.shutdown().await;
                 bg.replicator_handle.shutdown().await;
             }
-            if let Some(ev) = self.evictor_handle.take() {
+            if let Some(ev) = lc.evictor_handle.take() {
                 ev.shutdown().await;
             }
-            if let Some(probe) = self.probe_handle.take() {
+            if let Some(probe) = lc.probe_handle.take() {
                 probe.shutdown().await;
             }
+
+            // Wait cleanly for any in-flight `read_cold_async` / `synchronize_async` tasks.
+            let _ = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let notified = self.in_flight_notify.notified();
+                    if self.in_flight_ops.load(Ordering::Acquire) == 0 {
+                        break;
+                    }
+                    notified.await;
+                }
+            })
+            .await;
         });
 
-        drop(self);
+        lc.remote_rt.shutdown_timeout(Duration::from_secs(5));
+        drop(lc.volume_lock);
         close_errno
+    }
+}
+
+/// Layered [`KeyStore`] placing ephemeral bootstrap overrides in front of a persistent fallback
+/// (`DataProtectionKeyStore` or `OsKeychainKeyStore`) so mixed-tier Volumes (e.g., `Keyfile`
+/// master key + Keychain Google Drive OAuth) resolve both credentials seamlessly.
+struct OverlayKeyStore {
+    primary: InMemoryKeyStore,
+    fallback: Box<dyn KeyStore>,
+}
+
+impl KeyStore for OverlayKeyStore {
+    fn store_master_key(&self, volume_id: &VolumeId, key: &MasterKey) -> Result<(), KeyStoreError> {
+        self.primary.store_master_key(volume_id, key)
+    }
+
+    fn load_master_key(&self, volume_id: &VolumeId) -> Result<MasterKey, KeyStoreError> {
+        match self.primary.load_master_key(volume_id) {
+            Ok(key) => Ok(key),
+            Err(KeyStoreError::NotFound(_)) => self.fallback.load_master_key(volume_id),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn delete_master_key(&self, volume_id: &VolumeId) -> Result<(), KeyStoreError> {
+        self.primary.delete_master_key(volume_id)
+    }
+
+    fn store_secret(&self, account: &str, secret: &str) -> Result<(), KeyStoreError> {
+        self.primary.store_secret(account, secret)
+    }
+
+    fn load_secret(&self, account: &str) -> Result<String, KeyStoreError> {
+        match self.primary.load_secret(account) {
+            Ok(secret) => Ok(secret),
+            Err(KeyStoreError::SecretNotFound(_)) => self.fallback.load_secret(account),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn delete_secret(&self, account: &str) -> Result<(), KeyStoreError> {
+        self.primary.delete_secret(account)
     }
 }
 
@@ -688,49 +915,74 @@ fn resolve_volume_config(
     None
 }
 
+fn decode_hex_master_key(hex_key: &str) -> Result<MasterKey, i32> {
+    let mut raw = hex::decode(hex_key.trim()).map_err(|_| libc::EINVAL)?;
+    if raw.len() != 32 {
+        raw.zeroize();
+        return Err(libc::EINVAL);
+    }
+    let mut arr = [0u8; 32];
+    arr.copy_from_slice(&raw);
+    raw.zeroize();
+    let mk = MasterKey::from_bytes(arr);
+    arr.zeroize();
+    Ok(mk)
+}
+
 fn build_session_keystore(
     vol_cfg: &VolumeConfig,
-    app_group_id: Option<&str>,
+    volume_name: &str,
+    keychain_access_group: Option<&str>,
     bootstrap: Option<&BootstrapSecretPayload>,
 ) -> Result<Box<dyn KeyStore>, i32> {
+    let fallback: Box<dyn KeyStore> = {
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(group_id) = keychain_access_group {
+                Box::new(bottomless_core::macos_sandbox::DataProtectionKeyStore::new(
+                    group_id,
+                ))
+            } else {
+                match &vol_cfg.key_store {
+                    KeyStoreConfig::Keychain => Box::new(OsKeychainKeyStore::new()),
+                    KeyStoreConfig::Keyfile { .. } | KeyStoreConfig::Env => {
+                        Box::new(InMemoryKeyStore::new())
+                    }
+                }
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = keychain_access_group;
+            match &vol_cfg.key_store {
+                KeyStoreConfig::Keychain => Box::new(OsKeychainKeyStore::new()),
+                KeyStoreConfig::Keyfile { .. } | KeyStoreConfig::Env => {
+                    Box::new(InMemoryKeyStore::new())
+                }
+            }
+        }
+    };
+
     if let Some(payload) = bootstrap
         && (payload.master_key_hex.is_some() || payload.gdrive_creds_json.is_some())
     {
-        let mem = InMemoryKeyStore::new();
+        let primary = InMemoryKeyStore::new();
         if let Some(ref hex_key) = payload.master_key_hex {
-            let raw = hex::decode(hex_key.trim()).map_err(|_| libc::EINVAL)?;
-            let arr: [u8; 32] = raw.try_into().map_err(|_| libc::EINVAL)?;
-            let mk = MasterKey::from_bytes(arr);
-            let _ = mem.store_master_key(&vol_cfg.volume_id, &mk);
+            let mk = decode_hex_master_key(hex_key)?;
+            let _ = primary.store_master_key(&vol_cfg.volume_id, &mk);
         }
         if let Some(ref gdrive_json) = payload.gdrive_creds_json {
-            let acct = vol_cfg.gdrive_account.as_deref().unwrap_or("default");
-            let account_key = if acct.starts_with("gdrive:") {
-                acct.to_owned()
-            } else {
-                format!("gdrive:{acct}")
-            };
-            let _ = mem.store_secret(&account_key, gdrive_json);
+            let account_key = OpenDalRemoteStore::resolve_gdrive_keystore_account(
+                &vol_cfg.remote_uri,
+                vol_cfg.gdrive_account.as_deref(),
+                Some(volume_name),
+            );
+            let _ = primary.store_secret(&account_key, gdrive_json);
         }
-        return Ok(Box::new(mem));
+        return Ok(Box::new(OverlayKeyStore { primary, fallback }));
     }
 
-    match &vol_cfg.key_store {
-        KeyStoreConfig::Keychain => {
-            #[cfg(target_os = "macos")]
-            if let Some(group_id) = app_group_id {
-                return Ok(Box::new(
-                    bottomless_core::macos_sandbox::DataProtectionKeyStore::new(group_id),
-                ));
-            }
-            #[cfg(not(target_os = "macos"))]
-            let _ = app_group_id;
-            Ok(Box::new(OsKeychainKeyStore::new()))
-        }
-        KeyStoreConfig::Keyfile { .. } | KeyStoreConfig::Env => {
-            Ok(Box::new(InMemoryKeyStore::new()))
-        }
-    }
+    Ok(fallback)
 }
 
 fn load_master_key(
@@ -741,63 +993,16 @@ fn load_master_key(
     if let Some(payload) = bootstrap
         && let Some(ref hex_key) = payload.master_key_hex
     {
-        let raw = hex::decode(hex_key.trim()).map_err(|_| libc::EINVAL)?;
-        let arr: [u8; 32] = raw.try_into().map_err(|_| libc::EINVAL)?;
-        return Ok(MasterKey::from_bytes(arr));
+        return decode_hex_master_key(hex_key);
     }
     if let Ok(key) = keystore.load_master_key(&vol_cfg.volume_id) {
         return Ok(key);
     }
     if let Ok(recovery) = std::env::var(RECOVERY_KEY_ENV_VAR) {
+        let recovery = Zeroizing::new(recovery);
         return MasterKey::from_recovery_key(recovery.trim()).map_err(|_| libc::EACCES);
     }
     Err(libc::EACCES)
-}
-
-fn build_remote_store(
-    vol_cfg: &VolumeConfig,
-    volume_name: &str,
-    remote_dir_override: Option<&Path>,
-    keystore: &dyn KeyStore,
-    bootstrap: Option<&BootstrapSecretPayload>,
-) -> Result<OpenDalRemoteStore, i32> {
-    if let Some(dir) = remote_dir_override {
-        return OpenDalRemoteStore::from_fs(dir).map_err(|_| libc::EIO);
-    }
-    if let Some(payload) = bootstrap
-        && (payload.s3_access_key_id.is_some() || payload.s3_secret_access_key.is_some())
-        && (vol_cfg.remote_uri.starts_with("s3://") || vol_cfg.remote_uri.starts_with("b2://"))
-    {
-        let is_b2 = vol_cfg.remote_uri.starts_with("b2://");
-        let stripped = vol_cfg
-            .remote_uri
-            .strip_prefix(if is_b2 { "b2://" } else { "s3://" })
-            .unwrap_or("");
-        let (bucket, root) = match stripped.split_once('/') {
-            Some((b, r)) => (b.to_owned(), format!("/{}", r.trim_matches('/'))),
-            None => (stripped.to_owned(), "/".to_owned()),
-        };
-        let cfg = S3StoreConfig {
-            bucket,
-            root,
-            endpoint: vol_cfg.s3_endpoint.clone(),
-            region: vol_cfg.s3_region.clone(),
-            access_key_id: payload.s3_access_key_id.clone(),
-            secret_access_key: payload.s3_secret_access_key.clone(),
-            session_token: payload.s3_session_token.clone(),
-            profile: if is_b2 {
-                BackendProfile::B2
-            } else {
-                BackendProfile::S3
-            },
-            allow_anonymous: false,
-            disable_config_load: true,
-            custom_transport: None,
-        };
-        return OpenDalRemoteStore::from_s3_config(cfg).map_err(|_| libc::EIO);
-    }
-
-    OpenDalRemoteStore::from_config(vol_cfg, volume_name, Some(keystore)).map_err(|_| libc::EIO)
 }
 
 fn resolve_ipc_socket_path(app_group_id: Option<&str>, volume_name: &str) -> Option<PathBuf> {

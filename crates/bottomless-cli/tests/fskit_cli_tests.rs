@@ -220,11 +220,9 @@ fn build_fskit_mount_args_matches_contract_and_never_leaks_secrets() {
             "/Users/alice/Library/Application Support/bottomless/config.toml",
         ),
         app_group_id: "TEAM123456.bottomless".to_string(),
+        keychain_group: "TEAM123456.bottomless.keychain".to_string(),
         file_remote_dir: remote_dir,
-        bootstrap: Some((
-            "deadbeef".to_string(),
-            "0123456789abcdef0123456789abcdef".to_string(),
-        )),
+        bootstrap_id: Some("deadbeef".to_string()),
         read_only: true,
     };
 
@@ -238,10 +236,15 @@ fn build_fskit_mount_args_matches_contract_and_never_leaks_secrets() {
     assert!(tokens.contains(&"v=dev"));
     assert!(tokens.contains(&"c=/Users/alice/Library/Application Support/bottomless/config.toml"));
     assert!(tokens.contains(&"g=TEAM123456.bottomless"));
+    assert!(tokens.contains(&"k=TEAM123456.bottomless.keychain"));
     assert!(tokens.contains(&"m=/Users/alice/bottomless/dev"));
     assert!(tokens.contains(&"r=/Users/alice/remotes/dev"));
     assert!(tokens.contains(&"b=deadbeef"));
-    assert!(tokens.contains(&"n=0123456789abcdef0123456789abcdef"));
+    assert!(
+        !tokens.iter().any(|t| t.starts_with("n=")),
+        "bootstrap nonce must never appear in mount -F argv (ADR-0011): {:?}",
+        args
+    );
     assert!(tokens.contains(&"rdonly"));
     assert_eq!(
         args[5],
@@ -249,7 +252,7 @@ fn build_fskit_mount_args_matches_contract_and_never_leaks_secrets() {
     );
     assert_eq!(args[6], "/Users/alice/bottomless/dev");
 
-    // Verify no secret-key field names ever appear in mount argv.
+    // Verify no secret-key field names or nonce tokens ever appear in mount argv.
     let joined = args.join(" ");
     for forbidden in [
         "bkey1",
@@ -257,6 +260,7 @@ fn build_fskit_mount_args_matches_contract_and_never_leaks_secrets() {
         "master_key",
         "refresh_token",
         "passphrase",
+        "n=",
     ] {
         assert!(
             !joined.contains(forbidden),
@@ -271,14 +275,16 @@ fn build_fskit_mount_args_matches_contract_and_never_leaks_secrets() {
         mountpoint: PathBuf::from("/tmp/mnt"),
         config_path: PathBuf::from("/tmp/config.toml"),
         app_group_id: "TEAM123456.bottomless".to_string(),
+        keychain_group: "TEAM123456.bottomless".to_string(),
         file_remote_dir: None,
-        bootstrap: None,
+        bootstrap_id: None,
         read_only: false,
     };
     let min_args = build_fskit_mount_args(&minimal).unwrap();
     let min_tokens: Vec<&str> = min_args[4].split(',').collect();
     assert!(min_tokens.contains(&"v=cloud"));
     assert!(min_tokens.contains(&"g=TEAM123456.bottomless"));
+    assert!(min_tokens.contains(&"k=TEAM123456.bottomless"));
     assert!(!min_tokens.iter().any(|t| t.starts_with("r=")));
     assert!(!min_tokens.iter().any(|t| t.starts_with("b=")));
     assert!(!min_tokens.iter().any(|t| t.starts_with("n=")));

@@ -1,6 +1,3 @@
-mod fskit;
-mod service;
-
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
@@ -9,6 +6,13 @@ use std::process::{Command as ProcessCommand, ExitCode, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use bottomless_cli::fskit::{
+    self, ExtensionStatus, FSKIT_EXTENSION_BUNDLE_ID_SUFFIX, HostPlatform, IpcSocketKind,
+    LiveIpcSocket, SelectedBackend, detect_host_platform, maybe_handle_macos_app_launch,
+    probe_live_ipc_socket, query_fskit_extension_status, resolve_requested_backend, run_doctor,
+    run_mount_fskit, select_mount_backend, unmount_fskit_volume,
+};
+use bottomless_cli::service::{ServicePlatform, ServiceTemplateOptions, render_service_template};
 use bottomless_core::clock::SystemClock;
 use bottomless_core::config::{
     AppConfig, KeyStoreConfig, MountBackend, PlatformPaths, VolumeConfig, resolve_app_group_id,
@@ -43,13 +47,6 @@ use bottomless_core::vfs::{CasePolicy, Vfs};
 use bottomless_fuse::platform::unmount_path;
 use bottomless_fuse::{MountConfig, mount_volume};
 use clap::{Parser, Subcommand, ValueEnum};
-use fskit::{
-    ExtensionStatus, FSKIT_EXTENSION_BUNDLE_ID_SUFFIX, HostPlatform, IpcSocketKind, LiveIpcSocket,
-    SelectedBackend, detect_host_platform, maybe_handle_macos_app_launch, probe_live_ipc_socket,
-    query_fskit_extension_status, resolve_requested_backend, run_doctor, run_mount_fskit,
-    select_mount_backend, unmount_fskit_volume,
-};
-use service::{ServicePlatform, ServiceTemplateOptions, render_service_template};
 use zeroize::Zeroize;
 
 const DEFAULT_PASSPHRASE_ENV: &str = "BOTTOMLESS_KEYFILE_PASSPHRASE";
@@ -830,6 +827,19 @@ async fn run_auth_gdrive(args: AuthGdriveArgs) -> Result<(), String> {
         refresh_token: tokens.refresh_token.clone(),
     };
     store_gdrive_credentials(keystore.as_ref(), &account, &creds).map_err(|e| e.to_string())?;
+    #[cfg(target_os = "macos")]
+    if matches!(args.key_store, KeyStoreArg::Keychain)
+        && let bottomless_core::macos_sandbox::EntitlementPreflight::Ready {
+            keychain_group, ..
+        } = has_fskit_cli_entitlements(None)
+    {
+        let dp_store = bottomless_core::macos_sandbox::DataProtectionKeyStore::new(&keychain_group);
+        store_gdrive_credentials(&dp_store, &account, &creds).map_err(|e| {
+            format!(
+                "failed to update Google Drive OAuth credentials in Data Protection Keychain: {e}"
+            )
+        })?;
+    }
     drop(creds);
     drop(tokens);
 

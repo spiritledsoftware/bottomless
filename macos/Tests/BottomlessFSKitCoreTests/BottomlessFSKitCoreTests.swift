@@ -22,6 +22,8 @@ private final class MockVolumeBackend: VolumeBackend, @unchecked Sendable {
     }
 
     private let state = OSAllocatedUnfairLock(initialState: State())
+    var onDowngradeReadonly: ((UInt64) -> Void)?
+    var onOpen: ((UInt64, UInt32) -> Void)?
 
     var events: [Event] {
         state.withLock { $0.events }
@@ -38,7 +40,8 @@ private final class MockVolumeBackend: VolumeBackend, @unchecked Sendable {
     }
 
     func open(inode: UInt64, openFlags: UInt32) -> Result<OpenHandleResult, PosixErrno> {
-        state.withLock { s in
+        onOpen?(inode, openFlags)
+        return state.withLock { s in
             let fh = s.nextFh
             s.nextFh += 1
             let writable = (openFlags & BOTTOMLESS_OPEN_WRITE) != 0
@@ -57,7 +60,8 @@ private final class MockVolumeBackend: VolumeBackend, @unchecked Sendable {
     }
 
     func downgradeReadonly(fh: UInt64) -> Int32 {
-        state.withLock { s in
+        onDowngradeReadonly?(fh)
+        return state.withLock { s in
             if var entry = s.activeHandles[fh] {
                 entry.writable = false
                 s.activeHandles[fh] = entry
@@ -210,15 +214,15 @@ struct WriteBackHandleMachineTests {
         _ = coordinator.getOrInsertItem(inode: 11) { 11 }
 
         // Closed -> EROFS
-        #expect(coordinator.write(inode: 11, offset: 0, data: Data("a".utf8), isFenced: false) == .failure(PosixErrno(EROFS)))
+        #expect(coordinator.write(inode: 11, offset: 0, data: Data("a".utf8)) == .failure(PosixErrno(EROFS)))
 
         // OpenRead -> EROFS
         _ = coordinator.openItem(inode: 11, wantWrite: false, requestedCacheMode: .readWithCache, isFenced: false)
-        #expect(coordinator.write(inode: 11, offset: 0, data: Data("a".utf8), isFenced: false) == .failure(PosixErrno(EROFS)))
+        #expect(coordinator.write(inode: 11, offset: 0, data: Data("a".utf8)) == .failure(PosixErrno(EROFS)))
 
         // OpenReadWrite -> succeeds with preserveMtime = true
         _ = coordinator.upgradeItem(inode: 11, wantWrite: true, requestedCacheMode: .readWriteWithCache, isFenced: false)
-        let writeRes = coordinator.write(inode: 11, offset: 16, data: Data("hello".utf8), isFenced: false)
+        let writeRes = coordinator.write(inode: 11, offset: 16, data: Data("hello".utf8))
         switch writeRes {
         case .success(let res):
             #expect(res.bytesWritten == 5)
@@ -288,7 +292,7 @@ struct CacheControlReentrancyTests {
             #expect(call.cacheMode == .readWriteWithCache)
             #expect(call.coherencyType == .writeBack)
             // Synchronously inject a re-entrant dirty-page flush from the kernel.
-            let res = coordinator.write(inode: call.inode, offset: 0, data: Data("flushed".utf8), isFenced: false)
+            let res = coordinator.write(inode: call.inode, offset: 0, data: Data("flushed".utf8))
             if case .success(let w) = res, w.bytesWritten == 7 {
                 reentrantWriteSucceeded = true
             }
@@ -320,7 +324,7 @@ struct CacheControlReentrancyTests {
 
             stateDuringCallback = coordinator.state(for: call.inode)
             // Re-entrant write during DrainingFence MUST succeed!
-            let res = coordinator.write(inode: call.inode, offset: 4096, data: Data("dirty".utf8), isFenced: true)
+            let res = coordinator.write(inode: call.inode, offset: 4096, data: Data("dirty".utf8))
             if case .success(let w) = res, w.bytesWritten == 5 {
                 drainWriteSucceeded = true
             }
@@ -336,7 +340,7 @@ struct CacheControlReentrancyTests {
         #expect(backend.events.contains(.downgradeReadonly(fh: 100)))
 
         // Post-fence writes MUST fail with EROFS.
-        let postFenceWrite = coordinator.write(inode: 30, offset: 0, data: Data("nope".utf8), isFenced: true)
+        let postFenceWrite = coordinator.write(inode: 30, offset: 0, data: Data("nope".utf8))
         #expect(postFenceWrite == .failure(PosixErrno(EROFS)))
     }
 
@@ -410,7 +414,7 @@ struct UtilityTests {
         let opts = ActivateOptionsParser.parse(
             taskOptions: [
                 "-o",
-                "v=work,b=boot1234,n=deadbeef,g=TEAMID.bottomless,c=/ignored,r=/ignored2,m=/Users/dev/work,rdonly",
+                "v=work,b=boot1234,n=deadbeef,g=TEAMID.bottomless,k=TEAMID.bottomless,c=/ignored,r=/ignored2,m=/Users/dev/work,rdonly",
             ],
             urlForOption: { key in
                 if key == "c" { return cfgURL }
@@ -423,6 +427,7 @@ struct UtilityTests {
         #expect(opts.bootstrapId == "boot1234")
         #expect(opts.bootstrapNonce == "deadbeef")
         #expect(opts.appGroupId == "TEAMID.bottomless")
+        #expect(opts.keychainAccessGroup == "TEAMID.bottomless")
         #expect(opts.configURL == cfgURL)
         #expect(opts.configPath == cfgURL.path)
         #expect(opts.remoteURL == remoteURL)
@@ -439,6 +444,7 @@ struct UtilityTests {
                 "-b", "b99",
                 "-n", "nonce99",
                 "-g", "ABCDE12345.bottomless",
+                "-k", "ABCDE12345.keychain",
                 "-c", "/etc/bottomless.toml",
                 "-r", "/tmp/remote",
                 "-m", "/Volumes/devvol",
@@ -450,6 +456,7 @@ struct UtilityTests {
         #expect(opts.bootstrapId == "b99")
         #expect(opts.bootstrapNonce == "nonce99")
         #expect(opts.appGroupId == "ABCDE12345.bottomless")
+        #expect(opts.keychainAccessGroup == "ABCDE12345.keychain")
         #expect(opts.configPath == "/etc/bottomless.toml")
         #expect(opts.remoteDirOverride == "/tmp/remote")
         #expect(opts.mountpoint == "/Volumes/devvol")
@@ -515,5 +522,152 @@ struct UtilityTests {
         #expect(throws: AppGroupSocketPathError.self) {
             _ = try AppGroupSocketPath.ipcSocketPath(containerURL: tooLongContainer, volumeHashHex8: "a1b2c3d4")
         }
+    }
+
+    @Test("InodeFlags <-> BSD st_flags round-trip maps HIDDEN to 0x8000, IMMUTABLE to 0x0002, ARCHIVE to 0x10000")
+    func inodeFlagsBsdRoundTrip() {
+        // HIDDEN (1<<1) MUST map to UF_HIDDEN (0x8000), NOT UF_IMMUTABLE (0x0002).
+        #expect(inodeFlagsToBsdFlags(BottomlessInodeFlags.hidden) == 0x8000)
+        #expect(inodeFlagsToBsdFlags(BottomlessInodeFlags.hidden) != 0x0002)
+        #expect(inodeFlagsToBsdFlags(BottomlessInodeFlags.immutable) == 0x0002)
+        #expect(inodeFlagsToBsdFlags(BottomlessInodeFlags.archive) == 0x10000)
+
+        let allCore = BottomlessInodeFlags.hidden | BottomlessInodeFlags.immutable | BottomlessInodeFlags.archive
+        let allBsd: UInt32 = 0x8000 | 0x0002 | 0x10000
+        #expect(inodeFlagsToBsdFlags(allCore) == allBsd)
+        #expect(bsdFlagsToInodeFlags(allBsd) == allCore)
+        #expect(bsdFlagsToInodeFlags(0x8000) == BottomlessInodeFlags.hidden)
+        #expect(bsdFlagsToInodeFlags(0x0002) == BottomlessInodeFlags.immutable)
+        #expect(bsdFlagsToInodeFlags(0x10000) == BottomlessInodeFlags.archive)
+        #expect(inodeFlagsToBsdFlags(0) == 0)
+        #expect(bsdFlagsToInodeFlags(0) == 0)
+    }
+}
+
+// MARK: - 6. Concurrency, In-Flight Read Pinning, and Fence Error Safety Tests
+
+@Suite("WriteBackCoordinator concurrency, read-handle pinning, and fence error handling")
+struct ConcurrencyAndFenceHardeningTests {
+    @Test("Concurrent openItem (read vs write race) never returns .writeBack on an .openRead handle")
+    func concurrentOpenItemReadVsWriteRace() async {
+        for iteration in 0..<25 {
+            let backend = MockVolumeBackend()
+            let coordinator = WriteBackCoordinator<UInt64>(backend: backend)
+            let inode = UInt64(1000 + iteration)
+            _ = coordinator.getOrInsertItem(inode: inode) { inode }
+
+            let results = await withTaskGroup(of: (Bool, Result<CacheCoherencyType, PosixErrno>).self) { group in
+                group.addTask {
+                    let res = coordinator.openItem(
+                        inode: inode,
+                        wantWrite: false,
+                        requestedCacheMode: .readWithCache,
+                        isFenced: false
+                    )
+                    return (false, res)
+                }
+                group.addTask {
+                    let res = coordinator.openItem(
+                        inode: inode,
+                        wantWrite: true,
+                        requestedCacheMode: .readWriteWithCache,
+                        isFenced: false
+                    )
+                    return (true, res)
+                }
+                var collected: [(Bool, Result<CacheCoherencyType, PosixErrno>)] = []
+                for await pair in group {
+                    collected.append(pair)
+                }
+                return collected
+            }
+
+            // Because a writer participated, final state MUST be .openReadWrite with a single active handle,
+            // and the write opener must have received .writeBack on a genuinely writable handle.
+            let writeOutcome = results.first(where: { $0.0 == true })?.1
+            #expect(writeOutcome == .success(.writeBack))
+            if case .openReadWrite = coordinator.state(for: inode) {
+                // Expected.
+            } else {
+                Issue.record("Expected .openReadWrite after concurrent read+write open, got \(String(describing: coordinator.state(for: inode)))")
+            }
+            #expect(backend.activeHandleCount == 1)
+            // Verify a write succeeds (handle is truly writable, not .openRead).
+            let writeCheck = coordinator.write(inode: inode, offset: 0, data: Data("ok".utf8))
+            if case .failure(let err) = writeCheck {
+                Issue.record("Write failed on handle granted .writeBack: \(err)")
+            }
+        }
+    }
+
+    @Test("In-flight acquireReadHandle + upgradeItem defers backend.release(oldFh) until releaseReadHandle runs")
+    func inFlightReadHandleDeferredRelease() {
+        let backend = MockVolumeBackend()
+        let coordinator = WriteBackCoordinator<UInt64>(backend: backend)
+        _ = coordinator.getOrInsertItem(inode: 77) { 77 }
+
+        // Open read-only -> fh 100.
+        let openRes = coordinator.openItem(inode: 77, wantWrite: false, requestedCacheMode: .readWithCache, isFenced: false)
+        #expect(openRes == .success(.readCache))
+        #expect(coordinator.state(for: 77) == .openRead(fh: 100))
+
+        // Pin fh 100 for an in-flight cold Hydrate read.
+        let pinnedFh = coordinator.acquireReadHandle(for: 77)
+        #expect(pinnedFh == 100)
+
+        // Upgrade to read-write while read is still in flight -> opens fh 101, MUST NOT release fh 100 yet!
+        let upRes = coordinator.upgradeItem(inode: 77, wantWrite: true, requestedCacheMode: .readWriteWithCache, isFenced: false)
+        #expect(upRes == .success(.writeBack))
+        #expect(coordinator.state(for: 77) == .openReadWrite(fh: 101))
+        #expect(!backend.events.contains(.release(fh: 100)))
+        #expect(backend.activeHandles(for: 77).contains(100))
+        #expect(backend.activeHandles(for: 77).contains(101))
+
+        // Once the in-flight cold read finishes and releases its pin, fh 100 is released cleanly.
+        coordinator.releaseReadHandle(fh: 100)
+        #expect(backend.events.contains(.release(fh: 100)))
+        #expect(!backend.activeHandles(for: 77).contains(100))
+        #expect(backend.activeHandles(for: 77) == [101])
+    }
+
+    @Test("handleLeaseFenced calls downgradeReadonly outside tableLock and keeps .drainingFence on non-ENOENT setCacheState error")
+    func leaseFenceDowngradeOutsideLockAndErrorPreservation() {
+        let backend = MockVolumeBackend()
+        let controller = MockKernelCacheController()
+        let coordinator = WriteBackCoordinator<UInt64>(backend: backend, cacheController: controller)
+
+        _ = coordinator.getOrInsertItem(inode: 81) { 81 }
+        _ = coordinator.openItem(inode: 81, wantWrite: true, requestedCacheMode: .readWriteWithCache, isFenced: false)
+        _ = coordinator.getOrInsertItem(inode: 82) { 82 }
+        _ = coordinator.openItem(inode: 82, wantWrite: true, requestedCacheMode: .readWriteWithCache, isFenced: false)
+        _ = coordinator.getOrInsertItem(inode: 83) { 83 }
+        _ = coordinator.openItem(inode: 83, wantWrite: true, requestedCacheMode: .readWriteWithCache, isFenced: false)
+
+        let lockHeldAtDowngrade = OSAllocatedUnfairLock(initialState: false)
+        backend.onDowngradeReadonly = { _ in
+            if coordinator.isTableLockHeld {
+                lockHeldAtDowngrade.withLock { $0 = true }
+            }
+        }
+
+        // inode 81 -> 0 (ok), inode 82 -> ENOENT (ok), inode 83 -> EIO (flush error: must NOT downgrade!)
+        controller.onSetCacheState = { call in
+            switch call.inode {
+            case 81: return 0
+            case 82: return ENOENT
+            case 83: return EIO
+            default: return 0
+            }
+        }
+
+        coordinator.handleLeaseFenced()
+
+        #expect(lockHeldAtDowngrade.withLock { $0 } == false)
+        #expect(coordinator.state(for: 81) == .openRead(fh: 100))
+        #expect(coordinator.state(for: 82) == .openRead(fh: 101))
+        #expect(coordinator.state(for: 83) == .drainingFence(fh: 102))
+        #expect(backend.events.contains(.downgradeReadonly(fh: 100)))
+        #expect(backend.events.contains(.downgradeReadonly(fh: 101)))
+        #expect(!backend.events.contains(.downgradeReadonly(fh: 102)))
     }
 }

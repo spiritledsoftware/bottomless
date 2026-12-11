@@ -1289,6 +1289,29 @@ impl OpenDalRemoteStore {
         Self::from_uri_with_keystore(uri, None, None, None, None, None)
     }
 
+    /// Resolve the canonical `KeyStore` account key (`gdrive:<name>`) for a `gdrive://` Volume.
+    ///
+    /// Precedence matches [`Self::from_uri_with_keystore`]: explicit `config_account` > URI
+    /// `?account=` > `volume_name` > `"default"`.
+    pub fn resolve_gdrive_keystore_account(
+        uri: &str,
+        config_account: Option<&str>,
+        volume_name: Option<&str>,
+    ) -> String {
+        let query_account = parse_gdrive_uri(uri).ok().and_then(|(_, acct)| acct);
+        let raw_account = config_account
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or(query_account)
+            .or_else(|| volume_name.filter(|s| !s.is_empty()).map(str::to_string))
+            .unwrap_or_else(|| "default".to_string());
+        if raw_account.starts_with("gdrive:") {
+            raw_account
+        } else {
+            gdrive_keystore_account(&raw_account)
+        }
+    }
+
     /// Construct an [`OpenDalRemoteStore`] from a [`VolumeConfig`] and optional [`KeyStore`].
     pub fn from_config(
         vol_cfg: &VolumeConfig,
@@ -1300,6 +1323,64 @@ impl OpenDalRemoteStore {
             keystore,
             vol_cfg.s3_endpoint.as_deref(),
             vol_cfg.s3_region.as_deref(),
+            vol_cfg.gdrive_account.as_deref(),
+            Some(volume_name),
+        )
+    }
+
+    /// Construct an [`OpenDalRemoteStore`] from a [`VolumeConfig`] with optional explicit S3/B2
+    /// credentials/region/endpoint overrides and optional local `file://` directory override
+    /// (used by the sandboxed FSKit `.appex` after bootstrap secret handoff).
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_config_with_s3_overrides(
+        vol_cfg: &VolumeConfig,
+        volume_name: &str,
+        keystore: Option<&dyn KeyStore>,
+        s3_access_key_id: Option<&str>,
+        s3_secret_access_key: Option<&str>,
+        s3_session_token: Option<&str>,
+        s3_region_override: Option<&str>,
+        s3_endpoint_override: Option<&str>,
+        file_remote_override: Option<&Path>,
+    ) -> Result<Self, RemoteError> {
+        if let Some(dir) = file_remote_override {
+            return Self::from_fs(dir);
+        }
+        let uri = &vol_cfg.remote_uri;
+        let eff_endpoint = s3_endpoint_override
+            .filter(|s| !s.is_empty())
+            .or(vol_cfg.s3_endpoint.as_deref());
+        let eff_region = s3_region_override
+            .filter(|s| !s.is_empty())
+            .or(vol_cfg.s3_region.as_deref());
+
+        if uri.starts_with("s3://") || uri.starts_with("b2://") {
+            let is_b2 = uri.starts_with("b2://");
+            let profile = if is_b2 {
+                BackendProfile::B2
+            } else {
+                BackendProfile::S3
+            };
+            let mut cfg = parse_s3_uri(uri, profile, is_b2, eff_endpoint, eff_region)?;
+            if let Some(ak) = s3_access_key_id.filter(|s| !s.is_empty()) {
+                cfg.access_key_id = Some(ak.to_owned());
+                cfg.disable_config_load = true;
+            }
+            if let Some(sk) = s3_secret_access_key.filter(|s| !s.is_empty()) {
+                cfg.secret_access_key = Some(sk.to_owned());
+                cfg.disable_config_load = true;
+            }
+            if let Some(st) = s3_session_token.filter(|s| !s.is_empty()) {
+                cfg.session_token = Some(st.to_owned());
+            }
+            return Self::from_s3_config(cfg);
+        }
+
+        Self::from_uri_with_keystore(
+            uri,
+            keystore,
+            eff_endpoint,
+            eff_region,
             vol_cfg.gdrive_account.as_deref(),
             Some(volume_name),
         )
@@ -1350,23 +1431,18 @@ impl OpenDalRemoteStore {
             return Self::from_s3_config(cfg);
         }
         if uri.starts_with("gdrive://") {
-            let (root, query_account) = parse_gdrive_uri(uri)?;
+            let (root, _query_account) = parse_gdrive_uri(uri)?;
             let ks = keystore.ok_or_else(|| {
                 RemoteError::PermissionDenied(
                     "gdrive:// requires a KeyStore with OAuth credentials; run `bottomless auth gdrive` first"
                         .into(),
                 )
             })?;
-            let raw_account = gdrive_account_override
-                .map(str::to_string)
-                .or(query_account)
-                .or_else(|| gdrive_volume_fallback.map(str::to_string))
-                .unwrap_or_else(|| "default".to_string());
-            let account = if raw_account.starts_with("gdrive:") {
-                raw_account
-            } else {
-                gdrive_keystore_account(&raw_account)
-            };
+            let account = Self::resolve_gdrive_keystore_account(
+                uri,
+                gdrive_account_override,
+                gdrive_volume_fallback,
+            );
 
             let credentials = load_gdrive_credentials(ks, &account).map_err(|e| {
                 RemoteError::PermissionDenied(format!(

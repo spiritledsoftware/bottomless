@@ -8,18 +8,21 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, ExitCode};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use bottomless_core::config::{
     KeyStoreConfig, MAX_FSKIT_SOCKET_PATH_BYTES, MountBackend, PlatformPaths, VolumeConfig,
     fskit_app_group_socket_path, resolve_app_group_id,
 };
-use bottomless_core::gdrive_auth::gdrive_keystore_account;
 use bottomless_core::ipc::{IpcClient, IpcRequest, StatusReport};
 use bottomless_core::keystore::{EnvKeyStore, KeyStore, KeyfileKeyStore};
 use bottomless_core::macos_sandbox::{
-    BootstrapSecretPayload, BootstrapServer, EntitlementPreflight, has_fskit_cli_entitlements,
+    BootstrapError, BootstrapSecretPayload, BootstrapServer, DEFAULT_BOOTSTRAP_TIMEOUT,
+    EntitlementPreflight, has_fskit_cli_entitlements,
 };
+use bottomless_core::remote::OpenDalRemoteStore;
 use bottomless_fuse::platform::unmount_path;
 use zeroize::Zeroize;
 
@@ -38,7 +41,6 @@ const FSKIT_UNMOUNT_WAIT_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Host OS and macOS major version used for deterministic backend selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
 pub enum HostPlatform {
     Linux,
     Macos { major_version: u32 },
@@ -47,7 +49,6 @@ pub enum HostPlatform {
 
 /// Registration and enablement state of `BottomlessFS.appex`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)]
 pub enum ExtensionStatus {
     Enabled { bundle_id: String },
     InstalledDisabled { bundle_id: String },
@@ -71,7 +72,6 @@ pub struct BackendSelection {
 
 /// Which runtime owns a live Volume IPC socket.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
 pub enum IpcSocketKind {
     FskitAppGroup,
     FuseDaemon,
@@ -92,14 +92,14 @@ pub struct FskitMountArgsSpec {
     pub mountpoint: PathBuf,
     pub config_path: PathBuf,
     pub app_group_id: String,
+    pub keychain_group: String,
     pub file_remote_dir: Option<PathBuf>,
-    pub bootstrap: Option<(String, String)>,
+    pub bootstrap_id: Option<String>,
     pub read_only: bool,
 }
 
 /// Detect whether the process was launched by macOS LaunchServices / Finder rather than an
 /// interactive terminal or explicit CLI subcommand (ADR-0011).
-#[allow(dead_code)]
 pub fn is_launchservices_invocation(
     args: &[String],
     stdin_is_tty: bool,
@@ -140,7 +140,6 @@ pub fn maybe_handle_macos_app_launch() -> Option<ExitCode> {
 }
 
 /// Parse a macOS product version string (e.g. `"27.0.1"`, `"26.4"`) into its major version.
-#[allow(dead_code)]
 pub fn parse_macos_major_version(version_str: &str) -> Option<u32> {
     version_str
         .trim()
@@ -215,7 +214,6 @@ pub fn detect_macos_major_version() -> Option<u32> {
 }
 
 /// Parse `pluginkit -m -A -D -v` output for a matching extension identifier suffix.
-#[allow(dead_code)]
 pub fn parse_pluginkit_extension_status(output: &str, bundle_id_suffix: &str) -> ExtensionStatus {
     let mut disabled_match: Option<String> = None;
 
@@ -385,16 +383,15 @@ mod weak_fskit {
                 return false;
             }
 
-            let msg_responds: unsafe extern "C" fn(Object, Sel, Sel) -> bool =
+            let msg_responds: unsafe extern "C" fn(Object, Sel, Sel) -> i8 =
                 std::mem::transmute(objc_msgSend as *const ());
-            if !msg_responds(client, sel_responds, sel_open) {
+            if msg_responds(client, sel_responds, sel_open) == 0 {
                 return false;
             }
 
-            let msg_open: unsafe extern "C" fn(Object, Sel) =
+            let msg_open: unsafe extern "C" fn(Object, Sel) -> i8 =
                 std::mem::transmute(objc_msgSend as *const ());
-            msg_open(client, sel_open);
-            true
+            msg_open(client, sel_open) != 0
         }
     }
 }
@@ -498,7 +495,8 @@ pub fn extract_file_remote_dir(remote_uri: &str) -> Option<PathBuf> {
 
 /// Build the exact `mount -F -t bottomless -o ... <data_dir> <mountpoint>` argument vector.
 ///
-/// Guarantees no secrets ever appear in `argv`: only opaque bootstrap ID and nonce cross `-o`.
+/// Guarantees no secrets ever appear in `argv`: only the opaque 8-hex bootstrap ID crosses `-o`
+/// (the 128-bit nonce is written to a `0600` sibling file unlinked on read, ADR-0011).
 pub fn build_fskit_mount_args(spec: &FskitMountArgsSpec) -> Result<Vec<String>, String> {
     if spec.volume_name.is_empty()
         || spec.volume_name.contains(',')
@@ -516,6 +514,15 @@ pub fn build_fskit_mount_args(spec: &FskitMountArgsSpec) -> Result<Vec<String>, 
         return Err(format!(
             "App Group identifier '{}' cannot be passed in FSKit mount options",
             spec.app_group_id
+        ));
+    }
+    if spec.keychain_group.is_empty()
+        || spec.keychain_group.contains(',')
+        || spec.keychain_group.contains('\0')
+    {
+        return Err(format!(
+            "Keychain access group '{}' cannot be passed in FSKit mount options",
+            spec.keychain_group
         ));
     }
 
@@ -543,6 +550,7 @@ pub fn build_fskit_mount_args(spec: &FskitMountArgsSpec) -> Result<Vec<String>, 
     }
 
     opts.push(format!("g={}", spec.app_group_id));
+    opts.push(format!("k={}", spec.keychain_group));
 
     if !mountpoint.contains(',') && !mountpoint.contains('\0') {
         opts.push(format!("m={mountpoint}"));
@@ -556,12 +564,14 @@ pub fn build_fskit_mount_args(spec: &FskitMountArgsSpec) -> Result<Vec<String>, 
         opts.push(format!("r={remote_str}"));
     }
 
-    if let Some((ref id, ref nonce)) = spec.bootstrap {
-        if id.contains(',') || nonce.contains(',') {
-            return Err("bootstrap option tokens must not contain commas".to_string());
+    if let Some(ref id) = spec.bootstrap_id {
+        if id.is_empty() || id.contains(',') || id.contains('\0') {
+            return Err(
+                "bootstrap option token must be non-empty and must not contain commas or NUL"
+                    .to_string(),
+            );
         }
         opts.push(format!("b={id}"));
-        opts.push(format!("n={nonce}"));
     }
 
     if spec.read_only {
@@ -732,41 +742,28 @@ pub async fn run_mount_fskit(
     if vol_cfg.key_store == KeyStoreConfig::Keychain {
         migrate_legacy_keychain_if_needed(volume_name, vol_cfg, keychain_group)?;
     }
-    #[cfg(not(target_os = "macos"))]
-    let _ = keychain_group;
 
-    // Tier 2: one-shot BootstrapServer handoff for Keyfile, Env, S3/B2 shell credentials, or
-    // paths containing commas that cannot cross `-o`.
-    let needs_bootstrap = requires_bootstrap_handoff(vol_cfg, config_path, mountpoint);
-    let (bootstrap_tokens, bootstrap_thread) = if needs_bootstrap {
-        let app_group_dir = home
-            .join("Library")
-            .join("Group Containers")
-            .join(app_group_id);
-        let server = BootstrapServer::bind(&app_group_dir)
-            .map_err(|e| format!("failed to bind FSKit bootstrap socket: {e}"))?;
-        let bootstrap_id = server.bootstrap_id().to_owned();
-        let nonce = server.nonce().to_owned();
+    // Always run one-shot BootstrapServer handoff so the sandboxed `.appex` receives the resolved
+    // `VolumeConfig` JSON (even when `/sbin/mount` cannot transport `-c` via `pathOptions`) plus
+    // any Tier 2 Keyfile / Env / S3 / B2 credentials without leaking secrets or nonces in `argv`.
+    let app_group_dir = home
+        .join("Library")
+        .join("Group Containers")
+        .join(app_group_id);
+    let server = BootstrapServer::bind(&app_group_dir)
+        .map_err(|e| format!("failed to bind FSKit bootstrap socket: {e}"))?;
+    let bootstrap_id = server.bootstrap_id().to_owned();
+    let nonce = server.nonce().to_owned();
 
-        let payload = build_bootstrap_payload(
-            volume_name,
-            vol_cfg,
-            config_path,
-            mountpoint,
-            readonly,
-            passphrase_env,
-            &nonce,
-        )?;
-
-        let handle = std::thread::Builder::new()
-            .name("bottomless-fskit-bootstrap".to_string())
-            .spawn(move || server.serve_once_default(payload))
-            .map_err(|e| format!("failed to spawn bootstrap server thread: {e}"))?;
-
-        (Some((bootstrap_id, nonce)), Some(handle))
-    } else {
-        (None, None)
-    };
+    let payload = build_bootstrap_payload(
+        volume_name,
+        vol_cfg,
+        config_path,
+        mountpoint,
+        readonly,
+        passphrase_env,
+        &nonce,
+    )?;
 
     let spec = FskitMountArgsSpec {
         volume_name: volume_name.to_owned(),
@@ -774,24 +771,56 @@ pub async fn run_mount_fskit(
         mountpoint: mountpoint.to_path_buf(),
         config_path: config_path.to_path_buf(),
         app_group_id: app_group_id.clone(),
+        keychain_group: keychain_group.clone(),
         file_remote_dir: extract_file_remote_dir(&vol_cfg.remote_uri),
-        bootstrap: bootstrap_tokens,
+        bootstrap_id: Some(bootstrap_id),
         read_only: readonly,
     };
     let mount_args = build_fskit_mount_args(&spec)?;
 
-    let mount_output = tokio::task::spawn_blocking(move || {
+    let bootstrap_cancel = Arc::new(AtomicBool::new(false));
+    let cancel_clone = Arc::clone(&bootstrap_cancel);
+    let bootstrap_thread = std::thread::Builder::new()
+        .name("bottomless-fskit-bootstrap".to_string())
+        .spawn(move || {
+            server.serve_once_cancellable(payload, DEFAULT_BOOTSTRAP_TIMEOUT, &cancel_clone)
+        })
+        .map_err(|e| format!("failed to spawn bootstrap server thread: {e}"))?;
+
+    let mount_res = tokio::task::spawn_blocking(move || {
         ProcessCommand::new("/sbin/mount")
             .args(&mount_args)
             .output()
     })
-    .await
-    .map_err(|e| format!("mount task failed: {e}"))?
-    .map_err(|e| format!("failed to invoke /sbin/mount -F: {e}"))?;
+    .await;
 
-    if let Some(handle) = bootstrap_thread {
-        let _ = tokio::task::spawn_blocking(move || handle.join()).await;
-    }
+    let mount_output = match mount_res {
+        Ok(Ok(output)) => {
+            if !output.status.success() {
+                bootstrap_cancel.store(true, Ordering::Release);
+            }
+            output
+        }
+        Ok(Err(e)) => {
+            bootstrap_cancel.store(true, Ordering::Release);
+            let _ = tokio::task::spawn_blocking(move || bootstrap_thread.join()).await;
+            return Err(format!("failed to invoke /sbin/mount -F: {e}"));
+        }
+        Err(e) => {
+            bootstrap_cancel.store(true, Ordering::Release);
+            let _ = tokio::task::spawn_blocking(move || bootstrap_thread.join()).await;
+            return Err(format!("mount task failed: {e}"));
+        }
+    };
+
+    let bootstrap_join = tokio::task::spawn_blocking(move || bootstrap_thread.join()).await;
+    let bootstrap_err = match bootstrap_join {
+        Ok(Ok(Ok(()))) => None,
+        Ok(Ok(Err(BootstrapError::Cancelled))) => None,
+        Ok(Ok(Err(err))) => Some(err.to_string()),
+        Ok(Err(_panic)) => Some("bootstrap server thread panicked".to_string()),
+        Err(join_err) => Some(format!("bootstrap join task failed: {join_err}")),
+    };
 
     if !mount_output.status.success() {
         let stderr = String::from_utf8_lossy(&mount_output.stderr)
@@ -807,10 +836,17 @@ pub async fn run_mount_fskit(
         } else {
             format!("exit status {}", mount_output.status)
         };
+        let bootstrap_note = bootstrap_err
+            .map(|err| format!(" (bootstrap handoff: {err})"))
+            .unwrap_or_default();
         return Err(format!(
-            "FSKit mount failed for Volume '{volume_name}' at {}: {detail}",
+            "FSKit mount failed for Volume '{volume_name}' at {}: {detail}{bootstrap_note}",
             mountpoint.display()
         ));
+    }
+
+    if let Some(err) = bootstrap_err {
+        eprintln!("warning: FSKit bootstrap handoff reported an error: {err}");
     }
 
     // Wait for the App Group IPC socket to become responsive.
@@ -888,35 +924,6 @@ pub async fn run_mount_fskit(
     }
 }
 
-fn requires_bootstrap_handoff(
-    vol_cfg: &VolumeConfig,
-    config_path: &Path,
-    mountpoint: &Path,
-) -> bool {
-    if matches!(
-        vol_cfg.key_store,
-        KeyStoreConfig::Keyfile { .. } | KeyStoreConfig::Env
-    ) {
-        return true;
-    }
-    if vol_cfg.remote_uri.starts_with("s3://") || vol_cfg.remote_uri.starts_with("b2://") {
-        return true;
-    }
-    if config_path
-        .to_str()
-        .is_none_or(|s| s.contains(',') || s.contains('\0'))
-    {
-        return true;
-    }
-    if mountpoint
-        .to_str()
-        .is_none_or(|s| s.contains(',') || s.contains('\0'))
-    {
-        return true;
-    }
-    false
-}
-
 fn encode_hex_lower(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -939,6 +946,10 @@ fn build_bootstrap_payload(
     let mut payload = BootstrapSecretPayload::default();
     payload.nonce = nonce.to_owned();
     payload.volume_name = Some(volume_name.to_owned());
+    payload.volume_config_json = Some(
+        serde_json::to_string(vol_cfg)
+            .map_err(|e| format!("failed to serialize VolumeConfig for FSKit bootstrap: {e}"))?,
+    );
     payload.mountpoint = Some(mountpoint.to_path_buf());
     payload.read_only = readonly;
     payload.config_path = Some(config_path.to_path_buf());
@@ -963,7 +974,11 @@ fn build_bootstrap_payload(
             payload.master_key_hex = Some(encode_hex_lower(mk.as_bytes()));
 
             if vol_cfg.remote_uri.starts_with("gdrive://") {
-                let account = resolve_gdrive_account(vol_cfg, volume_name);
+                let account = OpenDalRemoteStore::resolve_gdrive_keystore_account(
+                    &vol_cfg.remote_uri,
+                    vol_cfg.gdrive_account.as_deref(),
+                    Some(volume_name),
+                );
                 if let Ok(secret) = ks.load_secret(&account) {
                     payload.gdrive_creds_json = Some(secret);
                 }
@@ -984,18 +999,20 @@ fn build_bootstrap_payload(
         payload.s3_access_key_id = access_key;
         payload.s3_secret_access_key = secret_key;
         payload.s3_session_token = session_token;
+        payload.s3_region = std::env::var("AWS_REGION")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                std::env::var("AWS_DEFAULT_REGION")
+                    .ok()
+                    .filter(|s| !s.is_empty())
+            });
+        payload.s3_endpoint = std::env::var("AWS_ENDPOINT_URL")
+            .ok()
+            .filter(|s| !s.is_empty());
     }
 
     Ok(payload)
-}
-
-fn resolve_gdrive_account(vol_cfg: &VolumeConfig, volume_name: &str) -> String {
-    let raw = vol_cfg.gdrive_account.as_deref().unwrap_or(volume_name);
-    if raw.starts_with("gdrive:") {
-        raw.to_owned()
-    } else {
-        gdrive_keystore_account(raw)
-    }
 }
 
 fn resolve_aws_credentials() -> (Option<String>, Option<String>, Option<String>) {
@@ -1109,9 +1126,31 @@ fn migrate_legacy_keychain_if_needed(
     }
 
     if vol_cfg.remote_uri.starts_with("gdrive://") {
-        let account = resolve_gdrive_account(vol_cfg, volume_name);
+        let account = OpenDalRemoteStore::resolve_gdrive_keystore_account(
+            &vol_cfg.remote_uri,
+            vol_cfg.gdrive_account.as_deref(),
+            Some(volume_name),
+        );
         match dp_store.load_secret(&account) {
-            Ok(_) => {}
+            Ok(mut existing) => {
+                if let Ok(mut legacy) = legacy_store.load_secret(&account) {
+                    let differs = existing != legacy;
+                    existing.zeroize();
+                    if differs {
+                        let res = dp_store.store_secret(&account, &legacy);
+                        legacy.zeroize();
+                        res.map_err(|e| {
+                            format!(
+                                "failed to sync Google Drive OAuth secret '{account}' to Data Protection Keychain: {e}"
+                            )
+                        })?;
+                    } else {
+                        legacy.zeroize();
+                    }
+                } else {
+                    existing.zeroize();
+                }
+            }
             Err(KeyStoreError::SecretNotFound(_)) => {
                 if let Ok(mut secret) = legacy_store.load_secret(&account) {
                     let res = dp_store.store_secret(&account, &secret);
@@ -1453,8 +1492,9 @@ mod tests {
                 "/Users/alice/Library/Application Support/bottomless/config.toml",
             ),
             app_group_id: "TEAM123456.bottomless".into(),
+            keychain_group: "TEAM123456.bottomless.keychain".into(),
             file_remote_dir: Some(PathBuf::from("/Users/alice/remote/work")),
-            bootstrap: Some(("a1b2c3d4".into(), "00112233445566778899aabbccddeeff".into())),
+            bootstrap_id: Some("a1b2c3d4".into()),
             read_only: true,
         };
         let args = build_fskit_mount_args(&spec).unwrap();
@@ -1462,15 +1502,18 @@ mod tests {
         assert_eq!(args[1], "-t");
         assert_eq!(args[2], "bottomless");
         assert_eq!(args[3], "-o");
-        let opts = &args[4];
-        assert!(opts.contains("v=work"));
-        assert!(opts.contains("c=/Users/alice/Library/Application Support/bottomless/config.toml"));
-        assert!(opts.contains("g=TEAM123456.bottomless"));
-        assert!(opts.contains("m=/Users/alice/mnt/work"));
-        assert!(opts.contains("r=/Users/alice/remote/work"));
-        assert!(opts.contains("b=a1b2c3d4"));
-        assert!(opts.contains("n=00112233445566778899aabbccddeeff"));
-        assert!(opts.contains("rdonly"));
+        let tokens: Vec<&str> = args[4].split(',').collect();
+        assert!(tokens.contains(&"v=work"));
+        assert!(
+            tokens.contains(&"c=/Users/alice/Library/Application Support/bottomless/config.toml")
+        );
+        assert!(tokens.contains(&"g=TEAM123456.bottomless"));
+        assert!(tokens.contains(&"k=TEAM123456.bottomless.keychain"));
+        assert!(tokens.contains(&"m=/Users/alice/mnt/work"));
+        assert!(tokens.contains(&"r=/Users/alice/remote/work"));
+        assert!(tokens.contains(&"b=a1b2c3d4"));
+        assert!(!tokens.iter().any(|t| t.starts_with("n=")));
+        assert!(tokens.contains(&"rdonly"));
         assert_eq!(
             args[5],
             "/Users/alice/Library/Application Support/bottomless/volumes/work"

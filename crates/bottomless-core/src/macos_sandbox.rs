@@ -5,13 +5,15 @@
 //!   `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`, `kSecAttrAccessGroup`).
 //! - Side-effect-free `SecCodeCopySelf` entitlement preflight (`has_fskit_cli_entitlements`).
 
-use std::fs;
+use std::fmt;
+use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use rand::RngCore;
@@ -42,6 +44,8 @@ pub enum BootstrapError {
     InvalidNonce,
     #[error("timed out waiting for bootstrap peer connection")]
     Timeout,
+    #[error("bootstrap server cancelled before peer connected")]
+    Cancelled,
     #[error("bootstrap payload exceeds size limit")]
     PayloadTooLarge,
     #[error("bootstrap JSON error: {0}")]
@@ -52,7 +56,7 @@ pub enum BootstrapError {
 
 /// One-shot secret handoff payload transferred from the unsandboxed CLI to the sandboxed FSKit
 /// `.appex` over a `0600`, peer-UID-verified App Group Unix socket (ADR-0011).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct BootstrapSecretPayload {
     pub nonce: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -65,8 +69,17 @@ pub struct BootstrapSecretPayload {
     pub s3_secret_access_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub s3_session_token: Option<String>,
+    #[zeroize(skip)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub s3_region: Option<String>,
+    #[zeroize(skip)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub s3_endpoint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub volume_name: Option<String>,
+    #[zeroize(skip)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_config_json: Option<String>,
     #[zeroize(skip)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mountpoint: Option<PathBuf>,
@@ -78,20 +91,65 @@ pub struct BootstrapSecretPayload {
     pub config_path: Option<PathBuf>,
 }
 
+impl fmt::Debug for BootstrapSecretPayload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fn redact_opt(v: &Option<String>) -> &'static str {
+            if v.is_some() {
+                "Some(<redacted>)"
+            } else {
+                "None"
+            }
+        }
+        f.debug_struct("BootstrapSecretPayload")
+            .field(
+                "nonce",
+                &if self.nonce.is_empty() {
+                    ""
+                } else {
+                    "<redacted>"
+                },
+            )
+            .field("master_key_hex", &redact_opt(&self.master_key_hex))
+            .field("gdrive_creds_json", &redact_opt(&self.gdrive_creds_json))
+            .field("s3_access_key_id", &redact_opt(&self.s3_access_key_id))
+            .field(
+                "s3_secret_access_key",
+                &redact_opt(&self.s3_secret_access_key),
+            )
+            .field("s3_session_token", &redact_opt(&self.s3_session_token))
+            .field("s3_region", &self.s3_region)
+            .field("s3_endpoint", &self.s3_endpoint)
+            .field("volume_name", &self.volume_name)
+            .field(
+                "volume_config_json",
+                &self
+                    .volume_config_json
+                    .as_ref()
+                    .map(|s| format!("<{} bytes>", s.len())),
+            )
+            .field("mountpoint", &self.mountpoint)
+            .field("read_only", &self.read_only)
+            .field("config_path", &self.config_path)
+            .finish()
+    }
+}
+
 /// Single-use `0600` Unix domain socket server for mount-time secret handoff (ADR-0011).
 ///
-/// Always unlinks its socket file on [`Drop`].
+/// Always unlinks both its socket file (`b-<id>.s`) and sibling nonce file (`b-<id>.n`) on [`Drop`].
 pub struct BootstrapServer {
     listener: UnixListener,
     socket_path: PathBuf,
+    nonce_path: PathBuf,
     bootstrap_id: String,
     nonce: Zeroizing<String>,
 }
 
-impl std::fmt::Debug for BootstrapServer {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for BootstrapServer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BootstrapServer")
             .field("socket_path", &self.socket_path)
+            .field("nonce_path", &self.nonce_path)
             .field("bootstrap_id", &self.bootstrap_id)
             .finish_non_exhaustive()
     }
@@ -100,12 +158,14 @@ impl std::fmt::Debug for BootstrapServer {
 impl Drop for BootstrapServer {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.socket_path);
+        let _ = fs::remove_file(&self.nonce_path);
     }
 }
 
 impl BootstrapServer {
-    /// Bind a new single-use `0600` bootstrap socket at `<socket_dir>/b-<8-hex>.s` with a fresh
-    /// 128-bit random hex nonce.
+    /// Bind a new single-use `0600` bootstrap socket at `<socket_dir>/b-<8-hex>.s` and write a
+    /// fresh 128-bit random hex nonce to the sibling `0600` file `<socket_dir>/b-<8-hex>.n`
+    /// (avoiding passing secrets via `argv`, ADR-0011).
     pub fn bind(socket_dir: &Path) -> Result<Self, BootstrapError> {
         if !socket_dir.exists() {
             fs::DirBuilder::new()
@@ -124,26 +184,48 @@ impl BootstrapServer {
         nonce_bytes.zeroize();
 
         let socket_path = socket_dir.join(format!("b-{bootstrap_id}.s"));
+        let nonce_path = socket_dir.join(format!("b-{bootstrap_id}.n"));
         let path_bytes = socket_path.as_os_str().as_bytes();
         if path_bytes.len() > MAX_FSKIT_SOCKET_PATH_BYTES {
             return Err(BootstrapError::PathTooLong(path_bytes.len()));
         }
 
         let listener = bind_unix_socket_0600(&socket_path)?;
+        let write_nonce_res = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&nonce_path)
+            .and_then(|mut f| {
+                f.write_all(nonce.as_bytes())?;
+                f.flush()
+            });
+        if let Err(err) = write_nonce_res {
+            let _ = fs::remove_file(&socket_path);
+            let _ = fs::remove_file(&nonce_path);
+            return Err(BootstrapError::Io(err));
+        }
+
         Ok(Self {
             listener,
             socket_path,
+            nonce_path,
             bootstrap_id,
             nonce,
         })
     }
 
-    /// Full filesystem path to the bound bootstrap Unix socket.
+    /// Full filesystem path to the bound bootstrap Unix socket (`b-<id>.s`).
     pub fn socket_path(&self) -> &Path {
         &self.socket_path
     }
 
-    /// Short 8-hex identifier (`<id>` in `b-<id>.s`) passed to the `.appex`.
+    /// Full filesystem path to the `0600` sibling nonce file (`b-<id>.n`).
+    pub fn nonce_path(&self) -> &Path {
+        &self.nonce_path
+    }
+
+    /// Short 8-hex identifier (`<id>` in `b-<id>.s` / `b-<id>.n`) passed to the `.appex`.
     pub fn bootstrap_id(&self) -> &str {
         &self.bootstrap_id
     }
@@ -159,14 +241,35 @@ impl BootstrapServer {
     }
 
     /// Wait up to `timeout` for a single peer connection, verify peer UID == `geteuid()` and
-    /// matching nonce, write `payload` once, flush, close, and unlink the socket on drop.
+    /// matching nonce, write `payload` once, flush, close, and unlink the socket and nonce file
+    /// on drop.
     pub fn serve_once(
+        self,
+        payload: BootstrapSecretPayload,
+        timeout: Duration,
+    ) -> Result<(), BootstrapError> {
+        self.serve_once_inner(payload, timeout, None)
+    }
+
+    /// Same as [`Self::serve_once`], polling `cancel` every 20 ms so a failed mount can abort
+    /// the wait immediately without hanging for the full timeout.
+    pub fn serve_once_cancellable(
+        self,
+        payload: BootstrapSecretPayload,
+        timeout: Duration,
+        cancel: &AtomicBool,
+    ) -> Result<(), BootstrapError> {
+        self.serve_once_inner(payload, timeout, Some(cancel))
+    }
+
+    fn serve_once_inner(
         self,
         mut payload: BootstrapSecretPayload,
         timeout: Duration,
+        cancel: Option<&AtomicBool>,
     ) -> Result<(), BootstrapError> {
         let deadline = Instant::now() + timeout;
-        wait_fd_readable(self.listener.as_raw_fd(), deadline)?;
+        wait_fd_readable(self.listener.as_raw_fd(), deadline, cancel)?;
 
         let (mut stream, _) = self.listener.accept()?;
         verify_peer_uid(&stream)?;
@@ -202,6 +305,32 @@ impl BootstrapServer {
 pub struct BootstrapClient;
 
 impl BootstrapClient {
+    /// Read and immediately unlink `<socket_dir>/b-<bootstrap_id>.n`, then exchange over
+    /// `<socket_dir>/b-<bootstrap_id>.s` (ADR-0011).
+    pub fn exchange_by_id(
+        socket_dir: &Path,
+        bootstrap_id: &str,
+    ) -> Result<BootstrapSecretPayload, BootstrapError> {
+        let socket_path = socket_dir.join(format!("b-{bootstrap_id}.s"));
+        Self::exchange_with_nonce_file(&socket_path)
+    }
+
+    /// Read and immediately unlink the sibling `.n` nonce file next to `socket_path`
+    /// (`b-<id>.s` -> `b-<id>.n`), then perform [`Self::exchange`].
+    pub fn exchange_with_nonce_file(
+        socket_path: &Path,
+    ) -> Result<BootstrapSecretPayload, BootstrapError> {
+        let nonce_path = socket_path.with_extension("n");
+        let read_res = fs::read_to_string(&nonce_path);
+        let _ = fs::remove_file(&nonce_path);
+        let raw_nonce = Zeroizing::new(read_res?);
+        let trimmed = raw_nonce.trim();
+        if trimmed.is_empty() {
+            return Err(BootstrapError::InvalidNonce);
+        }
+        Self::exchange(socket_path, trimmed)
+    }
+
     /// Connect to `socket_path`, verify peer UID == `geteuid()`, send `nonce`, and receive the
     /// [`BootstrapSecretPayload`].
     pub fn exchange(
@@ -268,8 +397,15 @@ fn read_bounded_line<R: BufRead>(
     Ok(())
 }
 
-fn wait_fd_readable(fd: i32, deadline: Instant) -> Result<(), BootstrapError> {
+fn wait_fd_readable(
+    fd: i32,
+    deadline: Instant,
+    cancel: Option<&AtomicBool>,
+) -> Result<(), BootstrapError> {
     loop {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Err(BootstrapError::Cancelled);
+        }
         let now = Instant::now();
         if now >= deadline {
             return Err(BootstrapError::Timeout);
@@ -278,17 +414,25 @@ fn wait_fd_readable(fd: i32, deadline: Instant) -> Result<(), BootstrapError> {
             .duration_since(now)
             .as_millis()
             .min(i32::MAX as u128) as i32;
+        let poll_ms = if cancel.is_some() {
+            remaining_ms.clamp(1, 20)
+        } else {
+            remaining_ms.max(1)
+        };
         let mut pfd = libc::pollfd {
             fd,
             events: libc::POLLIN,
             revents: 0,
         };
         // SAFETY: `pfd` is a valid single-element `pollfd` for an open socket fd.
-        let rc = unsafe { libc::poll(&raw mut pfd, 1, remaining_ms.max(1)) };
+        let rc = unsafe { libc::poll(&raw mut pfd, 1, poll_ms) };
         if rc > 0 {
             return Ok(());
         }
         if rc == 0 {
+            if cancel.is_some() {
+                continue;
+            }
             return Err(BootstrapError::Timeout);
         }
         let err = io::Error::last_os_error();
@@ -312,6 +456,11 @@ fn bind_unix_socket_0600(socket_path: &Path) -> Result<UnixListener, BootstrapEr
     }
     // SAFETY: `raw_fd` is a freshly created valid file descriptor owned exclusively here.
     let owned_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+
+    // SAFETY: `owned_fd` is a valid open socket file descriptor.
+    if unsafe { libc::fcntl(owned_fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
+        return Err(BootstrapError::Io(io::Error::last_os_error()));
+    }
 
     // SAFETY: Zeroed `sockaddr_un` is valid on all Unix platforms.
     let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };

@@ -8,21 +8,21 @@
 
 #![allow(clippy::missing_safety_doc)]
 
-mod session;
+pub mod session;
 
 use std::ffi::{CStr, c_char, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::ptr;
+use std::sync::Arc;
 
-use bottomless_core::crypto::{MasterKey, VolumeId};
 use bottomless_core::vfs::{
     CasePolicy, FileAttr, FileHandle, InodeFlags, InodeId, NodeKind, OpenFlags, OwnerUpdate,
     PrincipalId, ReadIntoOutcome, SetAttr, StatFs, Vfs, VfsError, XattrFlags,
 };
 
-pub use session::BottomlessSession;
-use session::{OpenParams, OwnedCacheHooks};
+use session::OpenParams;
+pub use session::{BottomlessSession, OwnedCacheHooks};
 
 pub const BOTTOMLESS_NODE_REGULAR: u8 = 1;
 pub const BOTTOMLESS_NODE_DIRECTORY: u8 = 2;
@@ -210,6 +210,8 @@ pub struct BottomlessOpenConfig {
     pub remote_dir_override: *const c_char,
     pub mountpoint: *const c_char,
     pub app_group_id: *const c_char,
+    pub app_group_container_dir: *const c_char,
+    pub keychain_access_group: *const c_char,
     pub bootstrap_socket_path: *const c_char,
     pub bootstrap_nonce: *const c_char,
     pub read_only: bool,
@@ -234,6 +236,70 @@ pub type BottomlessReadCallback =
 struct SendPtr(*mut c_void);
 // SAFETY: Opaque callback context pointer owned by caller until callback fires.
 unsafe impl Send for SendPtr {}
+
+/// RAII guard guaranteeing [`BottomlessReadCallback`] is invoked exactly once (`FSKIT_CALLED_ONCE`),
+/// even if the spawned async task panics or is cancelled during shutdown.
+struct ReadCbGuard {
+    ctx: SendPtr,
+    cb: BottomlessReadCallback,
+    fired: bool,
+}
+
+impl ReadCbGuard {
+    fn new(ctx: SendPtr, cb: BottomlessReadCallback) -> Self {
+        Self {
+            ctx,
+            cb,
+            fired: false,
+        }
+    }
+
+    fn finish(mut self, errno: i32, data: *const u8, len: usize) {
+        self.fired = true;
+        (self.cb)(self.ctx.0, errno, data, len);
+    }
+}
+
+impl Drop for ReadCbGuard {
+    fn drop(&mut self) {
+        if !self.fired {
+            self.fired = true;
+            (self.cb)(self.ctx.0, libc::EIO, ptr::null(), 0);
+        }
+    }
+}
+
+/// RAII guard guaranteeing [`BottomlessStatusCallback`] is invoked exactly once even if a
+/// spawned blocking task panics or is cancelled during shutdown.
+struct StatusCbGuard {
+    ctx: SendPtr,
+    cb: BottomlessStatusCallback,
+    fired: bool,
+}
+
+impl StatusCbGuard {
+    fn new(ctx: SendPtr, cb: BottomlessStatusCallback) -> Self {
+        Self {
+            ctx,
+            cb,
+            fired: false,
+        }
+    }
+
+    fn finish(mut self, errno: i32) {
+        self.fired = true;
+        (self.cb)(self.ctx.0, errno);
+    }
+}
+
+impl Drop for StatusCbGuard {
+    fn drop(&mut self) {
+        if !self.fired {
+            self.fired = true;
+            (self.cb)(self.ctx.0, libc::EIO);
+        }
+    }
+}
 
 fn vfs_err_to_errno(err: &VfsError) -> i32 {
     match err {
@@ -330,9 +396,9 @@ pub unsafe extern "C" fn bottomless_session_open_async(
     ctx: *mut c_void,
     cb: BottomlessSessionCallback,
 ) {
-    let ctx_send = SendPtr(ctx);
-    let init_res = catch_unwind(AssertUnwindSafe(
-        || -> Result<(OpenParams, OwnedCacheHooks), i32> {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let ctx_send = SendPtr(ctx);
+        let init_res: Result<(OpenParams, OwnedCacheHooks), i32> = (|| {
             if cfg.is_null() {
                 return Err(libc::EINVAL);
             }
@@ -352,6 +418,13 @@ pub unsafe extern "C" fn bottomless_session_open_async(
                 mountpoint: unsafe { optional_cstr_to_string(raw_cfg.mountpoint)? }
                     .map(PathBuf::from),
                 app_group_id: unsafe { optional_cstr_to_string(raw_cfg.app_group_id)? },
+                app_group_container_dir: unsafe {
+                    optional_cstr_to_string(raw_cfg.app_group_container_dir)?
+                }
+                .map(PathBuf::from),
+                keychain_access_group: unsafe {
+                    optional_cstr_to_string(raw_cfg.keychain_access_group)?
+                },
                 bootstrap_socket_path: unsafe {
                     optional_cstr_to_string(raw_cfg.bootstrap_socket_path)?
                 }
@@ -361,90 +434,32 @@ pub unsafe extern "C" fn bottomless_session_open_async(
             };
             let owned_hooks = OwnedCacheHooks::from_raw(unsafe { hooks.as_ref() });
             Ok((params, owned_hooks))
-        },
-    ));
+        })();
 
-    match init_res {
-        Ok(Ok((params, owned_hooks))) => {
-            std::thread::spawn(move || {
-                let res = catch_unwind(AssertUnwindSafe(|| {
-                    BottomlessSession::open(params, owned_hooks)
-                }));
-                let c = ctx_send;
-                match res {
-                    Ok(Ok(session)) => cb(c.0, 0, Box::into_raw(Box::new(session))),
-                    Ok(Err(errno)) => cb(c.0, errno, ptr::null_mut()),
-                    Err(_) => cb(c.0, libc::EIO, ptr::null_mut()),
+        match init_res {
+            Ok((params, owned_hooks)) => {
+                let spawn_res = std::thread::Builder::new()
+                    .name("bottomless-fskit-open".into())
+                    .spawn(move || {
+                        let res = catch_unwind(AssertUnwindSafe(|| {
+                            BottomlessSession::open(params, owned_hooks)
+                        }));
+                        let c = ctx_send;
+                        match res {
+                            Ok(Ok(session)) => {
+                                cb(c.0, 0, BottomlessSession::into_raw(Arc::new(session)))
+                            }
+                            Ok(Err(errno)) => cb(c.0, errno, ptr::null_mut()),
+                            Err(_) => cb(c.0, libc::EIO, ptr::null_mut()),
+                        }
+                    });
+                if spawn_res.is_err() {
+                    cb(ctx_send.0, libc::ENOMEM, ptr::null_mut());
                 }
-            });
-        }
-        Ok(Err(errno)) => cb(ctx_send.0, errno, ptr::null_mut()),
-        Err(_) => cb(ctx_send.0, libc::EIO, ptr::null_mut()),
-    }
-}
-
-/// Test-only helper opening a [`BottomlessSession`] directly against a local `file://` remote
-/// directory without requiring `config.toml` or OS Keychain.
-#[doc(hidden)]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn bottomless_session_open_local_for_test(
-    data_dir: *const c_char,
-    remote_dir: *const c_char,
-    volume_name: *const c_char,
-    volume_id_str: *const c_char,
-    master_key_bytes: *const u8,
-    ipc_socket_path: *const c_char,
-    read_only: bool,
-    hooks: *const BottomlessCacheHooks,
-    out_session: *mut *mut BottomlessSession,
-) -> i32 {
-    ffi_guard(|| {
-        if master_key_bytes.is_null() || out_session.is_null() {
-            return libc::EINVAL;
-        }
-        let Ok(Some(data_dir_s)) = (unsafe { optional_cstr_to_string(data_dir) }) else {
-            return libc::EINVAL;
-        };
-        let Ok(Some(remote_dir_s)) = (unsafe { optional_cstr_to_string(remote_dir) }) else {
-            return libc::EINVAL;
-        };
-        let Ok(Some(vol_name)) = (unsafe { optional_cstr_to_string(volume_name) }) else {
-            return libc::EINVAL;
-        };
-        let Ok(Some(vol_id_s)) = (unsafe { optional_cstr_to_string(volume_id_str) }) else {
-            return libc::EINVAL;
-        };
-        let Ok(vol_id) = vol_id_s.parse::<VolumeId>() else {
-            return libc::EINVAL;
-        };
-        let Ok(ipc_path) = (unsafe { optional_cstr_to_string(ipc_socket_path) }) else {
-            return libc::EINVAL;
-        };
-        let mut key_arr = [0u8; 32];
-        // SAFETY: Caller supplies a valid 32-byte master key buffer.
-        unsafe {
-            ptr::copy_nonoverlapping(master_key_bytes, key_arr.as_mut_ptr(), 32);
-        }
-        let owned_hooks = OwnedCacheHooks::from_raw(unsafe { hooks.as_ref() });
-        match BottomlessSession::open_local_for_test(
-            Path::new(&data_dir_s),
-            Path::new(&remote_dir_s),
-            vol_name,
-            vol_id,
-            MasterKey::from_bytes(key_arr),
-            ipc_path.map(PathBuf::from),
-            read_only,
-            owned_hooks,
-        ) {
-            Ok(session) => {
-                unsafe {
-                    *out_session = Box::into_raw(Box::new(session));
-                }
-                0
             }
-            Err(errno) => errno,
+            Err(errno) => cb(ctx_send.0, errno, ptr::null_mut()),
         }
-    })
+    }));
 }
 
 #[unsafe(no_mangle)]
@@ -453,18 +468,29 @@ pub unsafe extern "C" fn bottomless_session_close_async(
     ctx: *mut c_void,
     cb: BottomlessStatusCallback,
 ) {
-    let ctx_send = SendPtr(ctx);
-    if session.is_null() {
-        cb(ctx_send.0, libc::EINVAL);
-        return;
-    }
-    // SAFETY: Caller transfers ownership of `session` to `close_async`.
-    let owned = unsafe { Box::from_raw(session) };
-    std::thread::spawn(move || {
-        let rc = catch_unwind(AssertUnwindSafe(|| owned.close())).unwrap_or(libc::EIO);
-        let c = ctx_send;
-        cb(c.0, rc);
-    });
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let ctx_send = SendPtr(ctx);
+        // SAFETY: Caller transfers ownership of `session` (originally created by `into_raw`).
+        let Some(owned) = (unsafe { BottomlessSession::from_raw(session) }) else {
+            cb(ctx_send.0, libc::EINVAL);
+            return;
+        };
+        let spawn_res = std::thread::Builder::new()
+            .name("bottomless-fskit-close".into())
+            .spawn(move || {
+                let rc = catch_unwind(AssertUnwindSafe(|| {
+                    let rc = owned.close();
+                    drop(owned);
+                    rc
+                }))
+                .unwrap_or(libc::EIO);
+                let c = ctx_send;
+                cb(c.0, rc);
+            });
+        if spawn_res.is_err() {
+            cb(ctx_send.0, libc::ENOMEM);
+        }
+    }));
 }
 
 #[unsafe(no_mangle)]
@@ -523,21 +549,25 @@ pub unsafe extern "C" fn bottomless_session_synchronize_async(
     ctx: *mut c_void,
     cb: BottomlessStatusCallback,
 ) {
-    let ctx_send = SendPtr(ctx);
-    let Some(s) = (unsafe { session.as_ref() }) else {
-        cb(ctx_send.0, libc::EINVAL);
-        return;
-    };
-    let vfs = s.vfs.clone();
-    s.remote_rt.spawn_blocking(move || {
-        let rc = catch_unwind(AssertUnwindSafe(|| match vfs.fdatasync_all() {
-            Ok(()) => 0,
-            Err(e) => vfs_err_to_errno(&e),
-        }))
-        .unwrap_or(libc::EIO);
-        let c = ctx_send;
-        cb(c.0, rc);
-    });
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let guard = StatusCbGuard::new(SendPtr(ctx), cb);
+        // SAFETY: Caller guarantees `session` is live for the duration of this call.
+        let Some(sess) = (unsafe { BottomlessSession::clone_arc_from_raw(session) }) else {
+            guard.finish(libc::EINVAL);
+            return;
+        };
+        let in_flight = sess.track_in_flight();
+        let rt_handle = sess.remote_rt_handle.clone();
+        rt_handle.spawn_blocking(move || {
+            let _in_flight = in_flight;
+            let rc = catch_unwind(AssertUnwindSafe(|| match sess.vfs.fdatasync_all() {
+                Ok(()) => 0,
+                Err(e) => vfs_err_to_errno(&e),
+            }))
+            .unwrap_or(libc::EIO);
+            guard.finish(rc);
+        });
+    }));
 }
 
 #[unsafe(no_mangle)]
@@ -808,20 +838,25 @@ pub unsafe extern "C" fn bottomless_vfs_read_cold_async(
     ctx: *mut c_void,
     cb: BottomlessReadCallback,
 ) {
-    let ctx_send = SendPtr(ctx);
-    let Some(s) = (unsafe { session.as_ref() }) else {
-        cb(ctx_send.0, libc::EINVAL, ptr::null(), 0);
-        return;
-    };
-    let vfs = s.vfs.clone();
-    s.remote_rt.spawn(async move {
-        let res = vfs.read_async(FileHandle(fh), offset, size).await;
-        let c = ctx_send;
-        match res {
-            Ok(data) => cb(c.0, 0, data.as_ptr(), data.len()),
-            Err(e) => cb(c.0, vfs_err_to_errno(&e), ptr::null(), 0),
-        }
-    });
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let guard = ReadCbGuard::new(SendPtr(ctx), cb);
+        // SAFETY: Caller guarantees `session` is live for the duration of this call; cloning the
+        // `Arc` keeps `BottomlessSession` allocated until the async task finishes.
+        let Some(sess) = (unsafe { BottomlessSession::clone_arc_from_raw(session) }) else {
+            guard.finish(libc::EINVAL, ptr::null(), 0);
+            return;
+        };
+        let in_flight = sess.track_in_flight();
+        let rt_handle = sess.remote_rt_handle.clone();
+        rt_handle.spawn(async move {
+            let _in_flight = in_flight;
+            let res = sess.vfs.read_async(FileHandle(fh), offset, size).await;
+            match res {
+                Ok(data) => guard.finish(0, data.as_ptr(), data.len()),
+                Err(e) => guard.finish(vfs_err_to_errno(&e), ptr::null(), 0),
+            }
+        });
+    }));
 }
 
 #[unsafe(no_mangle)]
@@ -839,17 +874,12 @@ pub unsafe extern "C" fn bottomless_vfs_write(
         let Some(s) = (unsafe { session.as_ref() }) else {
             return libc::EINVAL;
         };
-        if s.is_effective_readonly() {
+        if s.is_mount_readonly() {
             return libc::EROFS;
         }
         let Ok(bytes) = (unsafe { slice_from_raw(data, data_len) }) else {
             return libc::EINVAL;
         };
-        // Resolve the inode for per-inode write/setattr serialization without breaking EBADF.
-        // We lock by handle-resolved inode via a lightweight getattr probe on `write_with_options`
-        // or serialize via the shard for `fh`: wait — let's resolve inode via `fh` shard?
-        // Better: lock the inode shard directly! Let's get the inode from a helper on `LocalVfs`
-        // or serialize via `io_attr_lock(inode)` after checking.
         let Some(inode) = s.vfs.handle_inode(FileHandle(fh)) else {
             return libc::EBADF;
         };
@@ -866,6 +896,11 @@ pub unsafe extern "C" fn bottomless_vfs_write(
                     *a_out = BottomlessFileAttr::from(&attr);
                 }
                 0
+            }
+            Err(VfsError::BadFileHandle)
+                if s.is_fenced() && s.vfs.handle_inode(FileHandle(fh)).is_some() =>
+            {
+                libc::EROFS
             }
             Err(e) => vfs_err_to_errno(&e),
         }

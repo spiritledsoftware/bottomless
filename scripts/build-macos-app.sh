@@ -30,7 +30,7 @@ Options:
   --app-profile <path>       Provisioning profile for Bottomless.app (required with --sign)
   --ext-profile <path>       Provisioning profile for BottomlessFS.appex (required with --sign)
   --app-bundle-id <id>       App bundle identifier (default: io.bottomless.app)
-  --ext-bundle-id <id>       Extension bundle identifier (default: <app-bundle-id>.fsmodule)
+  --ext-bundle-id <id>       Extension bundle identifier (default: <app-bundle-id>.BottomlessFS)
   --app-group-id <id>        App Group identifier (default: <TEAM_ID>.bottomless)
   --keychain-group <name>    Keychain access group suffix (default: bottomless)
   --version <ver>            CFBundleShortVersionString (default: 0.1.0)
@@ -114,7 +114,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ -z "${EXT_BUNDLE_ID}" ]]; then
-    EXT_BUNDLE_ID="${APP_BUNDLE_ID}.fsmodule"
+    EXT_BUNDLE_ID="${APP_BUNDLE_ID}.BottomlessFS"
 fi
 
 if [[ "${SIGN_MODE}" == "signed" ]]; then

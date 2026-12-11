@@ -6,6 +6,7 @@ public struct ActivatedVolumeOptions: Equatable, Sendable {
     public var bootstrapId: String?
     public var bootstrapNonce: String?
     public var appGroupId: String?
+    public var keychainAccessGroup: String?
     public var configPath: String?
     public var configURL: URL?
     public var remoteDirOverride: String?
@@ -18,6 +19,7 @@ public struct ActivatedVolumeOptions: Equatable, Sendable {
         bootstrapId: String? = nil,
         bootstrapNonce: String? = nil,
         appGroupId: String? = nil,
+        keychainAccessGroup: String? = nil,
         configPath: String? = nil,
         configURL: URL? = nil,
         remoteDirOverride: String? = nil,
@@ -29,6 +31,7 @@ public struct ActivatedVolumeOptions: Equatable, Sendable {
         self.bootstrapId = bootstrapId
         self.bootstrapNonce = bootstrapNonce
         self.appGroupId = appGroupId
+        self.keychainAccessGroup = keychainAccessGroup
         self.configPath = configPath
         self.configURL = configURL
         self.remoteDirOverride = remoteDirOverride
@@ -39,7 +42,7 @@ public struct ActivatedVolumeOptions: Equatable, Sendable {
 }
 
 /// Parses `FSTaskOptions.taskOptions` supporting both comma-separated `-o k=v,...`
-/// and standalone `-v/-b/-n/-g/-c/-r/-m/--rdonly` flags, plus optional security-scoped
+/// and standalone `-v/-b/-n/-g/-k/-c/-r/-m/--rdonly` flags, plus optional security-scoped
 /// URLs from `FSTaskOptions.url(forOption:)`.
 public enum ActivateOptionsParser {
     public static func parse(
@@ -87,6 +90,13 @@ public enum ActivateOptionsParser {
                 } else {
                     index += 1
                 }
+            case "-k":
+                if index + 1 < taskOptions.count {
+                    result.keychainAccessGroup = nonEmpty(taskOptions[index + 1])
+                    index += 2
+                } else {
+                    index += 1
+                }
             case "-c":
                 if index + 1 < taskOptions.count {
                     result.configPath = nonEmpty(taskOptions[index + 1])
@@ -122,6 +132,8 @@ public enum ActivateOptionsParser {
                     result.bootstrapNonce = nonEmpty(String(arg.dropFirst(2)))
                 } else if arg.hasPrefix("-g") && arg.count > 2 {
                     result.appGroupId = nonEmpty(String(arg.dropFirst(2)))
+                } else if arg.hasPrefix("-k") && arg.count > 2 {
+                    result.keychainAccessGroup = nonEmpty(String(arg.dropFirst(2)))
                 } else if arg.hasPrefix("-c") && arg.count > 2 {
                     result.configPath = nonEmpty(String(arg.dropFirst(2)))
                 } else if arg.hasPrefix("-r") && arg.count > 2 {
@@ -164,6 +176,8 @@ public enum ActivateOptionsParser {
                     result.bootstrapNonce = nonEmpty(value)
                 case "g", "group":
                     result.appGroupId = nonEmpty(value)
+                case "k", "keychain":
+                    result.keychainAccessGroup = nonEmpty(value)
                 case "c", "config":
                     result.configPath = nonEmpty(value)
                 case "r", "remote":

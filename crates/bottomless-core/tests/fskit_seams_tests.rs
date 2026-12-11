@@ -1,7 +1,8 @@
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use parking_lot::Mutex;
@@ -10,6 +11,7 @@ use tempfile::TempDir;
 use bottomless_core::clock::{Clock, ManualClock};
 use bottomless_core::config::{
     ConfigError, KeyStoreConfig, MAX_FSKIT_SOCKET_PATH_BYTES, fskit_app_group_socket_path,
+    fskit_ipc_socket_path_in_container,
 };
 use bottomless_core::crypto::{MasterKey, VolumeKeys};
 use bottomless_core::init::{InitOptions, init_volume};
@@ -488,7 +490,10 @@ fn bootstrap_server_and_client_round_trip_wrong_nonce_and_drop_cleanup() {
         s3_access_key_id: Some("AKIAEXAMPLE".into()),
         s3_secret_access_key: Some("secret-key".into()),
         s3_session_token: None,
+        s3_region: Some("us-west-2".into()),
+        s3_endpoint: None,
         volume_name: Some("work".into()),
+        volume_config_json: None,
         mountpoint: Some(tmp.path().join("mnt")),
         read_only: false,
         config_path: Some(tmp.path().join("config.toml")),
@@ -554,4 +559,200 @@ async fn trim_memory_runs_cleanly_without_corrupting_subsequent_io() {
     let looked_up = vfs.lookup(ROOT_INODE, b"trim-me.txt").unwrap();
     assert_eq!(looked_up.inode, attr.inode);
     vfs.release(open_res.fh).unwrap();
+}
+
+#[test]
+fn bootstrap_nonce_file_0600_exchange_by_id_and_drop_cleanup() {
+    let tmp = TempDir::new().unwrap();
+    let server = BootstrapServer::bind(tmp.path()).unwrap();
+    let sock_path = server.socket_path().to_path_buf();
+    let nonce_path = server.nonce_path().to_path_buf();
+    let bootstrap_id = server.bootstrap_id().to_owned();
+    let nonce = server.nonce().to_owned();
+
+    assert!(sock_path.exists());
+    assert!(nonce_path.exists());
+    let mode = std::fs::metadata(&nonce_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "nonce file must be 0600");
+
+    let mut expected = BootstrapSecretPayload::default();
+    expected.nonce = nonce;
+    expected.master_key_hex = Some("cd".repeat(32));
+    expected.volume_name = Some("work".into());
+    expected.volume_config_json = Some(r#"{"remote_uri":"file:///tmp"}"#.into());
+    let expected_clone = expected.clone();
+    let handle = std::thread::spawn(move || {
+        server
+            .serve_once(expected_clone, Duration::from_secs(5))
+            .unwrap();
+    });
+
+    let received = BootstrapClient::exchange_by_id(tmp.path(), &bootstrap_id).unwrap();
+    handle.join().unwrap();
+    assert_eq!(received, expected);
+    assert!(!sock_path.exists(), "socket must be unlinked on Drop");
+    assert!(!nonce_path.exists(), "nonce file must be unlinked");
+
+    // Verify Drop cleans up both `.s` and `.n` even if no client ever connects.
+    let unused = BootstrapServer::bind(tmp.path()).unwrap();
+    let unused_s = unused.socket_path().to_path_buf();
+    let unused_n = unused.nonce_path().to_path_buf();
+    assert!(unused_s.exists() && unused_n.exists());
+    drop(unused);
+    assert!(!unused_s.exists());
+    assert!(!unused_n.exists());
+}
+
+#[test]
+fn bootstrap_serve_once_cancellable_exits_promptly() {
+    let tmp = TempDir::new().unwrap();
+    let server = BootstrapServer::bind(tmp.path()).unwrap();
+    let sock_path = server.socket_path().to_path_buf();
+    let nonce_path = server.nonce_path().to_path_buf();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_bg = Arc::clone(&cancel);
+
+    let start = Instant::now();
+    let handle = std::thread::spawn(move || {
+        server.serve_once_cancellable(
+            BootstrapSecretPayload::default(),
+            Duration::from_secs(10),
+            &cancel_bg,
+        )
+    });
+
+    std::thread::sleep(Duration::from_millis(40));
+    cancel.store(true, Ordering::Release);
+    let res = handle.join().unwrap();
+    let elapsed = start.elapsed();
+
+    assert!(matches!(res, Err(BootstrapError::Cancelled)));
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "serve_once_cancellable took {elapsed:?} (expected < 500ms)"
+    );
+    assert!(!sock_path.exists());
+    assert!(!nonce_path.exists());
+}
+
+#[test]
+fn bootstrap_payload_debug_redacts_all_secrets() {
+    let payload = BootstrapSecretPayload {
+        nonce: "SUPER_SECRET_NONCE_1234".into(),
+        master_key_hex: Some("deadbeef".repeat(8)),
+        gdrive_creds_json: Some("REFRESH_TOKEN_SECRET_XYZ".into()),
+        s3_access_key_id: Some("AKIA_SECRET_KEY_ID".into()),
+        s3_secret_access_key: Some("S3_SECRET_ACCESS_VAL".into()),
+        s3_session_token: Some("S3_SESSION_TOK_SECRET".into()),
+        s3_region: Some("us-east-1".into()),
+        s3_endpoint: Some("https://s3.example.com".into()),
+        volume_name: Some("work".into()),
+        volume_config_json: None,
+        mountpoint: None,
+        read_only: false,
+        config_path: None,
+    };
+    let rendered = format!("{payload:?}");
+    for secret in [
+        "SUPER_SECRET_NONCE_1234",
+        "deadbeef",
+        "REFRESH_TOKEN_SECRET_XYZ",
+        "AKIA_SECRET_KEY_ID",
+        "S3_SECRET_ACCESS_VAL",
+        "S3_SESSION_TOK_SECRET",
+    ] {
+        assert!(
+            !rendered.contains(secret),
+            "Debug output leaked secret '{secret}': {rendered}"
+        );
+    }
+    assert!(rendered.contains("us-east-1"));
+    assert!(rendered.contains("work"));
+}
+
+#[test]
+fn fskit_ipc_socket_path_in_container_validates_length() {
+    let container = Path::new("/Users/alice/Library/Group Containers/ABC1234567.bottomless");
+    let sock = fskit_ipc_socket_path_in_container(container, "work").unwrap();
+    assert!(sock.to_str().unwrap().len() <= MAX_FSKIT_SOCKET_PATH_BYTES);
+    assert!(sock.to_str().unwrap().ends_with(".s"));
+    assert_eq!(sock.parent().unwrap(), container);
+
+    let via_home =
+        fskit_app_group_socket_path(Path::new("/Users/alice"), "ABC1234567.bottomless", "work")
+            .unwrap();
+    assert_eq!(sock, via_home);
+
+    let too_long_dir = format!("/tmp/{}", "x".repeat(100));
+    let err = fskit_ipc_socket_path_in_container(Path::new(&too_long_dir), "work").unwrap_err();
+    assert!(matches!(err, ConfigError::SocketPathTooLong { .. }));
+}
+
+#[test]
+fn resolve_gdrive_keystore_account_precedence() {
+    assert_eq!(
+        OpenDalRemoteStore::resolve_gdrive_keystore_account(
+            "gdrive://root?account=from_uri",
+            Some("from_cfg"),
+            Some("from_vol"),
+        ),
+        "gdrive:from_cfg"
+    );
+    assert_eq!(
+        OpenDalRemoteStore::resolve_gdrive_keystore_account(
+            "gdrive://root?account=from_uri",
+            None,
+            Some("from_vol"),
+        ),
+        "gdrive:from_uri"
+    );
+    assert_eq!(
+        OpenDalRemoteStore::resolve_gdrive_keystore_account(
+            "gdrive://root",
+            None,
+            Some("from_vol")
+        ),
+        "gdrive:from_vol"
+    );
+    assert_eq!(
+        OpenDalRemoteStore::resolve_gdrive_keystore_account("gdrive://root", None, None),
+        "gdrive:default"
+    );
+    assert_eq!(
+        OpenDalRemoteStore::resolve_gdrive_keystore_account(
+            "gdrive://root",
+            Some("gdrive:already"),
+            None,
+        ),
+        "gdrive:already"
+    );
+}
+
+#[tokio::test]
+async fn lookup_with_name_preserves_nfd_spelling_on_case_sensitive_volume() {
+    let tv = create_test_volume(CasePolicy::Sensitive).await;
+    let vfs = open_vfs(&tv);
+    let owner = PrincipalId { uid: 501, gid: 20 };
+
+    let nfd_name = "cafe\u{0301}.txt"; // e + combining acute accent (NFD)
+    let nfc_name = "caf\u{00e9}.txt"; // precomposed é (NFC)
+    let (created, open_res) = vfs
+        .create(
+            ROOT_INODE,
+            nfd_name.as_bytes(),
+            0o644,
+            OpenFlags::READ.union(OpenFlags::WRITE),
+            owner,
+        )
+        .unwrap();
+    vfs.release(open_res.fh).unwrap();
+
+    let (attr, canonical) = vfs
+        .lookup_with_name(ROOT_INODE, nfc_name.as_bytes())
+        .unwrap();
+    assert_eq!(attr.inode, created.inode);
+    assert_eq!(
+        canonical, nfd_name,
+        "must preserve exact stored NFD spelling"
+    );
 }

@@ -33,6 +33,11 @@ var products: [Product] = [
     ),
 ]
 
+let cltTestingPlugins = "/Library/Developer/CommandLineTools/usr/lib/swift/host/plugins/testing"
+let testSwiftSettings: [SwiftSetting] = FileManager.default.fileExists(atPath: cltTestingPlugins)
+    ? [.unsafeFlags(["-plugin-path", cltTestingPlugins])]
+    : []
+
 var targets: [Target] = [
     .target(
         name: "CBottomlessFSKit",
@@ -47,11 +52,12 @@ var targets: [Target] = [
     .testTarget(
         name: "BottomlessFSKitCoreTests",
         dependencies: ["BottomlessFSKitCore", "CBottomlessFSKit"],
-        path: "Tests/BottomlessFSKitCoreTests"
+        path: "Tests/BottomlessFSKitCoreTests",
+        swiftSettings: testSwiftSettings
     ),
 ]
 
-if ffiLibDir != nil || requireAppex {
+if requireAppex {
     var linkerSettings: [LinkerSetting] = [
         .linkedFramework("FSKit", .when(platforms: [.macOS])),
         .linkedFramework("Security", .when(platforms: [.macOS])),

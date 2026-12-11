@@ -109,6 +109,8 @@ typedef struct BottomlessOpenConfig {
     const char *remote_dir_override;
     const char *mountpoint;
     const char *app_group_id;
+    const char *app_group_container_dir;
+    const char *keychain_access_group;
     const char *bootstrap_socket_path;
     const char *bootstrap_nonce;
     bool read_only;

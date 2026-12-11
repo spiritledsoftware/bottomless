@@ -4,9 +4,7 @@ import FSKit
 @available(macOS 15.4, *)
 @main
 struct BottomlessFSExtension: UnaryFileSystemExtension {
-    var fileSystem: BottomlessFileSystem {
-        BottomlessFileSystem()
-    }
+    let fileSystem = BottomlessFileSystem()
 }
 #else
 @main
