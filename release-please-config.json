@@ -23,6 +23,7 @@
   "packages": {
     ".": {
       "package-name": "bottomless",
+      "initial-version": "0.1.0",
       "changelog-path": "CHANGELOG.md",
       "exclude-paths": [
         "site",
