@@ -7,10 +7,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bottomless_cli::fskit::{
-    self, ExtensionStatus, FSKIT_EXTENSION_BUNDLE_ID_SUFFIX, HostPlatform, IpcSocketKind,
-    LiveIpcSocket, SelectedBackend, detect_host_platform, maybe_handle_macos_app_launch,
-    probe_live_ipc_socket, query_fskit_extension_status, resolve_requested_backend, run_doctor,
-    run_mount_fskit, select_mount_backend, unmount_fskit_volume,
+    ExtensionStatus, FSKIT_EXTENSION_BUNDLE_ID_SUFFIX, HostPlatform, IpcSocketKind, LiveIpcSocket,
+    SelectedBackend, detect_host_platform, maybe_handle_macos_app_launch, probe_live_ipc_socket,
+    query_fskit_extension_status, resolve_requested_backend, run_doctor, run_mount_fskit,
+    select_mount_backend, unmount_fskit_volume,
 };
 use bottomless_cli::service::{ServicePlatform, ServiceTemplateOptions, render_service_template};
 use bottomless_core::clock::SystemClock;
@@ -2428,7 +2428,7 @@ fn run_service_template(args: ServiceTemplateArgs) -> Result<(), String> {
         .or_else(|| {
             #[cfg(target_os = "macos")]
             {
-                let app_cli = PathBuf::from(fskit::MACOS_APP_CLI_PATH);
+                let app_cli = PathBuf::from(bottomless_cli::fskit::MACOS_APP_CLI_PATH);
                 if app_cli.exists() {
                     return Some(app_cli);
                 }
