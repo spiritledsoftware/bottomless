@@ -1323,3 +1323,114 @@ async fn concurrent_eviction_during_fastcdc_seal_never_fails() {
     let _ = env.vfs.evictor().unwrap().evict_to_target(0).unwrap();
     assert_eq!(env.vfs.space_manager().unwrap().clean_unpinned_bytes(), 0);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn seal_retries_ensure_chunk_after_stale_singleflight_miss() {
+    use std::collections::HashSet;
+    use std::sync::Mutex;
+
+    let env = setup_runtime_env(
+        21_000 * SEC_NS,
+        BackendProfile::S3,
+        default_space_config(64 * 1024 * 1024),
+    );
+    let evictor = env.vfs.evictor().unwrap();
+    let local_cache = env.vfs.local_cache();
+    let hydrator = env.vfs.hydrator().unwrap();
+    let handle = tokio::runtime::Handle::current();
+
+    // 1. Inline Payload demotion path: first `ensure_chunk` returns `Ok(())` without populating
+    // the cache (simulating a stale singleflight hit); second call hydrates while guarded.
+    let inline_initial = deterministic_bytes(1201, 256 * 1024);
+    let inline_inode = write_and_seal(&env.vfs, b"stale_sf_inline.bin", &inline_initial);
+    env.packer.flush().await.unwrap();
+    let inline_extents = env.vfs.meta_store().read_extents(inline_inode).unwrap();
+    let inline_cid = inline_extents[0].chunk_id.unwrap();
+    assert!(evictor.evict_chunk(inline_cid).unwrap().is_some());
+
+    let demoted_len = (INLINE_MAX_BYTES / 2) as u64;
+    let mut inline_stage = StagedFile::create(
+        local_cache,
+        inline_inode,
+        inline_initial.len() as u64,
+        inline_extents,
+        None,
+        env.clock.now_ns(),
+    )
+    .unwrap();
+    inline_stage
+        .truncate(demoted_len, env.clock.now_ns(), env.clock.now_ns())
+        .unwrap();
+
+    let inline_calls = AtomicU64::new(0);
+    let plan = tokio::task::block_in_place(|| {
+        compute_sealed_extents_with_hydrate(&inline_stage, local_cache, env.vfs.keys(), &|cid| {
+            assert!(local_cache.is_chunk_open_for_read(&cid));
+            if inline_calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                // Simulate stale singleflight returning `Ok(())` while Chunk is still absent.
+                return Ok(());
+            }
+            handle
+                .block_on(hydrator.hydrate_chunk(cid))
+                .map_err(|e| VfsError::Io(format!("hydrate failed: {e}")))
+        })
+    })
+    .unwrap();
+    assert_eq!(inline_calls.load(Ordering::Relaxed), 2);
+    match plan {
+        SealPlan::Inline(bytes) => assert_eq!(bytes, inline_initial[..demoted_len as usize]),
+        other => panic!("expected SealPlan::Inline, got {other:?}"),
+    }
+    assert!(!local_cache.is_chunk_open_for_read(&inline_cid));
+    inline_stage.remove_work_file();
+    local_cache.remove_active_write_file(inline_inode).unwrap();
+
+    // 2. FastCDC `StagedWindowReader` path: same stale-singleflight simulation per touched Chunk.
+    let fastcdc_initial = deterministic_bytes(1202, 512 * 1024);
+    let fastcdc_inode = write_and_seal(&env.vfs, b"stale_sf_fastcdc.bin", &fastcdc_initial);
+    env.packer.flush().await.unwrap();
+    let fastcdc_extents = env.vfs.meta_store().read_extents(fastcdc_inode).unwrap();
+    let fastcdc_cids: Vec<ChunkId> = fastcdc_extents.iter().filter_map(|e| e.chunk_id).collect();
+    assert_eq!(
+        evictor.evict_inode(fastcdc_inode).unwrap().chunks_evicted,
+        fastcdc_cids.len()
+    );
+
+    let patch = deterministic_bytes(1203, 4096);
+    let mut fastcdc_stage = StagedFile::create(
+        local_cache,
+        fastcdc_inode,
+        fastcdc_initial.len() as u64,
+        fastcdc_extents,
+        None,
+        env.clock.now_ns(),
+    )
+    .unwrap();
+    fastcdc_stage
+        .write_at(16 * 1024, &patch, env.clock.now_ns())
+        .unwrap();
+
+    let missed_once: Mutex<HashSet<ChunkId>> = Mutex::new(HashSet::new());
+    let fastcdc_retries = AtomicU64::new(0);
+    let plan = tokio::task::block_in_place(|| {
+        compute_sealed_extents_with_hydrate(&fastcdc_stage, local_cache, env.vfs.keys(), &|cid| {
+            assert!(local_cache.is_chunk_open_for_read(&cid));
+            if missed_once.lock().unwrap().insert(cid) {
+                // First call for this Chunk simulates a stale singleflight hit.
+                return Ok(());
+            }
+            fastcdc_retries.fetch_add(1, Ordering::Relaxed);
+            handle
+                .block_on(hydrator.hydrate_chunk(cid))
+                .map_err(|e| VfsError::Io(format!("hydrate failed: {e}")))
+        })
+    })
+    .unwrap();
+    assert!(fastcdc_retries.load(Ordering::Relaxed) >= 1);
+    assert!(matches!(plan, SealPlan::Chunks { .. }));
+    for cid in &fastcdc_cids {
+        assert!(!local_cache.is_chunk_open_for_read(cid));
+    }
+    fastcdc_stage.remove_work_file();
+    local_cache.remove_active_write_file(fastcdc_inode).unwrap();
+}

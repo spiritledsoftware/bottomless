@@ -640,12 +640,7 @@ where
                 && let Some(cid) = ext.chunk_id
                 && guarded.insert(cid)
             {
-                // Acquire the read guard BEFORE checking cache presence or hydrating so a
-                // concurrent `Evictor` run cannot evict `cid` between check/hydrate and read.
-                read_guards.push(local_cache.acquire_chunk_read_guard(cid));
-                if !local_cache.is_chunk_cached(&cid) {
-                    ensure_chunk(cid)?;
-                }
+                read_guards.push(guard_and_ensure_chunk(local_cache, cid, ensure_chunk)?);
             }
         }
         let data = stage.read_at(0, stage.staged_size as usize, local_cache)?;
@@ -970,6 +965,31 @@ where
     })
 }
 
+/// Acquire a [`ChunkReadGuard`] on `cid` and ensure the `Chunk` is present in `LocalCache`.
+///
+/// Acquires the guard BEFORE checking cache presence or hydrating so a concurrent `Evictor` run
+/// cannot evict `cid` between check/hydrate and read. Retries `ensure_chunk` once if the first
+/// call returns `Ok(())` while `!local_cache.is_chunk_cached(&cid)` (for example, when sealing
+/// joined a stale unguarded singleflight hydration whose `Chunk` was evicted before its
+/// singleflight entry was removed).
+fn guard_and_ensure_chunk<'a, F>(
+    local_cache: &'a LocalCache,
+    cid: ChunkId,
+    ensure_chunk: &F,
+) -> Result<ChunkReadGuard<'a>, VfsError>
+where
+    F: Fn(ChunkId) -> Result<(), VfsError>,
+{
+    let guard = local_cache.acquire_chunk_read_guard(cid);
+    for _ in 0..2 {
+        if local_cache.is_chunk_cached(&cid) {
+            return Ok(guard);
+        }
+        ensure_chunk(cid)?;
+    }
+    Ok(guard)
+}
+
 /// Reader adapter feeding contiguous non-hole bytes from a staged file into `StreamCDC`,
 /// stopping cleanly (EOF) at any sparse hole so zero pages are never read or hashed.
 struct StagedWindowReader<'a, F> {
@@ -1018,10 +1038,8 @@ where
                 // Release any previous chunk's guard before hydrating the next chunk so a tight
                 // Local Cache can reclaim already-consumed chunks if needed.
                 self.active_guard = None;
-                let guard = self.local_cache.acquire_chunk_read_guard(chunk_id);
-                if !self.local_cache.is_chunk_cached(&chunk_id) {
-                    (self.ensure_chunk)(chunk_id).map_err(io::Error::other)?;
-                }
+                let guard = guard_and_ensure_chunk(self.local_cache, chunk_id, self.ensure_chunk)
+                    .map_err(io::Error::other)?;
                 self.active_guard = Some((chunk_id, guard));
             }
             self.local_cache
