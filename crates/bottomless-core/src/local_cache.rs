@@ -480,6 +480,51 @@ impl Drop for InFlightChunkGuard {
     }
 }
 
+/// RAII guard that removes a temp file in `tmp/` on drop unless published via `rename()`.
+struct TempFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    /// Atomically publish this temp file to `dst` if `dst` does not already exist.
+    ///
+    /// Returns `Ok(true)` if this guard renamed the file into place (disarming itself), or
+    /// `Ok(false)` if `dst` already existed (leaving the temp file to be unlinked on drop).
+    fn publish_if_absent(&mut self, dst: &Path) -> Result<bool, VfsError> {
+        if dst.exists() {
+            return Ok(false);
+        }
+        let Some(tmp_path) = self.path.as_deref() else {
+            return Ok(false);
+        };
+        match fs::rename(tmp_path, dst) {
+            Ok(()) => {
+                self.path = None;
+                Ok(true)
+            }
+            Err(e) => {
+                if dst.exists() {
+                    Ok(false)
+                } else {
+                    Err(VfsError::Io(format!("rename clean chunk failed: {e}")))
+                }
+            }
+        }
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
 /// Row from `local.db`'s `active_write_files` table.
 #[derive(Debug, Clone)]
 pub struct ActiveWriteFile {
@@ -1023,15 +1068,18 @@ impl LocalCache {
         )
     }
 
-    /// Unlink an untracked orphan chunk file on disk if it is NOT currently in-flight and NOT
-    /// present in `local_chunks` (used to clean up after an aborted `pin_sync_gen` retry loop).
+    /// Unlink an untracked orphan chunk file on disk if it is NOT currently in-flight, NOT
+    /// actively open for read (`open_chunk_refs`), and NOT present in `local_chunks`.
     pub fn remove_untracked_orphan_chunk(&self, chunk_id: &ChunkId) -> Result<bool, VfsError> {
         let in_flight = self.in_flight_writes.lock();
         if in_flight.contains_key(chunk_id) {
             return Ok(false);
         }
         let ref_shard = &self.open_chunk_refs[Self::ref_shard_index(chunk_id)];
-        let _refs_guard = ref_shard.write();
+        let refs_guard = ref_shard.write();
+        if refs_guard.get(chunk_id).copied().unwrap_or(0) > 0 {
+            return Ok(false);
+        }
         let conn = self.local_db.lock();
         let tracked: Option<i64> = conn
             .query_row(
@@ -1057,12 +1105,49 @@ impl LocalCache {
         }
     }
 
+    /// Write a Clean `Chunk`'s plaintext into a unique `0400` file in `tmp/` without `fsync`
+    /// (DESIGN.md §6), returning an RAII [`TempFileGuard`] that unlinks the temp file on drop
+    /// unless disarmed after a successful `rename()` to `chunks/<ab>/<hex>`.
+    fn stage_clean_chunk_tmp(
+        &self,
+        chunk_id: ChunkId,
+        dst_path: &Path,
+        data: &[u8],
+    ) -> Result<TempFileGuard, VfsError> {
+        let bucket = chunk_id.as_bytes()[0];
+        let bucket_dir = dst_path.parent().expect("chunk_path has bucket parent");
+        self.ensure_bucket_dir(bucket, bucket_dir)?;
+
+        let seq = self.tmp_seq.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = self.tmp_dir.join(format!(
+            "hyd-{}-{}-{seq}.tmp",
+            chunk_id.to_hex(),
+            std::process::id()
+        ));
+
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp_path)
+            .map_err(|e| VfsError::Io(format!("create temp clean chunk failed: {e}")))?;
+        let tmp_guard = TempFileGuard::new(tmp_path);
+
+        file.write_all(data)
+            .map_err(|e| VfsError::Io(format!("write temp clean chunk failed: {e}")))?;
+        file.set_permissions(fs::Permissions::from_mode(0o400))
+            .map_err(|e| VfsError::Io(format!("chmod 0400 clean chunk failed: {e}")))?;
+        drop(file);
+
+        Ok(tmp_guard)
+    }
+
     /// Atomically write a batch of Clean (remotely backed, hydrated) `Chunks` as immutable `0400`
     /// files without `fsync` (DESIGN.md §6), populate the hot RAM chunk cache, and record all rows
     /// in a single `local.db` transaction verified against `expected_pin_sync_gen`.
     ///
     /// Returns `Ok(None)` if a concurrent Pin/Unpin bumped `pin_sync_gen` before the transaction
-    /// committed (leaving written files safe to retry under the refreshed pin flags), or
+    /// committed (leaving zero untracked Chunk files or temp files on disk), or
     /// `Ok(Some(newly_inserted_count))` on commit.
     pub fn write_clean_chunks_batch_if_pin_gen_matches(
         &self,
@@ -1084,52 +1169,28 @@ impl LocalCache {
             }
         }
 
-        let _in_flight_guard = self.acquire_in_flight_chunks(&unique_ids);
-        let pid = std::process::id();
+        let in_flight_guard = self.acquire_in_flight_chunks(&unique_ids);
 
-        let write_one = |chunk_id: ChunkId, data: &Arc<[u8]>| -> Result<(), VfsError> {
-            let dst_path = self.chunk_path(&chunk_id);
-            if !dst_path.exists() {
-                let bucket = chunk_id.as_bytes()[0];
-                let bucket_dir = dst_path.parent().expect("chunk_path has bucket parent");
-                self.ensure_bucket_dir(bucket, bucket_dir)?;
+        struct StagedCleanChunk {
+            chunk_id: ChunkId,
+            dst_path: PathBuf,
+            tmp: Option<TempFileGuard>,
+        }
 
-                let seq = self.tmp_seq.fetch_add(1, Ordering::Relaxed);
-                let tmp_path = self
-                    .tmp_dir
-                    .join(format!("hyd-{}-{pid}-{seq}.tmp", chunk_id.to_hex()));
-
-                let mut file = OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .open(&tmp_path)
-                    .map_err(|e| VfsError::Io(format!("create temp clean chunk failed: {e}")))?;
-
-                if let Err(e) = file.write_all(data) {
-                    drop(file);
-                    let _ = fs::remove_file(&tmp_path);
-                    return Err(VfsError::Io(format!("write temp clean chunk failed: {e}")));
-                }
-                if let Err(e) = file.set_permissions(fs::Permissions::from_mode(0o400)) {
-                    drop(file);
-                    let _ = fs::remove_file(&tmp_path);
-                    return Err(VfsError::Io(format!("chmod 0400 clean chunk failed: {e}")));
-                }
-                drop(file);
-
-                match fs::rename(&tmp_path, &dst_path) {
-                    Ok(()) => {}
-                    Err(e) => {
-                        let _ = fs::remove_file(&tmp_path);
-                        if !dst_path.exists() {
-                            return Err(VfsError::Io(format!("rename clean chunk failed: {e}")));
-                        }
-                    }
-                }
-            }
-            Ok(())
-        };
+        let stage_one =
+            |chunk_id: ChunkId, data: &Arc<[u8]>| -> Result<StagedCleanChunk, VfsError> {
+                let dst_path = self.chunk_path(&chunk_id);
+                let tmp = if dst_path.exists() {
+                    None
+                } else {
+                    Some(self.stage_clean_chunk_tmp(chunk_id, &dst_path, data)?)
+                };
+                Ok(StagedCleanChunk {
+                    chunk_id,
+                    dst_path,
+                    tmp,
+                })
+            };
 
         let worker_count = std::thread::available_parallelism()
             .map(|n| n.get())
@@ -1137,18 +1198,19 @@ impl LocalCache {
             .min(unique_items.len())
             .min(8);
 
-        if worker_count >= 2 && unique_items.len() >= 8 {
+        let mut staged: Vec<StagedCleanChunk> = if worker_count >= 2 && unique_items.len() >= 8 {
             let group_size = unique_items.len().div_ceil(worker_count);
-            let results: Vec<Result<(), VfsError>> = std::thread::scope(|s| {
-                let write_one_ref = &write_one;
+            let results: Vec<Result<Vec<StagedCleanChunk>, VfsError>> = std::thread::scope(|s| {
+                let stage_one_ref = &stage_one;
                 let handles: Vec<_> = unique_items
                     .chunks(group_size)
                     .map(|slice| {
                         s.spawn(move || {
+                            let mut local = Vec::with_capacity(slice.len());
                             for &(cid, data, _) in slice {
-                                write_one_ref(cid, data)?;
+                                local.push(stage_one_ref(cid, data)?);
                             }
-                            Ok(())
+                            Ok(local)
                         })
                     })
                     .collect();
@@ -1157,21 +1219,27 @@ impl LocalCache {
                     .map(|h| h.join().expect("clean chunk writer panicked"))
                     .collect()
             });
-            for r in results {
-                r?;
+            let mut flat = Vec::with_capacity(unique_items.len());
+            for group in results {
+                flat.extend(group?);
             }
+            flat
         } else {
+            let mut flat = Vec::with_capacity(unique_items.len());
             for &(cid, data, _) in &unique_items {
-                write_one(cid, data)?;
+                flat.push(stage_one(cid, data)?);
             }
-        }
+            flat
+        };
 
-        let sm = self.space_manager();
         let mut added_unpinned: u64 = 0;
         let mut added_pinned: u64 = 0;
         let mut inserted = 0usize;
         let mut already_present: Vec<ChunkId> = Vec::new();
-        {
+        let mut renamed_cids: Vec<ChunkId> = Vec::new();
+        let sm = self.space_manager();
+
+        let db_res: Result<Option<()>, VfsError> = (|| {
             let mut conn = self.local_db.lock();
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -1188,6 +1256,9 @@ impl LocalCache {
                     return Ok(None);
                 }
             }
+
+            // Execute all `local_chunks` inserts before publishing `tmp/` -> `chunks/<ab>/<hex>`
+            // so any SQLite statement error aborts before touching the final Chunk paths.
             {
                 let mut stmt = tx
                     .prepare_cached(
@@ -1223,9 +1294,23 @@ impl LocalCache {
                     }
                 }
             }
+
+            // `pin_sync_gen` matches and inserts succeeded: publish `tmp/` -> `chunks/<ab>/<hex>`
+            // right before commit so a stale-gen abort never places an untracked Chunk file on disk.
+            for item in &mut staged {
+                if let Some(ref mut tmp_guard) = item.tmp
+                    && tmp_guard.publish_if_absent(&item.dst_path)?
+                {
+                    renamed_cids.push(item.chunk_id);
+                }
+            }
+
             tx.commit()
                 .map_err(|e| VfsError::Io(format!("local.db commit clean batch failed: {e}")))?;
-            if let Some(sm) = sm {
+            // Update `SpaceManager` while still holding `local_db.lock()` and `in_flight_guard`
+            // so concurrent `evict_clean_chunk` / `sync_chunk_pin_states` cannot observe the
+            // committed `local_chunks` rows and subtract before `add_clean` runs.
+            if let Some(ref sm) = sm {
                 if added_unpinned > 0 {
                     sm.add_clean(added_unpinned, false);
                 }
@@ -1233,13 +1318,28 @@ impl LocalCache {
                     sm.add_clean(added_pinned, true);
                 }
             }
+            Ok(Some(()))
+        })();
+
+        match db_res {
+            Ok(Some(())) => {}
+            Ok(None) => return Ok(None),
+            Err(e) => {
+                drop(staged);
+                drop(in_flight_guard);
+                for cid in &renamed_cids {
+                    let _ = self.remove_untracked_orphan_chunk(cid);
+                }
+                return Err(e);
+            }
         }
 
-        // Populate the hot RAM cache strictly AFTER `pin_sync_gen` verification and `local.db`
-        // commit succeed (still protected by `_in_flight_guard`).
+        // Populate the hot RAM cache strictly AFTER `pin_sync_gen` verification, `local.db`
+        // commit, and `SpaceManager` accounting succeed (still protected by `in_flight_guard`).
         for &(cid, data, _) in &unique_items {
             self.data_cache.put_if_gen(cid, data.clone(), None);
         }
+        drop(in_flight_guard);
 
         for cid in already_present {
             self.record_chunk_access(cid, now_ns);
@@ -1257,56 +1357,25 @@ impl LocalCache {
     ) -> Result<Option<bool>, VfsError> {
         let dst_path = self.chunk_path(&chunk_id);
         let disk_bytes = data.len() as u64;
-        let _in_flight_guard = self.acquire_in_flight_chunks(&[chunk_id]);
+        let in_flight_guard = self.acquire_in_flight_chunks(&[chunk_id]);
 
-        if !dst_path.exists() {
-            let bucket = chunk_id.as_bytes()[0];
-            let bucket_dir = dst_path.parent().expect("chunk_path has bucket parent");
-            self.ensure_bucket_dir(bucket, bucket_dir)?;
+        // Stage to `tmp/` outside `local_db.lock()` (DESIGN.md §6: Clean hydrated Chunks need NO
+        // `fsync` before `rename()`).
+        let mut staged_tmp: Option<TempFileGuard> = if dst_path.exists() {
+            None
+        } else {
+            Some(self.stage_clean_chunk_tmp(chunk_id, &dst_path, data)?)
+        };
 
-            let seq = self.tmp_seq.fetch_add(1, Ordering::Relaxed);
-            let tmp_path = self.tmp_dir.join(format!(
-                "hyd-{}-{}-{seq}.tmp",
-                chunk_id.to_hex(),
-                std::process::id()
-            ));
-
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&tmp_path)
-                .map_err(|e| VfsError::Io(format!("create temp clean chunk failed: {e}")))?;
-
-            if let Err(e) = file.write_all(data) {
-                drop(file);
-                let _ = fs::remove_file(&tmp_path);
-                return Err(VfsError::Io(format!("write temp clean chunk failed: {e}")));
-            }
-            if let Err(e) = file.set_permissions(fs::Permissions::from_mode(0o400)) {
-                drop(file);
-                let _ = fs::remove_file(&tmp_path);
-                return Err(VfsError::Io(format!("chmod 0400 clean chunk failed: {e}")));
-            }
-            drop(file);
-
-            // DESIGN.md §6: Clean hydrated Chunks need NO fsync before rename().
-            match fs::rename(&tmp_path, &dst_path) {
-                Ok(()) => {}
-                Err(e) => {
-                    let _ = fs::remove_file(&tmp_path);
-                    if !dst_path.exists() {
-                        return Err(VfsError::Io(format!("rename clean chunk failed: {e}")));
-                    }
-                }
-            }
-        }
-
+        let mut renamed_dst = false;
         let sm = self.space_manager();
-        let changed = {
-            let conn = self.local_db.lock();
+        let db_res: Result<Option<usize>, VfsError> = (|| {
+            let mut conn = self.local_db.lock();
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|e| VfsError::Io(format!("local.db begin clean chunk failed: {e}")))?;
             if let Some(expected_gen) = expected_pin_sync_gen {
-                let current_gen: i64 = conn
+                let current_gen: i64 = tx
                     .query_row(
                         "SELECT pin_sync_gen FROM local_state WHERE id = 1",
                         [],
@@ -1317,34 +1386,64 @@ impl LocalCache {
                     return Ok(None);
                 }
             }
-            let mut stmt = conn
-                .prepare_cached(
-                    "INSERT OR IGNORE INTO local_chunks
-                     (chunk_id, disk_bytes, state, is_pinned, last_access_ns, dirty_since_ns)
-                     VALUES (?1, ?2, ?3, ?4, ?5, NULL)",
-                )
-                .map_err(|e| VfsError::Io(format!("local.db prepare clean chunk failed: {e}")))?;
-            let changed = stmt
-                .execute(params![
+
+            // Execute the `local_chunks` insert before publishing `tmp/` -> `chunks/<ab>/<hex>`
+            // so any SQLite statement error aborts before touching the final Chunk path.
+            let changed = {
+                let mut stmt = tx
+                    .prepare_cached(
+                        "INSERT OR IGNORE INTO local_chunks
+                         (chunk_id, disk_bytes, state, is_pinned, last_access_ns, dirty_since_ns)
+                         VALUES (?1, ?2, ?3, ?4, ?5, NULL)",
+                    )
+                    .map_err(|e| {
+                        VfsError::Io(format!("local.db prepare clean chunk failed: {e}"))
+                    })?;
+                stmt.execute(params![
                     chunk_id.as_bytes().as_slice(),
                     disk_bytes as i64,
                     LOCAL_CHUNK_STATE_CLEAN,
                     i64::from(is_pinned),
                     now_ns,
                 ])
-                .map_err(|e| VfsError::Io(format!("local.db insert clean chunk failed: {e}")))?;
+                .map_err(|e| VfsError::Io(format!("local.db insert clean chunk failed: {e}")))?
+            };
+
+            // `pin_sync_gen` matches and insert succeeded: publish `tmp/` -> `chunks/<ab>/<hex>`
+            // right before commit so a stale-gen abort never places an untracked Chunk file on disk.
+            if let Some(ref mut tmp_guard) = staged_tmp {
+                renamed_dst = tmp_guard.publish_if_absent(&dst_path)?;
+            }
+
+            tx.commit()
+                .map_err(|e| VfsError::Io(format!("local.db commit clean chunk failed: {e}")))?;
+
+            // Update `SpaceManager` while still holding `local_db.lock()` and `in_flight_guard`.
             if changed > 0
-                && let Some(sm) = sm
+                && let Some(ref sm) = sm
             {
                 sm.add_clean(disk_bytes, is_pinned);
             }
-            changed
+            Ok(Some(changed))
+        })();
+
+        let changed = match db_res {
+            Ok(Some(c)) => c,
+            Ok(None) => return Ok(None),
+            Err(e) => {
+                drop(staged_tmp);
+                drop(in_flight_guard);
+                if renamed_dst {
+                    let _ = self.remove_untracked_orphan_chunk(&chunk_id);
+                }
+                return Err(e);
+            }
         };
 
-        // Populate the hot RAM cache strictly AFTER `pin_sync_gen` verification and `local.db`
-        // insert succeed (still protected by `_in_flight_guard`).
+        // Populate the hot RAM cache strictly AFTER `pin_sync_gen` verification, `local.db`
+        // commit, and `SpaceManager` accounting succeed (still protected by `in_flight_guard`).
         self.data_cache.put_if_gen(chunk_id, Arc::from(data), None);
-
+        drop(in_flight_guard);
         if changed > 0 {
             Ok(Some(true))
         } else {
