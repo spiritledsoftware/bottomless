@@ -58,6 +58,9 @@ pub fn bare_default_config_dir_for_platform(
 }
 
 fn absolutize_with_base(path: &Path, cwd: Option<&Path>) -> Result<PathBuf, String> {
+    if path.as_os_str().is_empty() {
+        return Err("config-dir path must not be empty".to_string());
+    }
     let joined = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -67,34 +70,63 @@ fn absolutize_with_base(path: &Path, cwd: Option<&Path>) -> Result<PathBuf, Stri
                 path.display()
             )
         })?;
+        if !base.is_absolute() {
+            return Err(format!(
+                "current directory must be absolute: {}",
+                base.display()
+            ));
+        }
         base.join(path)
     };
     let mut normalized = PathBuf::new();
     for comp in joined.components() {
-        if comp != std::path::Component::CurDir {
-            normalized.push(comp.as_os_str());
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                // Pop prior normal segments without ever popping past root/prefix.
+                if matches!(
+                    normalized.components().next_back(),
+                    Some(std::path::Component::Normal(_))
+                ) {
+                    normalized.pop();
+                }
+            }
+            std::path::Component::Prefix(p) => normalized.push(p.as_os_str()),
+            std::path::Component::RootDir => normalized.push(comp.as_os_str()),
+            std::path::Component::Normal(seg) => normalized.push(seg),
         }
     }
     Ok(normalized)
 }
 
 /// Determine whether `--config-dir` should be embedded in a rendered service definition,
-/// returning its absolutized path when needed.
+/// returning its absolutized, lexically normalized path when needed.
 ///
-/// Embeds `--config-dir <abs_path>` whenever an explicit override (`--config-dir` or
-/// `BOTTOMLESS_CONFIG_DIR`) was supplied, or whenever `resolved_config_dir` differs from the
-/// bare platform default (e.g. when `XDG_CONFIG_HOME` is active in the user's shell).
+/// Embeds `--config-dir <abs_path>` whenever:
+/// - An explicit override (`--config-dir` or `BOTTOMLESS_CONFIG_DIR`) was supplied, OR
+/// - `XDG_CONFIG_HOME` is active and the resolved path differs from `target_platform`'s bare
+///   default config directory, OR
+/// - The resolved path differs from the host's bare default config directory.
 pub fn resolve_embedded_config_dir(
     resolved_config_dir: &Path,
     explicit_override: bool,
-    bare_default: Option<&Path>,
+    xdg_config_home_active: bool,
+    target_platform: ServicePlatform,
+    home: Option<&Path>,
     cwd: Option<&Path>,
 ) -> Result<Option<PathBuf>, String> {
     let abs_resolved = absolutize_with_base(resolved_config_dir, cwd)?;
     if explicit_override {
         return Ok(Some(abs_resolved));
     }
+    let comparison_platform = if xdg_config_home_active {
+        target_platform
+    } else {
+        host_service_platform()
+    };
+    let bare_default = bare_default_config_dir_for_platform(comparison_platform, home);
     let abs_bare_default = bare_default
+        .as_deref()
         .map(|p| absolutize_with_base(p, cwd))
         .transpose()?;
     if abs_bare_default.as_deref() != Some(abs_resolved.as_path()) {
@@ -102,6 +134,43 @@ pub fn resolve_embedded_config_dir(
     } else {
         Ok(None)
     }
+}
+
+/// Resolve the embedded `--config-dir` using the current process environment (`HOME`,
+/// `XDG_CONFIG_HOME`, and `current_dir` only when needed for relative paths).
+pub fn resolve_embedded_config_dir_from_env(
+    resolved_config_dir: &Path,
+    explicit_override: bool,
+    target_platform: ServicePlatform,
+) -> Result<Option<PathBuf>, String> {
+    let home = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let xdg_config_home_active = std::env::var_os("XDG_CONFIG_HOME").is_some_and(|v| !v.is_empty());
+    let comparison_platform = if xdg_config_home_active {
+        target_platform
+    } else {
+        host_service_platform()
+    };
+    let bare_default = bare_default_config_dir_for_platform(comparison_platform, home.as_deref());
+    let needs_cwd = !resolved_config_dir.is_absolute()
+        || bare_default.as_deref().is_some_and(|p| !p.is_absolute());
+    let cwd = if needs_cwd {
+        Some(
+            std::env::current_dir()
+                .map_err(|e| format!("failed to resolve current directory: {e}"))?,
+        )
+    } else {
+        None
+    };
+    resolve_embedded_config_dir(
+        resolved_config_dir,
+        explicit_override,
+        xdg_config_home_active,
+        target_platform,
+        home.as_deref(),
+        cwd.as_deref(),
+    )
 }
 
 /// Render a ready-to-install `launchd` plist or `systemd --user` unit file.
@@ -641,85 +710,204 @@ mod tests {
 
     #[test]
     fn resolve_embedded_config_dir_omits_bare_default_on_macos_and_linux() {
-        let mac_home = Path::new("/Users/alice");
-        let mac_bare =
-            bare_default_config_dir_for_platform(ServicePlatform::Macos, Some(mac_home)).unwrap();
-        assert_eq!(
-            resolve_embedded_config_dir(&mac_bare, false, Some(&mac_bare), None).unwrap(),
-            None
-        );
-
-        let linux_home = Path::new("/home/alice");
-        let linux_bare =
-            bare_default_config_dir_for_platform(ServicePlatform::Linux, Some(linux_home)).unwrap();
-        assert_eq!(
-            resolve_embedded_config_dir(&linux_bare, false, Some(&linux_bare), None).unwrap(),
-            None
-        );
-    }
-
-    #[test]
-    fn resolve_embedded_config_dir_embeds_when_xdg_differs_from_bare_default() {
-        let mac_home = Path::new("/Users/alice");
-        let mac_bare =
-            bare_default_config_dir_for_platform(ServicePlatform::Macos, Some(mac_home)).unwrap();
-        // Common macOS setup: XDG_CONFIG_HOME=~/.config -> ~/.config/bottomless
-        let xdg_dot_config = Path::new("/Users/alice/.config/bottomless");
-        assert_eq!(
-            resolve_embedded_config_dir(xdg_dot_config, false, Some(&mac_bare), None).unwrap(),
-            Some(PathBuf::from("/Users/alice/.config/bottomless"))
-        );
-
-        // Custom XDG_CONFIG_HOME=/tmp/custom-xdg on both macOS and Linux
-        let custom_xdg = Path::new("/tmp/custom-xdg/bottomless");
-        assert_eq!(
-            resolve_embedded_config_dir(custom_xdg, false, Some(&mac_bare), None).unwrap(),
-            Some(PathBuf::from("/tmp/custom-xdg/bottomless"))
-        );
-        let linux_home = Path::new("/home/alice");
-        let linux_bare =
-            bare_default_config_dir_for_platform(ServicePlatform::Linux, Some(linux_home)).unwrap();
-        assert_eq!(
-            resolve_embedded_config_dir(custom_xdg, false, Some(&linux_bare), None).unwrap(),
-            Some(PathBuf::from("/tmp/custom-xdg/bottomless"))
-        );
-    }
-
-    #[test]
-    fn resolve_embedded_config_dir_embeds_explicit_override_and_absolutizes_relative() {
-        let mac_home = Path::new("/Users/alice");
-        let mac_bare =
-            bare_default_config_dir_for_platform(ServicePlatform::Macos, Some(mac_home)).unwrap();
-        // Explicit override equal to bare default is still embedded
-        assert_eq!(
-            resolve_embedded_config_dir(&mac_bare, true, Some(&mac_bare), None).unwrap(),
-            Some(mac_bare.clone())
-        );
-
-        // Relative --config-dir ./cfg is absolutized cleanly
-        let cwd = Path::new("/Users/alice/workspace");
-        assert_eq!(
-            resolve_embedded_config_dir(Path::new("./cfg"), true, Some(&mac_bare), Some(cwd))
-                .unwrap(),
-            Some(PathBuf::from("/Users/alice/workspace/cfg"))
-        );
-
-        // Relative XDG_CONFIG_HOME is also absolutized
+        let home = Path::new("/Users/alice");
+        let host_bare =
+            bare_default_config_dir_for_platform(host_service_platform(), Some(home)).unwrap();
+        // When no env override is active, both macOS and Linux target templates omit --config-dir.
         assert_eq!(
             resolve_embedded_config_dir(
-                Path::new("./xdg/bottomless"),
+                &host_bare,
                 false,
-                Some(&mac_bare),
+                false,
+                ServicePlatform::Macos,
+                Some(home),
+                None
+            )
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            resolve_embedded_config_dir(
+                &host_bare,
+                false,
+                false,
+                ServicePlatform::Linux,
+                Some(home),
+                None
+            )
+            .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn resolve_embedded_config_dir_embeds_when_xdg_differs_from_target_bare_default() {
+        let home = Path::new("/home/alice");
+        // XDG_CONFIG_HOME=$HOME/.config -> $HOME/.config/bottomless:
+        // differs from macOS bare default (must embed), equals Linux bare default (omit).
+        let xdg_dot_config = Path::new("/home/alice/.config/bottomless");
+        assert_eq!(
+            resolve_embedded_config_dir(
+                xdg_dot_config,
+                false,
+                true,
+                ServicePlatform::Macos,
+                Some(home),
+                None
+            )
+            .unwrap(),
+            Some(PathBuf::from("/home/alice/.config/bottomless"))
+        );
+        assert_eq!(
+            resolve_embedded_config_dir(
+                xdg_dot_config,
+                false,
+                true,
+                ServicePlatform::Linux,
+                Some(home),
+                None
+            )
+            .unwrap(),
+            None
+        );
+
+        // Custom XDG_CONFIG_HOME=/tmp/custom-xdg differs from both macOS and Linux bare defaults.
+        let custom_xdg = Path::new("/tmp/custom-xdg/bottomless");
+        assert_eq!(
+            resolve_embedded_config_dir(
+                custom_xdg,
+                false,
+                true,
+                ServicePlatform::Macos,
+                Some(home),
+                None
+            )
+            .unwrap(),
+            Some(PathBuf::from("/tmp/custom-xdg/bottomless"))
+        );
+        assert_eq!(
+            resolve_embedded_config_dir(
+                custom_xdg,
+                false,
+                true,
+                ServicePlatform::Linux,
+                Some(home),
+                None
+            )
+            .unwrap(),
+            Some(PathBuf::from("/tmp/custom-xdg/bottomless"))
+        );
+    }
+
+    #[test]
+    fn resolve_embedded_config_dir_embeds_explicit_override_and_normalizes_relative_paths() {
+        let home = Path::new("/Users/alice");
+        let mac_bare =
+            bare_default_config_dir_for_platform(ServicePlatform::Macos, Some(home)).unwrap();
+        // Explicit override equal to bare default is still embedded.
+        assert_eq!(
+            resolve_embedded_config_dir(
+                &mac_bare,
+                true,
+                false,
+                ServicePlatform::Macos,
+                Some(home),
+                None
+            )
+            .unwrap(),
+            Some(mac_bare)
+        );
+
+        // Relative --config-dir ./cfg and ../cfg are absolutized and lexically normalized.
+        let cwd = Path::new("/Users/alice/workspace/sub");
+        assert_eq!(
+            resolve_embedded_config_dir(
+                Path::new("./cfg"),
+                true,
+                false,
+                ServicePlatform::Macos,
+                Some(home),
+                Some(cwd)
+            )
+            .unwrap(),
+            Some(PathBuf::from("/Users/alice/workspace/sub/cfg"))
+        );
+        assert_eq!(
+            resolve_embedded_config_dir(
+                Path::new("../cfg"),
+                true,
+                false,
+                ServicePlatform::Linux,
+                Some(home),
+                Some(cwd)
+            )
+            .unwrap(),
+            Some(PathBuf::from("/Users/alice/workspace/cfg"))
+        );
+        // Never pops past root.
+        assert_eq!(
+            resolve_embedded_config_dir(
+                Path::new("../../../../../../etc/bottomless"),
+                true,
+                false,
+                ServicePlatform::Linux,
+                Some(home),
+                Some(cwd)
+            )
+            .unwrap(),
+            Some(PathBuf::from("/etc/bottomless"))
+        );
+
+        // Relative XDG_CONFIG_HOME is also absolutized and normalized.
+        assert_eq!(
+            resolve_embedded_config_dir(
+                Path::new("../xdg/bottomless"),
+                false,
+                true,
+                ServicePlatform::Macos,
+                Some(home),
                 Some(cwd)
             )
             .unwrap(),
             Some(PathBuf::from("/Users/alice/workspace/xdg/bottomless"))
         );
 
-        // Missing HOME (bare_default = None) still embeds the resolved path
+        // Missing HOME (bare_default = None) still embeds the resolved path.
         assert_eq!(
-            resolve_embedded_config_dir(Path::new("/tmp/custom-cfg"), false, None, None).unwrap(),
+            resolve_embedded_config_dir(
+                Path::new("/tmp/custom-cfg"),
+                false,
+                true,
+                ServicePlatform::Macos,
+                None,
+                None
+            )
+            .unwrap(),
             Some(PathBuf::from("/tmp/custom-cfg"))
+        );
+
+        // Rejects empty path and non-absolute cwd cleanly.
+        assert!(
+            resolve_embedded_config_dir(
+                Path::new(""),
+                true,
+                false,
+                ServicePlatform::Macos,
+                Some(home),
+                Some(cwd)
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_embedded_config_dir(
+                Path::new("./cfg"),
+                true,
+                false,
+                ServicePlatform::Macos,
+                Some(home),
+                Some(Path::new("relative/cwd"))
+            )
+            .is_err()
         );
     }
 }

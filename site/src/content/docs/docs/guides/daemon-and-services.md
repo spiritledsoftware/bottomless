@@ -74,7 +74,7 @@ journalctl --user -u bottomless-work.service -f
 - `--backend auto|fskit|fuse`: pin a specific mount backend inside the generated service.
 - `--readonly`: mount read-only.
 - `--binary <path>`: override the `bottomless` executable path embedded in the unit/plist.
-- `--config-dir <path>`: embed `--config-dir` if you store `config.toml` outside the default location.
+- `--config-dir <path>` (or `BOTTOMLESS_CONFIG_DIR`): embed an absolutized `--config-dir` in the generated service. Also emitted automatically whenever `XDG_CONFIG_HOME` or `BOTTOMLESS_CONFIG_DIR` resolves `config.toml` outside the target platform's bare default directory.
 - `--log-file <path>`: customize the daemon log path (macOS `launchd`).
 
 Static reference templates are also checked into the repository under `contrib/launchd/com.bottomless.mount.plist` and `contrib/systemd/bottomless@.service`.

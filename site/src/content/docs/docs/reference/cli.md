@@ -200,7 +200,7 @@ bottomless service template --platform <macos|linux> --volume <VOLUME> [OPTIONS]
 | `--mountpoint <PATH>` | `~/bottomless/<volume>` | Mountpoint directory. |
 | `--binary <PATH>` | current executable | Path to `bottomless` binary. |
 | `--log-file <PATH>` | `<volume_data_dir>/daemon.log` | Daemon log file path (macOS `launchd`). |
-| `--config-dir <PATH>` | none | Embed `--config-dir` in service arguments. |
+| `--config-dir <PATH>` | resolved config dir (env: `BOTTOMLESS_CONFIG_DIR`) | Embed `--config-dir` (absolutized) in service arguments. Automatically emitted when `BOTTOMLESS_CONFIG_DIR`, `XDG_CONFIG_HOME`, or a non-default config directory is active. |
 | `--readonly` | `false` | Mount read-only. |
 | `--backend <auto\|fskit\|fuse>` | none | Embed `--backend` override. |
 | `--output <PATH>` | stdout | Write rendered template to file instead of stdout. |
