@@ -111,29 +111,11 @@ impl Evictor {
 
     /// Returns `true` if eviction is currently blocked because either positive pin propagation
     /// is in flight or `local.db` is marked desynced after a post-commit hook failure.
+    ///
+    /// While `local_cache.is_desynced()` is set, `Evictor` stays strictly fail-closed across
+    /// all eviction entrypoints until remount runs mount-time `reconcile_with_meta`.
     fn is_eviction_blocked(&self) -> bool {
         self.is_paused_for_pin_propagation() || self.local_cache.is_desynced()
-    }
-
-    /// If `local.db` was marked desynced after a post-commit hook failure, reconcile
-    /// `local_chunks` and `SpaceManager` against authoritative `meta.db` state.
-    ///
-    /// Returns `Ok(true)` if a reconciliation ran and succeeded (clearing the desynced flag),
-    /// `Ok(false)` if `local.db` was already in sync, or `Err` if reconciliation failed
-    /// (leaving the desynced flag set so eviction stays blocked).
-    pub fn try_reconcile_if_desynced(&self) -> Result<bool, VfsError> {
-        if !self.local_cache.is_desynced() {
-            return Ok(false);
-        }
-        let _guard = self.reclaim_lock.lock();
-        if !self.local_cache.is_desynced() {
-            return Ok(false);
-        }
-        let meta_states = self.meta.chunk_pack_states()?;
-        let _ = self
-            .local_cache
-            .reconcile_with_meta(&meta_states, self.clock.now_ns())?;
-        Ok(true)
     }
 
     pub fn space_manager(&self) -> &Arc<SpaceManager> {
@@ -226,14 +208,8 @@ impl Evictor {
     where
         F: FnMut(u64, u64),
     {
-        if needed_bytes == 0 || self.is_paused_for_pin_propagation() {
+        if needed_bytes == 0 || self.is_eviction_blocked() {
             return Ok(EvictSummary::default());
-        }
-        if self.local_cache.is_desynced() {
-            self.try_reconcile_if_desynced()?;
-            if self.is_eviction_blocked() {
-                return Ok(EvictSummary::default());
-            }
         }
 
         let _guard = self.reclaim_lock.lock();
@@ -305,16 +281,7 @@ impl Evictor {
     /// Execute one async eviction pass if the `90%` / `floor + 512 MiB` watermark is crossed,
     /// evicting down to `80%` / `floor + 1 GiB`.
     pub fn run_async_pass(&self) -> Result<EvictSummary, VfsError> {
-        if self.is_paused_for_pin_propagation() {
-            return Ok(EvictSummary::default());
-        }
-        if self.local_cache.is_desynced() {
-            self.try_reconcile_if_desynced()?;
-            if self.is_eviction_blocked() {
-                return Ok(EvictSummary::default());
-            }
-        }
-        if !self.space_manager.needs_async_eviction() {
+        if self.is_eviction_blocked() || !self.space_manager.needs_async_eviction() {
             return Ok(EvictSummary::default());
         }
         let needed = self.space_manager.async_evict_bytes_needed();

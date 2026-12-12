@@ -345,33 +345,19 @@ impl LocalVfs {
                 let _ = h_cancel.write().release_reservation(inode);
             }),
             on_dead_dirty_chunks: Arc::new(move |dead| {
-                if run_local_cache_hook_with_retry("on_dead_dirty_chunks", &hook_err_dead, || {
+                run_local_cache_hook("on_dead_dirty_chunks", &lc_dead, &hook_err_dead, || {
                     lc_dead.delete_chunks(&dead)
-                })
-                .is_none()
-                {
-                    lc_dead.mark_desynced();
-                }
+                });
             }),
             on_chunk_states_changed: Arc::new(move |dirty, clean, sync_now_ns| {
-                if run_local_cache_hook_with_retry(
-                    "on_chunk_states_changed",
-                    &hook_err_sync,
-                    || lc_sync.sync_chunk_states(&dirty, &clean, sync_now_ns),
-                )
-                .is_none()
-                {
-                    lc_sync.mark_desynced();
-                }
+                run_local_cache_hook("on_chunk_states_changed", &lc_sync, &hook_err_sync, || {
+                    lc_sync.sync_chunk_states(&dirty, &clean, sync_now_ns)
+                });
             }),
             on_chunk_pins_changed: Arc::new(move |newly_pinned, newly_unpinned| {
-                if run_local_cache_hook_with_retry("on_chunk_pins_changed", &hook_err_pins, || {
+                run_local_cache_hook("on_chunk_pins_changed", &lc_pins, &hook_err_pins, || {
                     lc_pins.sync_chunk_pin_states(&newly_pinned, &newly_unpinned)
-                })
-                .is_none()
-                {
-                    lc_pins.mark_desynced();
-                }
+                });
                 if !newly_pinned.is_empty() {
                     let evicted: Vec<ChunkId> = newly_pinned
                         .into_iter()
@@ -3235,76 +3221,48 @@ fn try_read_staged_inline_into(
     }
 }
 
-fn is_transient_local_db_busy(err: &VfsError) -> bool {
-    let VfsError::Io(msg) = err else {
-        return false;
-    };
-    msg.contains("database is locked")
-        || msg.contains("database table is locked")
-        || msg.contains("SQLITE_BUSY")
-        || msg.contains("SQLITE_LOCKED")
-}
-
-/// Run a `MetaStore` post-commit `local.db` synchronization hook with bounded retry on
-/// transient SQLite busy/locked errors. Never silently drops remaining failures: logs clearly
-/// to stderr and increments `error_counter` so callers/tests can detect drift.
-fn run_local_cache_hook_with_retry<T>(
+/// Run a `MetaStore` post-commit `local.db` synchronization hook (`LocalCache` already
+/// retries transient `SQLITE_BUSY`/`SQLITE_LOCKED` errors internally). Never silently drops
+/// failures: increments `error_counter`, logs clearly to stderr, and marks `local_cache`
+/// desynced so `Evictor` stays fail-closed until remount runs `reconcile_with_meta`.
+fn run_local_cache_hook<T>(
     op_name: &str,
+    local_cache: &LocalCache,
     error_counter: &AtomicU64,
-    mut f: impl FnMut() -> Result<T, VfsError>,
+    f: impl FnOnce() -> Result<T, VfsError>,
 ) -> Option<T> {
-    const MAX_ATTEMPTS: usize = 5;
-    let mut backoff_ms = 5u64;
-    for attempt in 1..=MAX_ATTEMPTS {
-        match f() {
-            Ok(val) => return Some(val),
-            Err(err) if is_transient_local_db_busy(&err) && attempt < MAX_ATTEMPTS => {
-                thread::sleep(Duration::from_millis(backoff_ms));
-                backoff_ms = (backoff_ms * 2).min(100);
-            }
-            Err(err) => {
-                error_counter.fetch_add(1, Ordering::Relaxed);
-                eprintln!(
-                    "bottomless: local.db post-commit hook '{op_name}' failed after {attempt} attempt(s): {err}"
-                );
-                return None;
-            }
+    match f() {
+        Ok(val) => Some(val),
+        Err(err) => {
+            error_counter.fetch_add(1, Ordering::Relaxed);
+            local_cache.mark_desynced();
+            eprintln!("bottomless: local.db post-commit hook '{op_name}' failed: {err}");
+            None
         }
     }
-    None
 }
 
 #[cfg(test)]
-mod hook_retry_tests {
+mod hook_error_tests {
     use super::*;
 
     #[test]
-    fn retries_transient_busy_then_succeeds_without_recording_error() {
+    fn hook_failure_records_error_and_marks_local_cache_desynced() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let lc = LocalCache::open(dir.path(), 1).unwrap();
         let errors = AtomicU64::new(0);
-        let mut attempts = 0usize;
-        let out = run_local_cache_hook_with_retry("test_retry", &errors, || {
-            attempts += 1;
-            if attempts < 3 {
-                Err(VfsError::Io("database is locked".to_owned()))
-            } else {
-                Ok(42usize)
-            }
-        });
-        assert_eq!(out, Some(42));
-        assert_eq!(attempts, 3);
-        assert_eq!(errors.load(Ordering::Relaxed), 0);
-    }
+        assert!(!lc.is_desynced());
 
-    #[test]
-    fn non_transient_error_is_recorded_and_not_swallowed() {
-        let errors = AtomicU64::new(0);
-        let mut attempts = 0usize;
-        let out: Option<()> = run_local_cache_hook_with_retry("test_fatal", &errors, || {
-            attempts += 1;
+        let ok_out = run_local_cache_hook("test_ok", &lc, &errors, || Ok(42usize));
+        assert_eq!(ok_out, Some(42));
+        assert_eq!(errors.load(Ordering::Relaxed), 0);
+        assert!(!lc.is_desynced());
+
+        let err_out: Option<()> = run_local_cache_hook("test_fatal", &lc, &errors, || {
             Err(VfsError::Io("disk full".to_owned()))
         });
-        assert_eq!(out, None);
-        assert_eq!(attempts, 1);
+        assert_eq!(err_out, None);
         assert_eq!(errors.load(Ordering::Relaxed), 1);
+        assert!(lc.is_desynced());
     }
 }

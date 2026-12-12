@@ -235,7 +235,24 @@ async fn concurrent_pin_unpin_packer_flush_and_lease_verify_preserves_consistenc
     }
     packer.flush().await.unwrap();
 
-    // Concurrently hammer Pin/Unpin, Packer::flush (with new files), and LeaseManager::verify_lease_uncached.
+    // Keep the first 4 seed files permanently Pinned throughout the concurrent eviction storm,
+    // while toggling Pin/Unpin on the remaining 4 seed files concurrently.
+    let prop = vfs.pin_propagator();
+    let pinned_inodes = &inodes[..4];
+    let toggle_inodes = inodes[4..].to_vec();
+    let mut permanently_pinned_chunks = Vec::new();
+    for &ino in pinned_inodes {
+        prop.pin_inode(ino, "").expect("initial pin_inode");
+        for ext in vfs.meta_store().read_extents(ino).unwrap() {
+            if let Some(cid) = ext.chunk_id {
+                permanently_pinned_chunks.push(cid);
+            }
+        }
+    }
+    assert!(!permanently_pinned_chunks.is_empty());
+
+    // Concurrently hammer Pin/Unpin, Packer::flush (with new files), Replicator::flush,
+    // LeaseManager::verify_lease_uncached (attached + standalone), and Evictor::evict_to_target(0).
     let stop = Arc::new(AtomicBool::new(false));
 
     let lm_task = {
@@ -298,7 +315,7 @@ async fn concurrent_pin_unpin_packer_flush_and_lease_verify_preserves_consistenc
 
     let pin_task = {
         let prop = vfs.pin_propagator();
-        let inodes = inodes.clone();
+        let inodes = toggle_inodes.clone();
         let stop = stop.clone();
         tokio::task::spawn_blocking(move || {
             let mut round = 0usize;
@@ -317,20 +334,38 @@ async fn concurrent_pin_unpin_packer_flush_and_lease_verify_preserves_consistenc
         })
     };
 
+    let evict_task = {
+        let evictor = vfs.evictor().unwrap();
+        let stop = stop.clone();
+        tokio::task::spawn_blocking(move || {
+            while !stop.load(Ordering::Relaxed) {
+                let _ = evictor
+                    .evict_to_target(0)
+                    .expect("concurrent evict_to_target");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        })
+    };
+
     pack_task.await.unwrap();
     stop.store(true, Ordering::Relaxed);
     pin_task.await.unwrap();
+    evict_task.await.unwrap();
     lm_task.await.unwrap();
     repl_task.await.unwrap();
 
-    // Pin half the seed files at the end and leave the other half unpinned.
-    let prop = vfs.pin_propagator();
-    let pinned_inodes = &inodes[..4];
+    // Ensure toggle_inodes end unpinned while pinned_inodes remain pinned.
     let unpinned_inodes = &inodes[4..];
-    for &ino in pinned_inodes {
-        prop.pin_inode(ino, "").expect("final pin_inode");
-    }
     packer.flush().await.expect("final packer flush");
+
+    // 0. Every permanently pinned chunk must have survived the concurrent eviction storm.
+    for cid in &permanently_pinned_chunks {
+        assert!(
+            vfs.local_cache().is_chunk_cached(cid),
+            "permanently pinned chunk {} was evicted during concurrent evict_to_target(0)!",
+            cid.to_hex()
+        );
+    }
 
     // 1. Verify zero post-commit hook errors and exact `meta.db` <-> `local.db` `is_pinned` and `state` parity.
     assert_eq!(
@@ -400,14 +435,10 @@ async fn concurrent_pin_unpin_packer_flush_and_lease_verify_preserves_consistenc
         "SpaceManager dirty_bytes drifted from local.db"
     );
 
-    // 3. Verify `Evictor::evict_to_target(0)` evicts unpinned Clean Chunks while evicting
-    //    ZERO Pinned Chunks, and keeps `SpaceManager` counters exact.
+    // 3. Verify final `Evictor::evict_to_target(0)` evicts any remaining unpinned Clean Chunks
+    //    while evicting ZERO Pinned Chunks, and keeps `SpaceManager` counters exact.
     let evictor = vfs.evictor().unwrap();
-    let evict_summary = evictor.evict_to_target(0).expect("evict_to_target(0)");
-    assert!(
-        evict_summary.chunks_evicted > 0,
-        "expected unpinned Clean Chunks to be evicted"
-    );
+    let _ = evictor.evict_to_target(0).expect("evict_to_target(0)");
     for &ino in unpinned_inodes {
         for ext in vfs.meta_store().read_extents(ino).unwrap() {
             if let Some(cid) = ext.chunk_id
@@ -444,10 +475,11 @@ async fn concurrent_pin_unpin_packer_flush_and_lease_verify_preserves_consistenc
 }
 
 /// When a `MetaStore` post-commit hook fails permanently and marks `LocalCache` desynced,
-/// `Evictor` must refuse manual eviction of Pinned Chunks until `reconcile_with_meta`
-/// repairs `local_chunks` and `SpaceManager` counters from authoritative `meta.db` state.
+/// `Evictor` must stay strictly fail-closed across ALL eviction entrypoints (`evict_chunk`,
+/// `evict_inode`, `evict_to_target`, `run_async_pass`) until remount runs mount-time
+/// `reconcile_with_meta` and restores normal eviction + exact `SpaceManager` totals.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn desynced_local_cache_blocks_eviction_and_reconciles_from_meta() {
+async fn desynced_local_cache_blocks_eviction_and_reconciles_on_remount() {
     let dir = TempDir::new().unwrap();
     let data_dir = dir.path().to_path_buf();
     let volume_id = VolumeId::new_v4();
@@ -467,18 +499,21 @@ async fn desynced_local_cache_blocks_eviction_and_reconciles_from_meta() {
     init_local_db(&data_dir.join("local.db"), holder1, now_ns).unwrap();
 
     let remote: Arc<dyn RemoteStore> = Arc::new(OpenDalRemoteStore::in_memory().unwrap());
+    // Sized so two 160 KiB files (~320 KiB) fit (< 98%) while crossing the 90% async eviction
+    // watermark (~306 KiB), ensuring `run_async_pass()` would evict unless blocked by desync.
+    let space_cfg = SpaceManagerConfig {
+        cache_max_bytes: 340 * 1024,
+        host_free_floor_bytes: 0,
+        host_free_bytes_override: None,
+    };
     let vfs = Arc::new(
         LocalVfs::open_with_runtime(
             &data_dir,
-            keys,
-            clock,
+            keys.clone(),
+            clock.clone(),
             0,
             remote.clone(),
-            SpaceManagerConfig {
-                cache_max_bytes: 16 * 1024 * 1024,
-                host_free_floor_bytes: 0,
-                host_free_bytes_override: None,
-            },
+            space_cfg.clone(),
         )
         .unwrap(),
     );
@@ -486,7 +521,7 @@ async fn desynced_local_cache_blocks_eviction_and_reconciles_from_meta() {
         .unwrap()
         .set_runtime_handle(tokio::runtime::Handle::current());
 
-    let packer = Packer::new(vfs.clone(), remote, PackerConfig::default());
+    let packer = Packer::new(vfs.clone(), remote.clone(), PackerConfig::default());
     let pinned_ino = write_chunked_file(&vfs, ROOT_INODE, "pinned.bin", 11, 160 * 1024);
     let unpinned_ino = write_chunked_file(&vfs, ROOT_INODE, "unpinned.bin", 22, 160 * 1024);
     packer.flush().await.unwrap();
@@ -515,36 +550,55 @@ async fn desynced_local_cache_blocks_eviction_and_reconciles_from_meta() {
     assert!(vfs.local_cache().is_desynced());
 
     let evictor = vfs.evictor().unwrap();
-    // 1. Direct manual eviction MUST refuse while desynced, protecting the Pinned Chunk!
+    assert!(
+        vfs.space_manager().unwrap().needs_async_eviction(),
+        "test setup must cross 90% async eviction watermark"
+    );
+    // 1. ALL Evictor entrypoints MUST stay fail-closed while desynced.
     for &cid in &pinned_cids {
         assert_eq!(evictor.evict_chunk(cid).unwrap(), None);
         assert!(vfs.local_cache().is_chunk_cached(&cid));
     }
     assert_eq!(evictor.evict_inode(pinned_ino).unwrap().chunks_evicted, 0);
+    assert_eq!(evictor.evict_to_target(0).unwrap().chunks_evicted, 0);
+    assert_eq!(evictor.run_async_pass().unwrap().chunks_evicted, 0);
+    assert!(vfs.local_cache().is_desynced());
+    for &cid in &pinned_cids {
+        assert!(vfs.local_cache().is_chunk_cached(&cid));
+    }
 
-    // 2. `evict_to_target(0)` reconciles `local_chunks` + `SpaceManager` from `meta.db`,
-    //    clears `desynced`, evicts ONLY `unpinned.bin`, and keeps all Pinned Chunks intact.
-    let summary = evictor.evict_to_target(0).unwrap();
-    assert!(!vfs.local_cache().is_desynced());
+    // 2. Remount runs mount-time `reconcile_with_meta`, repairing `local_chunks.is_pinned`
+    //    and `SpaceManager` totals from authoritative `meta.db` state, and restores eviction.
+    drop(evictor);
+    drop(packer);
+    drop(vfs);
+
+    let vfs2 = Arc::new(
+        LocalVfs::open_with_runtime(&data_dir, keys, clock, 0, remote, space_cfg).unwrap(),
+    );
+    assert!(!vfs2.local_cache().is_desynced());
+
+    let evictor2 = vfs2.evictor().unwrap();
+    let summary = evictor2.evict_to_target(0).unwrap();
     assert!(summary.chunks_evicted > 0);
     for &cid in &pinned_cids {
         assert!(
-            vfs.local_cache().is_chunk_cached(&cid),
-            "pinned chunk {} must survive desync recovery + eviction",
+            vfs2.local_cache().is_chunk_cached(&cid),
+            "pinned chunk {} must survive remount reconcile + eviction",
             cid.to_hex()
         );
     }
-    for ext in vfs.meta_store().read_extents(unpinned_ino).unwrap() {
+    for ext in vfs2.meta_store().read_extents(unpinned_ino).unwrap() {
         if let Some(cid) = ext.chunk_id {
-            assert!(!vfs.local_cache().is_chunk_cached(&cid));
+            assert!(!vfs2.local_cache().is_chunk_cached(&cid));
         }
     }
 
-    let (db_unpinned, db_pinned, db_dirty) = vfs.local_cache().local_chunk_byte_totals().unwrap();
-    let sm = vfs.space_manager().unwrap();
-    assert_eq!(sm.clean_unpinned_bytes(), db_unpinned);
-    assert_eq!(sm.clean_pinned_bytes(), db_pinned);
-    assert_eq!(sm.dirty_bytes(), db_dirty);
+    let (db_unpinned, db_pinned, db_dirty) = vfs2.local_cache().local_chunk_byte_totals().unwrap();
+    let sm2 = vfs2.space_manager().unwrap();
+    assert_eq!(sm2.clean_unpinned_bytes(), db_unpinned);
+    assert_eq!(sm2.clean_pinned_bytes(), db_pinned);
+    assert_eq!(sm2.dirty_bytes(), db_dirty);
     assert_eq!(db_unpinned, 0);
     assert!(db_pinned > 0);
 }

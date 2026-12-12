@@ -179,17 +179,6 @@ impl SpaceManager {
         self.dirty_bytes.load(Ordering::Relaxed)
     }
 
-    /// Re-synchronize chunk byte counters from authoritative `local.db` totals after a
-    /// `LocalCache::reconcile_with_meta` repair pass.
-    pub fn resync_chunk_byte_totals(&self, clean_unpinned: u64, clean_pinned: u64, dirty: u64) {
-        self.clean_unpinned_bytes
-            .store(clean_unpinned, Ordering::Relaxed);
-        self.clean_pinned_bytes
-            .store(clean_pinned, Ordering::Relaxed);
-        self.dirty_bytes.store(dirty, Ordering::Relaxed);
-        self.maybe_notify_evictor();
-    }
-
     pub fn total_cache_bytes(&self) -> u64 {
         self.clean_unpinned_bytes()
             .saturating_add(self.clean_pinned_bytes())
