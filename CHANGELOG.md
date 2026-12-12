@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.1.1](https://github.com/spiritledsoftware/bottomless/compare/v0.1.0...v0.1.1) (2026-12-12)
+
+
+### Bug Fixes
+
+* **cli:** embed resolved --config-dir in service templates ([#49](https://github.com/spiritledsoftware/bottomless/issues/49)) ([#53](https://github.com/spiritledsoftware/bottomless/issues/53)) ([8ccb842](https://github.com/spiritledsoftware/bottomless/commit/8ccb8429d0dbf9f50e5a0f0eb872eb752b00a64c))
+* **core:** avoid leaving untracked clean chunk files on pin_sync_gen mismatch ([#48](https://github.com/spiritledsoftware/bottomless/issues/48)) ([#60](https://github.com/spiritledsoftware/bottomless/issues/60)) ([bd7e392](https://github.com/spiritledsoftware/bottomless/commit/bd7e3926b4262a2104519b67a6527edcd8f3d11f))
+* **core:** guard base chunks against concurrent eviction during sealing ([#45](https://github.com/spiritledsoftware/bottomless/issues/45)) ([#57](https://github.com/spiritledsoftware/bottomless/issues/57)) ([4575a55](https://github.com/spiritledsoftware/bottomless/commit/4575a55a5bdf42dc241f53c8cab0d4453d370be2))
+* **core:** keep crash recovery offline-safe for staged files with evicted chunks ([#44](https://github.com/spiritledsoftware/bottomless/issues/44)) ([#58](https://github.com/spiritledsoftware/bottomless/issues/58)) ([7680f9a](https://github.com/spiritledsoftware/bottomless/commit/7680f9a9593e3356be1dc0e5d6c5c17718b8e717))
+* **core:** prevent tight-budget seal ENOSPC livelock and preserve FastCDC VfsError ([#46](https://github.com/spiritledsoftware/bottomless/issues/46)) ([#59](https://github.com/spiritledsoftware/bottomless/issues/59)) ([5b2ae96](https://github.com/spiritledsoftware/bottomless/commit/5b2ae96e629c2feab7e897ebb67c83729f2d9e50))
+* **core:** reconcile StageMeta with working file on crash recovery ([#43](https://github.com/spiritledsoftware/bottomless/issues/43)) ([#54](https://github.com/spiritledsoftware/bottomless/issues/54)) ([10728a6](https://github.com/spiritledsoftware/bottomless/commit/10728a6a305b6396ed2eb84053f0eda557c91737))
+* **core:** use IMMEDIATE local.db transactions and handle hook errors ([#47](https://github.com/spiritledsoftware/bottomless/issues/47)) ([#56](https://github.com/spiritledsoftware/bottomless/issues/56)) ([040371a](https://github.com/spiritledsoftware/bottomless/commit/040371a4ffa2f11f363ada98269f031fae851d33))
+
 ## 0.1.0 (2026-12-11)
 
 
