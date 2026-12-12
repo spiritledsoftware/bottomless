@@ -533,41 +533,44 @@ impl LeaseManager {
     }
 
     async fn persist_verified_at(&self, now_ns: i64) -> Result<(), LeaseError> {
-        let local_cache = self.local_cache.read().as_ref().and_then(Weak::upgrade);
-        if let Some(local_cache) = local_cache {
-            return tokio::task::spawn_blocking(move || {
-                local_cache.set_lease_verified_at(now_ns).map_err(|e| {
-                    LeaseError::InvalidLocalState(format!(
-                        "persist lease_verified_at_ns via LocalCache failed: {e}"
-                    ))
-                })
-            })
-            .await
-            .map_err(|e| {
-                LeaseError::InvalidLocalState(format!("blocking sqlite task failed: {e}"))
-            })?;
-        }
-        let path = self.local_db_path.clone();
-        tokio::task::spawn_blocking(move || -> Result<(), LeaseError> {
-            run_local_state_write_with_retry(&path, |tx| {
+        self.persist_local_state(
+            "lease_verified_at_ns",
+            move |lc| lc.set_lease_verified_at(now_ns),
+            move |tx| {
                 tx.execute(
                     "UPDATE local_state SET lease_verified_at_ns = ?1 WHERE id = 1",
                     params![now_ns],
                 )
                 .map(|_| ())
-            })
-        })
+            },
+        )
         .await
-        .map_err(|e| LeaseError::InvalidLocalState(format!("blocking sqlite task failed: {e}")))?
     }
 
     async fn persist_fenced(&self) -> Result<(), LeaseError> {
+        self.persist_local_state(
+            "lease_fenced",
+            |lc| lc.set_lease_fenced(),
+            |tx| {
+                tx.execute("UPDATE local_state SET lease_fenced = 1 WHERE id = 1", [])
+                    .map(|_| ())
+            },
+        )
+        .await
+    }
+
+    async fn persist_local_state(
+        &self,
+        field: &'static str,
+        via_cache: impl FnOnce(&LocalCache) -> Result<(), crate::vfs::VfsError> + Send + 'static,
+        via_tx: impl FnMut(&rusqlite::Transaction<'_>) -> rusqlite::Result<()> + Send + 'static,
+    ) -> Result<(), LeaseError> {
         let local_cache = self.local_cache.read().as_ref().and_then(Weak::upgrade);
         if let Some(local_cache) = local_cache {
             return tokio::task::spawn_blocking(move || {
-                local_cache.set_lease_fenced().map_err(|e| {
+                via_cache(&local_cache).map_err(|e| {
                     LeaseError::InvalidLocalState(format!(
-                        "persist lease_fenced via LocalCache failed: {e}"
+                        "persist {field} via LocalCache failed: {e}"
                     ))
                 })
             })
@@ -577,14 +580,11 @@ impl LeaseManager {
             })?;
         }
         let path = self.local_db_path.clone();
-        tokio::task::spawn_blocking(move || -> Result<(), LeaseError> {
-            run_local_state_write_with_retry(&path, |tx| {
-                tx.execute("UPDATE local_state SET lease_fenced = 1 WHERE id = 1", [])
-                    .map(|_| ())
-            })
-        })
-        .await
-        .map_err(|e| LeaseError::InvalidLocalState(format!("blocking sqlite task failed: {e}")))?
+        tokio::task::spawn_blocking(move || run_local_state_write_with_retry(&path, via_tx))
+            .await
+            .map_err(|e| {
+                LeaseError::InvalidLocalState(format!("blocking sqlite task failed: {e}"))
+            })?
     }
 }
 
@@ -602,16 +602,8 @@ fn run_local_state_write_with_retry(
     const MAX_ATTEMPTS: usize = 5;
     let mut backoff_ms = 5u64;
     for attempt in 1..=MAX_ATTEMPTS {
-        let mut conn = match open_local_db(path) {
-            Ok(c) => c,
-            Err(DbError::Sqlite(e)) if is_transient_sqlite_busy(&e) && attempt < MAX_ATTEMPTS => {
-                std::thread::sleep(Duration::from_millis(backoff_ms));
-                backoff_ms = (backoff_ms * 2).min(100);
-                continue;
-            }
-            Err(e) => return Err(LeaseError::Db(e)),
-        };
-        let res = (|| -> rusqlite::Result<()> {
+        let res = (|| -> Result<(), DbError> {
+            let mut conn = open_local_db(path)?;
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             f(&tx)?;
             tx.commit()?;
@@ -619,11 +611,11 @@ fn run_local_state_write_with_retry(
         })();
         match res {
             Ok(()) => return Ok(()),
-            Err(e) if is_transient_sqlite_busy(&e) && attempt < MAX_ATTEMPTS => {
+            Err(DbError::Sqlite(e)) if is_transient_sqlite_busy(&e) && attempt < MAX_ATTEMPTS => {
                 std::thread::sleep(Duration::from_millis(backoff_ms));
                 backoff_ms = (backoff_ms * 2).min(100);
             }
-            Err(e) => return Err(LeaseError::Db(DbError::from(e))),
+            Err(e) => return Err(LeaseError::Db(e)),
         }
     }
     unreachable!("retry loop always returns on MAX_ATTEMPTS")

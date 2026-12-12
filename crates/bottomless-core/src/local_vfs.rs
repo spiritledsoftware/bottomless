@@ -345,24 +345,33 @@ impl LocalVfs {
                 let _ = h_cancel.write().release_reservation(inode);
             }),
             on_dead_dirty_chunks: Arc::new(move |dead| {
-                let _ =
-                    run_local_cache_hook_with_retry("on_dead_dirty_chunks", &hook_err_dead, || {
-                        lc_dead.delete_chunks(&dead)
-                    });
+                if run_local_cache_hook_with_retry("on_dead_dirty_chunks", &hook_err_dead, || {
+                    lc_dead.delete_chunks(&dead)
+                })
+                .is_none()
+                {
+                    lc_dead.mark_desynced();
+                }
             }),
             on_chunk_states_changed: Arc::new(move |dirty, clean, sync_now_ns| {
-                let _ = run_local_cache_hook_with_retry(
+                if run_local_cache_hook_with_retry(
                     "on_chunk_states_changed",
                     &hook_err_sync,
                     || lc_sync.sync_chunk_states(&dirty, &clean, sync_now_ns),
-                );
+                )
+                .is_none()
+                {
+                    lc_sync.mark_desynced();
+                }
             }),
             on_chunk_pins_changed: Arc::new(move |newly_pinned, newly_unpinned| {
-                let _ = run_local_cache_hook_with_retry(
-                    "on_chunk_pins_changed",
-                    &hook_err_pins,
-                    || lc_pins.sync_chunk_pin_states(&newly_pinned, &newly_unpinned),
-                );
+                if run_local_cache_hook_with_retry("on_chunk_pins_changed", &hook_err_pins, || {
+                    lc_pins.sync_chunk_pin_states(&newly_pinned, &newly_unpinned)
+                })
+                .is_none()
+                {
+                    lc_pins.mark_desynced();
+                }
                 if !newly_pinned.is_empty() {
                     let evicted: Vec<ChunkId> = newly_pinned
                         .into_iter()

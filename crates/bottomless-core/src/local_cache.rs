@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering}
 
 use lru::LruCache;
 use parking_lot::{Mutex, RwLock};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, ErrorCode, OptionalExtension, TransactionBehavior, params};
 
 use crate::crypto::ChunkId;
 use crate::db::ensure_local_db;
@@ -474,6 +474,9 @@ pub struct LocalCache {
     last_access_flush_ns: AtomicI64,
     space_manager: RwLock<Option<Arc<SpaceManager>>>,
     tmp_seq: AtomicU64,
+    /// Set when a `MetaStore` post-commit `local.db` sync hook fails after retries; while set,
+    /// `Evictor` refuses to evict Clean Chunks until `reconcile_with_meta` repairs state.
+    desynced: AtomicBool,
 }
 
 impl std::fmt::Debug for LocalCache {
@@ -545,7 +548,21 @@ impl LocalCache {
             last_access_flush_ns: AtomicI64::new(now_ns),
             space_manager: RwLock::new(None),
             tmp_seq: AtomicU64::new(1),
+            desynced: AtomicBool::new(false),
         })
+    }
+
+    /// Mark `local.db` as potentially out of sync with `meta.db` after a post-commit hook
+    /// failure. While set, `Evictor` refuses to evict Clean Chunks until `reconcile_with_meta`
+    /// succeeds and repairs both `local_chunks` and `SpaceManager`.
+    pub fn mark_desynced(&self) {
+        self.desynced.store(true, Ordering::Release);
+    }
+
+    /// Returns `true` if a `MetaStore` post-commit sync hook failed and `reconcile_with_meta`
+    /// has not yet repaired `local.db`.
+    pub fn is_desynced(&self) -> bool {
+        self.desynced.load(Ordering::Acquire)
     }
 
     /// Attach a [`SpaceManager`] so chunk writes, clean/dirty transitions, pin updates, and
@@ -1723,42 +1740,27 @@ impl LocalCache {
         if dirty.is_empty() && clean.is_empty() {
             return Ok(());
         }
-        let mut to_dirty_deltas: Vec<(u64, bool)> = Vec::new();
-        let mut to_clean_deltas: Vec<(u64, bool)> = Vec::new();
-
-        {
+        let (to_dirty_deltas, to_clean_deltas) = {
             let mut conn = self.local_db.lock();
-            let tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(|e| VfsError::Io(format!("local.db begin sync_states failed: {e}")))?;
-            {
-                let mut select_stmt = tx
-                    .prepare_cached(
-                        "SELECT disk_bytes, state, is_pinned FROM local_chunks WHERE chunk_id = ?1",
-                    )
-                    .map_err(|e| {
-                        VfsError::Io(format!("local.db prepare select state failed: {e}"))
-                    })?;
+            run_immediate_tx_with_retry(&mut conn, "sync_states", |tx| {
+                let mut to_dirty_deltas: Vec<(u64, bool)> = Vec::new();
+                let mut to_clean_deltas: Vec<(u64, bool)> = Vec::new();
+                let mut select_stmt = tx.prepare_cached(
+                    "SELECT disk_bytes, state, is_pinned FROM local_chunks WHERE chunk_id = ?1",
+                )?;
 
                 if !dirty.is_empty() {
-                    let mut stmt = tx
-                        .prepare_cached(
-                            "UPDATE local_chunks
-                             SET state = ?1, dirty_since_ns = COALESCE(dirty_since_ns, ?2)
-                             WHERE chunk_id = ?3",
-                        )
-                        .map_err(|e| {
-                            VfsError::Io(format!("local.db prepare sync_dirty failed: {e}"))
-                        })?;
+                    let mut stmt = tx.prepare_cached(
+                        "UPDATE local_chunks
+                         SET state = ?1, dirty_since_ns = COALESCE(dirty_since_ns, ?2)
+                         WHERE chunk_id = ?3",
+                    )?;
                     for cid in dirty {
                         let existing: Option<(i64, i64, i64)> = select_stmt
                             .query_row([cid.as_bytes().as_slice()], |r| {
                                 Ok((r.get(0)?, r.get(1)?, r.get(2)?))
                             })
-                            .optional()
-                            .map_err(|e| {
-                                VfsError::Io(format!("local.db select sync_dirty failed: {e}"))
-                            })?;
+                            .optional()?;
                         if let Some((disk_bytes, prev_state, is_pinned)) = existing
                             && prev_state != LOCAL_CHUNK_STATE_DIRTY
                         {
@@ -1768,44 +1770,32 @@ impl LocalCache {
                             LOCAL_CHUNK_STATE_DIRTY,
                             now_ns,
                             cid.as_bytes().as_slice()
-                        ])
-                        .map_err(|e| VfsError::Io(format!("local.db sync_dirty failed: {e}")))?;
+                        ])?;
                     }
                 }
                 if !clean.is_empty() {
-                    let mut stmt = tx
-                        .prepare_cached(
-                            "UPDATE local_chunks
-                             SET state = ?1, dirty_since_ns = NULL
-                             WHERE chunk_id = ?2",
-                        )
-                        .map_err(|e| {
-                            VfsError::Io(format!("local.db prepare sync_clean failed: {e}"))
-                        })?;
+                    let mut stmt = tx.prepare_cached(
+                        "UPDATE local_chunks
+                         SET state = ?1, dirty_since_ns = NULL
+                         WHERE chunk_id = ?2",
+                    )?;
                     for cid in clean {
                         let existing: Option<(i64, i64, i64)> = select_stmt
                             .query_row([cid.as_bytes().as_slice()], |r| {
                                 Ok((r.get(0)?, r.get(1)?, r.get(2)?))
                             })
-                            .optional()
-                            .map_err(|e| {
-                                VfsError::Io(format!("local.db select sync_clean failed: {e}"))
-                            })?;
+                            .optional()?;
                         if let Some((disk_bytes, prev_state, is_pinned)) = existing
                             && prev_state != LOCAL_CHUNK_STATE_CLEAN
                         {
                             to_clean_deltas.push((disk_bytes.max(0) as u64, is_pinned != 0));
                         }
-                        stmt.execute(params![LOCAL_CHUNK_STATE_CLEAN, cid.as_bytes().as_slice()])
-                            .map_err(|e| {
-                                VfsError::Io(format!("local.db sync_clean failed: {e}"))
-                            })?;
+                        stmt.execute(params![LOCAL_CHUNK_STATE_CLEAN, cid.as_bytes().as_slice()])?;
                     }
                 }
-            }
-            tx.commit()
-                .map_err(|e| VfsError::Io(format!("local.db commit sync_states failed: {e}")))?;
-        }
+                Ok((to_dirty_deltas, to_clean_deltas))
+            })?
+        };
 
         if let Some(sm) = self.space_manager() {
             for (bytes, is_pinned) in to_dirty_deltas {
@@ -1968,72 +1958,51 @@ impl LocalCache {
             return self.pin_sync_gen();
         }
 
-        let mut transitions: Vec<(u64, bool)> = Vec::new();
-        let new_gen: u64 = {
+        let (transitions, new_gen) = {
             let mut conn = self.local_db.lock();
-            let tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(|e| VfsError::Io(format!("local.db begin sync_pins failed: {e}")))?;
-            {
-                let mut select_stmt = tx
-                    .prepare_cached(
+            run_immediate_tx_with_retry(&mut conn, "sync_pins", |tx| {
+                let mut transitions: Vec<(u64, bool)> = Vec::new();
+                {
+                    let mut select_stmt = tx.prepare_cached(
                         "SELECT disk_bytes, state, is_pinned FROM local_chunks WHERE chunk_id = ?1",
-                    )
-                    .map_err(|e| {
-                        VfsError::Io(format!("local.db prepare select sync_pins failed: {e}"))
-                    })?;
-                let mut update_stmt = tx
-                    .prepare_cached("UPDATE local_chunks SET is_pinned = ?1 WHERE chunk_id = ?2")
-                    .map_err(|e| {
-                        VfsError::Io(format!("local.db prepare update sync_pins failed: {e}"))
-                    })?;
+                    )?;
+                    let mut update_stmt = tx.prepare_cached(
+                        "UPDATE local_chunks SET is_pinned = ?1 WHERE chunk_id = ?2",
+                    )?;
 
-                for (cids, target_pinned) in [(newly_pinned, true), (newly_unpinned, false)] {
-                    for cid in cids {
-                        let existing: Option<(i64, i64, i64)> = select_stmt
-                            .query_row([cid.as_bytes().as_slice()], |r| {
-                                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-                            })
-                            .optional()
-                            .map_err(|e| {
-                                VfsError::Io(format!("local.db select sync_pins failed: {e}"))
-                            })?;
-                        if let Some((disk_bytes, state, prev_pinned)) = existing {
-                            let was_pinned = prev_pinned != 0;
-                            if was_pinned != target_pinned {
-                                update_stmt
-                                    .execute(params![
+                    for (cids, target_pinned) in [(newly_pinned, true), (newly_unpinned, false)] {
+                        for cid in cids {
+                            let existing: Option<(i64, i64, i64)> = select_stmt
+                                .query_row([cid.as_bytes().as_slice()], |r| {
+                                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                                })
+                                .optional()?;
+                            if let Some((disk_bytes, state, prev_pinned)) = existing {
+                                let was_pinned = prev_pinned != 0;
+                                if was_pinned != target_pinned {
+                                    update_stmt.execute(params![
                                         i64::from(target_pinned),
                                         cid.as_bytes().as_slice()
-                                    ])
-                                    .map_err(|e| {
-                                        VfsError::Io(format!(
-                                            "local.db update sync_pins failed: {e}"
-                                        ))
-                                    })?;
-                                if state == LOCAL_CHUNK_STATE_CLEAN {
-                                    transitions.push((disk_bytes.max(0) as u64, target_pinned));
+                                    ])?;
+                                    if state == LOCAL_CHUNK_STATE_CLEAN {
+                                        transitions.push((disk_bytes.max(0) as u64, target_pinned));
+                                    }
                                 }
                             }
                         }
                     }
                 }
-            }
-            tx.execute(
-                "UPDATE local_state SET pin_sync_gen = pin_sync_gen + 1 WHERE id = 1",
-                [],
-            )
-            .map_err(|e| VfsError::Io(format!("local.db bump pin_sync_gen failed: {e}")))?;
-            let gen_i64: i64 = tx
-                .query_row(
+                tx.execute(
+                    "UPDATE local_state SET pin_sync_gen = pin_sync_gen + 1 WHERE id = 1",
+                    [],
+                )?;
+                let gen_i64: i64 = tx.query_row(
                     "SELECT pin_sync_gen FROM local_state WHERE id = 1",
                     [],
                     |r| r.get(0),
-                )
-                .map_err(|e| VfsError::Io(format!("local.db query pin_sync_gen failed: {e}")))?;
-            tx.commit()
-                .map_err(|e| VfsError::Io(format!("local.db commit sync_pins failed: {e}")))?;
-            gen_i64.max(0) as u64
+                )?;
+                Ok((transitions, gen_i64.max(0) as u64))
+            })?
         };
 
         if let Some(sm) = self.space_manager() {
@@ -2403,6 +2372,12 @@ impl LocalCache {
                 .map_err(|e| VfsError::Io(format!("local.db commit reconcile failed: {e}")))?;
         }
 
+        if let Some(sm) = self.space_manager() {
+            let (clean_unpinned, clean_pinned, dirty) = self.local_chunk_byte_totals()?;
+            sm.resync_chunk_byte_totals(clean_unpinned, clean_pinned, dirty);
+        }
+        self.desynced.store(false, Ordering::Release);
+
         Ok(stats)
     }
 
@@ -2458,23 +2433,14 @@ impl LocalCache {
             }
         }
 
-        let mut removed_deltas: Vec<(u64, i64, bool)> = Vec::new();
-        {
+        let removed_deltas = {
             let mut conn = self.local_db.lock();
-            let tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(|e| VfsError::Io(format!("local.db begin delete failed: {e}")))?;
-            {
-                let mut select_stmt = tx
-                    .prepare_cached(
-                        "SELECT disk_bytes, state, is_pinned FROM local_chunks WHERE chunk_id = ?1",
-                    )
-                    .map_err(|e| {
-                        VfsError::Io(format!("local.db prepare select delete failed: {e}"))
-                    })?;
-                let mut stmt = tx
-                    .prepare_cached("DELETE FROM local_chunks WHERE chunk_id = ?1")
-                    .map_err(|e| VfsError::Io(format!("local.db prepare delete failed: {e}")))?;
+            run_immediate_tx_with_retry(&mut conn, "delete_chunks", |tx| {
+                let mut removed_deltas: Vec<(u64, i64, bool)> = Vec::new();
+                let mut select_stmt = tx.prepare_cached(
+                    "SELECT disk_bytes, state, is_pinned FROM local_chunks WHERE chunk_id = ?1",
+                )?;
+                let mut stmt = tx.prepare_cached("DELETE FROM local_chunks WHERE chunk_id = ?1")?;
                 for chunk_id in &to_delete {
                     if let Some((disk_bytes, state, is_pinned)) = select_stmt
                         .query_row([chunk_id.as_bytes().as_slice()], |r| {
@@ -2484,20 +2450,15 @@ impl LocalCache {
                                 r.get::<_, i64>(2)?,
                             ))
                         })
-                        .optional()
-                        .map_err(|e| {
-                            VfsError::Io(format!("local.db select delete chunk failed: {e}"))
-                        })?
+                        .optional()?
                     {
                         removed_deltas.push((disk_bytes.max(0) as u64, state, is_pinned != 0));
                     }
-                    stmt.execute([chunk_id.as_bytes().as_slice()])
-                        .map_err(|e| VfsError::Io(format!("local.db delete chunk failed: {e}")))?;
+                    stmt.execute([chunk_id.as_bytes().as_slice()])?;
                 }
-            }
-            tx.commit()
-                .map_err(|e| VfsError::Io(format!("local.db commit delete failed: {e}")))?;
-        }
+                Ok(removed_deltas)
+            })?
+        };
 
         if let Some(sm) = self.space_manager() {
             for (bytes, state, is_pinned) in removed_deltas {
@@ -2598,6 +2559,37 @@ impl LocalCache {
         }
         Ok(out)
     }
+}
+
+fn run_immediate_tx_with_retry<T>(
+    conn: &mut Connection,
+    context: &str,
+    mut f: impl FnMut(&rusqlite::Transaction<'_>) -> rusqlite::Result<T>,
+) -> Result<T, VfsError> {
+    const MAX_ATTEMPTS: usize = 5;
+    let mut backoff_ms = 5u64;
+    for attempt in 1..=MAX_ATTEMPTS {
+        let res = (|| -> rusqlite::Result<T> {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let out = f(&tx)?;
+            tx.commit()?;
+            Ok(out)
+        })();
+        match res {
+            Ok(val) => return Ok(val),
+            Err(e)
+                if matches!(
+                    e.sqlite_error_code(),
+                    Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
+                ) && attempt < MAX_ATTEMPTS =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(backoff_ms));
+                backoff_ms = (backoff_ms * 2).min(100);
+            }
+            Err(e) => return Err(VfsError::Io(format!("local.db {context} failed: {e}"))),
+        }
+    }
+    unreachable!("retry loop always returns on MAX_ATTEMPTS")
 }
 
 fn sync_chunk_file(file: &File, mode: ChunkSyncMode) -> io::Result<()> {

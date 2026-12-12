@@ -534,6 +534,7 @@ impl BottomlessSession {
             )
             .map_err(|_| libc::EIO)?,
         );
+        lease_manager.attach_local_cache(local_vfs.local_cache());
         let case_policy = local_vfs.meta_store().case_policy();
         local_vfs.attach_remote_runtime(remote_rt.handle().clone());
 
