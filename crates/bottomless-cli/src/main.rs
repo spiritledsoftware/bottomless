@@ -12,7 +12,10 @@ use bottomless_cli::fskit::{
     query_fskit_extension_status, resolve_requested_backend, run_doctor, run_mount_fskit,
     select_mount_backend, unmount_fskit_volume,
 };
-use bottomless_cli::service::{ServicePlatform, ServiceTemplateOptions, render_service_template};
+use bottomless_cli::service::{
+    ServicePlatform, ServiceTemplateOptions, render_service_template,
+    resolve_embedded_config_dir_from_env,
+};
 use bottomless_core::clock::SystemClock;
 use bottomless_core::config::{
     AppConfig, KeyStoreConfig, MountBackend, PlatformPaths, VolumeConfig, resolve_app_group_id,
@@ -566,8 +569,8 @@ struct ServiceTemplateArgs {
     #[arg(long, value_name = "PATH")]
     log_file: Option<PathBuf>,
 
-    /// Override configuration directory (embedded as --config-dir when provided)
-    #[arg(long, value_name = "PATH")]
+    /// Override configuration directory (embedded as --config-dir when set or non-default)
+    #[arg(long, env = "BOTTOMLESS_CONFIG_DIR", value_name = "PATH")]
     config_dir: Option<PathBuf>,
 
     /// Mount the Volume read-only
@@ -2407,11 +2410,18 @@ fn read_log_tail(log_path: &Path, start_offset: u64, max_bytes: usize) -> String
 }
 
 fn run_service_template(args: ServiceTemplateArgs) -> Result<(), String> {
+    let explicit_config_dir = args.config_dir.is_some();
     let paths = PlatformPaths::resolve(args.config_dir.clone(), None).map_err(|e| e.to_string())?;
     let default_data_dir = AppConfig::load(&paths.config_file())
         .ok()
         .and_then(|cfg| cfg.volumes.get(&args.volume).map(|v| v.data_dir.clone()))
         .unwrap_or_else(|| paths.volume_data_dir(&args.volume, None));
+
+    let embedded_config_dir = resolve_embedded_config_dir_from_env(
+        &paths.config_dir,
+        explicit_config_dir,
+        args.platform,
+    )?;
 
     let mountpoint = match args.mountpoint {
         Some(mp) => mp,
@@ -2451,7 +2461,7 @@ fn run_service_template(args: ServiceTemplateArgs) -> Result<(), String> {
         mountpoint,
         binary,
         log_file,
-        config_dir: args.config_dir,
+        config_dir: embedded_config_dir,
         readonly: args.readonly,
         backend: args.backend.map(Into::into),
     })?;

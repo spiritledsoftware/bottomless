@@ -504,6 +504,8 @@ fn cli_service_template_renders_launchd_and_systemd() {
     assert!(!plist.contains("bkey1"));
 
     let linux_out = Command::new(bottomless_bin())
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("BOTTOMLESS_CONFIG_DIR")
         .args([
             "service",
             "template",
