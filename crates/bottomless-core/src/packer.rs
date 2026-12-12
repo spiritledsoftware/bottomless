@@ -202,6 +202,7 @@ impl Packer {
     /// Attach a [`LeaseManager`] so `tick()` verifies the Lease before uploading Packs and
     /// `flush()` runs an uncached Lease verification before any remote writes.
     pub fn with_lease_manager(mut self, lease_manager: Arc<LeaseManager>) -> Self {
+        lease_manager.attach_local_cache(self.vfs.local_cache());
         self.lease_manager = Some(lease_manager);
         self
     }

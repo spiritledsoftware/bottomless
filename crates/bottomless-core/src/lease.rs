@@ -2,18 +2,19 @@
 
 use std::cmp::{Ordering as CmpOrdering, Reverse};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use parking_lot::Mutex;
-use rusqlite::{Connection, OpenFlags as SqliteOpenFlags, params};
+use parking_lot::{Mutex, RwLock};
+use rusqlite::{Connection, ErrorCode, OpenFlags as SqliteOpenFlags, TransactionBehavior, params};
 use thiserror::Error;
 use uuid::Uuid;
 
 use crate::clock::Clock;
 use crate::crypto::{VolumeId, VolumeKeys};
 use crate::db::{DbError, open_local_db};
+use crate::local_cache::LocalCache;
 use crate::manifest::{LeaseRecord, ManifestError, lease_path};
 use crate::remote::{RemoteError, RemoteLane, RemoteStore, with_remote_lane};
 
@@ -326,6 +327,7 @@ pub struct LeaseManager {
     keys: VolumeKeys,
     clock: Arc<dyn Clock>,
     local_db_path: PathBuf,
+    local_cache: RwLock<Option<Weak<LocalCache>>>,
     local_epoch: u64,
     local_holder_id: Uuid,
     fenced: Arc<AtomicBool>,
@@ -362,6 +364,7 @@ impl LeaseManager {
             keys,
             clock,
             local_db_path,
+            local_cache: RwLock::new(None),
             local_epoch: local_state.lease_epoch,
             local_holder_id: local_state.lease_holder_id,
             fenced: Arc::new(AtomicBool::new(local_state.lease_fenced)),
@@ -373,6 +376,15 @@ impl LeaseManager {
                 fenced_by: None,
             }),
         })
+    }
+
+    /// Attach the process's [`LocalCache`] so `local_state` durability writes
+    /// (`lease_verified_at_ns`, `lease_fenced`) serialize through its single `local.db`
+    /// connection rather than opening a second SQLite connection.
+    pub fn attach_local_cache(&self, local_cache: &Arc<LocalCache>) {
+        if local_cache.data_dir().join("local.db") == self.local_db_path {
+            *self.local_cache.write() = Some(Arc::downgrade(local_cache));
+        }
     }
 
     /// Override the burst-verification cache TTL (default `30s`).
@@ -521,29 +533,98 @@ impl LeaseManager {
     }
 
     async fn persist_verified_at(&self, now_ns: i64) -> Result<(), LeaseError> {
+        let local_cache = self.local_cache.read().as_ref().and_then(Weak::upgrade);
+        if let Some(local_cache) = local_cache {
+            return tokio::task::spawn_blocking(move || {
+                local_cache.set_lease_verified_at(now_ns).map_err(|e| {
+                    LeaseError::InvalidLocalState(format!(
+                        "persist lease_verified_at_ns via LocalCache failed: {e}"
+                    ))
+                })
+            })
+            .await
+            .map_err(|e| {
+                LeaseError::InvalidLocalState(format!("blocking sqlite task failed: {e}"))
+            })?;
+        }
         let path = self.local_db_path.clone();
         tokio::task::spawn_blocking(move || -> Result<(), LeaseError> {
-            let conn = open_local_db(&path)?;
-            conn.execute(
-                "UPDATE local_state SET lease_verified_at_ns = ?1 WHERE id = 1",
-                params![now_ns],
-            )
-            .map_err(DbError::from)?;
-            Ok(())
+            run_local_state_write_with_retry(&path, |tx| {
+                tx.execute(
+                    "UPDATE local_state SET lease_verified_at_ns = ?1 WHERE id = 1",
+                    params![now_ns],
+                )
+                .map(|_| ())
+            })
         })
         .await
         .map_err(|e| LeaseError::InvalidLocalState(format!("blocking sqlite task failed: {e}")))?
     }
 
     async fn persist_fenced(&self) -> Result<(), LeaseError> {
+        let local_cache = self.local_cache.read().as_ref().and_then(Weak::upgrade);
+        if let Some(local_cache) = local_cache {
+            return tokio::task::spawn_blocking(move || {
+                local_cache.set_lease_fenced().map_err(|e| {
+                    LeaseError::InvalidLocalState(format!(
+                        "persist lease_fenced via LocalCache failed: {e}"
+                    ))
+                })
+            })
+            .await
+            .map_err(|e| {
+                LeaseError::InvalidLocalState(format!("blocking sqlite task failed: {e}"))
+            })?;
+        }
         let path = self.local_db_path.clone();
         tokio::task::spawn_blocking(move || -> Result<(), LeaseError> {
-            let conn = open_local_db(&path)?;
-            conn.execute("UPDATE local_state SET lease_fenced = 1 WHERE id = 1", [])
-                .map_err(DbError::from)?;
-            Ok(())
+            run_local_state_write_with_retry(&path, |tx| {
+                tx.execute("UPDATE local_state SET lease_fenced = 1 WHERE id = 1", [])
+                    .map(|_| ())
+            })
         })
         .await
         .map_err(|e| LeaseError::InvalidLocalState(format!("blocking sqlite task failed: {e}")))?
     }
+}
+
+fn is_transient_sqlite_busy(err: &rusqlite::Error) -> bool {
+    matches!(
+        err.sqlite_error_code(),
+        Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
+    )
+}
+
+fn run_local_state_write_with_retry(
+    path: &Path,
+    mut f: impl FnMut(&rusqlite::Transaction<'_>) -> rusqlite::Result<()>,
+) -> Result<(), LeaseError> {
+    const MAX_ATTEMPTS: usize = 5;
+    let mut backoff_ms = 5u64;
+    for attempt in 1..=MAX_ATTEMPTS {
+        let mut conn = match open_local_db(path) {
+            Ok(c) => c,
+            Err(DbError::Sqlite(e)) if is_transient_sqlite_busy(&e) && attempt < MAX_ATTEMPTS => {
+                std::thread::sleep(Duration::from_millis(backoff_ms));
+                backoff_ms = (backoff_ms * 2).min(100);
+                continue;
+            }
+            Err(e) => return Err(LeaseError::Db(e)),
+        };
+        let res = (|| -> rusqlite::Result<()> {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            f(&tx)?;
+            tx.commit()?;
+            Ok(())
+        })();
+        match res {
+            Ok(()) => return Ok(()),
+            Err(e) if is_transient_sqlite_busy(&e) && attempt < MAX_ATTEMPTS => {
+                std::thread::sleep(Duration::from_millis(backoff_ms));
+                backoff_ms = (backoff_ms * 2).min(100);
+            }
+            Err(e) => return Err(LeaseError::Db(DbError::from(e))),
+        }
+    }
+    unreachable!("retry loop always returns on MAX_ATTEMPTS")
 }

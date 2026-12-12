@@ -1082,6 +1082,7 @@ impl Replicator {
         lease_manager: Arc<LeaseManager>,
         config: ReplicatorConfig,
     ) -> Self {
+        lease_manager.attach_local_cache(vfs.local_cache());
         let init_now_ns = vfs.clock().now_ns();
         Self {
             vfs,

@@ -3,7 +3,7 @@
 use std::ffi::{c_int, c_void};
 use std::path::Path;
 
-use rusqlite::{Connection, ffi, params};
+use rusqlite::{Connection, TransactionBehavior, ffi, params};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -298,13 +298,13 @@ fn migrate_meta_db(conn: &Connection) -> Result<(), DbError> {
 pub fn open_local_db(path: &Path) -> Result<Connection, DbError> {
     let conn = Connection::open(path)?;
     conn.execute_batch(
-        "PRAGMA page_size = 4096;
+        "PRAGMA busy_timeout = 5000;
+         PRAGMA page_size = 4096;
          PRAGMA journal_mode = WAL;
          PRAGMA synchronous = FULL;
          PRAGMA cache_size = -16384;
          PRAGMA mmap_size = 67108864;
-         PRAGMA temp_store = MEMORY;
-         PRAGMA busy_timeout = 5000;",
+         PRAGMA temp_store = MEMORY;",
     )?;
     migrate_local_db(&conn)?;
     Ok(conn)
@@ -443,7 +443,7 @@ pub fn init_local_db(path: &Path, holder_id: Uuid, now_ns: i64) -> Result<Connec
     let mut conn = open_local_db(path)?;
     conn.execute_batch(LOCAL_DB_SCHEMA)?;
 
-    let tx = conn.transaction()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute(
         "INSERT INTO local_state (
             id, lease_epoch, lease_holder_id, lease_verified_at_ns, lease_fenced,
@@ -473,7 +473,7 @@ pub fn ensure_local_db(path: &Path, now_ns: i64) -> Result<Connection, DbError> 
             [],
         )?;
     }
-    let tx = conn.transaction()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute(
         "INSERT OR IGNORE INTO local_state (
             id, lease_epoch, lease_holder_id, lease_verified_at_ns, lease_fenced,

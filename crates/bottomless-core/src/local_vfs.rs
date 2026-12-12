@@ -8,7 +8,7 @@ use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -240,6 +240,7 @@ pub struct LocalVfs {
     sealer_shared: Arc<SealerShared>,
     sealer_thread: Option<JoinHandle<()>>,
     last_activity_ns: AtomicI64,
+    local_cache_hook_errors: Arc<AtomicU64>,
 }
 
 impl std::fmt::Debug for LocalVfs {
@@ -315,6 +316,7 @@ impl LocalVfs {
         let hydrator: Arc<RwLock<Option<Arc<Hydrator>>>> = Arc::new(RwLock::new(None));
         let pin_wake_notify = Arc::new(Notify::new());
         let deferred_pin_hydrates: Arc<Mutex<Vec<ChunkId>>> = Arc::new(Mutex::new(Vec::new()));
+        let local_cache_hook_errors = Arc::new(AtomicU64::new(0));
 
         let h_retain = handles.clone();
         let h_finish_del = handles.clone();
@@ -323,6 +325,9 @@ impl LocalVfs {
         let lc_dead = local_cache.clone();
         let lc_sync = local_cache.clone();
         let lc_pins = local_cache.clone();
+        let hook_err_dead = local_cache_hook_errors.clone();
+        let hook_err_sync = local_cache_hook_errors.clone();
+        let hook_err_pins = local_cache_hook_errors.clone();
         let ev_for_pins = evictor.clone();
         let hyd_for_pins = hydrator.clone();
         let deferred_for_pins = deferred_pin_hydrates.clone();
@@ -340,13 +345,24 @@ impl LocalVfs {
                 let _ = h_cancel.write().release_reservation(inode);
             }),
             on_dead_dirty_chunks: Arc::new(move |dead| {
-                let _ = lc_dead.delete_chunks(&dead);
+                let _ =
+                    run_local_cache_hook_with_retry("on_dead_dirty_chunks", &hook_err_dead, || {
+                        lc_dead.delete_chunks(&dead)
+                    });
             }),
             on_chunk_states_changed: Arc::new(move |dirty, clean, sync_now_ns| {
-                let _ = lc_sync.sync_chunk_states(&dirty, &clean, sync_now_ns);
+                let _ = run_local_cache_hook_with_retry(
+                    "on_chunk_states_changed",
+                    &hook_err_sync,
+                    || lc_sync.sync_chunk_states(&dirty, &clean, sync_now_ns),
+                );
             }),
             on_chunk_pins_changed: Arc::new(move |newly_pinned, newly_unpinned| {
-                let _ = lc_pins.sync_chunk_pin_states(&newly_pinned, &newly_unpinned);
+                let _ = run_local_cache_hook_with_retry(
+                    "on_chunk_pins_changed",
+                    &hook_err_pins,
+                    || lc_pins.sync_chunk_pin_states(&newly_pinned, &newly_unpinned),
+                );
                 if !newly_pinned.is_empty() {
                     let evicted: Vec<ChunkId> = newly_pinned
                         .into_iter()
@@ -467,7 +483,14 @@ impl LocalVfs {
             sealer_shared,
             sealer_thread: Some(sealer_thread),
             last_activity_ns: AtomicI64::new(0),
+            local_cache_hook_errors,
         })
+    }
+
+    /// Number of non-transient `local.db` post-commit hook synchronization errors observed
+    /// since mount. Healthy runs always report `0`.
+    pub fn local_cache_hook_errors(&self) -> u64 {
+        self.local_cache_hook_errors.load(Ordering::Relaxed)
     }
 
     /// Open a Volume and wire a complete [`SpaceManager`], [`Evictor`], [`CircuitBreaker`],
@@ -3200,5 +3223,79 @@ fn try_read_staged_inline_into(
         Ok(ReadIntoOutcome::Ready(to_read))
     } else {
         Ok(ReadIntoOutcome::NeedsHydrate(missing))
+    }
+}
+
+fn is_transient_local_db_busy(err: &VfsError) -> bool {
+    let VfsError::Io(msg) = err else {
+        return false;
+    };
+    msg.contains("database is locked")
+        || msg.contains("database table is locked")
+        || msg.contains("SQLITE_BUSY")
+        || msg.contains("SQLITE_LOCKED")
+}
+
+/// Run a `MetaStore` post-commit `local.db` synchronization hook with bounded retry on
+/// transient SQLite busy/locked errors. Never silently drops remaining failures: logs clearly
+/// to stderr and increments `error_counter` so callers/tests can detect drift.
+fn run_local_cache_hook_with_retry<T>(
+    op_name: &str,
+    error_counter: &AtomicU64,
+    mut f: impl FnMut() -> Result<T, VfsError>,
+) -> Option<T> {
+    const MAX_ATTEMPTS: usize = 5;
+    let mut backoff_ms = 5u64;
+    for attempt in 1..=MAX_ATTEMPTS {
+        match f() {
+            Ok(val) => return Some(val),
+            Err(err) if is_transient_local_db_busy(&err) && attempt < MAX_ATTEMPTS => {
+                thread::sleep(Duration::from_millis(backoff_ms));
+                backoff_ms = (backoff_ms * 2).min(100);
+            }
+            Err(err) => {
+                error_counter.fetch_add(1, Ordering::Relaxed);
+                eprintln!(
+                    "bottomless: local.db post-commit hook '{op_name}' failed after {attempt} attempt(s): {err}"
+                );
+                return None;
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod hook_retry_tests {
+    use super::*;
+
+    #[test]
+    fn retries_transient_busy_then_succeeds_without_recording_error() {
+        let errors = AtomicU64::new(0);
+        let mut attempts = 0usize;
+        let out = run_local_cache_hook_with_retry("test_retry", &errors, || {
+            attempts += 1;
+            if attempts < 3 {
+                Err(VfsError::Io("database is locked".to_owned()))
+            } else {
+                Ok(42usize)
+            }
+        });
+        assert_eq!(out, Some(42));
+        assert_eq!(attempts, 3);
+        assert_eq!(errors.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn non_transient_error_is_recorded_and_not_swallowed() {
+        let errors = AtomicU64::new(0);
+        let mut attempts = 0usize;
+        let out: Option<()> = run_local_cache_hook_with_retry("test_fatal", &errors, || {
+            attempts += 1;
+            Err(VfsError::Io("disk full".to_owned()))
+        });
+        assert_eq!(out, None);
+        assert_eq!(attempts, 1);
+        assert_eq!(errors.load(Ordering::Relaxed), 1);
     }
 }

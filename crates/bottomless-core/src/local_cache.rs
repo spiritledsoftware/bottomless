@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering}
 
 use lru::LruCache;
 use parking_lot::{Mutex, RwLock};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::crypto::ChunkId;
 use crate::db::ensure_local_db;
@@ -872,7 +872,7 @@ impl LocalCache {
         if !db_records.is_empty() {
             let mut conn = self.local_db.lock();
             let tx = conn
-                .transaction()
+                .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|e| VfsError::Io(format!("local.db begin failed: {e}")))?;
             {
                 let mut stmt = tx
@@ -1104,8 +1104,11 @@ impl LocalCache {
         let mut already_present: Vec<ChunkId> = Vec::new();
         {
             let mut conn = self.local_db.lock();
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|e| VfsError::Io(format!("local.db begin clean batch failed: {e}")))?;
             if let Some(expected_gen) = expected_pin_sync_gen {
-                let current_gen: i64 = conn
+                let current_gen: i64 = tx
                     .query_row(
                         "SELECT pin_sync_gen FROM local_state WHERE id = 1",
                         [],
@@ -1116,9 +1119,6 @@ impl LocalCache {
                     return Ok(None);
                 }
             }
-            let tx = conn
-                .transaction()
-                .map_err(|e| VfsError::Io(format!("local.db begin clean batch failed: {e}")))?;
             {
                 let mut stmt = tx
                     .prepare_cached(
@@ -1338,7 +1338,7 @@ impl LocalCache {
         let count = drained.len();
         let mut conn = self.local_db.lock();
         let tx = conn
-            .transaction()
+            .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| VfsError::Io(format!("local.db begin flush_access failed: {e}")))?;
         {
             let mut stmt = tx
@@ -1682,6 +1682,35 @@ impl LocalCache {
         })
     }
 
+    /// Durably persist `lease_verified_at_ns` in `local.db` (`PRAGMA synchronous = FULL`)
+    /// serialized through `LocalCache`'s single `local.db` connection.
+    pub fn set_lease_verified_at(&self, now_ns: i64) -> Result<(), VfsError> {
+        self.with_full_sync(|conn| {
+            conn.execute(
+                "UPDATE local_state SET lease_verified_at_ns = ?1 WHERE id = 1",
+                params![now_ns],
+            )
+            .map_err(|e| {
+                VfsError::Io(format!(
+                    "update local_state.lease_verified_at_ns failed: {e}"
+                ))
+            })?;
+            Ok(())
+        })
+    }
+
+    /// Durably persist `lease_fenced = 1` in `local.db` (`PRAGMA synchronous = FULL`)
+    /// serialized through `LocalCache`'s single `local.db` connection.
+    pub fn set_lease_fenced(&self) -> Result<(), VfsError> {
+        self.with_full_sync(|conn| {
+            conn.execute("UPDATE local_state SET lease_fenced = 1 WHERE id = 1", [])
+                .map_err(|e| {
+                    VfsError::Io(format!("update local_state.lease_fenced failed: {e}"))
+                })?;
+            Ok(())
+        })
+    }
+
     /// Synchronize `local_chunks` Clean/Dirty states in a single `local.db` transaction.
     /// Invoked synchronously on the `MetaStore` writer thread after `SealChunks` / `CommitPack`
     /// commits so Clean/Dirty transitions are serialized with `unlink` + re-seal of the same `ChunkId`.
@@ -1700,7 +1729,7 @@ impl LocalCache {
         {
             let mut conn = self.local_db.lock();
             let tx = conn
-                .transaction()
+                .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|e| VfsError::Io(format!("local.db begin sync_states failed: {e}")))?;
             {
                 let mut select_stmt = tx
@@ -1943,7 +1972,7 @@ impl LocalCache {
         let new_gen: u64 = {
             let mut conn = self.local_db.lock();
             let tx = conn
-                .transaction()
+                .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|e| VfsError::Io(format!("local.db begin sync_pins failed: {e}")))?;
             {
                 let mut select_stmt = tx
@@ -2018,8 +2047,11 @@ impl LocalCache {
     /// Update `local_chunks.is_pinned` for `chunk_id` and keep [`SpaceManager`] counters in sync.
     pub fn set_chunk_pinned(&self, chunk_id: &ChunkId, is_pinned: bool) -> Result<bool, VfsError> {
         let transition: Option<(u64, bool)> = {
-            let conn = self.local_db.lock();
-            let existing: Option<(i64, i64, i64)> = conn
+            let mut conn = self.local_db.lock();
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|e| VfsError::Io(format!("begin set_chunk_pinned failed: {e}")))?;
+            let existing: Option<(i64, i64, i64)> = tx
                 .query_row(
                     "SELECT disk_bytes, state, is_pinned FROM local_chunks WHERE chunk_id = ?1",
                     [chunk_id.as_bytes().as_slice()],
@@ -2031,8 +2063,8 @@ impl LocalCache {
                 return Ok(false);
             };
             let was_pinned = prev_pinned != 0;
-            if was_pinned != is_pinned {
-                conn.execute(
+            let transition = if was_pinned != is_pinned {
+                tx.execute(
                     "UPDATE local_chunks SET is_pinned = ?1 WHERE chunk_id = ?2",
                     params![i64::from(is_pinned), chunk_id.as_bytes().as_slice()],
                 )
@@ -2044,7 +2076,10 @@ impl LocalCache {
                 }
             } else {
                 None
-            }
+            };
+            tx.commit()
+                .map_err(|e| VfsError::Io(format!("commit set_chunk_pinned failed: {e}")))?;
+            transition
         };
 
         if let Some((bytes, now_pinned)) = transition
@@ -2285,7 +2320,7 @@ impl LocalCache {
         {
             let mut conn = self.local_db.lock();
             let tx = conn
-                .transaction()
+                .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|e| VfsError::Io(format!("local.db begin reconcile failed: {e}")))?;
             {
                 let mut clean_stmt = tx
@@ -2427,7 +2462,7 @@ impl LocalCache {
         {
             let mut conn = self.local_db.lock();
             let tx = conn
-                .transaction()
+                .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|e| VfsError::Io(format!("local.db begin delete failed: {e}")))?;
             {
                 let mut select_stmt = tx
@@ -2522,7 +2557,7 @@ impl LocalCache {
         }
         let mut conn = self.local_db.lock();
         let tx = conn
-            .transaction()
+            .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| VfsError::Io(format!("begin delete active_write_files batch: {e}")))?;
         {
             let mut stmt = tx
