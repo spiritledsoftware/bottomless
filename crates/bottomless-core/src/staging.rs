@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::chunker::{CHUNK_MAX_BYTES, chunk_stream};
 use crate::crypto::{ChunkId, VolumeKeys};
-use crate::local_cache::LocalCache;
+use crate::local_cache::{ChunkReadGuard, LocalCache};
 use crate::vfs::{FileExtent, INLINE_MAX_BYTES, InodeId, VfsError};
 
 /// Durable host-local staging metadata persisted in `local.db`'s `active_write_files.stage_meta`
@@ -626,7 +626,8 @@ where
 {
     if stage.staged_size <= INLINE_MAX_BYTES as u64 {
         let clip_len = stage.valid_base_len.min(stage.staged_size);
-        let mut hydrated = HashSet::new();
+        let mut guarded = HashSet::new();
+        let mut read_guards: Vec<ChunkReadGuard<'_>> = Vec::new();
         for ext in &stage.base_extents {
             if ext.logical_offset >= clip_len {
                 break;
@@ -637,13 +638,13 @@ where
                 .is_some_and(|(_, d_end)| d_end >= overlap_end);
             if !fully_dirty
                 && let Some(cid) = ext.chunk_id
-                && hydrated.insert(cid)
-                && !local_cache.is_chunk_cached(&cid)
+                && guarded.insert(cid)
             {
-                ensure_chunk(cid)?;
+                read_guards.push(guard_and_ensure_chunk(local_cache, cid, ensure_chunk)?);
             }
         }
         let data = stage.read_at(0, stage.staged_size as usize, local_cache)?;
+        drop(read_guards);
         return Ok(SealPlan::Inline(data));
     }
 
@@ -905,6 +906,7 @@ where
                     staged_size,
                     pos: window_start,
                     ensure_chunk,
+                    active_guard: None,
                 };
 
                 let mut cdc = chunk_stream(reader);
@@ -963,6 +965,31 @@ where
     })
 }
 
+/// Acquire a [`ChunkReadGuard`] on `cid` and ensure the `Chunk` is present in `LocalCache`.
+///
+/// Acquires the guard BEFORE checking cache presence or hydrating so a concurrent `Evictor` run
+/// cannot evict `cid` between check/hydrate and read. Retries `ensure_chunk` once if the first
+/// call returns `Ok(())` while `!local_cache.is_chunk_cached(&cid)` (for example, when sealing
+/// joined a stale unguarded singleflight hydration whose `Chunk` was evicted before its
+/// singleflight entry was removed).
+fn guard_and_ensure_chunk<'a, F>(
+    local_cache: &'a LocalCache,
+    cid: ChunkId,
+    ensure_chunk: &F,
+) -> Result<ChunkReadGuard<'a>, VfsError>
+where
+    F: Fn(ChunkId) -> Result<(), VfsError>,
+{
+    let guard = local_cache.acquire_chunk_read_guard(cid);
+    for _ in 0..2 {
+        if local_cache.is_chunk_cached(&cid) {
+            return Ok(guard);
+        }
+        ensure_chunk(cid)?;
+    }
+    Ok(guard)
+}
+
 /// Reader adapter feeding contiguous non-hole bytes from a staged file into `StreamCDC`,
 /// stopping cleanly (EOF) at any sparse hole so zero pages are never read or hashed.
 struct StagedWindowReader<'a, F> {
@@ -973,6 +1000,9 @@ struct StagedWindowReader<'a, F> {
     staged_size: u64,
     pos: u64,
     ensure_chunk: &'a F,
+    /// Active read guard for the base `Chunk` currently being streamed, held from before cache
+    /// presence check / hydration through all `read_chunk_exact` calls on that `Chunk`.
+    active_guard: Option<(ChunkId, ChunkReadGuard<'a>)>,
 }
 
 impl<F> Read for StagedWindowReader<'_, F>
@@ -1000,8 +1030,17 @@ where
         {
             let take = (ext.end().min(limit) - self.pos) as usize;
             let chunk_off = ext.chunk_offset as u64 + (self.pos - ext.logical_offset);
-            if !self.local_cache.is_chunk_cached(&chunk_id) {
-                (self.ensure_chunk)(chunk_id).map_err(io::Error::other)?;
+            if self
+                .active_guard
+                .as_ref()
+                .is_none_or(|(guarded_id, _)| *guarded_id != chunk_id)
+            {
+                // Release any previous chunk's guard before hydrating the next chunk so a tight
+                // Local Cache can reclaim already-consumed chunks if needed.
+                self.active_guard = None;
+                let guard = guard_and_ensure_chunk(self.local_cache, chunk_id, self.ensure_chunk)
+                    .map_err(io::Error::other)?;
+                self.active_guard = Some((chunk_id, guard));
             }
             self.local_cache
                 .read_chunk_exact(&chunk_id, chunk_off, &mut buf[..take])
