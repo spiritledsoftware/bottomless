@@ -321,43 +321,70 @@ impl StagedFile {
             .metadata()
             .map_err(|e| VfsError::Io(format!("stat work file failed: {e}")))?
             .len();
+        let detected = detect_data_ranges(&file, file_len)
+            .map_err(|e| VfsError::Io(format!("SEEK_DATA recovery failed: {e}")))?;
 
         let (staged_size, valid_base_len, dirty_ranges, mtime_ns, ctime_ns) = if let Some(json) =
             stage_meta_json
             && let Ok(mut meta) = serde_json::from_str::<StageMeta>(json)
         {
-            // Crash safety: if a crash occurred after `file.set_len(smaller)` and before
-            // `persist_stage_meta`, clamp `dirty_ranges` to actual `file_len` so `read_exact_at`
-            // can never hit `UnexpectedEof` and brick mount. Unwritten bytes beyond `file_len`
-            // (e.g. sparse extension) remain readable as zeros.
+            // Every `StagedFile` mutator (`create`, `write_at`, `truncate`) updates the working
+            // file's OS length before persisting `StageMeta`, so `file_len` is authoritative on
+            // crash recovery: clamp `dirty_ranges` and `valid_base_len` to `file_len` so a crash
+            // between `file.set_len(smaller)` and `persist_stage_meta` never revives truncated
+            // tail bytes or hits `UnexpectedEof`, while un-fsynced extensions past `meta.staged_size`
+            // are preserved without expanding `valid_base_len`.
             clip_dirty_ranges(&mut meta.dirty_ranges, file_len);
+            let staged_size = file_len;
+            let valid_base_len = meta.valid_base_len.min(file_len);
 
-            // Reconcile against actual `work/<inode>.dat` contents so buffered writes made after
-            // the last `persist_stage_meta` (e.g. before `fsync`/`release`) are never silently
-            // discarded on crash recovery, without expanding `valid_base_len` past an earlier
-            // truncation or clobbering untouched base bytes with block-aligned `SEEK_DATA` zeros.
-            let staged_size = meta.staged_size.max(file_len);
-            let valid_base_len = meta.valid_base_len;
-
-            let detected = detect_data_ranges(&file, file_len)
-                .map_err(|e| VfsError::Io(format!("SEEK_DATA recovery failed: {e}")))?;
+            // Reconcile against actual `work/<inode>.dat` contents by promoting only uncovered
+            // non-zero runs:
+            // - Below `valid_base_len`, split on any zero byte (`min_zero_gap = 1`) so untouched
+            //   base bytes between separate un-fsynced writes (and block-aligned `SEEK_DATA` zero
+            //   padding) are never clobbered, while persisted zero-overwrites in
+            //   `meta.dirty_ranges` remain intact.
+            // - At or above `valid_base_len`, bytes outside `dirty_ranges` already read as zeros,
+            //   so split only on `>= INLINE_MAX_BYTES` (4 KiB) zero runs: this preserves sparse
+            //   holes even if `SEEK_DATA` falls back to `(0, file_len)` without fragmenting
+            //   binary payloads with isolated zero bytes into micro-chunks during FastCDC.
             let persisted_dirty = meta.dirty_ranges.clone();
+            let mut added_any = false;
             for (d_start, d_end) in detected {
                 if d_start < valid_base_len {
                     let base_end = d_end.min(valid_base_len);
                     for uncovered in subtract_ranges((d_start, base_end), &persisted_dirty) {
-                        if let Some((nz_start, nz_end)) =
-                            find_nonzero_span(&file, uncovered.0, uncovered.1).map_err(|e| {
+                        let runs =
+                            find_nonzero_runs(&file, uncovered.0, uncovered.1, 1).map_err(|e| {
                                 VfsError::Io(format!("scan work file for recovery failed: {e}"))
-                            })?
-                        {
-                            insert_dirty_range(&mut meta.dirty_ranges, nz_start, nz_end);
+                            })?;
+                        if !runs.is_empty() {
+                            meta.dirty_ranges.extend(runs);
+                            added_any = true;
                         }
                     }
                 }
                 if d_end > valid_base_len {
-                    insert_dirty_range(&mut meta.dirty_ranges, d_start.max(valid_base_len), d_end);
+                    let tail_start = d_start.max(valid_base_len);
+                    for uncovered in subtract_ranges((tail_start, d_end), &persisted_dirty) {
+                        let runs = find_nonzero_runs(
+                            &file,
+                            uncovered.0,
+                            uncovered.1,
+                            INLINE_MAX_BYTES as u64,
+                        )
+                        .map_err(|e| {
+                            VfsError::Io(format!("scan work file for recovery failed: {e}"))
+                        })?;
+                        if !runs.is_empty() {
+                            meta.dirty_ranges.extend(runs);
+                            added_any = true;
+                        }
+                    }
                 }
+            }
+            if added_any {
+                coalesce_dirty_ranges(&mut meta.dirty_ranges);
             }
 
             (
@@ -368,8 +395,6 @@ impl StagedFile {
                 meta.ctime_ns,
             )
         } else {
-            let detected = detect_data_ranges(&file, file_len)
-                .map_err(|e| VfsError::Io(format!("SEEK_DATA recovery failed: {e}")))?;
             let base_len = base_extents.last().map_or(0, FileExtent::end);
             (
                 file_len,
@@ -1059,9 +1084,16 @@ fn insert_dirty_range(ranges: &mut Vec<(u64, u64)>, start: u64, end: u64) {
         return;
     }
     ranges.push((start, end));
+    coalesce_dirty_ranges(ranges);
+}
+
+fn coalesce_dirty_ranges(ranges: &mut Vec<(u64, u64)>) {
     ranges.sort_unstable_by_key(|&(s, _)| s);
     let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
     for (s, e) in ranges.drain(..) {
+        if s >= e {
+            continue;
+        }
         if let Some(last) = merged.last_mut()
             && s <= last.1
         {
@@ -1143,52 +1175,49 @@ fn subtract_ranges(range: (u64, u64), existing: &[(u64, u64)]) -> Vec<(u64, u64)
     out
 }
 
-/// Find the tightest `[first_nonzero, last_nonzero + 1)` span within `[start, end)` of `file`,
-/// or `None` if every byte in `[start, end)` is zero.
-fn find_nonzero_span(file: &File, start: u64, end: u64) -> io::Result<Option<(u64, u64)>> {
+/// Scan `[start, end)` of `file` and return maximal non-zero byte spans `[s, e)`,
+/// splitting two non-zero bytes into separate runs whenever at least `min_zero_gap`
+/// consecutive zero bytes lie between them (leading and trailing zeros are always omitted).
+fn find_nonzero_runs(
+    file: &File,
+    start: u64,
+    end: u64,
+    min_zero_gap: u64,
+) -> io::Result<Vec<(u64, u64)>> {
     if start >= end {
-        return Ok(None);
+        return Ok(Vec::new());
     }
     const SCAN_BUF_LEN: usize = 64 * 1024;
     let mut buf = vec![0u8; SCAN_BUF_LEN.min((end - start) as usize)];
-
+    let mut runs = Vec::new();
+    let mut run_start: Option<u64> = None;
+    let mut last_nonzero_end: u64 = 0;
     let mut pos = start;
-    let mut first_nonzero: Option<u64> = None;
-    let mut last_in_first_buf: Option<u64> = None;
+
     while pos < end {
         let to_read = (end - pos).min(buf.len() as u64) as usize;
         file.read_exact_at(&mut buf[..to_read], pos)?;
-        if let Some(idx) = buf[..to_read].iter().position(|&b| b != 0) {
-            first_nonzero = Some(pos + idx as u64);
-            if pos + to_read as u64 == end {
-                let ridx = buf[..to_read]
-                    .iter()
-                    .rposition(|&b| b != 0)
-                    .expect("non-zero byte already found");
-                last_in_first_buf = Some(pos + ridx as u64);
+        for (idx, &byte) in buf[..to_read].iter().enumerate() {
+            let abs = pos + idx as u64;
+            if byte != 0 {
+                match run_start {
+                    None => {
+                        run_start = Some(abs);
+                    }
+                    Some(s) if abs - last_nonzero_end >= min_zero_gap => {
+                        runs.push((s, last_nonzero_end));
+                        run_start = Some(abs);
+                    }
+                    Some(_) => {}
+                }
+                last_nonzero_end = abs + 1;
             }
-            break;
         }
         pos += to_read as u64;
     }
 
-    let Some(first) = first_nonzero else {
-        return Ok(None);
-    };
-    if let Some(last) = last_in_first_buf {
-        return Ok(Some((first, last + 1)));
+    if let Some(s) = run_start {
+        runs.push((s, last_nonzero_end));
     }
-
-    let mut rpos = end;
-    while rpos > first {
-        let to_read = (rpos - first).min(buf.len() as u64) as usize;
-        let read_start = rpos - to_read as u64;
-        file.read_exact_at(&mut buf[..to_read], read_start)?;
-        if let Some(ridx) = buf[..to_read].iter().rposition(|&b| b != 0) {
-            return Ok(Some((first, read_start + ridx as u64 + 1)));
-        }
-        rpos = read_start;
-    }
-
-    Ok(Some((first, first + 1)))
+    Ok(runs)
 }

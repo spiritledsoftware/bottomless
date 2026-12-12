@@ -724,6 +724,7 @@ impl LocalVfs {
             if let Some(stage) = guard.stage.as_mut() {
                 stage.seal_after_ns =
                     Some(self.clock.now_ns().saturating_add(self.seal_debounce_ns));
+                stage.persist_stage_meta(&self.local_cache)?;
             }
         }
         Ok(())
@@ -867,9 +868,9 @@ impl LocalVfs {
         }
 
         // Transition to staged working file (`work/<inode>.dat`).
-        // Do NOT call `persist_stage_meta` per buffered `write()` (avoids `PRAGMA synchronous = FULL`
-        // `F_FULLFSYNC` storms per DESIGN.md §5; `fsync()`, `O_TRUNC`, `setattr(size)`, and final
-        // writer `release()` persist it).
+        // Do NOT call `persist_stage_meta` per buffered `write()` (avoids per-write SQLite
+        // write amplification on `local.db`; `fsync()`, `O_TRUNC`, `setattr(size)`, final writer
+        // `release()`, and `downgrade_handle_readonly()` persist it).
         let seed_bytes = if !entry.is_chunked() {
             entry.attr.size
         } else {
