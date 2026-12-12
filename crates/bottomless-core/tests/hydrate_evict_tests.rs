@@ -26,8 +26,10 @@ use bottomless_core::space_manager::{
     STATVFS_NORMAL_BYTES, STATVFS_NORMAL_INTERVAL_NS, STATVFS_TIGHT_BYTES,
     STATVFS_TIGHT_INTERVAL_NS, SpaceManager, SpaceManagerConfig,
 };
+use bottomless_core::staging::{SealPlan, StagedFile, compute_sealed_extents_with_hydrate};
 use bottomless_core::vfs::{
-    CasePolicy, InodeId, OpenFlags, PrincipalId, ROOT_INODE, ReadOutcome, SetAttr, Vfs, VfsError,
+    CasePolicy, INLINE_MAX_BYTES, InodeId, OpenFlags, PrincipalId, ROOT_INODE, ReadOutcome,
+    SetAttr, Vfs, VfsError,
 };
 use rand::rngs::StdRng;
 use rand::{RngCore, SeedableRng};
@@ -1019,4 +1021,305 @@ async fn half_open_probe_multi_run_hydrate_chunks_succeeds() {
     assert_eq!(breaker.state(), BreakerState::Closed);
     assert!(env.vfs.local_cache().is_chunk_cached(&cid1));
     assert!(env.vfs.local_cache().is_chunk_cached(&cid2));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn seal_inline_demotion_guards_base_chunks_against_eviction() {
+    let env = setup_runtime_env(
+        17_000 * SEC_NS,
+        BackendProfile::S3,
+        default_space_config(64 * 1024 * 1024),
+    );
+
+    let initial = deterministic_bytes(801, 256 * 1024);
+    let inode = write_and_seal(&env.vfs, b"inline_guard.bin", &initial);
+    env.packer.flush().await.unwrap();
+
+    let base_extents = env.vfs.meta_store().read_extents(inode).unwrap();
+    let base_cid = base_extents[0].chunk_id.unwrap();
+    let evictor = env.vfs.evictor().unwrap();
+    let local_cache = env.vfs.local_cache();
+    let hydrator = env.vfs.hydrator().unwrap();
+
+    // Evict the base Chunk so sealing must invoke `ensure_chunk`.
+    assert!(evictor.evict_chunk(base_cid).unwrap().is_some());
+    assert!(!local_cache.is_chunk_cached(&base_cid));
+
+    // Stage a truncate below `INLINE_MAX_BYTES` so sealing takes the Inline Payload demotion path.
+    let demoted_len = (INLINE_MAX_BYTES / 2) as u64;
+    let mut stage = StagedFile::create(
+        local_cache,
+        inode,
+        initial.len() as u64,
+        base_extents,
+        None,
+        env.clock.now_ns(),
+    )
+    .unwrap();
+    stage
+        .truncate(demoted_len, env.clock.now_ns(), env.clock.now_ns())
+        .unwrap();
+
+    // Error path: ensure_chunk failure must not leak `open_chunk_refs`.
+    let err = compute_sealed_extents_with_hydrate(&stage, local_cache, env.vfs.keys(), &|cid| {
+        assert!(
+            local_cache.is_chunk_open_for_read(&cid),
+            "base chunk must hold a read guard before ensure_chunk runs"
+        );
+        Err(VfsError::Io("injected hydrate failure".into()))
+    })
+    .unwrap_err();
+    assert!(matches!(err, VfsError::Io(_)));
+    assert!(
+        !local_cache.is_chunk_open_for_read(&base_cid),
+        "ChunkReadGuard leaked after inline demotion error"
+    );
+
+    // Deterministic TOCTOU: inside `ensure_chunk`, hydrate the base Chunk and immediately try to
+    // evict it. Without a `ChunkReadGuard` held across hydration + read, eviction would unlink
+    // the file and `stage.read_at` would fail with ENOENT.
+    let handle = tokio::runtime::Handle::current();
+    let plan = tokio::task::block_in_place(|| {
+        compute_sealed_extents_with_hydrate(&stage, local_cache, env.vfs.keys(), &|cid| {
+            handle
+                .block_on(hydrator.hydrate_chunk(cid))
+                .map_err(|e| VfsError::Io(format!("hydrate failed: {e}")))?;
+            assert!(
+                evictor.evict_chunk(cid)?.is_none(),
+                "Evictor must not evict guarded base chunk during inline demotion seal"
+            );
+            Ok(())
+        })
+    })
+    .unwrap();
+
+    match plan {
+        SealPlan::Inline(bytes) => assert_eq!(bytes, initial[..demoted_len as usize]),
+        other => panic!("expected SealPlan::Inline, got {other:?}"),
+    }
+
+    // After sealing finishes, the read guard must be released and the Clean base Chunk evictable.
+    assert!(!local_cache.is_chunk_open_for_read(&base_cid));
+    let summary = evictor.evict_to_target(0).unwrap();
+    assert!(summary.chunks_evicted >= 1);
+    assert!(!local_cache.is_chunk_cached(&base_cid));
+
+    stage.remove_work_file();
+    local_cache.remove_active_write_file(inode).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn seal_fastcdc_guards_base_chunks_against_eviction() {
+    let env = setup_runtime_env(
+        18_000 * SEC_NS,
+        BackendProfile::S3,
+        default_space_config(64 * 1024 * 1024),
+    );
+
+    let initial = deterministic_bytes(802, 512 * 1024);
+    let inode = write_and_seal(&env.vfs, b"fastcdc_guard.bin", &initial);
+    env.packer.flush().await.unwrap();
+
+    let base_extents = env.vfs.meta_store().read_extents(inode).unwrap();
+    let base_cids: Vec<ChunkId> = base_extents.iter().filter_map(|e| e.chunk_id).collect();
+    assert!(!base_cids.is_empty());
+
+    let evictor = env.vfs.evictor().unwrap();
+    let local_cache = env.vfs.local_cache();
+    let hydrator = env.vfs.hydrator().unwrap();
+
+    // Evict all base Chunks so FastCDC `StagedWindowReader` must hydrate touched base Chunks.
+    let evicted = evictor.evict_inode(inode).unwrap();
+    assert_eq!(evicted.chunks_evicted, base_cids.len());
+
+    // Stage a partial write in the middle of the first Chunk so FastCDC must read untouched bytes
+    // from the base Chunk alongside the dirty range.
+    let patch = deterministic_bytes(803, 4096);
+    let mut stage = StagedFile::create(
+        local_cache,
+        inode,
+        initial.len() as u64,
+        base_extents,
+        None,
+        env.clock.now_ns(),
+    )
+    .unwrap();
+    stage
+        .write_at(16 * 1024, &patch, env.clock.now_ns())
+        .unwrap();
+
+    // Error path: ensure_chunk failure must not leak `open_chunk_refs`.
+    let err = compute_sealed_extents_with_hydrate(&stage, local_cache, env.vfs.keys(), &|cid| {
+        assert!(
+            local_cache.is_chunk_open_for_read(&cid),
+            "base chunk must hold a read guard before ensure_chunk runs"
+        );
+        Err(VfsError::Io("injected hydrate failure".into()))
+    })
+    .unwrap_err();
+    assert!(matches!(err, VfsError::Io(_)));
+    for cid in &base_cids {
+        assert!(
+            !local_cache.is_chunk_open_for_read(cid),
+            "ChunkReadGuard leaked after FastCDC error"
+        );
+    }
+
+    // Deterministic TOCTOU: hydrate each touched Chunk and immediately attempt to evict it.
+    let handle = tokio::runtime::Handle::current();
+    let plan = tokio::task::block_in_place(|| {
+        compute_sealed_extents_with_hydrate(&stage, local_cache, env.vfs.keys(), &|cid| {
+            handle
+                .block_on(hydrator.hydrate_chunk(cid))
+                .map_err(|e| VfsError::Io(format!("hydrate failed: {e}")))?;
+            assert!(
+                evictor.evict_chunk(cid)?.is_none(),
+                "Evictor must not evict guarded base chunk during FastCDC seal"
+            );
+            Ok(())
+        })
+    })
+    .unwrap();
+
+    assert!(matches!(plan, SealPlan::Chunks { .. }));
+
+    // After sealing finishes, all read guards must be released and Clean base Chunks evictable.
+    for cid in &base_cids {
+        assert!(!local_cache.is_chunk_open_for_read(cid));
+    }
+    let summary = evictor.evict_to_target(0).unwrap();
+    assert!(summary.chunks_evicted >= 1);
+    for cid in &base_cids {
+        assert!(!local_cache.is_chunk_cached(cid));
+    }
+
+    stage.remove_work_file();
+    local_cache.remove_active_write_file(inode).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_eviction_during_inline_demotion_seal_never_fails() {
+    use std::sync::atomic::AtomicBool;
+
+    let env = setup_runtime_env(
+        19_000 * SEC_NS,
+        BackendProfile::S3,
+        default_space_config(64 * 1024 * 1024),
+    );
+    let evictor = env.vfs.evictor().unwrap().clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_evict = stop.clone();
+
+    let evict_thread = std::thread::spawn(move || {
+        while !stop_evict.load(Ordering::Relaxed) {
+            let _ = evictor.evict_to_target(0);
+            std::thread::yield_now();
+        }
+    });
+
+    let demoted_len = (INLINE_MAX_BYTES / 2) as u64;
+    for i in 0..12u64 {
+        let name = format!("inline_race_{i}.bin");
+        let initial = deterministic_bytes(900 + i, 256 * 1024);
+        let inode = write_and_seal(&env.vfs, name.as_bytes(), &initial);
+        env.packer.flush().await.unwrap();
+
+        // Truncate below `INLINE_MAX_BYTES` and seal while `evict_to_target(0)` runs concurrently.
+        env.vfs
+            .setattr(
+                inode,
+                SetAttr {
+                    size: Some(demoted_len),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let vfs_seal = env.vfs.clone();
+        tokio::task::spawn_blocking(move || vfs_seal.seal_all_now())
+            .await
+            .unwrap()
+            .expect("inline demotion seal must not fail under concurrent eviction");
+
+        let open = env.vfs.open(inode, OpenFlags::READ).unwrap();
+        let got = env
+            .vfs
+            .read_async(open.fh, 0, demoted_len as u32)
+            .await
+            .unwrap();
+        assert_eq!(got, initial[..demoted_len as usize]);
+        env.vfs.release(open.fh).unwrap();
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    evict_thread.join().unwrap();
+
+    // Ensure no read guards remain leaked and all Clean Chunks can be evicted cleanly.
+    let _ = env.vfs.evictor().unwrap().evict_to_target(0).unwrap();
+    assert_eq!(env.vfs.space_manager().unwrap().clean_unpinned_bytes(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_eviction_during_fastcdc_seal_never_fails() {
+    use std::sync::atomic::AtomicBool;
+
+    let env = setup_runtime_env(
+        20_000 * SEC_NS,
+        BackendProfile::S3,
+        default_space_config(64 * 1024 * 1024),
+    );
+    let evictor = env.vfs.evictor().unwrap().clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_evict = stop.clone();
+
+    let evict_thread = std::thread::spawn(move || {
+        while !stop_evict.load(Ordering::Relaxed) {
+            let _ = evictor.evict_to_target(0);
+            std::thread::yield_now();
+        }
+    });
+
+    let mut sealed_files = Vec::new();
+    for i in 0..10u64 {
+        let name = format!("fastcdc_race_{i}.bin");
+        let mut expected = deterministic_bytes(1000 + i, 512 * 1024);
+        let inode = write_and_seal(&env.vfs, name.as_bytes(), &expected);
+        env.packer.flush().await.unwrap();
+
+        // Perform a partial mid-file write forcing FastCDC to read base Chunks from Local Cache.
+        let patch = deterministic_bytes(1100 + i, 8 * 1024);
+        let patch_off = 32 * 1024usize;
+        expected[patch_off..patch_off + patch.len()].copy_from_slice(&patch);
+
+        let open = env.vfs.open(inode, OpenFlags::WRITE).unwrap();
+        env.vfs.write(open.fh, patch_off as u64, &patch).unwrap();
+        env.vfs.release(open.fh).unwrap();
+
+        let vfs_seal = env.vfs.clone();
+        tokio::task::spawn_blocking(move || vfs_seal.seal_all_now())
+            .await
+            .unwrap()
+            .expect("FastCDC seal must not fail under concurrent eviction");
+
+        sealed_files.push((inode, expected));
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    evict_thread.join().unwrap();
+
+    for (inode, expected) in sealed_files {
+        let open_r = env.vfs.open(inode, OpenFlags::READ).unwrap();
+        let got = env
+            .vfs
+            .read_async(open_r.fh, 0, expected.len() as u32)
+            .await
+            .unwrap();
+        assert_eq!(got, expected);
+        env.vfs.release(open_r.fh).unwrap();
+    }
+
+    // Flush newly sealed Dirty Chunks to remote Packs, then verify all Clean Chunks are evictable.
+    env.packer.flush().await.unwrap();
+    let _ = env.vfs.evictor().unwrap().evict_to_target(0).unwrap();
+    assert_eq!(env.vfs.space_manager().unwrap().clean_unpinned_bytes(), 0);
 }

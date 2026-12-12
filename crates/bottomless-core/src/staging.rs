@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::chunker::{CHUNK_MAX_BYTES, chunk_stream};
 use crate::crypto::{ChunkId, VolumeKeys};
-use crate::local_cache::LocalCache;
+use crate::local_cache::{ChunkReadGuard, LocalCache};
 use crate::vfs::{FileExtent, INLINE_MAX_BYTES, InodeId, VfsError};
 
 /// Durable host-local staging metadata persisted in `local.db`'s `active_write_files.stage_meta`
@@ -626,7 +626,8 @@ where
 {
     if stage.staged_size <= INLINE_MAX_BYTES as u64 {
         let clip_len = stage.valid_base_len.min(stage.staged_size);
-        let mut hydrated = HashSet::new();
+        let mut guarded = HashSet::new();
+        let mut read_guards: Vec<ChunkReadGuard<'_>> = Vec::new();
         for ext in &stage.base_extents {
             if ext.logical_offset >= clip_len {
                 break;
@@ -637,13 +638,18 @@ where
                 .is_some_and(|(_, d_end)| d_end >= overlap_end);
             if !fully_dirty
                 && let Some(cid) = ext.chunk_id
-                && hydrated.insert(cid)
-                && !local_cache.is_chunk_cached(&cid)
+                && guarded.insert(cid)
             {
-                ensure_chunk(cid)?;
+                // Acquire the read guard BEFORE checking cache presence or hydrating so a
+                // concurrent `Evictor` run cannot evict `cid` between check/hydrate and read.
+                read_guards.push(local_cache.acquire_chunk_read_guard(cid));
+                if !local_cache.is_chunk_cached(&cid) {
+                    ensure_chunk(cid)?;
+                }
             }
         }
         let data = stage.read_at(0, stage.staged_size as usize, local_cache)?;
+        drop(read_guards);
         return Ok(SealPlan::Inline(data));
     }
 
@@ -905,6 +911,7 @@ where
                     staged_size,
                     pos: window_start,
                     ensure_chunk,
+                    active_guard: None,
                 };
 
                 let mut cdc = chunk_stream(reader);
@@ -973,6 +980,9 @@ struct StagedWindowReader<'a, F> {
     staged_size: u64,
     pos: u64,
     ensure_chunk: &'a F,
+    /// Active read guard for the base `Chunk` currently being streamed, held from before cache
+    /// presence check / hydration through all `read_chunk_exact` calls on that `Chunk`.
+    active_guard: Option<(ChunkId, ChunkReadGuard<'a>)>,
 }
 
 impl<F> Read for StagedWindowReader<'_, F>
@@ -1000,8 +1010,19 @@ where
         {
             let take = (ext.end().min(limit) - self.pos) as usize;
             let chunk_off = ext.chunk_offset as u64 + (self.pos - ext.logical_offset);
-            if !self.local_cache.is_chunk_cached(&chunk_id) {
-                (self.ensure_chunk)(chunk_id).map_err(io::Error::other)?;
+            if self
+                .active_guard
+                .as_ref()
+                .is_none_or(|(guarded_id, _)| *guarded_id != chunk_id)
+            {
+                // Release any previous chunk's guard before hydrating the next chunk so a tight
+                // Local Cache can reclaim already-consumed chunks if needed.
+                self.active_guard = None;
+                let guard = self.local_cache.acquire_chunk_read_guard(chunk_id);
+                if !self.local_cache.is_chunk_cached(&chunk_id) {
+                    (self.ensure_chunk)(chunk_id).map_err(io::Error::other)?;
+                }
+                self.active_guard = Some((chunk_id, guard));
             }
             self.local_cache
                 .read_chunk_exact(&chunk_id, chunk_off, &mut buf[..take])
