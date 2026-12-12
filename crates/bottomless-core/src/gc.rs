@@ -236,6 +236,7 @@ impl PackGc {
         replicator: Arc<Replicator>,
         config: GcConfig,
     ) -> Self {
+        lease_manager.attach_local_cache(vfs.local_cache());
         let now_ns = vfs.clock().now_ns();
         Self {
             vfs,

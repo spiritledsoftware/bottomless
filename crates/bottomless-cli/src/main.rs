@@ -1091,6 +1091,7 @@ async fn run_mount(args: MountArgs) -> Result<(), String> {
         )
         .map_err(|e| e.to_string())?,
     );
+    lease_manager.attach_local_cache(local_vfs.local_cache());
     let vfs: Arc<dyn Vfs> = local_vfs.clone();
 
     let hydrator = local_vfs.hydrator();
@@ -1717,6 +1718,7 @@ async fn run_flush(args: FlushArgs) -> Result<(), String> {
         .map_err(|e| e.to_string())?,
     );
     vfs.attach_remote_runtime(tokio::runtime::Handle::current());
+    lease_manager.attach_local_cache(vfs.local_cache());
 
     let packer = Packer::new(
         vfs.clone(),
@@ -1942,6 +1944,7 @@ async fn run_gc(args: GcArgs) -> Result<(), String> {
         .map_err(|e| e.to_string())?,
     );
     vfs.attach_remote_runtime(tokio::runtime::Handle::current());
+    lease_manager.attach_local_cache(vfs.local_cache());
     let replicator = Arc::new(Replicator::new(
         vfs.clone(),
         remote.clone(),

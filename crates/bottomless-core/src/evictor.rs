@@ -109,6 +109,15 @@ impl Evictor {
         self.paused_for_pin_propagation.load(Ordering::Acquire)
     }
 
+    /// Returns `true` if eviction is currently blocked because either positive pin propagation
+    /// is in flight or `local.db` is marked desynced after a post-commit hook failure.
+    ///
+    /// While `local_cache.is_desynced()` is set, `Evictor` stays strictly fail-closed across
+    /// all eviction entrypoints until remount runs mount-time `reconcile_with_meta`.
+    fn is_eviction_blocked(&self) -> bool {
+        self.is_paused_for_pin_propagation() || self.local_cache.is_desynced()
+    }
+
     pub fn space_manager(&self) -> &Arc<SpaceManager> {
         &self.space_manager
     }
@@ -118,7 +127,7 @@ impl Evictor {
     /// Returns `Ok(Some(freed_bytes))` if evicted, or `Ok(None)` if skipped (paused for positive
     /// pin propagation, Dirty, Pinned, actively open in `open_chunk_refs`, or absent).
     pub fn evict_chunk(&self, chunk_id: ChunkId) -> Result<Option<u64>, VfsError> {
-        if self.is_paused_for_pin_propagation() {
+        if self.is_eviction_blocked() {
             return Ok(None);
         }
         self.local_cache.evict_clean_chunk(&chunk_id)
@@ -126,7 +135,7 @@ impl Evictor {
 
     /// Manually evict all Clean, unpinned, non-open `Chunks` belonging to `inode`.
     pub fn evict_inode(&self, inode: InodeId) -> Result<EvictSummary, VfsError> {
-        if self.is_paused_for_pin_propagation() {
+        if self.is_eviction_blocked() {
             return Ok(EvictSummary::default());
         }
         let extents = self.meta.read_extents(inode)?;
@@ -134,7 +143,7 @@ impl Evictor {
         let mut summary = EvictSummary::default();
 
         for ext in extents {
-            if self.is_paused_for_pin_propagation() {
+            if self.is_eviction_blocked() {
                 break;
             }
             let Some(cid) = ext.chunk_id else {
@@ -199,7 +208,7 @@ impl Evictor {
     where
         F: FnMut(u64, u64),
     {
-        if needed_bytes == 0 || self.is_paused_for_pin_propagation() {
+        if needed_bytes == 0 || self.is_eviction_blocked() {
             return Ok(EvictSummary::default());
         }
 
@@ -214,7 +223,7 @@ impl Evictor {
             if cancelled.load(Ordering::Acquire) {
                 return Err(VfsError::WouldBlock);
             }
-            if self.is_paused_for_pin_propagation() {
+            if self.is_eviction_blocked() {
                 break;
             }
             // Request enough rows to look past any chunks skipped because they are open for read.
@@ -231,7 +240,7 @@ impl Evictor {
                 if cancelled.load(Ordering::Acquire) {
                     return Err(VfsError::WouldBlock);
                 }
-                if self.is_paused_for_pin_propagation() {
+                if self.is_eviction_blocked() {
                     break;
                 }
                 if skipped_in_pass.contains(&cid) {
@@ -272,7 +281,7 @@ impl Evictor {
     /// Execute one async eviction pass if the `90%` / `floor + 512 MiB` watermark is crossed,
     /// evicting down to `80%` / `floor + 1 GiB`.
     pub fn run_async_pass(&self) -> Result<EvictSummary, VfsError> {
-        if self.is_paused_for_pin_propagation() || !self.space_manager.needs_async_eviction() {
+        if self.is_eviction_blocked() || !self.space_manager.needs_async_eviction() {
             return Ok(EvictSummary::default());
         }
         let needed = self.space_manager.async_evict_bytes_needed();

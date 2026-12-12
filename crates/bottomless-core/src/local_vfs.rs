@@ -8,7 +8,7 @@ use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -240,6 +240,7 @@ pub struct LocalVfs {
     sealer_shared: Arc<SealerShared>,
     sealer_thread: Option<JoinHandle<()>>,
     last_activity_ns: AtomicI64,
+    local_cache_hook_errors: Arc<AtomicU64>,
 }
 
 impl std::fmt::Debug for LocalVfs {
@@ -315,6 +316,7 @@ impl LocalVfs {
         let hydrator: Arc<RwLock<Option<Arc<Hydrator>>>> = Arc::new(RwLock::new(None));
         let pin_wake_notify = Arc::new(Notify::new());
         let deferred_pin_hydrates: Arc<Mutex<Vec<ChunkId>>> = Arc::new(Mutex::new(Vec::new()));
+        let local_cache_hook_errors = Arc::new(AtomicU64::new(0));
 
         let h_retain = handles.clone();
         let h_finish_del = handles.clone();
@@ -323,6 +325,9 @@ impl LocalVfs {
         let lc_dead = local_cache.clone();
         let lc_sync = local_cache.clone();
         let lc_pins = local_cache.clone();
+        let hook_err_dead = local_cache_hook_errors.clone();
+        let hook_err_sync = local_cache_hook_errors.clone();
+        let hook_err_pins = local_cache_hook_errors.clone();
         let ev_for_pins = evictor.clone();
         let hyd_for_pins = hydrator.clone();
         let deferred_for_pins = deferred_pin_hydrates.clone();
@@ -340,13 +345,19 @@ impl LocalVfs {
                 let _ = h_cancel.write().release_reservation(inode);
             }),
             on_dead_dirty_chunks: Arc::new(move |dead| {
-                let _ = lc_dead.delete_chunks(&dead);
+                run_local_cache_hook("on_dead_dirty_chunks", &lc_dead, &hook_err_dead, || {
+                    lc_dead.delete_chunks(&dead)
+                });
             }),
             on_chunk_states_changed: Arc::new(move |dirty, clean, sync_now_ns| {
-                let _ = lc_sync.sync_chunk_states(&dirty, &clean, sync_now_ns);
+                run_local_cache_hook("on_chunk_states_changed", &lc_sync, &hook_err_sync, || {
+                    lc_sync.sync_chunk_states(&dirty, &clean, sync_now_ns)
+                });
             }),
             on_chunk_pins_changed: Arc::new(move |newly_pinned, newly_unpinned| {
-                let _ = lc_pins.sync_chunk_pin_states(&newly_pinned, &newly_unpinned);
+                run_local_cache_hook("on_chunk_pins_changed", &lc_pins, &hook_err_pins, || {
+                    lc_pins.sync_chunk_pin_states(&newly_pinned, &newly_unpinned)
+                });
                 if !newly_pinned.is_empty() {
                     let evicted: Vec<ChunkId> = newly_pinned
                         .into_iter()
@@ -467,7 +478,14 @@ impl LocalVfs {
             sealer_shared,
             sealer_thread: Some(sealer_thread),
             last_activity_ns: AtomicI64::new(0),
+            local_cache_hook_errors,
         })
+    }
+
+    /// Number of non-transient `local.db` post-commit hook synchronization errors observed
+    /// since mount. Healthy runs always report `0`.
+    pub fn local_cache_hook_errors(&self) -> u64 {
+        self.local_cache_hook_errors.load(Ordering::Relaxed)
     }
 
     /// Open a Volume and wire a complete [`SpaceManager`], [`Evictor`], [`CircuitBreaker`],
@@ -3200,5 +3218,51 @@ fn try_read_staged_inline_into(
         Ok(ReadIntoOutcome::Ready(to_read))
     } else {
         Ok(ReadIntoOutcome::NeedsHydrate(missing))
+    }
+}
+
+/// Run a `MetaStore` post-commit `local.db` synchronization hook (`LocalCache` already
+/// retries transient `SQLITE_BUSY`/`SQLITE_LOCKED` errors internally). Never silently drops
+/// failures: increments `error_counter`, logs clearly to stderr, and marks `local_cache`
+/// desynced so `Evictor` stays fail-closed until remount runs `reconcile_with_meta`.
+fn run_local_cache_hook<T>(
+    op_name: &str,
+    local_cache: &LocalCache,
+    error_counter: &AtomicU64,
+    f: impl FnOnce() -> Result<T, VfsError>,
+) -> Option<T> {
+    match f() {
+        Ok(val) => Some(val),
+        Err(err) => {
+            error_counter.fetch_add(1, Ordering::Relaxed);
+            local_cache.mark_desynced();
+            eprintln!("bottomless: local.db post-commit hook '{op_name}' failed: {err}");
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod hook_error_tests {
+    use super::*;
+
+    #[test]
+    fn hook_failure_records_error_and_marks_local_cache_desynced() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let lc = LocalCache::open(dir.path(), 1).unwrap();
+        let errors = AtomicU64::new(0);
+        assert!(!lc.is_desynced());
+
+        let ok_out = run_local_cache_hook("test_ok", &lc, &errors, || Ok(42usize));
+        assert_eq!(ok_out, Some(42));
+        assert_eq!(errors.load(Ordering::Relaxed), 0);
+        assert!(!lc.is_desynced());
+
+        let err_out: Option<()> = run_local_cache_hook("test_fatal", &lc, &errors, || {
+            Err(VfsError::Io("disk full".to_owned()))
+        });
+        assert_eq!(err_out, None);
+        assert_eq!(errors.load(Ordering::Relaxed), 1);
+        assert!(lc.is_desynced());
     }
 }
