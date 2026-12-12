@@ -10,12 +10,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use fastcdc::v2020::Error as FastCdcError;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::chunker::{CHUNK_MAX_BYTES, chunk_stream};
 use crate::crypto::{ChunkId, VolumeKeys};
-use crate::local_cache::{ChunkReadGuard, LocalCache};
+use crate::local_cache::{ChunkReadGuard, LocalCache, OwnedChunkReadGuard};
 use crate::vfs::{FileExtent, INLINE_MAX_BYTES, InodeId, VfsError};
 
 /// Durable host-local staging metadata persisted in `local.db`'s `active_write_files.stage_meta`
@@ -55,6 +56,9 @@ pub struct StagedFile {
     pub ctime_ns: i64,
     /// Deadline (`now_ns + debounce`) after last writable handle closes; `None` while open for write.
     pub seal_after_ns: Option<i64>,
+    /// Owned `Chunk` read guards held while this file is actively staged in `StagingTable` so
+    /// routine eviction cannot evict its cached base `Chunk`s before sealing.
+    base_read_guards: Vec<OwnedChunkReadGuard>,
 }
 
 /// Output of preparing a [`StagedFile`] for sealing into `Local Cache` + `meta.db`.
@@ -263,6 +267,7 @@ impl StagedFile {
             mtime_ns: now_ns,
             ctime_ns: now_ns,
             seal_after_ns: None,
+            base_read_guards: Vec::new(),
         };
         stage.persist_stage_meta(local_cache)?;
         Ok(stage)
@@ -420,6 +425,7 @@ impl StagedFile {
             mtime_ns,
             ctime_ns,
             seal_after_ns: Some(0),
+            base_read_guards: Vec::new(),
         })
     }
 
@@ -476,6 +482,20 @@ impl StagedFile {
         if new_size < self.staged_size {
             self.valid_base_len = self.valid_base_len.min(new_size);
             clip_dirty_ranges(&mut self.dirty_ranges, new_size);
+            if !self.base_read_guards.is_empty() {
+                if self.valid_base_len == 0 {
+                    self.base_read_guards.clear();
+                } else {
+                    let surviving: HashSet<ChunkId> = self
+                        .base_extents
+                        .iter()
+                        .take_while(|ext| ext.logical_offset < self.valid_base_len)
+                        .filter_map(|ext| ext.chunk_id)
+                        .collect();
+                    self.base_read_guards
+                        .retain(|g| surviving.contains(&g.chunk_id()));
+                }
+            }
         }
         self.staged_size = new_size;
         self.mtime_ns = mtime_ns;
@@ -553,6 +573,32 @@ impl StagedFile {
     /// Unlink `work/<inode>.dat` from disk (ignoring `NotFound`).
     pub fn remove_work_file(&self) {
         let _ = fs::remove_file(&self.work_path);
+    }
+
+    /// Acquire owned `Chunk` read guards for all deduplicated `base_extents` `ChunkId`s that are
+    /// currently cached in `LocalCache` so routine eviction cannot evict them while this file is
+    /// actively staged. Already-evicted `Chunk`s are intentionally left unguarded so
+    /// `StagedWindowReader`'s rolling per-`Chunk` guard handoff can still reclaim already-consumed
+    /// hydrated `Chunk`s under tight host free space. Guards are released automatically when the
+    /// `StagedFile` is sealed, truncated past them, or dropped.
+    pub fn guard_base_chunks(&mut self, local_cache: &Arc<LocalCache>) {
+        if !self.base_read_guards.is_empty() || self.base_extents.is_empty() {
+            return;
+        }
+        let mut seen = HashSet::new();
+        for ext in &self.base_extents {
+            if ext.logical_offset >= self.valid_base_len {
+                break;
+            }
+            if let Some(cid) = ext.chunk_id
+                && seen.insert(cid)
+            {
+                let guard = local_cache.acquire_owned_chunk_read_guard(cid);
+                if local_cache.is_chunk_cached(&cid) {
+                    self.base_read_guards.push(guard);
+                }
+            }
+        }
     }
 }
 
@@ -912,8 +958,7 @@ where
                 let mut cdc = chunk_stream(reader);
                 let mut produced_any = false;
                 for item in &mut cdc {
-                    let chunk =
-                        item.map_err(|e| VfsError::Io(format!("FastCDC chunking failed: {e}")))?;
+                    let chunk = item.map_err(fastcdc_error_to_vfs)?;
                     let abs_start = window_start + chunk.offset;
                     let abs_end = abs_start + chunk.length as u64;
                     let chunk_id = keys.chunk_id(&chunk.data);
@@ -963,6 +1008,26 @@ where
         extents: out_extents,
         new_chunks,
     })
+}
+
+/// Convert a `StreamCDC` error back into a [`VfsError`], unwrapping any typed [`VfsError`]
+/// (such as `NoSpace`, `PermissionDenied`, or `ReadOnly`) carried inside `io::Error::other(...)`
+/// while preserving full OS error details for non-`VfsError` I/O failures.
+fn fastcdc_error_to_vfs(err: FastCdcError) -> VfsError {
+    match err {
+        FastCdcError::IoError(io_err) => {
+            if io_err.get_ref().is_some_and(|e| e.is::<VfsError>()) {
+                let inner = io_err
+                    .into_inner()
+                    .expect("get_ref returned Some(VfsError)");
+                return *inner
+                    .downcast::<VfsError>()
+                    .expect("is::<VfsError>() was true");
+            }
+            VfsError::Io(format!("FastCDC chunking failed: {io_err}"))
+        }
+        other => VfsError::Io(format!("FastCDC chunking failed: {other}")),
+    }
 }
 
 /// Acquire a [`ChunkReadGuard`] on `cid` and ensure the `Chunk` is present in `LocalCache`.

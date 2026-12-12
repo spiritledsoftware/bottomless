@@ -1864,3 +1864,566 @@ async fn crash_recovery_background_sealer_backs_off_offline_and_seals_on_reconne
     assert_eq!(got, expected);
     vfs.release(open.fh).unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn seal_fastcdc_preserves_typed_vfs_errors() {
+    let env = setup_runtime_env(
+        22_000 * SEC_NS,
+        BackendProfile::S3,
+        default_space_config(64 * 1024 * 1024),
+    );
+    let initial = deterministic_bytes(1301, 256 * 1024);
+    let inode = write_and_seal(&env.vfs, b"typed_err.bin", &initial);
+    env.packer.flush().await.unwrap();
+
+    let base_extents = env.vfs.meta_store().read_extents(inode).unwrap();
+    let base_cids: Vec<ChunkId> = base_extents.iter().filter_map(|e| e.chunk_id).collect();
+    assert!(!base_cids.is_empty());
+
+    let evictor = env.vfs.evictor().unwrap();
+    let local_cache = env.vfs.local_cache();
+    assert_eq!(
+        evictor.evict_inode(inode).unwrap().chunks_evicted,
+        base_cids.len()
+    );
+
+    let patch = deterministic_bytes(1302, 4096);
+    let mut stage = StagedFile::create(
+        local_cache,
+        inode,
+        initial.len() as u64,
+        base_extents,
+        None,
+        env.clock.now_ns(),
+    )
+    .unwrap();
+    stage
+        .write_at(16 * 1024, &patch, env.clock.now_ns())
+        .unwrap();
+
+    // FastCDC must preserve `VfsError::NoSpace`, `PermissionDenied`, and `ReadOnly` verbatim.
+    let err = compute_sealed_extents_with_hydrate(&stage, local_cache, env.vfs.keys(), &|_| {
+        Err(VfsError::NoSpace)
+    })
+    .unwrap_err();
+    assert!(
+        matches!(err, VfsError::NoSpace),
+        "expected VfsError::NoSpace, got {err:?}"
+    );
+
+    let err = compute_sealed_extents_with_hydrate(&stage, local_cache, env.vfs.keys(), &|_| {
+        Err(VfsError::PermissionDenied)
+    })
+    .unwrap_err();
+    assert!(
+        matches!(err, VfsError::PermissionDenied),
+        "expected VfsError::PermissionDenied, got {err:?}"
+    );
+
+    let err = compute_sealed_extents_with_hydrate(&stage, local_cache, env.vfs.keys(), &|_| {
+        Err(VfsError::ReadOnly)
+    })
+    .unwrap_err();
+    assert!(
+        matches!(err, VfsError::ReadOnly),
+        "expected VfsError::ReadOnly, got {err:?}"
+    );
+
+    for cid in &base_cids {
+        assert!(!local_cache.is_chunk_open_for_read(cid));
+    }
+    stage.remove_work_file();
+    local_cache.remove_active_write_file(inode).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tight_budget_seal_and_pack_do_not_livelock_on_enospc() {
+    let env = setup_runtime_env(
+        23_000 * SEC_NS,
+        BackendProfile::S3,
+        default_space_config(14_000),
+    );
+    let sm = env.vfs.space_manager().unwrap();
+    let evictor = env.vfs.evictor().unwrap();
+
+    // 1. Write, seal, and pack File A (6,000 B > INLINE_MAX_BYTES -> 1 Clean unpinned Chunk).
+    let file_a_init = deterministic_bytes(1401, 6_000);
+    let inode_a = write_and_seal(&env.vfs, b"tight_a.bin", &file_a_init);
+    env.packer.flush().await.unwrap();
+    let base_cid_a = env.vfs.meta_store().read_extents(inode_a).unwrap()[0]
+        .chunk_id
+        .unwrap();
+    assert!(env.vfs.local_cache().is_chunk_cached(&base_cid_a));
+
+    // 2. Write two staged files (6,000 B each) so synchronous reclaim evicts File A's base Chunk
+    //    and fills Local Cache with 12,000 B of dirty staged data.
+    let (_attr_b, open_b) = env
+        .vfs
+        .create(
+            ROOT_INODE,
+            b"tight_b.bin",
+            0o644,
+            OpenFlags(OpenFlags::READ.0 | OpenFlags::WRITE.0),
+            PrincipalId { uid: 0, gid: 0 },
+        )
+        .unwrap();
+    env.vfs
+        .write(open_b.fh, 0, &deterministic_bytes(1402, 6_000))
+        .unwrap();
+    env.vfs.release(open_b.fh).unwrap();
+
+    let (_attr_c, open_c) = env
+        .vfs
+        .create(
+            ROOT_INODE,
+            b"tight_c.bin",
+            0o644,
+            OpenFlags(OpenFlags::READ.0 | OpenFlags::WRITE.0),
+            PrincipalId { uid: 0, gid: 0 },
+        )
+        .unwrap();
+    env.vfs
+        .write(open_c.fh, 0, &deterministic_bytes(1403, 6_000))
+        .unwrap();
+    env.vfs.release(open_c.fh).unwrap();
+
+    assert!(
+        !env.vfs.local_cache().is_chunk_cached(&base_cid_a),
+        "File A base Chunk should have been evicted to admit File B + File C"
+    );
+    assert_eq!(sm.dirty_bytes(), 12_000);
+
+    // 3. Append 1,500 B to File A (total dirty_bytes = 13,500 <= 14,000).
+    let append_a = deterministic_bytes(1404, 1_500);
+    let open_a = env
+        .vfs
+        .open(inode_a, OpenFlags(OpenFlags::WRITE.0 | OpenFlags::APPEND.0))
+        .unwrap();
+    env.vfs.write(open_a.fh, 0, &append_a).unwrap();
+    env.vfs.release(open_a.fh).unwrap();
+    assert_eq!(sm.dirty_bytes(), 13_500);
+
+    // 4. Seal and pack: sealing File A must temporarily hydrate its evicted 6,000 B base Chunk
+    //    bypassing `cache_max_bytes` (honoring host floor) instead of livelocking with ENOSPC.
+    let vfs_seal = env.vfs.clone();
+    tokio::task::spawn_blocking(move || vfs_seal.seal_all_now())
+        .await
+        .unwrap()
+        .expect("seal_all_now must not livelock on ENOSPC under tight cache_max_bytes");
+
+    env.packer
+        .flush()
+        .await
+        .expect("Packer::flush must succeed after tight-budget seal");
+
+    // 5. Verify File A reads back intact.
+    let mut expected_a = file_a_init;
+    expected_a.extend_from_slice(&append_a);
+    let open_r = env.vfs.open(inode_a, OpenFlags::READ).unwrap();
+    let got_a = env
+        .vfs
+        .read_async(open_r.fh, 0, expected_a.len() as u32)
+        .await
+        .unwrap();
+    assert_eq!(got_a, expected_a);
+    env.vfs.release(open_r.fh).unwrap();
+
+    // 6. Verify the temporarily hydrated old base Chunk (and all Clean Chunks) remain evictable.
+    assert!(!env.vfs.local_cache().is_chunk_open_for_read(&base_cid_a));
+    let _ = evictor.evict_to_target(0).unwrap();
+    assert!(!env.vfs.local_cache().is_chunk_cached(&base_cid_a));
+    assert_eq!(sm.clean_unpinned_bytes(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn seal_hydration_still_enforces_host_free_floor_and_returns_nospace() {
+    let host_free = Arc::new(AtomicU64::new(100 * 1024 * 1024));
+    let host_free_probe = host_free.clone();
+    let cfg = SpaceManagerConfig {
+        cache_max_bytes: 14_000,
+        host_free_floor_bytes: 10_000,
+        host_free_bytes_override: Some(Arc::new(move || host_free_probe.load(Ordering::Relaxed))),
+    };
+    let env = setup_runtime_env(24_000 * SEC_NS, BackendProfile::S3, cfg);
+
+    let file_init = deterministic_bytes(1501, 6_000);
+    let inode = write_and_seal(&env.vfs, b"host_floor_seal.bin", &file_init);
+    env.packer.flush().await.unwrap();
+
+    // Evict base Chunk and stage an append while host free space is healthy.
+    assert!(
+        env.vfs
+            .evictor()
+            .unwrap()
+            .evict_inode(inode)
+            .unwrap()
+            .chunks_evicted
+            >= 1
+    );
+    let append = deterministic_bytes(1502, 1_500);
+    let open_w = env
+        .vfs
+        .open(inode, OpenFlags(OpenFlags::WRITE.0 | OpenFlags::APPEND.0))
+        .unwrap();
+    env.vfs.write(open_w.fh, 0, &append).unwrap();
+    env.vfs.release(open_w.fh).unwrap();
+
+    // Drop host free space below `host_free_floor_bytes`: seal hydration MUST fail with exact
+    // `VfsError::NoSpace` (ADR-0007), never `VfsError::Io`.
+    host_free.store(8_000, Ordering::Relaxed);
+    let vfs_fail = env.vfs.clone();
+    let err = tokio::task::spawn_blocking(move || vfs_fail.seal_all_now())
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        matches!(err, VfsError::NoSpace),
+        "expected VfsError::NoSpace when host free floor violated during seal, got {err:?}"
+    );
+
+    // Restore host free space: seal must now succeed cleanly.
+    host_free.store(100 * 1024 * 1024, Ordering::Relaxed);
+    let vfs_ok = env.vfs.clone();
+    tokio::task::spawn_blocking(move || vfs_ok.seal_all_now())
+        .await
+        .unwrap()
+        .expect("seal_all_now must succeed once host free space recovers");
+}
+
+#[test]
+fn concurrent_writes_respect_tight_cache_max_bytes_without_racing() {
+    use std::sync::Barrier;
+
+    let cache_max = 20_000u64;
+    let env = setup_runtime_env(
+        25_000 * SEC_NS,
+        BackendProfile::S3,
+        default_space_config(cache_max),
+    );
+    let sm = env.vfs.space_manager().unwrap();
+
+    let threads = 8usize;
+    let write_len = 5_000usize; // > INLINE_MAX_BYTES -> staged working file
+    let barrier = Arc::new(Barrier::new(threads));
+
+    // Pre-create all files so all threads hit `Vfs::write` simultaneously.
+    let handles: Vec<_> = (0..threads)
+        .map(|i| {
+            let name = format!("conc_{i}.bin");
+            let (_attr, open) = env
+                .vfs
+                .create(
+                    ROOT_INODE,
+                    name.as_bytes(),
+                    0o644,
+                    OpenFlags(OpenFlags::READ.0 | OpenFlags::WRITE.0),
+                    PrincipalId { uid: 0, gid: 0 },
+                )
+                .unwrap();
+            open.fh
+        })
+        .collect();
+
+    let results: Vec<Result<u32, VfsError>> = std::thread::scope(|s| {
+        let join_handles: Vec<_> = handles
+            .iter()
+            .enumerate()
+            .map(|(i, &fh)| {
+                let vfs = env.vfs.clone();
+                let b = barrier.clone();
+                let payload = deterministic_bytes(1600 + i as u64, write_len);
+                s.spawn(move || {
+                    b.wait();
+                    vfs.write(fh, 0, &payload)
+                })
+            })
+            .collect();
+        join_handles
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .collect()
+    });
+
+    for fh in handles {
+        env.vfs.release(fh).unwrap();
+    }
+
+    let mut ok_count = 0usize;
+    let mut nospace_count = 0usize;
+    for res in results {
+        match res {
+            Ok(n) => {
+                assert_eq!(n as usize, write_len);
+                ok_count += 1;
+            }
+            Err(VfsError::NoSpace) => nospace_count += 1,
+            Err(other) => panic!("expected Ok or VfsError::NoSpace, got {other:?}"),
+        }
+    }
+
+    assert_eq!(ok_count + nospace_count, threads);
+    assert!(
+        ok_count <= 4,
+        "at most 4 * 5,000 B writes may fit in 20,000 B cache_max_bytes, got {ok_count}"
+    );
+    assert_eq!(ok_count, 4, "exact budget should admit 4 writers");
+    assert_eq!(nospace_count, 4);
+    assert_eq!(sm.dirty_bytes(), (ok_count as u64) * (write_len as u64));
+    assert!(sm.total_cache_bytes() <= cache_max);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn staged_file_protects_cached_base_chunks_from_eviction_until_sealed() {
+    let env = setup_runtime_env(
+        26_000 * SEC_NS,
+        BackendProfile::S3,
+        default_space_config(64 * 1024 * 1024),
+    );
+    let evictor = env.vfs.evictor().unwrap();
+
+    let init = deterministic_bytes(1701, 8_000);
+    let inode = write_and_seal(&env.vfs, b"staged_base_guard.bin", &init);
+    env.packer.flush().await.unwrap();
+
+    let base_cid = env.vfs.meta_store().read_extents(inode).unwrap()[0]
+        .chunk_id
+        .unwrap();
+    assert!(env.vfs.local_cache().is_chunk_cached(&base_cid));
+
+    // Stage an append via LocalVfs so the file enters StagingTable.
+    let open_w = env
+        .vfs
+        .open(inode, OpenFlags(OpenFlags::WRITE.0 | OpenFlags::APPEND.0))
+        .unwrap();
+    env.vfs
+        .write(open_w.fh, 0, &deterministic_bytes(1702, 1_000))
+        .unwrap();
+    env.vfs.release(open_w.fh).unwrap();
+
+    // Base Chunk must be protected from routine eviction while staged.
+    assert!(
+        evictor.evict_chunk(base_cid).unwrap().is_none(),
+        "Evictor must not evict a cached base Chunk of an active StagingTable entry"
+    );
+    assert!(env.vfs.local_cache().is_chunk_cached(&base_cid));
+
+    // Seal the file: no remote Range-GET should be needed because base Chunk stayed cached.
+    let gets_before = env.remote.counts().get_range;
+    let vfs_seal = env.vfs.clone();
+    tokio::task::spawn_blocking(move || vfs_seal.seal_all_now())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(env.remote.counts().get_range, gets_before);
+
+    // Once sealed, the guard must be released and the old base Chunk evictable.
+    assert!(
+        evictor.evict_chunk(base_cid).unwrap().is_some(),
+        "old base Chunk must be evictable once sealing completes"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn seal_fastcdc_preserves_non_vfs_os_error_details() {
+    let env = setup_runtime_env(
+        27_000 * SEC_NS,
+        BackendProfile::S3,
+        default_space_config(64 * 1024 * 1024),
+    );
+    let local_cache = env.vfs.local_cache();
+    let inode = InodeId(99_001);
+    let mut stage = StagedFile::create(
+        local_cache,
+        inode,
+        8_192,
+        Vec::new(),
+        None,
+        env.clock.now_ns(),
+    )
+    .unwrap();
+    stage
+        .write_at(0, &deterministic_bytes(1801, 8_192), env.clock.now_ns())
+        .unwrap();
+    // Truncate the underlying OS work file directly so `read_exact_at` raises a raw OS
+    // `io::ErrorKind::UnexpectedEof` (non-`VfsError`) inside `StagedWindowReader::read`.
+    stage.file.set_len(128).unwrap();
+
+    let err = compute_sealed_extents_with_hydrate(&stage, local_cache, env.vfs.keys(), &|_| Ok(()))
+        .unwrap_err();
+    match err {
+        VfsError::Io(msg) => {
+            assert!(
+                msg.contains("failed to fill whole buffer") || msg.contains("unexpected end"),
+                "expected raw OS io::Error detail to be preserved, got: {msg}"
+            );
+        }
+        other => panic!("expected VfsError::Io with OS error detail, got {other:?}"),
+    }
+
+    stage.remove_work_file();
+    local_cache.remove_active_write_file(inode).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn seal_hydration_refreshes_stale_host_free_before_sync_reclaim() {
+    let host_free = Arc::new(AtomicU64::new(100 * 1024 * 1024));
+    let host_free_probe = host_free.clone();
+    let cfg = SpaceManagerConfig {
+        cache_max_bytes: 64 * 1024 * 1024,
+        host_free_floor_bytes: 10_000,
+        host_free_bytes_override: Some(Arc::new(move || host_free_probe.load(Ordering::Relaxed))),
+    };
+    let env = setup_runtime_env(28_000 * SEC_NS, BackendProfile::S3, cfg);
+    let local_cache = env.vfs.local_cache();
+    let evictor = env.vfs.evictor().unwrap();
+
+    // File A (6,000 B) and File B (8,000 B): pack both so both Chunks are Clean unpinned.
+    let inode_a = write_and_seal(
+        &env.vfs,
+        b"stale_floor_a.bin",
+        &deterministic_bytes(1901, 6_000),
+    );
+    let inode_b = write_and_seal(
+        &env.vfs,
+        b"stale_floor_b.bin",
+        &deterministic_bytes(1902, 8_000),
+    );
+    env.packer.flush().await.unwrap();
+    let cid_b = env.vfs.meta_store().read_extents(inode_b).unwrap()[0]
+        .chunk_id
+        .unwrap();
+    assert!(local_cache.is_chunk_cached(&cid_b));
+
+    // Evict ONLY File A's base Chunk, then stage a small append to File A while host_free is stale-high.
+    assert!(evictor.evict_inode(inode_a).unwrap().chunks_evicted >= 1);
+    let open_a = env
+        .vfs
+        .open(inode_a, OpenFlags(OpenFlags::WRITE.0 | OpenFlags::APPEND.0))
+        .unwrap();
+    env.vfs
+        .write(open_a.fh, 0, &deterministic_bytes(1903, 1_500))
+        .unwrap();
+    env.vfs.release(open_a.fh).unwrap();
+
+    // Drop real host free space to 12,000 (< floor 10,000 + 6,000) WITHOUT advancing the clock
+    // so `cached_host_free_bytes` is still stale at 100 MiB. Seal hydration MUST refresh host free
+    // space BEFORE checking `needs_sync_reclaim`, triggering synchronous eviction of File B's Clean
+    // Chunk before failing with `VfsError::NoSpace` (since our static override doesn't grow on unlink).
+    host_free.store(12_000, Ordering::Relaxed);
+    let vfs_seal = env.vfs.clone();
+    let err = tokio::task::spawn_blocking(move || vfs_seal.seal_all_now())
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(matches!(err, VfsError::NoSpace));
+    assert!(
+        !local_cache.is_chunk_cached(&cid_b),
+        "BypassCacheMaxHonorHostFloor must refresh host free space before sync reclaim and evict File B"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn staged_file_guards_only_cached_chunks_and_prunes_on_partial_truncate() {
+    let env = setup_runtime_env(
+        29_000 * SEC_NS,
+        BackendProfile::S3,
+        default_space_config(64 * 1024 * 1024),
+    );
+    let local_cache = env.vfs.local_cache();
+    let evictor = env.vfs.evictor().unwrap();
+
+    // Write a multi-chunk file (>= 2 distinct Chunks) and pack it.
+    let initial = deterministic_bytes(2001, 1024 * 1024);
+    let inode = write_and_seal(&env.vfs, b"partial_trunc_guard.bin", &initial);
+    env.packer.flush().await.unwrap();
+
+    let base_extents = env.vfs.meta_store().read_extents(inode).unwrap();
+    let cids: Vec<ChunkId> = base_extents.iter().filter_map(|e| e.chunk_id).collect();
+    assert!(cids.len() >= 2, "expected >= 2 chunks, got {}", cids.len());
+    let cid0 = cids[0];
+    let cid1 = cids[1];
+    assert_ne!(cid0, cid1);
+
+    // Evict ONLY the first Chunk, leaving `cid1` cached.
+    assert!(evictor.evict_chunk(cid0).unwrap().is_some());
+    assert!(!local_cache.is_chunk_cached(&cid0));
+    assert!(local_cache.is_chunk_cached(&cid1));
+
+    let mut stage = StagedFile::create(
+        local_cache,
+        inode,
+        initial.len() as u64,
+        base_extents.clone(),
+        None,
+        env.clock.now_ns(),
+    )
+    .unwrap();
+    stage.guard_base_chunks(local_cache);
+
+    // Already-evicted `cid0` must NOT be pre-guarded; cached `cid1` MUST be guarded.
+    assert!(
+        !local_cache.is_chunk_open_for_read(&cid0),
+        "already-evicted base Chunk must not be pre-guarded"
+    );
+    assert!(
+        local_cache.is_chunk_open_for_read(&cid1),
+        "cached base Chunk must be guarded while staged"
+    );
+
+    // Partially truncate to the end of extent 0 (still > 0!): `cid1` is now past `valid_base_len`
+    // and its read guard must be pruned immediately.
+    let partial_len = base_extents[0].end();
+    assert!(partial_len > 0 && partial_len < initial.len() as u64);
+    stage
+        .truncate(partial_len, env.clock.now_ns(), env.clock.now_ns())
+        .unwrap();
+    assert!(
+        !local_cache.is_chunk_open_for_read(&cid1),
+        "partial truncate must prune read guards for base Chunks beyond valid_base_len"
+    );
+
+    stage.remove_work_file();
+    local_cache.remove_active_write_file(inode).unwrap();
+}
+
+#[test]
+fn reserved_dirty_bytes_enforce_host_free_floor_across_concurrent_writers() {
+    let cfg = SpaceManagerConfig {
+        cache_max_bytes: 64 * 1024 * 1024,
+        host_free_floor_bytes: 10_000,
+        host_free_bytes_override: Some(Arc::new(|| 30_000)),
+    };
+    let env = setup_runtime_env(30_000 * SEC_NS, BackendProfile::S3, cfg);
+    let sm = env.vfs.space_manager().unwrap();
+
+    // 30,000 B host free - 10,000 B floor = 20,000 B headroom -> 4 x 5,000 B in-flight
+    // reservations succeed; the 5th MUST fail with VfsError::NoSpace before pwrite updates statvfs.
+    let mut held = Vec::new();
+    for _ in 0..4 {
+        let res = sm.admit_and_reserve_dirty(5_000, |_| Ok(())).unwrap();
+        held.push(res);
+    }
+    assert_eq!(sm.reserved_dirty_bytes(), 20_000);
+    assert_eq!(sm.dirty_bytes(), 20_000);
+
+    let err = sm.admit_and_reserve_dirty(5_000, |_| Ok(())).unwrap_err();
+    assert!(
+        matches!(err, VfsError::NoSpace),
+        "expected VfsError::NoSpace when reserved_dirty_bytes exhausts host_free_floor headroom, got {err:?}"
+    );
+
+    // Dropping one reservation frees 5,000 B of reserved headroom and dirty_bytes.
+    held.pop();
+    assert_eq!(sm.reserved_dirty_bytes(), 15_000);
+    assert_eq!(sm.dirty_bytes(), 15_000);
+
+    let res5 = sm.admit_and_reserve_dirty(5_000, |_| Ok(())).unwrap();
+    assert_eq!(sm.reserved_dirty_bytes(), 20_000);
+    res5.commit(5_000);
+    assert_eq!(sm.reserved_dirty_bytes(), 15_000);
+    assert_eq!(sm.dirty_bytes(), 20_000);
+
+    drop(held);
+    assert_eq!(sm.reserved_dirty_bytes(), 0);
+    assert_eq!(sm.dirty_bytes(), 5_000);
+}

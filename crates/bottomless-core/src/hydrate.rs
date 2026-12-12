@@ -47,6 +47,17 @@ pub const GDRIVE_MAX_PREFETCH_WINDOW: usize = BackendProfile::GDRIVE.max_prefetc
 /// Tolerance for slightly out-of-order async kernel readahead windows (`2 MiB`).
 const SEQUENTIAL_REORDER_TOLERANCE_BYTES: u64 = 2 * 1024 * 1024;
 
+/// Cache-budget admission policy for [`Hydrator`] writes into `Local Cache`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HydrateBudgetMode {
+    /// Standard dual-guard admission: enforce both `cache_max_bytes` and `host_free_floor_bytes`.
+    Standard,
+    /// Seal-time base-`Chunk` hydration: still attempt synchronous eviction of Clean unpinned
+    /// `Chunk`s and strictly enforce `host_free_floor_bytes` (ADR-0007), while allowing temporary
+    /// overrun of `cache_max_bytes` so dirty staged files can seal and pack to free space.
+    BypassCacheMaxHonorHostFloor,
+}
+
 /// Errors returned by [`Hydrator`] operations.
 #[derive(Debug, Error)]
 pub enum HydrateError {
@@ -76,25 +87,26 @@ impl HydrateError {
 }
 
 /// Cloneable singleflight outcome broadcast over a Tokio `watch` channel to all concurrent waiters,
-/// preserving `Offline`, `NoSpace` (`ENOSPC`), `NoRemoteLocation`, `Integrity`, and `Remote` kinds.
+/// preserving `Offline`, typed `VfsError` variants (`NoSpace`, `PermissionDenied`, `ReadOnly`,
+/// etc.), `NoRemoteLocation`, `Integrity`, and `Remote` kinds.
 #[derive(Debug, Clone)]
 enum SharedOutcome {
     Ok,
     Offline,
-    NoSpace,
     NoRemoteLocation(ChunkId),
     InvalidGrant(String),
     Integrity(String),
     Remote(String),
-    Vfs(String),
+    Vfs(VfsError),
 }
 
 impl SharedOutcome {
     fn from_vfs_error(err: VfsError) -> Self {
-        match err {
-            VfsError::NoSpace => Self::NoSpace,
-            other => Self::Vfs(other.to_string()),
-        }
+        Self::Vfs(err)
+    }
+
+    fn vfs_io(msg: impl Into<String>) -> Self {
+        Self::Vfs(VfsError::Io(msg.into()))
     }
 
     fn from_remote_error(err: &RemoteError) -> Self {
@@ -108,14 +120,13 @@ impl SharedOutcome {
         match self {
             Self::Ok => Ok(()),
             Self::Offline => Err(HydrateError::Offline),
-            Self::NoSpace => Err(HydrateError::Vfs(VfsError::NoSpace)),
             Self::NoRemoteLocation(cid) => Err(HydrateError::NoRemoteLocation(cid)),
             Self::InvalidGrant(msg) => Err(HydrateError::Remote(RemoteError::InvalidGrant(msg))),
             Self::Integrity(msg) => {
                 Err(HydrateError::Integrity(BpackError::InvalidChunkRecord(msg)))
             }
             Self::Remote(msg) => Err(HydrateError::Remote(RemoteError::Backend(msg))),
-            Self::Vfs(msg) => Err(HydrateError::Vfs(VfsError::Io(msg))),
+            Self::Vfs(err) => Err(HydrateError::Vfs(err)),
         }
     }
 }
@@ -424,295 +435,356 @@ impl Hydrator {
     /// Range-GET executes; all callers await its `watch::Receiver`. If any caller cancels or
     /// drops its future, the detached Tokio task still completes cleanly for remaining waiters.
     pub async fn hydrate_chunk(&self, chunk_id: ChunkId) -> Result<(), HydrateError> {
-        // Check local disk outside `in_flight` lock.
-        if self.local_cache.is_chunk_cached(&chunk_id) {
-            return Ok(());
-        }
+        self.hydrate_chunk_with_budget(chunk_id, HydrateBudgetMode::Standard)
+            .await
+    }
 
-        // Resolve the Tokio runtime handle BEFORE acquiring `self.in_flight.lock()` so we never
-        // hold `in_flight` across runtime handle resolution or `spawn`.
-        let spawn_handle = self.resolve_runtime_handle().ok_or_else(|| {
-            HydrateError::Vfs(VfsError::Io(
-                "no Tokio runtime handle available for Hydrate".into(),
-            ))
-        })?;
-
-        // Fast-path: join an already-in-flight singleflight or register a new one atomically.
-        let mut rx = {
-            let mut map = self.in_flight.lock();
-            if let Some(existing_rx) = map.get(&chunk_id) {
-                existing_rx.clone()
-            } else {
-                // Check circuit breaker BEFORE spawning: when Open (< next_probe_at_ns), fail
-                // immediately in < 1 ms with 0 remote calls!
-                let permit = self
-                    .circuit_breaker
-                    .acquire()
-                    .map_err(|_| HydrateError::Offline)?;
-
-                let (tx, rx) = watch::channel(None);
-                map.insert(chunk_id, rx.clone());
-
-                // Construct cleanup guard BEFORE releasing `map` and spawning so an
-                // unpolled/cancelled task can NEVER wedge `in_flight` permanently.
-                let mut cleanup = InFlightCleanup::new(self.in_flight.clone(), vec![chunk_id]);
-                drop(map);
-
-                let meta = self.meta.clone();
-                let local_cache = self.local_cache.clone();
-                let remote = self.remote.clone();
-                let keys = self.keys.clone();
-                let clock = self.clock.clone();
-                let space_manager = self.space_manager.clone();
-                let evictor = self.evictor.clone();
-                let circuit_breaker = self.circuit_breaker.clone();
-                let sem = self.hydrate_sem.clone();
-                let auth_error = self.auth_error.clone();
-                let in_flight = self.in_flight.clone();
-
-                spawn_handle.spawn(async move {
-                    let outcome = execute_single_hydrate(
-                        chunk_id,
-                        in_flight,
-                        meta,
-                        local_cache,
-                        remote,
-                        keys,
-                        clock,
-                        space_manager,
-                        evictor,
-                        circuit_breaker,
-                        sem,
-                        permit,
-                        auth_error,
-                    )
-                    .await;
-                    // Remove from `in_flight` BEFORE waking waiters so an immediate retry cannot
-                    // clone a stale terminal `watch::Receiver`.
-                    cleanup.remove_now();
-                    let _ = tx.send(Some(outcome));
-                });
-
-                rx
+    /// Like [`Hydrator::hydrate_chunk`], with an explicit [`HydrateBudgetMode`] (used by sealing
+    /// to temporarily bypass `cache_max_bytes` while still enforcing `host_free_floor_bytes`).
+    pub async fn hydrate_chunk_with_budget(
+        &self,
+        chunk_id: ChunkId,
+        budget_mode: HydrateBudgetMode,
+    ) -> Result<(), HydrateError> {
+        for attempt in 0..2 {
+            // Check local disk outside `in_flight` lock.
+            if self.local_cache.is_chunk_cached(&chunk_id) {
+                return Ok(());
             }
-        };
 
-        // Wait for the detached task to broadcast a terminal outcome.
-        loop {
-            if let Some(outcome) = rx.borrow().clone() {
-                return outcome.into_result();
-            }
-            if rx.changed().await.is_err() {
-                // Sender dropped unexpectedly (e.g. task panicked); check if file landed anyway.
-                if self.local_cache.is_chunk_cached(&chunk_id) {
-                    return Ok(());
+            // Resolve the Tokio runtime handle BEFORE acquiring `self.in_flight.lock()` so we never
+            // hold `in_flight` across runtime handle resolution or `spawn`.
+            let spawn_handle = self.resolve_runtime_handle().ok_or_else(|| {
+                HydrateError::Vfs(VfsError::Io(
+                    "no Tokio runtime handle available for Hydrate".into(),
+                ))
+            })?;
+
+            // Fast-path: join an already-in-flight singleflight or register a new one atomically.
+            let (mut rx, joined_existing) = {
+                let mut map = self.in_flight.lock();
+                if let Some(existing_rx) = map.get(&chunk_id) {
+                    (existing_rx.clone(), true)
+                } else {
+                    // Check circuit breaker BEFORE spawning: when Open (< next_probe_at_ns), fail
+                    // immediately in < 1 ms with 0 remote calls!
+                    let permit = self
+                        .circuit_breaker
+                        .acquire()
+                        .map_err(|_| HydrateError::Offline)?;
+
+                    let (tx, rx) = watch::channel(None);
+                    map.insert(chunk_id, rx.clone());
+
+                    // Construct cleanup guard BEFORE releasing `map` and spawning so an
+                    // unpolled/cancelled task can NEVER wedge `in_flight` permanently.
+                    let mut cleanup = InFlightCleanup::new(self.in_flight.clone(), vec![chunk_id]);
+                    drop(map);
+
+                    let meta = self.meta.clone();
+                    let local_cache = self.local_cache.clone();
+                    let remote = self.remote.clone();
+                    let keys = self.keys.clone();
+                    let clock = self.clock.clone();
+                    let space_manager = self.space_manager.clone();
+                    let evictor = self.evictor.clone();
+                    let circuit_breaker = self.circuit_breaker.clone();
+                    let sem = self.hydrate_sem.clone();
+                    let auth_error = self.auth_error.clone();
+                    let in_flight = self.in_flight.clone();
+
+                    spawn_handle.spawn(async move {
+                        let outcome = execute_single_hydrate(
+                            chunk_id,
+                            in_flight,
+                            meta,
+                            local_cache,
+                            remote,
+                            keys,
+                            clock,
+                            space_manager,
+                            evictor,
+                            circuit_breaker,
+                            sem,
+                            permit,
+                            auth_error,
+                            budget_mode,
+                        )
+                        .await;
+                        // Remove from `in_flight` BEFORE waking waiters so an immediate retry cannot
+                        // clone a stale terminal `watch::Receiver`.
+                        cleanup.remove_now();
+                        let _ = tx.send(Some(outcome));
+                    });
+
+                    (rx, false)
                 }
-                return Err(HydrateError::Shared(
-                    "detached hydrate task terminated unexpectedly".into(),
-                ));
+            };
+
+            // Wait for the detached task to broadcast a terminal outcome.
+            let res = loop {
+                if let Some(outcome) = rx.borrow().clone() {
+                    break outcome.into_result();
+                }
+                if rx.changed().await.is_err() {
+                    // Sender dropped unexpectedly (e.g. task panicked); check if file landed anyway.
+                    if self.local_cache.is_chunk_cached(&chunk_id) {
+                        return Ok(());
+                    }
+                    break Err(HydrateError::Shared(
+                        "detached hydrate task terminated unexpectedly".into(),
+                    ));
+                }
+            };
+
+            // If a seal-hydration caller joined an existing `Standard` singleflight that failed
+            // with `NoSpace` due to `cache_max_bytes`, retry once with its own bypass task.
+            if attempt == 0
+                && joined_existing
+                && budget_mode == HydrateBudgetMode::BypassCacheMaxHonorHostFloor
+                && matches!(res, Err(HydrateError::Vfs(VfsError::NoSpace)))
+            {
+                continue;
             }
+            return res;
         }
+        Err(HydrateError::Vfs(VfsError::NoSpace))
     }
 
     /// Hydrate a batch of missing `ChunkIds` using same-`Pack` Range-GET coalescing and
     /// `singleflight` deduplication so bulk reads and `bottomless hydrate` collapse dozens of
     /// adjacent Chunks into 1–2 Range-GETs instead of N individual requests.
     pub async fn hydrate_chunks(&self, chunk_ids: &[ChunkId]) -> Result<(), HydrateError> {
-        if chunk_ids.is_empty() {
-            return Ok(());
-        }
-        if chunk_ids.len() == 1 {
-            return self.hydrate_chunk(chunk_ids[0]).await;
-        }
+        self.hydrate_chunks_with_budget(chunk_ids, HydrateBudgetMode::Standard)
+            .await
+    }
 
-        let mut unique_missing = Vec::with_capacity(chunk_ids.len());
-        let mut seen = HashSet::with_capacity(chunk_ids.len());
-        for &cid in chunk_ids {
-            if seen.insert(cid) && !self.local_cache.is_chunk_cached(&cid) {
-                unique_missing.push(cid);
+    /// Like [`Hydrator::hydrate_chunks`], with an explicit [`HydrateBudgetMode`].
+    pub async fn hydrate_chunks_with_budget(
+        &self,
+        chunk_ids: &[ChunkId],
+        budget_mode: HydrateBudgetMode,
+    ) -> Result<(), HydrateError> {
+        let mut current_ids: Vec<ChunkId> = chunk_ids.to_vec();
+        for attempt in 0..2 {
+            if current_ids.is_empty() {
+                return Ok(());
             }
-        }
-        if unique_missing.is_empty() {
-            return Ok(());
-        }
-        if unique_missing.len() == 1 {
-            return self.hydrate_chunk(unique_missing[0]).await;
-        }
-
-        let spawn_handle = self.resolve_runtime_handle().ok_or_else(|| {
-            HydrateError::Vfs(VfsError::Io(
-                "no Tokio runtime handle available for Hydrate".into(),
-            ))
-        })?;
-
-        // Split already-in-flight chunks (join existing singleflight) from newly needed chunks.
-        let mut receivers: Vec<(ChunkId, watch::Receiver<Option<SharedOutcome>>)> =
-            Vec::with_capacity(unique_missing.len());
-        let mut to_lookup: Vec<ChunkId> = Vec::with_capacity(unique_missing.len());
-        {
-            let map = self.in_flight.lock();
-            for cid in unique_missing {
-                if let Some(existing) = map.get(&cid) {
-                    receivers.push((cid, existing.clone()));
-                } else {
-                    to_lookup.push(cid);
-                }
-            }
-        }
-
-        if !to_lookup.is_empty() {
-            // Look up all Pack locations in ONE SQLite read transaction.
-            let meta = self.meta.clone();
-            let lookup_ids = to_lookup.clone();
-            let loc_map =
-                tokio::task::spawn_blocking(move || meta.get_chunk_locations_batch(&lookup_ids))
-                    .await
-                    .map_err(|e| {
-                        HydrateError::Vfs(VfsError::Io(format!(
-                            "spawn_blocking get_chunk_locations_batch failed: {e}"
-                        )))
-                    })?
-                    .map_err(HydrateError::Vfs)?;
-
-            let mut locs = Vec::with_capacity(to_lookup.len());
-            for &cid in &to_lookup {
-                match loc_map.get(&cid) {
-                    Some(&loc) => locs.push(loc),
-                    None => {
-                        if !self.local_cache.is_chunk_cached(&cid) {
-                            return Err(HydrateError::NoRemoteLocation(cid));
-                        }
-                    }
-                }
-            }
-
-            let max_gap = self.remote.profile().max_coalesce_gap_bytes;
-            let runs = plan_coalesced_runs(&locs, max_gap);
-
-            for run in runs {
-                let mut claimed_locs = Vec::with_capacity(run.chunks.len());
-                let mut senders = Vec::with_capacity(run.chunks.len());
-                let (permit, cleanup) = {
-                    let mut map = self.in_flight.lock();
-                    for loc in run.chunks {
-                        if let Some(existing) = map.get(&loc.chunk_id) {
-                            receivers.push((loc.chunk_id, existing.clone()));
-                        } else {
-                            claimed_locs.push(loc);
-                        }
-                    }
-                    if claimed_locs.is_empty() {
-                        continue;
-                    }
-                    let permit = match self.circuit_breaker.acquire() {
-                        Ok(p) => p,
-                        Err(_) => return Err(HydrateError::Offline),
-                    };
-                    let mut claimed_ids = Vec::with_capacity(claimed_locs.len());
-                    for loc in &claimed_locs {
-                        let (tx, rx) = watch::channel(None);
-                        map.insert(loc.chunk_id, rx.clone());
-                        receivers.push((loc.chunk_id, rx));
-                        senders.push((loc.chunk_id, tx));
-                        claimed_ids.push(loc.chunk_id);
-                    }
-                    let cleanup = InFlightCleanup::new(self.in_flight.clone(), claimed_ids);
-                    (permit, cleanup)
-                };
-
-                let run_start = claimed_locs
-                    .iter()
-                    .map(|l| l.pack_offset)
-                    .min()
-                    .unwrap_or(run.range_start);
-                let run_end = claimed_locs
-                    .iter()
-                    .map(|l| l.pack_offset.saturating_add(u64::from(l.pack_enc_len)))
-                    .max()
-                    .unwrap_or(run.range_end);
-
-                let meta = self.meta.clone();
-                let local_cache = self.local_cache.clone();
-                let remote = self.remote.clone();
-                let keys = self.keys.clone();
-                let clock = self.clock.clone();
-                let space_manager = self.space_manager.clone();
-                let evictor = self.evictor.clone();
-                let circuit_breaker = self.circuit_breaker.clone();
-                let sem = self.hydrate_sem.clone();
-                let auth_error = self.auth_error.clone();
-                let pack_id = run.pack_id;
-                let created_epoch = run.created_epoch;
-                let is_probe = permit.is_probe();
-
-                let run_task = spawn_handle.spawn(async move {
-                    execute_coalesced_run(
-                        pack_id,
-                        created_epoch,
-                        run_start,
-                        run_end,
-                        claimed_locs,
-                        senders,
-                        cleanup,
-                        meta,
-                        local_cache,
-                        remote,
-                        keys,
-                        clock,
-                        space_manager,
-                        evictor,
-                        circuit_breaker,
-                        sem,
-                        permit,
-                        auth_error,
-                    )
+            if current_ids.len() == 1 {
+                return self
+                    .hydrate_chunk_with_budget(current_ids[0], budget_mode)
                     .await;
-                });
+            }
 
-                // In `HalfOpen`, only 1 probe permit exists concurrently: await the probe run so
-                // a successful probe transitions the breaker back to `Closed` before acquiring
-                // permits for subsequent runs.
-                if is_probe {
-                    let _ = run_task.await;
+            let mut unique_missing = Vec::with_capacity(current_ids.len());
+            let mut seen = HashSet::with_capacity(current_ids.len());
+            for &cid in &current_ids {
+                if seen.insert(cid) && !self.local_cache.is_chunk_cached(&cid) {
+                    unique_missing.push(cid);
                 }
             }
-        }
+            if unique_missing.is_empty() {
+                return Ok(());
+            }
+            if unique_missing.len() == 1 {
+                return self
+                    .hydrate_chunk_with_budget(unique_missing[0], budget_mode)
+                    .await;
+            }
 
-        // Await all singleflight receivers concurrently.
-        let wait_futs: Vec<_> = receivers
-            .into_iter()
-            .map(|(cid, mut rx)| {
-                let local_cache = self.local_cache.clone();
-                async move {
-                    loop {
-                        if let Some(outcome) = rx.borrow().clone() {
-                            return outcome.into_result();
-                        }
-                        if rx.changed().await.is_err() {
-                            if local_cache.is_chunk_cached(&cid) {
-                                return Ok(());
+            let spawn_handle = self.resolve_runtime_handle().ok_or_else(|| {
+                HydrateError::Vfs(VfsError::Io(
+                    "no Tokio runtime handle available for Hydrate".into(),
+                ))
+            })?;
+
+            // Split already-in-flight chunks (join existing singleflight) from newly needed chunks.
+            let mut receivers: Vec<(ChunkId, watch::Receiver<Option<SharedOutcome>>)> =
+                Vec::with_capacity(unique_missing.len());
+            let mut joined_existing: HashSet<ChunkId> = HashSet::new();
+            let mut to_lookup: Vec<ChunkId> = Vec::with_capacity(unique_missing.len());
+            {
+                let map = self.in_flight.lock();
+                for cid in unique_missing {
+                    if let Some(existing) = map.get(&cid) {
+                        joined_existing.insert(cid);
+                        receivers.push((cid, existing.clone()));
+                    } else {
+                        to_lookup.push(cid);
+                    }
+                }
+            }
+
+            if !to_lookup.is_empty() {
+                // Look up all Pack locations in ONE SQLite read transaction.
+                let meta = self.meta.clone();
+                let lookup_ids = to_lookup.clone();
+                let loc_map = tokio::task::spawn_blocking(move || {
+                    meta.get_chunk_locations_batch(&lookup_ids)
+                })
+                .await
+                .map_err(|e| {
+                    HydrateError::Vfs(VfsError::Io(format!(
+                        "spawn_blocking get_chunk_locations_batch failed: {e}"
+                    )))
+                })?
+                .map_err(HydrateError::Vfs)?;
+
+                let mut locs = Vec::with_capacity(to_lookup.len());
+                for &cid in &to_lookup {
+                    match loc_map.get(&cid) {
+                        Some(&loc) => locs.push(loc),
+                        None => {
+                            if !self.local_cache.is_chunk_cached(&cid) {
+                                return Err(HydrateError::NoRemoteLocation(cid));
                             }
-                            return Err(HydrateError::Shared(
-                                "detached hydrate task terminated unexpectedly".into(),
-                            ));
                         }
                     }
                 }
-            })
-            .collect();
 
-        let mut first_err: Option<HydrateError> = None;
-        for res in join_all_futures(wait_futs).await {
-            if let Err(err) = res
-                && first_err.is_none()
-            {
-                first_err = Some(err);
+                let max_gap = self.remote.profile().max_coalesce_gap_bytes;
+                let runs = plan_coalesced_runs(&locs, max_gap);
+
+                for run in runs {
+                    let mut claimed_locs = Vec::with_capacity(run.chunks.len());
+                    let mut senders = Vec::with_capacity(run.chunks.len());
+                    let (permit, cleanup) = {
+                        let mut map = self.in_flight.lock();
+                        for loc in run.chunks {
+                            if let Some(existing) = map.get(&loc.chunk_id) {
+                                joined_existing.insert(loc.chunk_id);
+                                receivers.push((loc.chunk_id, existing.clone()));
+                            } else {
+                                claimed_locs.push(loc);
+                            }
+                        }
+                        if claimed_locs.is_empty() {
+                            continue;
+                        }
+                        let permit = match self.circuit_breaker.acquire() {
+                            Ok(p) => p,
+                            Err(_) => return Err(HydrateError::Offline),
+                        };
+                        let mut claimed_ids = Vec::with_capacity(claimed_locs.len());
+                        for loc in &claimed_locs {
+                            let (tx, rx) = watch::channel(None);
+                            map.insert(loc.chunk_id, rx.clone());
+                            receivers.push((loc.chunk_id, rx));
+                            senders.push((loc.chunk_id, tx));
+                            claimed_ids.push(loc.chunk_id);
+                        }
+                        let cleanup = InFlightCleanup::new(self.in_flight.clone(), claimed_ids);
+                        (permit, cleanup)
+                    };
+
+                    let run_start = claimed_locs
+                        .iter()
+                        .map(|l| l.pack_offset)
+                        .min()
+                        .unwrap_or(run.range_start);
+                    let run_end = claimed_locs
+                        .iter()
+                        .map(|l| l.pack_offset.saturating_add(u64::from(l.pack_enc_len)))
+                        .max()
+                        .unwrap_or(run.range_end);
+
+                    let meta = self.meta.clone();
+                    let local_cache = self.local_cache.clone();
+                    let remote = self.remote.clone();
+                    let keys = self.keys.clone();
+                    let clock = self.clock.clone();
+                    let space_manager = self.space_manager.clone();
+                    let evictor = self.evictor.clone();
+                    let circuit_breaker = self.circuit_breaker.clone();
+                    let sem = self.hydrate_sem.clone();
+                    let auth_error = self.auth_error.clone();
+                    let pack_id = run.pack_id;
+                    let created_epoch = run.created_epoch;
+                    let is_probe = permit.is_probe();
+
+                    let run_task = spawn_handle.spawn(async move {
+                        execute_coalesced_run(
+                            pack_id,
+                            created_epoch,
+                            run_start,
+                            run_end,
+                            claimed_locs,
+                            senders,
+                            cleanup,
+                            meta,
+                            local_cache,
+                            remote,
+                            keys,
+                            clock,
+                            space_manager,
+                            evictor,
+                            circuit_breaker,
+                            sem,
+                            permit,
+                            auth_error,
+                            budget_mode,
+                        )
+                        .await;
+                    });
+
+                    // In `HalfOpen`, only 1 probe permit exists concurrently: await the probe run so
+                    // a successful probe transitions the breaker back to `Closed` before acquiring
+                    // permits for subsequent runs.
+                    if is_probe {
+                        let _ = run_task.await;
+                    }
+                }
             }
+
+            // Await all singleflight receivers concurrently.
+            let wait_futs: Vec<_> = receivers
+                .into_iter()
+                .map(|(cid, mut rx)| {
+                    let local_cache = self.local_cache.clone();
+                    async move {
+                        let res = loop {
+                            if let Some(outcome) = rx.borrow().clone() {
+                                break outcome.into_result();
+                            }
+                            if rx.changed().await.is_err() {
+                                if local_cache.is_chunk_cached(&cid) {
+                                    break Ok(());
+                                }
+                                break Err(HydrateError::Shared(
+                                    "detached hydrate task terminated unexpectedly".into(),
+                                ));
+                            }
+                        };
+                        (cid, res)
+                    }
+                })
+                .collect();
+
+            let mut first_err: Option<HydrateError> = None;
+            let mut retry_ids: Vec<ChunkId> = Vec::new();
+            for (cid, res) in join_all_futures(wait_futs).await {
+                if let Err(err) = res {
+                    if attempt == 0
+                        && budget_mode == HydrateBudgetMode::BypassCacheMaxHonorHostFloor
+                        && joined_existing.contains(&cid)
+                        && matches!(err, HydrateError::Vfs(VfsError::NoSpace))
+                    {
+                        retry_ids.push(cid);
+                    } else if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+
+            if let Some(err) = first_err {
+                return Err(err);
+            }
+            if retry_ids.is_empty() {
+                return Ok(());
+            }
+            current_ids = retry_ids;
         }
-        match first_err {
-            Some(err) => Err(err),
-            None => Ok(()),
-        }
+        Err(HydrateError::Vfs(VfsError::NoSpace))
     }
 
     /// Record a read on `inode` and, if sequential read-ahead triggers, asynchronously prefetch
@@ -925,6 +997,7 @@ impl Hydrator {
                     sem,
                     permit,
                     auth_error,
+                    HydrateBudgetMode::Standard,
                 )
                 .await;
             });
@@ -934,24 +1007,51 @@ impl Hydrator {
 
 /// Enforce dual-guard budget before writing a hydrated `Chunk` to `Local Cache` (reclaiming
 /// synchronously at `98%` / `host_free_floor_bytes`, returning `VfsError::NoSpace` if unable).
+///
+/// Under [`HydrateBudgetMode::BypassCacheMaxHonorHostFloor`], synchronous eviction is still
+/// attempted and `host_free_floor_bytes` (ADR-0007) is strictly enforced against a fresh host
+/// free-space probe, while `cache_max_bytes` may be exceeded temporarily so sealing can complete
+/// and unblock `Packer` space reclamation.
 fn admit_hydrated_bytes(
     space_manager: &SpaceManager,
     evictor: &Evictor,
     raw_len: u64,
+    budget_mode: HydrateBudgetMode,
 ) -> Result<(), VfsError> {
     if raw_len == 0 {
         return Ok(());
     }
-    space_manager.refresh_host_free_if_due(0);
+    match budget_mode {
+        HydrateBudgetMode::Standard => {
+            space_manager.refresh_host_free_if_due(0);
+        }
+        HydrateBudgetMode::BypassCacheMaxHonorHostFloor => {
+            // Probe fresh host free space BEFORE checking `needs_sync_reclaim` so a stale-high
+            // `cached_host_free_bytes` never skips synchronous eviction when real host free space
+            // dropped below `host_free_floor_bytes`.
+            space_manager.force_refresh_host_free();
+        }
+    }
+
     if space_manager.needs_sync_reclaim(raw_len) {
         let needed = space_manager.sync_reclaim_bytes_needed(raw_len);
         if needed > 0 {
             let _ = evictor.reclaim_to_budget(needed)?;
         }
         space_manager.force_refresh_host_free();
-        if !space_manager.can_admit(raw_len) {
+        let admitted = match budget_mode {
+            HydrateBudgetMode::Standard => space_manager.can_admit(raw_len),
+            HydrateBudgetMode::BypassCacheMaxHonorHostFloor => {
+                space_manager.can_admit_host_floor(raw_len)
+            }
+        };
+        if !admitted {
             return Err(VfsError::NoSpace);
         }
+    } else if budget_mode == HydrateBudgetMode::BypassCacheMaxHonorHostFloor
+        && !space_manager.can_admit_host_floor(raw_len)
+    {
+        return Err(VfsError::NoSpace);
     }
     Ok(())
 }
@@ -960,6 +1060,7 @@ const PIN_SYNC_GEN_MAX_RETRIES: usize = 16;
 
 /// Write a hydrated `Chunk` to `Local Cache` while closing the `meta.db` -> `local.db`
 /// `is_pinned` TOCTOU using `local_state.pin_sync_gen` without any lock inversion.
+#[allow(clippy::too_many_arguments)]
 fn write_hydrated_chunk_pin_safe(
     meta: &MetaStore,
     local_cache: &LocalCache,
@@ -968,8 +1069,9 @@ fn write_hydrated_chunk_pin_safe(
     chunk_id: ChunkId,
     plaintext: &[u8],
     now_ns: i64,
+    budget_mode: HydrateBudgetMode,
 ) -> Result<(), VfsError> {
-    admit_hydrated_bytes(space_manager, evictor, plaintext.len() as u64)?;
+    admit_hydrated_bytes(space_manager, evictor, plaintext.len() as u64, budget_mode)?;
     // Capture `pin_sync_gen` before querying `meta.db`, then verify it is unchanged under
     // `local_db.lock()` on insert. Retry up to `PIN_SYNC_GEN_MAX_RETRIES` times without ever
     // falling back to an unguarded insert; retries reuse the already-written chunk file on disk.
@@ -1003,6 +1105,7 @@ fn write_hydrated_chunk_pin_safe(
 
 /// Write a batch of hydrated `Chunks` to `Local Cache` in one batched transaction while closing
 /// the `meta.db` -> `local.db` `is_pinned` TOCTOU via `local_state.pin_sync_gen`.
+#[allow(clippy::too_many_arguments)]
 fn write_hydrated_chunks_batch_pin_safe(
     meta: &MetaStore,
     local_cache: &LocalCache,
@@ -1010,6 +1113,7 @@ fn write_hydrated_chunks_batch_pin_safe(
     evictor: &Evictor,
     chunks: Vec<(ChunkId, Vec<u8>)>,
     now_ns: i64,
+    budget_mode: HydrateBudgetMode,
 ) -> Vec<(ChunkId, Result<(), VfsError>)> {
     if chunks.is_empty() {
         return Vec::new();
@@ -1024,12 +1128,13 @@ fn write_hydrated_chunks_batch_pin_safe(
             cid,
             &plain,
             now_ns,
+            budget_mode,
         );
         return vec![(cid, res)];
     }
 
     let total_bytes: u64 = chunks.iter().map(|(_, b)| b.len() as u64).sum();
-    if let Err(err) = admit_hydrated_bytes(space_manager, evictor, total_bytes) {
+    if let Err(err) = admit_hydrated_bytes(space_manager, evictor, total_bytes, budget_mode) {
         // Fall back to per-chunk admission if the combined batch exceeds remaining headroom.
         return chunks
             .into_iter()
@@ -1043,9 +1148,10 @@ fn write_hydrated_chunks_batch_pin_safe(
                         cid,
                         &plain,
                         now_ns,
+                        budget_mode,
                     )
                 } else {
-                    Err(VfsError::Io(err.to_string()))
+                    Err(err.clone())
                 };
                 (cid, res)
             })
@@ -1058,16 +1164,6 @@ fn write_hydrated_chunks_batch_pin_safe(
         .collect();
     let all_ids: Vec<ChunkId> = arc_chunks.iter().map(|(cid, _)| *cid).collect();
 
-    let clone_err = |e: &VfsError| -> VfsError {
-        match e {
-            VfsError::NoSpace => VfsError::NoSpace,
-            VfsError::NotFound => VfsError::NotFound,
-            VfsError::WouldBlock => VfsError::WouldBlock,
-            VfsError::ReadOnly => VfsError::ReadOnly,
-            other => VfsError::Io(other.to_string()),
-        }
-    };
-
     for attempt in 0..PIN_SYNC_GEN_MAX_RETRIES {
         let gen_before = match local_cache.pin_sync_gen() {
             Ok(g) => g,
@@ -1077,7 +1173,7 @@ fn write_hydrated_chunks_batch_pin_safe(
                 }
                 return all_ids
                     .into_iter()
-                    .map(|cid| (cid, Err(clone_err(&e))))
+                    .map(|cid| (cid, Err(e.clone())))
                     .collect();
             }
         };
@@ -1089,7 +1185,7 @@ fn write_hydrated_chunks_batch_pin_safe(
                 }
                 return all_ids
                     .into_iter()
-                    .map(|cid| (cid, Err(clone_err(&e))))
+                    .map(|cid| (cid, Err(e.clone())))
                     .collect();
             }
         };
@@ -1131,7 +1227,7 @@ fn write_hydrated_chunks_batch_pin_safe(
                 }
                 return all_ids
                     .into_iter()
-                    .map(|cid| (cid, Err(clone_err(&e))))
+                    .map(|cid| (cid, Err(e.clone())))
                     .collect();
             }
         }
@@ -1161,10 +1257,11 @@ async fn execute_single_hydrate(
     sem: Arc<Semaphore>,
     permit: BreakerPermit,
     auth_error: Arc<RwLock<Option<String>>>,
+    budget_mode: HydrateBudgetMode,
 ) -> SharedOutcome {
     let _sem_permit = match sem.acquire_owned().await {
         Ok(p) => p,
-        Err(_) => return SharedOutcome::Vfs("hydrate semaphore closed".into()),
+        Err(_) => return SharedOutcome::vfs_io("hydrate semaphore closed"),
     };
 
     // Re-check circuit breaker after semaphore wait for non-probe permits so queued requests
@@ -1173,7 +1270,8 @@ async fn execute_single_hydrate(
         return SharedOutcome::Offline;
     }
 
-    let allow_read_around = !permit.is_probe()
+    let allow_read_around = budget_mode == HydrateBudgetMode::Standard
+        && !permit.is_probe()
         && matches!(circuit_breaker.state(), BreakerState::Closed)
         && space_manager.should_allow_prefetch();
 
@@ -1311,6 +1409,7 @@ async fn execute_single_hydrate(
                 chunk_id,
                 &plaintext,
                 now_ns,
+                budget_mode,
             ) {
                 Ok(()) => Ok(()),
                 Err(err) => Err(Ok(err)),
@@ -1336,7 +1435,7 @@ async fn execute_single_hydrate(
                 permit.record_success();
                 SharedOutcome::from_vfs_error(vfs_err)
             }
-            Err(e) => SharedOutcome::Vfs(format!("hydrate decode/write join failed: {e}")),
+            Err(e) => SharedOutcome::vfs_io(format!("hydrate decode/write join failed: {e}")),
         };
     }
 
@@ -1357,6 +1456,7 @@ async fn execute_single_hydrate(
             &space_manager,
             &evictor,
             now_ns,
+            budget_mode,
         )
     })
     .await;
@@ -1377,12 +1477,12 @@ async fn execute_single_hydrate(
             for (cid, tx) in extra_senders {
                 let res = outcome_map
                     .remove(&cid)
-                    .unwrap_or(SharedOutcome::Vfs("missing read-around outcome".into()));
+                    .unwrap_or_else(|| SharedOutcome::vfs_io("missing read-around outcome"));
                 let _ = tx.send(Some(res));
             }
             outcome_map
                 .remove(&chunk_id)
-                .unwrap_or(SharedOutcome::Vfs("missing primary hydrate outcome".into()))
+                .unwrap_or_else(|| SharedOutcome::vfs_io("missing primary hydrate outcome"))
         }
         Err(e) => {
             let msg = format!("read-around decode join failed: {e}");
@@ -1390,9 +1490,9 @@ async fn execute_single_hydrate(
                 c.remove_now();
             }
             for (_, tx) in extra_senders {
-                let _ = tx.send(Some(SharedOutcome::Vfs(msg.clone())));
+                let _ = tx.send(Some(SharedOutcome::vfs_io(msg.clone())));
             }
-            SharedOutcome::Vfs(msg)
+            SharedOutcome::vfs_io(msg)
         }
     }
 }
@@ -1409,6 +1509,7 @@ fn decode_and_write_coalesced_run(
     space_manager: &SpaceManager,
     evictor: &Evictor,
     now_ns: i64,
+    budget_mode: HydrateBudgetMode,
 ) -> (Vec<(ChunkId, SharedOutcome)>, bool, bool) {
     let mut outcomes: Vec<(ChunkId, SharedOutcome)> = Vec::with_capacity(locs.len());
     let mut valid_records: Vec<(ChunkId, u64, &[u8])> = Vec::with_capacity(locs.len());
@@ -1458,6 +1559,7 @@ fn decode_and_write_coalesced_run(
         evictor,
         decoded_ok,
         now_ns,
+        budget_mode,
     );
     for (cid, res) in write_results {
         match res {
@@ -1490,13 +1592,14 @@ async fn execute_coalesced_run(
     sem: Arc<Semaphore>,
     permit: BreakerPermit,
     auth_error: Arc<RwLock<Option<String>>>,
+    budget_mode: HydrateBudgetMode,
 ) {
     let _sem_permit = match sem.acquire_owned().await {
         Ok(p) => p,
         Err(_) => {
             cleanup.remove_now();
             for (_, tx) in senders {
-                let _ = tx.send(Some(SharedOutcome::Vfs("hydrate semaphore closed".into())));
+                let _ = tx.send(Some(SharedOutcome::vfs_io("hydrate semaphore closed")));
             }
             return;
         }
@@ -1543,6 +1646,7 @@ async fn execute_coalesced_run(
             &space_manager,
             &evictor,
             now_ns,
+            budget_mode,
         )
     })
     .await;
@@ -1561,7 +1665,7 @@ async fn execute_coalesced_run(
             for (cid, tx) in senders {
                 let res = outcome_map
                     .remove(&cid)
-                    .unwrap_or(SharedOutcome::Vfs("missing coalesced outcome".into()));
+                    .unwrap_or_else(|| SharedOutcome::vfs_io("missing coalesced outcome"));
                 let _ = tx.send(Some(res));
             }
         }
@@ -1569,7 +1673,7 @@ async fn execute_coalesced_run(
             let msg = format!("coalesced decode join failed: {e}");
             cleanup.remove_now();
             for (_, tx) in senders {
-                let _ = tx.send(Some(SharedOutcome::Vfs(msg.clone())));
+                let _ = tx.send(Some(SharedOutcome::vfs_io(msg.clone())));
             }
         }
     }

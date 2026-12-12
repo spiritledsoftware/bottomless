@@ -20,13 +20,13 @@ use crate::clock::Clock;
 use crate::crypto::{ChunkId, MasterKey, VolumeKeys};
 use crate::evictor::Evictor;
 use crate::hot_cache::HotCache;
-use crate::hydrate::{HydrateError, Hydrator};
+use crate::hydrate::{HydrateBudgetMode, HydrateError, Hydrator};
 use crate::local_cache::{ChunkSyncMode, LocalCache};
 use crate::locks::LockManager;
 use crate::meta_store::{HandleHooks, MetaStore, WriteOp, WriteOutcome};
 use crate::pin::{PinPropagator, spawn_background_pin_hydrate};
 use crate::remote::RemoteStore;
-use crate::space_manager::{SpaceManager, SpaceManagerConfig};
+use crate::space_manager::{DirtyReservation, SpaceManager, SpaceManagerConfig};
 use crate::staging::{SealPlan, StagedFile, StagingTable, compute_sealed_extents_with_hydrate};
 use crate::vfs::{
     ByteRangeLock, CasePolicy, DEFAULT_VIRTUAL_CAPACITY_BYTES, DirEntry, DirEntryPlus, FileAttr,
@@ -600,33 +600,27 @@ impl LocalVfs {
         self.hydrator.read().clone()
     }
 
-    /// Enforce dual-guard write admission against [`SpaceManager`] + synchronous [`Evictor`],
-    /// failing cleanly with [`VfsError::NoSpace`] (`ENOSPC`) when only `Dirty Chunks` or `Pinned`
-    /// data remain.
-    fn admit_write_bytes(&self, additional_bytes: u64) -> Result<(), VfsError> {
+    /// Atomically enforce dual-guard write admission against [`SpaceManager`] + synchronous
+    /// [`Evictor`] and reserve `additional_bytes` in `dirty_bytes`, failing cleanly with
+    /// [`VfsError::NoSpace`] (`ENOSPC`) when only `Dirty Chunks` or `Pinned` data remain.
+    fn admit_write_bytes(
+        &self,
+        additional_bytes: u64,
+    ) -> Result<Option<DirtyReservation>, VfsError> {
         if additional_bytes == 0 {
-            return Ok(());
+            return Ok(None);
         }
         let Some(sm) = self.space_manager() else {
-            return Ok(());
+            return Ok(None);
         };
-
-        sm.refresh_host_free_if_due(0);
-        if sm.needs_sync_reclaim(additional_bytes) {
-            let needed = sm.sync_reclaim_bytes_needed(additional_bytes);
-            if needed > 0
-                && let Some(evictor) = self.evictor()
-            {
-                let _ = evictor.reclaim_to_budget(needed)?;
+        let evictor = self.evictor();
+        let reservation = sm.admit_and_reserve_dirty(additional_bytes, |needed| {
+            if let Some(ev) = evictor {
+                let _ = ev.reclaim_to_budget(needed)?;
             }
-            sm.force_refresh_host_free();
-            if !sm.can_admit(additional_bytes) {
-                return Err(VfsError::NoSpace);
-            }
-        } else if sm.needs_async_eviction_with(additional_bytes) {
-            sm.notify_evictor();
-        }
-        Ok(())
+            Ok(())
+        })?;
+        Ok(Some(reservation))
     }
 
     pub fn case_policy(&self) -> CasePolicy {
@@ -838,14 +832,12 @@ impl LocalVfs {
 
         if let Some(stage) = guard.stage.as_mut() {
             let before_dirty = staged_dirty_bytes(stage);
-            self.admit_write_bytes(data.len() as u64)?;
+            let reservation = self.admit_write_bytes(data.len() as u64)?;
             let effective_offset = if append { stage.staged_size } else { offset };
             stage.write_at_with_options(effective_offset, data, now_ns, preserve_mtime)?;
             let after_dirty = staged_dirty_bytes(stage);
-            if after_dirty > before_dirty
-                && let Some(sm) = self.space_manager()
-            {
-                sm.add_dirty(after_dirty - before_dirty);
+            if let Some(res) = reservation {
+                res.commit(after_dirty.saturating_sub(before_dirty));
             }
             let mut attr = self.meta.get_inode(inode)?.attr;
             attr.size = stage.staged_size;
@@ -877,7 +869,7 @@ impl LocalVfs {
             .ok_or(VfsError::FileTooLarge)?;
 
         if !entry.is_chunked() && end <= INLINE_MAX_BYTES as u64 {
-            self.admit_write_bytes(data.len() as u64)?;
+            let reservation = self.admit_write_bytes(data.len() as u64)?;
             let res = match self.meta.submit(WriteOp::WriteInline {
                 inode,
                 offset,
@@ -895,6 +887,7 @@ impl LocalVfs {
                 }
                 _ => Err(VfsError::Io("unexpected writer outcome for write".into())),
             };
+            drop(reservation);
             drop(guard);
             self.staging.prune_if_idle(inode);
             return res;
@@ -910,18 +903,21 @@ impl LocalVfs {
             0
         };
         let preserved_mtime_ns = entry.attr.mtime_ns;
-        self.admit_write_bytes(seed_bytes.saturating_add(data.len() as u64))?;
+        let reservation = self.admit_write_bytes(seed_bytes.saturating_add(data.len() as u64))?;
         let stage = self.ensure_stage(&mut guard, inode, now_ns)?;
         if preserve_mtime {
             stage.mtime_ns = preserved_mtime_ns;
         }
         let staged_off = if append { stage.staged_size } else { offset };
-        stage.write_at_with_options(staged_off, data, now_ns, preserve_mtime)?;
+        if let Err(err) = stage.write_at_with_options(staged_off, data, now_ns, preserve_mtime) {
+            if let Some(res) = reservation {
+                res.commit(staged_dirty_bytes(stage));
+            }
+            return Err(err);
+        }
         let after_dirty = staged_dirty_bytes(stage);
-        if after_dirty > 0
-            && let Some(sm) = self.space_manager()
-        {
-            sm.add_dirty(after_dirty);
+        if let Some(res) = reservation {
+            res.commit(after_dirty);
         }
         let mut attr = entry.attr;
         attr.size = stage.staged_size;
@@ -968,7 +964,7 @@ impl LocalVfs {
             let entry = self.meta.get_inode(inode)?;
             if entry.is_chunked() {
                 let base_extents = self.meta.read_extents(inode)?;
-                let stage = StagedFile::create(
+                let mut stage = StagedFile::create(
                     &self.local_cache,
                     inode,
                     entry.attr.size,
@@ -976,6 +972,7 @@ impl LocalVfs {
                     None,
                     now_ns,
                 )?;
+                stage.guard_base_chunks(&self.local_cache);
                 slot.stage = Some(stage);
             } else {
                 let inline = self.meta.read_inline_payload(inode)?;
@@ -1366,10 +1363,13 @@ fn seal_inodes_batched(
 
         drop(guards);
 
-        if freed_dirty_bytes > 0
-            && let Some(sm) = shared.local_cache.space_manager()
-        {
-            sm.sub_dirty(freed_dirty_bytes);
+        if let Some(sm) = shared.local_cache.space_manager() {
+            if freed_dirty_bytes > 0 {
+                sm.sub_dirty(freed_dirty_bytes);
+            }
+            if total_sealed > 0 {
+                sm.maybe_notify_evictor();
+            }
         }
         for inode in prune_later {
             shared.staging.prune_if_idle(inode);
@@ -1405,7 +1405,7 @@ fn compute_seal_plan_with_hydrator(
         let hydrator = shared.hydrator.read().clone().ok_or_else(|| {
             VfsError::Io("base chunk evicted before seal and no Hydrator attached".into())
         })?;
-        hydrate_chunks_blocking(&hydrator, &[cid])
+        hydrate_chunks_for_seal_blocking(&hydrator, &[cid])
     })
 }
 
@@ -1610,11 +1610,13 @@ fn seal_single_inode(
     if let Some(done_stage) = guard.stage.take() {
         let freed = staged_dirty_bytes(&done_stage);
         done_stage.remove_work_file();
+        drop(done_stage);
         shared.local_cache.remove_active_write_file(inode)?;
-        if freed > 0
-            && let Some(sm) = shared.local_cache.space_manager()
-        {
-            sm.sub_dirty(freed);
+        if let Some(sm) = shared.local_cache.space_manager() {
+            if freed > 0 {
+                sm.sub_dirty(freed);
+            }
+            sm.maybe_notify_evictor();
         }
     }
     drop(guard);
@@ -1624,7 +1626,7 @@ fn seal_single_inode(
 
 fn recover_surviving_work_files(
     meta: &MetaStore,
-    local_cache: &LocalCache,
+    local_cache: &Arc<LocalCache>,
     keys: &VolumeKeys,
     staging: &StagingTable,
     now_ns: i64,
@@ -1712,6 +1714,7 @@ fn recover_surviving_work_files(
                 // sealing commits once `Hydrator` is attached and online.
                 stage.seal_after_ns = Some(now_ns.saturating_add(seal_debounce_ns));
                 stage.persist_stage_meta(local_cache)?;
+                stage.guard_base_chunks(local_cache);
                 let slot = staging.slot(inode);
                 slot.lock().stage = Some(stage);
                 continue;
@@ -1862,20 +1865,39 @@ impl Vfs for LocalVfs {
 
             if needs_staging {
                 let before_dirty = guard.stage.as_ref().map_or(0, staged_dirty_bytes);
-                if new_size > entry.attr.size {
+                let reservation = if new_size > entry.attr.size {
                     let seed_bytes = if guard.stage.is_none() && !entry.is_chunked() {
                         entry.attr.size
                     } else {
                         0
                     };
-                    self.admit_write_bytes(seed_bytes)?;
-                }
+                    self.admit_write_bytes(seed_bytes)?
+                } else {
+                    None
+                };
                 let stage = self.ensure_stage(&mut guard, inode, now_ns)?;
                 let mtime_ns = attr.mtime_ns.unwrap_or(now_ns);
                 let ctime_ns = attr.ctime_ns.unwrap_or(now_ns);
-                stage.truncate(new_size, mtime_ns, ctime_ns)?;
+                if let Err(err) = stage.truncate(new_size, mtime_ns, ctime_ns) {
+                    let cur_dirty = staged_dirty_bytes(stage);
+                    if let Some(res) = reservation {
+                        res.commit(cur_dirty.saturating_sub(before_dirty));
+                    } else if cur_dirty > before_dirty
+                        && let Some(sm) = self.space_manager()
+                    {
+                        sm.add_dirty(cur_dirty - before_dirty);
+                    }
+                    return Err(err);
+                }
                 let after_dirty = staged_dirty_bytes(stage);
-                if let Some(sm) = self.space_manager() {
+                if let Some(res) = reservation {
+                    res.commit(after_dirty.saturating_sub(before_dirty));
+                    if before_dirty > after_dirty
+                        && let Some(sm) = self.space_manager()
+                    {
+                        sm.sub_dirty(before_dirty - after_dirty);
+                    }
+                } else if let Some(sm) = self.space_manager() {
                     if after_dirty > before_dirty {
                         sm.add_dirty(after_dirty - before_dirty);
                     } else if before_dirty > after_dirty {
@@ -2703,25 +2725,26 @@ impl LocalVfs {
     }
 }
 
-fn hydrate_chunks_blocking(
+fn hydrate_chunks_for_seal_blocking(
     hydrator: &Arc<Hydrator>,
     chunk_ids: &[ChunkId],
 ) -> Result<(), VfsError> {
     if chunk_ids.is_empty() {
         return Ok(());
     }
+    let budget_mode = HydrateBudgetMode::BypassCacheMaxHonorHostFloor;
     if let Some(handle) = hydrator.runtime_handle() {
         if let Ok(cur) = tokio::runtime::Handle::try_current() {
             if cur.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
                 return tokio::task::block_in_place(|| {
-                    handle.block_on(hydrator.hydrate_chunks(chunk_ids))
+                    handle.block_on(hydrator.hydrate_chunks_with_budget(chunk_ids, budget_mode))
                 })
                 .map_err(HydrateError::into_vfs_error);
             }
             return thread::scope(|s| {
                 s.spawn(|| {
                     handle
-                        .block_on(hydrator.hydrate_chunks(chunk_ids))
+                        .block_on(hydrator.hydrate_chunks_with_budget(chunk_ids, budget_mode))
                         .map_err(HydrateError::into_vfs_error)
                 })
                 .join()
@@ -2729,15 +2752,17 @@ fn hydrate_chunks_blocking(
             });
         }
         return handle
-            .block_on(hydrator.hydrate_chunks(chunk_ids))
+            .block_on(hydrator.hydrate_chunks_with_budget(chunk_ids, budget_mode))
             .map_err(HydrateError::into_vfs_error);
     }
 
     if let Ok(handle) = tokio::runtime::Handle::try_current()
         && handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
     {
-        return tokio::task::block_in_place(|| handle.block_on(hydrator.hydrate_chunks(chunk_ids)))
-            .map_err(HydrateError::into_vfs_error);
+        return tokio::task::block_in_place(|| {
+            handle.block_on(hydrator.hydrate_chunks_with_budget(chunk_ids, budget_mode))
+        })
+        .map_err(HydrateError::into_vfs_error);
     }
 
     thread::scope(|s| {
@@ -2746,7 +2771,7 @@ fn hydrate_chunks_blocking(
                 .enable_all()
                 .build()
                 .map_err(|e| VfsError::Io(format!("build seal-hydrate runtime failed: {e}")))?;
-            rt.block_on(hydrator.hydrate_chunks(chunk_ids))
+            rt.block_on(hydrator.hydrate_chunks_with_budget(chunk_ids, budget_mode))
                 .map_err(HydrateError::into_vfs_error)
         })
         .join()
