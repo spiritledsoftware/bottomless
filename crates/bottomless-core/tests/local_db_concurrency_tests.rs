@@ -358,6 +358,25 @@ async fn concurrent_pin_unpin_packer_flush_and_lease_verify_preserves_consistenc
     let unpinned_inodes = &inodes[4..];
     packer.flush().await.expect("final packer flush");
 
+    // Allow any detached `spawn_background_pin_hydrate` tasks launched during the
+    // `pin_task` + `evict_task` storm to finish committing to `local.db` before snapshotting
+    // `local_chunks` vs `SpaceManager` (wait until `local_chunk_byte_totals()` is stable).
+    let mut prev_totals = vfs.local_cache().local_chunk_byte_totals().unwrap();
+    let mut stable_reads = 0usize;
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let cur_totals = vfs.local_cache().local_chunk_byte_totals().unwrap();
+        if cur_totals == prev_totals {
+            stable_reads += 1;
+            if stable_reads >= 3 {
+                break;
+            }
+        } else {
+            prev_totals = cur_totals;
+            stable_reads = 0;
+        }
+    }
+
     // 0. Every permanently pinned chunk must have survived the concurrent eviction storm.
     for cid in &permanently_pinned_chunks {
         assert!(
