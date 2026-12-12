@@ -1706,8 +1706,17 @@ async fn run_flush(args: FlushArgs) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
 
     let vfs = Arc::new(
-        LocalVfs::open_with_keys(&vol_cfg.data_dir, keys, clock).map_err(|e| e.to_string())?,
+        LocalVfs::open_with_runtime(
+            &vol_cfg.data_dir,
+            keys,
+            clock,
+            DEFAULT_SEAL_DEBOUNCE_NS,
+            remote.clone(),
+            SpaceManagerConfig::for_data_dir(&vol_cfg.data_dir),
+        )
+        .map_err(|e| e.to_string())?,
     );
+    vfs.attach_remote_runtime(tokio::runtime::Handle::current());
 
     let packer = Packer::new(
         vfs.clone(),
@@ -1922,8 +1931,17 @@ async fn run_gc(args: GcArgs) -> Result<(), String> {
         .await
         .map_err(|e| e.to_string())?;
     let vfs = Arc::new(
-        LocalVfs::open_with_keys(&vol_cfg.data_dir, keys, clock).map_err(|e| e.to_string())?,
+        LocalVfs::open_with_runtime(
+            &vol_cfg.data_dir,
+            keys,
+            clock,
+            DEFAULT_SEAL_DEBOUNCE_NS,
+            remote.clone(),
+            SpaceManagerConfig::for_data_dir(&vol_cfg.data_dir),
+        )
+        .map_err(|e| e.to_string())?,
     );
+    vfs.attach_remote_runtime(tokio::runtime::Handle::current());
     let replicator = Arc::new(Replicator::new(
         vfs.clone(),
         remote.clone(),

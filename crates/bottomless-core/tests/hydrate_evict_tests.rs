@@ -1433,28 +1433,85 @@ async fn seal_retries_ensure_chunk_after_stale_singleflight_miss() {
     }
     fastcdc_stage.remove_work_file();
     local_cache.remove_active_write_file(fastcdc_inode).unwrap();
+}
+
+struct ReopenableEnv {
+    tmp: tempfile::TempDir,
+    keys: VolumeKeys,
+    clock: Arc<ManualClock>,
+    remote: Arc<FaultInjectingRemoteStore>,
+    space_cfg: SpaceManagerConfig,
+}
+
+impl ReopenableEnv {
+    fn new(id_byte: u8, initial_ns: i64) -> Self {
+        let tmp = tempdir().unwrap();
+        let vol_id = VolumeId::from_uuid(Uuid::from_bytes([id_byte; 16]));
+        let master = MasterKey::from_bytes([id_byte; 32]);
+        let keys = VolumeKeys::derive(&master, &vol_id);
+        let clock = Arc::new(ManualClock::new(initial_ns));
+
+        init_meta_db(
+            &tmp.path().join("meta.db"),
+            vol_id,
+            CasePolicy::Sensitive,
+            initial_ns,
+            true,
+        )
+        .unwrap();
+        init_local_db(&tmp.path().join("local.db"), Uuid::new_v4(), initial_ns).unwrap();
+
+        let inner = Arc::new(OpenDalRemoteStore::in_memory().unwrap());
+        let remote =
+            Arc::new(FaultInjectingRemoteStore::new(inner).with_profile(BackendProfile::S3));
+        let space_cfg = default_space_config(64 * 1024 * 1024);
+
+        Self {
+            tmp,
+            keys,
+            clock,
+            remote,
+            space_cfg,
+        }
+    }
+
+    fn open(&self, seal_debounce_ns: i64) -> (Arc<LocalVfs>, Arc<Packer>) {
+        let vfs = Arc::new(
+            LocalVfs::open_with_runtime(
+                self.tmp.path(),
+                self.keys.clone(),
+                self.clock.clone(),
+                seal_debounce_ns,
+                self.remote.clone(),
+                self.space_cfg.clone(),
+            )
+            .unwrap(),
+        );
+        let packer = Arc::new(Packer::new(
+            vfs.clone(),
+            self.remote.clone(),
+            PackerConfig {
+                host_free_bytes_override: Some(Arc::new(|| PLENTY_HOST_FREE_BYTES)),
+                ..PackerConfig::default()
+            },
+        ));
+        (vfs, packer)
+    }
+
+    fn set_offline(&self, offline: bool) {
+        if offline {
+            self.remote.set_get_range_fault(Some(Arc::new(|_, _| {
+                Some(RemoteError::Backend("network offline".into()))
+            })));
+        } else {
+            self.remote.set_get_range_fault(None);
+        }
+    }
+}
+
 #[tokio::test]
 async fn crash_recovery_partial_write_with_evicted_base_online_reopen_and_seal() {
-    let tmp = tempdir().unwrap();
-    let vol_id = VolumeId::from_uuid(Uuid::from_bytes([0x44; 16]));
-    let master = MasterKey::from_bytes([0x44; 32]);
-    let keys = VolumeKeys::derive(&master, &vol_id);
-    let initial_ns = 20_000 * SEC_NS;
-    let clock = Arc::new(ManualClock::new(initial_ns));
-
-    init_meta_db(
-        &tmp.path().join("meta.db"),
-        vol_id,
-        CasePolicy::Sensitive,
-        initial_ns,
-        true,
-    )
-    .unwrap();
-    init_local_db(&tmp.path().join("local.db"), Uuid::new_v4(), initial_ns).unwrap();
-
-    let inner = Arc::new(OpenDalRemoteStore::in_memory().unwrap());
-    let remote = Arc::new(FaultInjectingRemoteStore::new(inner).with_profile(BackendProfile::S3));
-    let space_cfg = default_space_config(64 * 1024 * 1024);
+    let env = ReopenableEnv::new(0x44, 20_000 * SEC_NS);
 
     let payload = deterministic_bytes(4401, 300 * 1024);
     let patch_offset: u64 = 16 * 1024;
@@ -1463,26 +1520,7 @@ async fn crash_recovery_partial_write_with_evicted_base_online_reopen_and_seal()
     expected[patch_offset as usize..patch_offset as usize + patch.len()].copy_from_slice(&patch);
 
     let inode = {
-        let vfs = Arc::new(
-            LocalVfs::open_with_runtime(
-                tmp.path(),
-                keys.clone(),
-                clock.clone(),
-                3600 * SEC_NS,
-                remote.clone(),
-                space_cfg.clone(),
-            )
-            .unwrap(),
-        );
-        let packer = Arc::new(Packer::new(
-            vfs.clone(),
-            remote.clone(),
-            PackerConfig {
-                host_free_bytes_override: Some(Arc::new(|| PLENTY_HOST_FREE_BYTES)),
-                ..PackerConfig::default()
-            },
-        ));
-
+        let (vfs, packer) = env.open(3600 * SEC_NS);
         let inode = write_and_seal(&vfs, b"evicted_partial.bin", &payload);
         packer.flush().await.unwrap();
         let evicted = vfs.evictor().unwrap().evict_inode(inode).unwrap();
@@ -1498,36 +1536,22 @@ async fn crash_recovery_partial_write_with_evicted_base_online_reopen_and_seal()
     };
 
     // Reopen online via open_with_runtime: must succeed instead of failing with ENOENT!
-    clock.advance_ns(10 * SEC_NS);
-    let vfs = Arc::new(
-        LocalVfs::open_with_runtime(
-            tmp.path(),
-            keys,
-            clock.clone(),
-            3600 * SEC_NS,
-            remote.clone(),
-            space_cfg,
-        )
-        .unwrap(),
-    );
-    let packer = Arc::new(Packer::new(
-        vfs.clone(),
-        remote.clone(),
-        PackerConfig {
-            host_free_bytes_override: Some(Arc::new(|| PLENTY_HOST_FREE_BYTES)),
-            ..PackerConfig::default()
-        },
-    ));
+    env.clock.advance_ns(10 * SEC_NS);
+    let (vfs, packer) = env.open(3600 * SEC_NS);
 
     assert_eq!(vfs.getattr(inode).unwrap().size, expected.len() as u64);
 
-    // Online read must hydrate evicted base chunks and return exact merged base + overwritten bytes.
+    // Sync `Vfs::read` on a restored staged file must hydrate evicted base chunks and return the
+    // exact merged base + overwritten bytes.
     let open = vfs.open(inode, OpenFlags::READ).unwrap();
-    let got = vfs
+    let got_sync = vfs.read(open.fh, 0, expected.len() as u32).unwrap();
+    assert_eq!(got_sync, expected);
+    // Async read must also return the exact merged bytes.
+    let got_async = vfs
         .read_async(open.fh, 0, expected.len() as u32)
         .await
         .unwrap();
-    assert_eq!(got, expected);
+    assert_eq!(got_async, expected);
     vfs.release(open.fh).unwrap();
 
     // Subsequent sealing (and Packer flush) must commit cleanly and remove work/<inode>.dat +
@@ -1553,26 +1577,7 @@ async fn crash_recovery_partial_write_with_evicted_base_online_reopen_and_seal()
 
 #[tokio::test]
 async fn crash_recovery_partial_write_with_evicted_base_offline_reopen_then_reconnect() {
-    let tmp = tempdir().unwrap();
-    let vol_id = VolumeId::from_uuid(Uuid::from_bytes([0x45; 16]));
-    let master = MasterKey::from_bytes([0x45; 32]);
-    let keys = VolumeKeys::derive(&master, &vol_id);
-    let initial_ns = 21_000 * SEC_NS;
-    let clock = Arc::new(ManualClock::new(initial_ns));
-
-    init_meta_db(
-        &tmp.path().join("meta.db"),
-        vol_id,
-        CasePolicy::Sensitive,
-        initial_ns,
-        true,
-    )
-    .unwrap();
-    init_local_db(&tmp.path().join("local.db"), Uuid::new_v4(), initial_ns).unwrap();
-
-    let inner = Arc::new(OpenDalRemoteStore::in_memory().unwrap());
-    let remote = Arc::new(FaultInjectingRemoteStore::new(inner).with_profile(BackendProfile::S3));
-    let space_cfg = default_space_config(64 * 1024 * 1024);
+    let env = ReopenableEnv::new(0x45, 21_000 * SEC_NS);
 
     let payload = deterministic_bytes(4501, 300 * 1024);
     let patch_offset: u64 = 16 * 1024;
@@ -1581,26 +1586,7 @@ async fn crash_recovery_partial_write_with_evicted_base_offline_reopen_then_reco
     expected[patch_offset as usize..patch_offset as usize + patch.len()].copy_from_slice(&patch);
 
     let inode = {
-        let vfs = Arc::new(
-            LocalVfs::open_with_runtime(
-                tmp.path(),
-                keys.clone(),
-                clock.clone(),
-                3600 * SEC_NS,
-                remote.clone(),
-                space_cfg.clone(),
-            )
-            .unwrap(),
-        );
-        let packer = Arc::new(Packer::new(
-            vfs.clone(),
-            remote.clone(),
-            PackerConfig {
-                host_free_bytes_override: Some(Arc::new(|| PLENTY_HOST_FREE_BYTES)),
-                ..PackerConfig::default()
-            },
-        ));
-
+        let (vfs, packer) = env.open(3600 * SEC_NS);
         let inode = write_and_seal(&vfs, b"offline_partial.bin", &payload);
         packer.flush().await.unwrap();
         let evicted = vfs.evictor().unwrap().evict_inode(inode).unwrap();
@@ -1614,30 +1600,9 @@ async fn crash_recovery_partial_write_with_evicted_base_offline_reopen_then_reco
     };
 
     // Simulate complete remote outage before reopening.
-    remote.set_get_range_fault(Some(Arc::new(|_, _| {
-        Some(RemoteError::Backend("network offline".into()))
-    })));
-
-    clock.advance_ns(10 * SEC_NS);
-    let vfs = Arc::new(
-        LocalVfs::open_with_runtime(
-            tmp.path(),
-            keys,
-            clock.clone(),
-            3600 * SEC_NS,
-            remote.clone(),
-            space_cfg,
-        )
-        .unwrap(),
-    );
-    let packer = Arc::new(Packer::new(
-        vfs.clone(),
-        remote.clone(),
-        PackerConfig {
-            host_free_bytes_override: Some(Arc::new(|| PLENTY_HOST_FREE_BYTES)),
-            ..PackerConfig::default()
-        },
-    ));
+    env.set_offline(true);
+    env.clock.advance_ns(10 * SEC_NS);
+    let (vfs, packer) = env.open(3600 * SEC_NS);
 
     assert_eq!(vfs.getattr(inode).unwrap().size, expected.len() as u64);
     assert_eq!(
@@ -1645,13 +1610,16 @@ async fn crash_recovery_partial_write_with_evicted_base_offline_reopen_then_reco
         patch.len() as u64
     );
 
-    // Offline read strictly within the dirty range must succeed without touching remote!
+    // Offline reads strictly within the dirty range (both sync `Vfs::read` and `read_async`)
+    // must succeed without touching remote!
     let open = vfs.open(inode, OpenFlags::READ).unwrap();
-    let dirty_got = vfs
+    let dirty_sync = vfs.read(open.fh, patch_offset, patch.len() as u32).unwrap();
+    assert_eq!(dirty_sync, patch);
+    let dirty_async = vfs
         .read_async(open.fh, patch_offset, patch.len() as u32)
         .await
         .unwrap();
-    assert_eq!(dirty_got, patch);
+    assert_eq!(dirty_async, patch);
 
     // Offline read of an untouched evicted range must fail fast with an I/O error.
     let err = vfs
@@ -1669,26 +1637,35 @@ async fn crash_recovery_partial_write_with_evicted_base_offline_reopen_then_reco
         1
     );
 
-    // A separate locally created file written while offline must still seal cleanly even while
-    // `inode` is waiting for remote connectivity.
-    let local_data = deterministic_bytes(4503, 16 * 1024);
-    let (local_attr, local_open) = vfs
-        .create(
-            ROOT_INODE,
-            b"offline_local_new.bin",
-            0o644,
-            OpenFlags(OpenFlags::READ.0 | OpenFlags::WRITE.0),
-            PrincipalId { uid: 0, gid: 0 },
-        )
-        .unwrap();
-    vfs.write(local_open.fh, 0, &local_data).unwrap();
-    vfs.release(local_open.fh).unwrap();
-    let _ = vfs.seal_all_now();
-    assert!(!vfs.local_cache().work_file_path(local_attr.inode).exists());
+    // Stage 3 additional locally created files while offline (> 2 total staged inodes,
+    // exercising the `inodes.len() > 2` batched sealing path!): all 3 local files must seal
+    // cleanly even though `inode` fails offline hydration in the same batch.
+    let mut local_inodes = Vec::new();
+    for i in 0..3u8 {
+        let name = format!("offline_local_{i}.bin");
+        let local_data = deterministic_bytes(4510 + u64::from(i), 16 * 1024);
+        let (local_attr, local_open) = vfs
+            .create(
+                ROOT_INODE,
+                name.as_bytes(),
+                0o644,
+                OpenFlags(OpenFlags::READ.0 | OpenFlags::WRITE.0),
+                PrincipalId { uid: 0, gid: 0 },
+            )
+            .unwrap();
+        vfs.write(local_open.fh, 0, &local_data).unwrap();
+        vfs.release(local_open.fh).unwrap();
+        local_inodes.push(local_attr.inode);
+    }
+    assert!(vfs.seal_all_now().is_err());
+    for local_ino in local_inodes {
+        assert!(!vfs.local_cache().work_file_path(local_ino).exists());
+    }
+    assert!(vfs.local_cache().work_file_path(inode).exists());
 
     // Restore connectivity and advance past circuit-breaker backoff.
-    remote.set_get_range_fault(None);
-    clock.advance_ns(BREAKER_MAX_PROBE_BACKOFF_NS + SEC_NS);
+    env.set_offline(false);
+    env.clock.advance_ns(BREAKER_MAX_PROBE_BACKOFF_NS + SEC_NS);
 
     // Sealing now succeeds and commits the recovered partial write cleanly.
     let sealed = vfs.seal_all_now().unwrap();
@@ -1715,26 +1692,7 @@ async fn crash_recovery_partial_write_with_evicted_base_offline_reopen_then_reco
 
 #[tokio::test]
 async fn crash_recovery_partial_truncate_with_evicted_base_online_and_offline() {
-    let tmp = tempdir().unwrap();
-    let vol_id = VolumeId::from_uuid(Uuid::from_bytes([0x46; 16]));
-    let master = MasterKey::from_bytes([0x46; 32]);
-    let keys = VolumeKeys::derive(&master, &vol_id);
-    let initial_ns = 22_000 * SEC_NS;
-    let clock = Arc::new(ManualClock::new(initial_ns));
-
-    init_meta_db(
-        &tmp.path().join("meta.db"),
-        vol_id,
-        CasePolicy::Sensitive,
-        initial_ns,
-        true,
-    )
-    .unwrap();
-    init_local_db(&tmp.path().join("local.db"), Uuid::new_v4(), initial_ns).unwrap();
-
-    let inner = Arc::new(OpenDalRemoteStore::in_memory().unwrap());
-    let remote = Arc::new(FaultInjectingRemoteStore::new(inner).with_profile(BackendProfile::S3));
-    let space_cfg = default_space_config(64 * 1024 * 1024);
+    let env = ReopenableEnv::new(0x46, 22_000 * SEC_NS);
 
     let payload_chunked = deterministic_bytes(4601, 300 * 1024);
     let trunc_chunked_len: u64 = 100 * 1024;
@@ -1742,26 +1700,7 @@ async fn crash_recovery_partial_truncate_with_evicted_base_online_and_offline() 
     let trunc_inline_len: u64 = 1024;
 
     let (ino_chunked, ino_inline) = {
-        let vfs = Arc::new(
-            LocalVfs::open_with_runtime(
-                tmp.path(),
-                keys.clone(),
-                clock.clone(),
-                3600 * SEC_NS,
-                remote.clone(),
-                space_cfg.clone(),
-            )
-            .unwrap(),
-        );
-        let packer = Arc::new(Packer::new(
-            vfs.clone(),
-            remote.clone(),
-            PackerConfig {
-                host_free_bytes_override: Some(Arc::new(|| PLENTY_HOST_FREE_BYTES)),
-                ..PackerConfig::default()
-            },
-        ));
-
+        let (vfs, packer) = env.open(3600 * SEC_NS);
         let ino_chunked = write_and_seal(&vfs, b"trunc_chunked.bin", &payload_chunked);
         let ino_inline = write_and_seal(&vfs, b"trunc_inline.bin", &payload_inline);
         packer.flush().await.unwrap();
@@ -1804,22 +1743,10 @@ async fn crash_recovery_partial_truncate_with_evicted_base_online_and_offline() 
     };
 
     // Reopen offline first: mount must succeed and report both truncated sizes.
-    remote.set_get_range_fault(Some(Arc::new(|_, _| {
-        Some(RemoteError::Backend("network offline".into()))
-    })));
-    clock.advance_ns(10 * SEC_NS);
+    env.set_offline(true);
+    env.clock.advance_ns(10 * SEC_NS);
     {
-        let vfs = Arc::new(
-            LocalVfs::open_with_runtime(
-                tmp.path(),
-                keys.clone(),
-                clock.clone(),
-                3600 * SEC_NS,
-                remote.clone(),
-                space_cfg.clone(),
-            )
-            .unwrap(),
-        );
+        let (vfs, _) = env.open(3600 * SEC_NS);
         assert_eq!(vfs.getattr(ino_chunked).unwrap().size, trunc_chunked_len);
         assert_eq!(vfs.getattr(ino_inline).unwrap().size, trunc_inline_len);
 
@@ -1836,19 +1763,9 @@ async fn crash_recovery_partial_truncate_with_evicted_base_online_and_offline() 
     }
 
     // Reopen online and verify both partial truncates read accurately and seal cleanly.
-    remote.set_get_range_fault(None);
-    clock.advance_ns(10 * SEC_NS);
-    let vfs = Arc::new(
-        LocalVfs::open_with_runtime(
-            tmp.path(),
-            keys,
-            clock.clone(),
-            3600 * SEC_NS,
-            remote.clone(),
-            space_cfg,
-        )
-        .unwrap(),
-    );
+    env.set_offline(false);
+    env.clock.advance_ns(10 * SEC_NS);
+    let (vfs, _) = env.open(3600 * SEC_NS);
     assert_eq!(vfs.getattr(ino_chunked).unwrap().size, trunc_chunked_len);
     assert_eq!(vfs.getattr(ino_inline).unwrap().size, trunc_inline_len);
 
@@ -1878,4 +1795,72 @@ async fn crash_recovery_partial_truncate_with_evicted_base_online_and_offline() 
             .unwrap()
             .is_empty()
     );
+}
+
+#[tokio::test]
+async fn crash_recovery_background_sealer_backs_off_offline_and_seals_on_reconnect() {
+    let env = ReopenableEnv::new(0x47, 23_000 * SEC_NS);
+    let payload = deterministic_bytes(4701, 300 * 1024);
+    let patch_offset: u64 = 16 * 1024;
+    let patch = deterministic_bytes(4702, 8 * 1024);
+    let mut expected = payload.clone();
+    expected[patch_offset as usize..patch_offset as usize + patch.len()].copy_from_slice(&patch);
+
+    let inode = {
+        let (vfs, packer) = env.open(3600 * SEC_NS);
+        let inode = write_and_seal(&vfs, b"bg_seal_recovered.bin", &payload);
+        packer.flush().await.unwrap();
+        assert!(
+            vfs.evictor()
+                .unwrap()
+                .evict_inode(inode)
+                .unwrap()
+                .chunks_evicted
+                >= 1
+        );
+
+        let open = vfs.open(inode, OpenFlags::WRITE).unwrap();
+        vfs.write(open.fh, patch_offset, &patch).unwrap();
+        vfs.fsync(open.fh, false).unwrap();
+        vfs.release(open.fh).unwrap();
+        inode
+    };
+
+    // Reopen offline with a short 50ms seal debounce.
+    env.set_offline(true);
+    let (vfs, _) = env.open(50_000_000);
+    // Advance past the 50ms debounce and trigger one failed seal attempt so the retry backoff
+    // (5s) is armed; a subsequent `seal_due_inodes()` before the 5s backoff expires must be a
+    // fast no-op (not hitting remote again).
+    env.clock.advance_ns(100_000_000);
+    assert!(vfs.seal_due_inodes().is_err());
+    let calls_after_fail = env.remote.counts().get_range;
+    assert_eq!(vfs.seal_due_inodes().unwrap(), 0);
+    assert_eq!(env.remote.counts().get_range, calls_after_fail);
+
+    // Restore connectivity and advance clock past both the 5s seal retry backoff and circuit
+    // breaker backoff; the background `sealer_thread` must automatically seal the file without
+    // any manual `seal_all_now()` call!
+    env.set_offline(false);
+    env.clock.advance_ns(BREAKER_MAX_PROBE_BACKOFF_NS + SEC_NS);
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while vfs.local_cache().work_file_path(inode).exists() {
+        assert!(
+            Instant::now() < deadline,
+            "background sealer did not seal recovered file after reconnect"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    assert!(
+        vfs.local_cache()
+            .list_active_write_files()
+            .unwrap()
+            .is_empty()
+    );
+    let open = vfs.open(inode, OpenFlags::READ).unwrap();
+    let got = vfs.read(open.fh, 0, expected.len() as u32).unwrap();
+    assert_eq!(got, expected);
+    vfs.release(open.fh).unwrap();
 }
