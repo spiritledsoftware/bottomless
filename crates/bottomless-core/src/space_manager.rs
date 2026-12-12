@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
+use parking_lot::Mutex;
 use tokio::sync::Notify;
 
 use crate::clock::Clock;
@@ -112,11 +113,67 @@ pub struct SpaceManager {
     clean_unpinned_bytes: AtomicU64,
     clean_pinned_bytes: AtomicU64,
     dirty_bytes: AtomicU64,
+    /// Subset of `dirty_bytes` currently reserved by in-flight writes that have not yet landed on
+    /// disk (and are therefore not yet reflected in `statvfs` / `cached_host_free_bytes`).
+    reserved_dirty_bytes: AtomicU64,
     cached_host_free_bytes: AtomicU64,
     last_statvfs_ns: AtomicI64,
     bytes_written_since_statvfs: AtomicU64,
     statvfs_polls: AtomicU64,
     evict_notify: Arc<Notify>,
+    write_admit_lock: Mutex<()>,
+}
+
+/// RAII reservation of `dirty_bytes` in [`SpaceManager`], acquired atomically during write
+/// admission so concurrent writers cannot race past `cache_max_bytes` or `host_free_floor_bytes`.
+///
+/// Call [`DirtyReservation::commit`] with the exact net dirty-byte delta after the write succeeds;
+/// dropping an uncommitted reservation releases all reserved bytes automatically.
+#[must_use]
+pub struct DirtyReservation {
+    space_manager: Arc<SpaceManager>,
+    reserved: u64,
+}
+
+impl std::fmt::Debug for DirtyReservation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DirtyReservation")
+            .field("reserved", &self.reserved)
+            .finish()
+    }
+}
+
+impl DirtyReservation {
+    /// Finalize this reservation with `actual_dirty` bytes written, reconciling any difference
+    /// against the reserved amount and updating amortized `statvfs` / async eviction wake-ups.
+    pub fn commit(mut self, actual_dirty: u64) {
+        let reserved = self.reserved;
+        self.reserved = 0;
+        if reserved > 0 {
+            saturating_sub_atomic(&self.space_manager.reserved_dirty_bytes, reserved);
+        }
+        if actual_dirty < reserved {
+            self.space_manager.sub_dirty(reserved - actual_dirty);
+        } else if actual_dirty > reserved {
+            self.space_manager
+                .dirty_bytes
+                .fetch_add(actual_dirty - reserved, Ordering::Relaxed);
+        }
+        if actual_dirty > 0 {
+            self.space_manager.refresh_host_free_if_due(actual_dirty);
+            self.space_manager.maybe_notify_evictor();
+        }
+    }
+}
+
+impl Drop for DirtyReservation {
+    fn drop(&mut self) {
+        if self.reserved > 0 {
+            saturating_sub_atomic(&self.space_manager.reserved_dirty_bytes, self.reserved);
+            self.space_manager.sub_dirty(self.reserved);
+            self.reserved = 0;
+        }
+    }
 }
 
 impl std::fmt::Debug for SpaceManager {
@@ -147,11 +204,13 @@ impl SpaceManager {
             clean_unpinned_bytes: AtomicU64::new(clean_unpinned),
             clean_pinned_bytes: AtomicU64::new(clean_pinned),
             dirty_bytes: AtomicU64::new(dirty_chunks.saturating_add(work_bytes)),
+            reserved_dirty_bytes: AtomicU64::new(0),
             cached_host_free_bytes: AtomicU64::new(initial_host_free),
             last_statvfs_ns: AtomicI64::new(now_ns),
             bytes_written_since_statvfs: AtomicU64::new(0),
             statvfs_polls: AtomicU64::new(1),
             evict_notify: Arc::new(Notify::new()),
+            write_admit_lock: Mutex::new(()),
         })
     }
 
@@ -177,6 +236,16 @@ impl SpaceManager {
 
     pub fn dirty_bytes(&self) -> u64 {
         self.dirty_bytes.load(Ordering::Relaxed)
+    }
+
+    pub fn reserved_dirty_bytes(&self) -> u64 {
+        self.reserved_dirty_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Host free bytes discounted by in-flight `reserved_dirty_bytes` not yet visible to `statvfs`.
+    fn effective_host_free_bytes(&self) -> u64 {
+        self.cached_host_free_bytes()
+            .saturating_sub(self.reserved_dirty_bytes())
     }
 
     pub fn total_cache_bytes(&self) -> u64 {
@@ -307,7 +376,7 @@ impl SpaceManager {
     pub fn needs_sync_reclaim(&self, additional_bytes: u64) -> bool {
         let projected_total = self.total_cache_bytes().saturating_add(additional_bytes);
         let host_free = self
-            .cached_host_free_bytes()
+            .effective_host_free_bytes()
             .saturating_sub(additional_bytes);
         projected_total >= self.sync_trigger_bytes()
             || host_free <= self.config.host_free_floor_bytes
@@ -318,7 +387,9 @@ impl SpaceManager {
     /// `additional_bytes` below `cache_max_bytes` and above `host_free_floor_bytes`).
     pub fn sync_reclaim_bytes_needed(&self, additional_bytes: u64) -> u64 {
         let projected_total = self.total_cache_bytes().saturating_add(additional_bytes);
-        let host_free = self.force_refresh_host_free();
+        let host_free = self
+            .force_refresh_host_free()
+            .saturating_sub(self.reserved_dirty_bytes());
 
         let cache_need = projected_total.saturating_sub(self.async_target_bytes());
         let host_target = self
@@ -366,12 +437,71 @@ impl SpaceManager {
         if projected_total > self.config.cache_max_bytes {
             return false;
         }
-        let host_free = self.cached_host_free_bytes();
+        self.can_admit_host_floor(additional_bytes)
+    }
+
+    /// Returns `true` if `additional_bytes` can be admitted without violating the host
+    /// filesystem free-space safety floor (`host_free_floor_bytes`, ADR-0007), ignoring
+    /// `cache_max_bytes`. Used by seal-time base-`Chunk` hydration so dirty staged files can
+    /// seal and pack instead of livelocking on `VfsError::NoSpace`.
+    pub fn can_admit_host_floor(&self, additional_bytes: u64) -> bool {
+        if additional_bytes == 0 {
+            return true;
+        }
+        let host_free = self.effective_host_free_bytes();
         if host_free <= self.config.host_free_floor_bytes {
             return false;
         }
         u128::from(host_free)
             >= u128::from(self.config.host_free_floor_bytes) + u128::from(additional_bytes)
+    }
+
+    /// Atomically enforce dual-guard write admission and reserve `additional_bytes` in
+    /// `dirty_bytes` under `write_admit_lock` so concurrent writers cannot race past
+    /// `cache_max_bytes` or `host_free_floor_bytes`.
+    pub fn admit_and_reserve_dirty<F>(
+        self: &Arc<Self>,
+        additional_bytes: u64,
+        reclaim_fn: F,
+    ) -> Result<DirtyReservation, VfsError>
+    where
+        F: FnOnce(u64) -> Result<(), VfsError>,
+    {
+        if additional_bytes == 0 {
+            return Ok(DirtyReservation {
+                space_manager: Arc::clone(self),
+                reserved: 0,
+            });
+        }
+
+        let _admit_guard = self.write_admit_lock.lock();
+        self.refresh_host_free_if_due(0);
+        if self.needs_sync_reclaim(additional_bytes) {
+            let needed = self.sync_reclaim_bytes_needed(additional_bytes);
+            if needed > 0 {
+                reclaim_fn(needed)?;
+            }
+            self.force_refresh_host_free();
+            if !self.can_admit(additional_bytes) {
+                return Err(VfsError::NoSpace);
+            }
+        } else {
+            if !self.can_admit(additional_bytes) {
+                return Err(VfsError::NoSpace);
+            }
+            if self.needs_async_eviction_with(additional_bytes) {
+                self.notify_evictor();
+            }
+        }
+
+        self.dirty_bytes
+            .fetch_add(additional_bytes, Ordering::Relaxed);
+        self.reserved_dirty_bytes
+            .fetch_add(additional_bytes, Ordering::Relaxed);
+        Ok(DirtyReservation {
+            space_manager: Arc::clone(self),
+            reserved: additional_bytes,
+        })
     }
 
     /// Returns `true` if background sequential prefetch is allowed (cache `< 80%` and

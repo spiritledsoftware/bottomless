@@ -392,8 +392,10 @@ impl ChunkFdCache {
 
 /// Narrow RAII guard marking a single `ChunkId` as actively being read (`pread` in progress).
 ///
-/// Spans ONLY active `pread`/read calls (never whole open FUSE `fh`s); the LRU `Evictor`
-/// skips any `ChunkId` currently held in `open_chunk_refs`.
+/// Spans active `pread`/seal read calls (never whole open FUSE `fh`s); active `StagedFile`
+/// entries also hold [`OwnedChunkReadGuard`]s on cached base `Chunk`s until sealed, truncated
+/// past them, or unlinked. The LRU `Evictor` skips any `ChunkId` currently held in
+/// `open_chunk_refs`.
 pub struct ChunkReadGuard<'a> {
     shard: &'a RwLock<HashMap<ChunkId, usize>>,
     chunk_id: ChunkId,
@@ -402,6 +404,41 @@ pub struct ChunkReadGuard<'a> {
 impl Drop for ChunkReadGuard<'_> {
     fn drop(&mut self) {
         let mut map = self.shard.write();
+        if let Some(count) = map.get_mut(&self.chunk_id) {
+            *count -= 1;
+            if *count == 0 {
+                map.remove(&self.chunk_id);
+            }
+        }
+    }
+}
+
+/// Owned RAII guard marking a single `ChunkId` as actively referenced in `open_chunk_refs`
+/// (e.g., protecting a staged file's base `Chunk`s from routine eviction while staged).
+pub struct OwnedChunkReadGuard {
+    local_cache: Arc<LocalCache>,
+    chunk_id: ChunkId,
+}
+
+impl OwnedChunkReadGuard {
+    /// Return the guarded [`ChunkId`].
+    pub const fn chunk_id(&self) -> ChunkId {
+        self.chunk_id
+    }
+}
+
+impl std::fmt::Debug for OwnedChunkReadGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OwnedChunkReadGuard")
+            .field("chunk_id", &self.chunk_id)
+            .finish()
+    }
+}
+
+impl Drop for OwnedChunkReadGuard {
+    fn drop(&mut self) {
+        let shard = &self.local_cache.open_chunk_refs[LocalCache::ref_shard_index(&self.chunk_id)];
+        let mut map = shard.write();
         if let Some(count) = map.get_mut(&self.chunk_id) {
             *count -= 1;
             if *count == 0 {
@@ -585,6 +622,19 @@ impl LocalCache {
         let shard = &self.open_chunk_refs[Self::ref_shard_index(&chunk_id)];
         *shard.write().entry(chunk_id).or_insert(0) += 1;
         ChunkReadGuard { shard, chunk_id }
+    }
+
+    /// Acquire an owned active-read guard on `chunk_id` preventing routine eviction until dropped.
+    pub fn acquire_owned_chunk_read_guard(
+        self: &Arc<Self>,
+        chunk_id: ChunkId,
+    ) -> OwnedChunkReadGuard {
+        let shard = &self.open_chunk_refs[Self::ref_shard_index(&chunk_id)];
+        *shard.write().entry(chunk_id).or_insert(0) += 1;
+        OwnedChunkReadGuard {
+            local_cache: Arc::clone(self),
+            chunk_id,
+        }
     }
 
     /// Returns `true` if `chunk_id` currently has an active read guard in `open_chunk_refs`.

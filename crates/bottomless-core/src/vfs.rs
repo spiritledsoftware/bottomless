@@ -353,7 +353,7 @@ pub struct StatFs {
 }
 
 /// Platform-neutral VFS errors.
-#[derive(Debug, Error)]
+#[derive(Debug, Clone, Error)]
 pub enum VfsError {
     #[error("entry not found")]
     NotFound,
