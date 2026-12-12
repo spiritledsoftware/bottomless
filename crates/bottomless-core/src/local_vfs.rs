@@ -868,7 +868,8 @@ impl LocalVfs {
 
         // Transition to staged working file (`work/<inode>.dat`).
         // Do NOT call `persist_stage_meta` per buffered `write()` (avoids `PRAGMA synchronous = FULL`
-        // `F_FULLFSYNC` storms per DESIGN.md §5; `fsync()`, `O_TRUNC`, and `setattr(size)` persist it).
+        // `F_FULLFSYNC` storms per DESIGN.md §5; `fsync()`, `O_TRUNC`, `setattr(size)`, and final
+        // writer `release()` persist it).
         let seed_bytes = if !entry.is_chunked() {
             entry.attr.size
         } else {
@@ -2401,6 +2402,7 @@ impl Vfs for LocalVfs {
                     if last_writer_closed {
                         stage.seal_after_ns =
                             Some(self.clock.now_ns().saturating_add(self.seal_debounce_ns));
+                        stage.persist_stage_meta(&self.local_cache)?;
                     }
                 } else {
                     self.handles.write().clear_freshly_created(inode);

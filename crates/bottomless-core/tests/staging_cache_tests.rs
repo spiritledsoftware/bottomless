@@ -886,3 +886,300 @@ fn crash_recovery_unlinks_empty_orphan_work_file_without_wiping_committed_file()
     assert_eq!(read_all(&recovered, ro.fh, data.len()), data);
     recovered.release(ro.fh).unwrap();
 }
+
+#[test]
+fn crash_recovery_preserves_unfsynced_create_and_write_with_and_without_release() {
+    let (dir, clock, keys, vfs) = setup_volume();
+    let owner = PrincipalId { uid: 501, gid: 20 };
+
+    // File A: create, write > Inline Payload threshold (with embedded zeros), release WITHOUT fsync, crash.
+    let mut data_a = deterministic_bytes(0xD001, 128 * 1024 + 333);
+    data_a[4096..8192].fill(0);
+    let (attr_a, fh_a) = vfs
+        .create(
+            ROOT_INODE,
+            b"unfsynced_released.bin",
+            0o644,
+            OpenFlags::WRITE,
+            owner,
+        )
+        .unwrap();
+    vfs.write(fh_a.fh, 0, &data_a).unwrap();
+    vfs.release(fh_a.fh).unwrap();
+
+    // File B: create, write > Inline Payload threshold, NO release, NO fsync, crash.
+    let mut data_b = deterministic_bytes(0xD002, 192 * 1024 + 777);
+    data_b[16384..20480].fill(0);
+    let (attr_b, fh_b) = vfs
+        .create(
+            ROOT_INODE,
+            b"unfsynced_open.bin",
+            0o644,
+            OpenFlags::WRITE,
+            owner,
+        )
+        .unwrap();
+    vfs.write(fh_b.fh, 0, &data_b).unwrap();
+
+    // Crash before seal debounce fires.
+    drop(vfs);
+
+    let recovered = LocalVfs::open_with_keys(dir.path(), keys, clock).unwrap();
+
+    let ro_a = recovered.open(attr_a.inode, OpenFlags::READ).unwrap();
+    assert_eq!(
+        recovered.getattr(attr_a.inode).unwrap().size,
+        data_a.len() as u64
+    );
+    assert_eq!(read_all(&recovered, ro_a.fh, data_a.len()), data_a);
+    recovered.release(ro_a.fh).unwrap();
+
+    let ro_b = recovered.open(attr_b.inode, OpenFlags::READ).unwrap();
+    assert_eq!(
+        recovered.getattr(attr_b.inode).unwrap().size,
+        data_b.len() as u64
+    );
+    assert_eq!(read_all(&recovered, ro_b.fh, data_b.len()), data_b);
+    recovered.release(ro_b.fh).unwrap();
+}
+
+#[test]
+fn crash_recovery_preserves_unfsynced_overwrite_and_extend_with_and_without_release() {
+    let (dir, clock, keys, vfs) = setup_volume();
+    let owner = PrincipalId { uid: 501, gid: 20 };
+
+    // Seed two sealed 1 MiB files.
+    let mut data_a = deterministic_bytes(0xD003, 1024 * 1024);
+    let (attr_a, fh_a) = vfs
+        .create(
+            ROOT_INODE,
+            b"overwrite_released.bin",
+            0o644,
+            OpenFlags::WRITE,
+            owner,
+        )
+        .unwrap();
+    vfs.write(fh_a.fh, 0, &data_a).unwrap();
+    vfs.release(fh_a.fh).unwrap();
+
+    let mut data_b = deterministic_bytes(0xD004, 1024 * 1024);
+    let (attr_b, fh_b) = vfs
+        .create(
+            ROOT_INODE,
+            b"overwrite_open.bin",
+            0o644,
+            OpenFlags::WRITE,
+            owner,
+        )
+        .unwrap();
+    vfs.write(fh_b.fh, 0, &data_b).unwrap();
+    vfs.release(fh_b.fh).unwrap();
+    vfs.seal_all_now().unwrap();
+
+    // File A: sub-block mid-file overwrite + tail extension, release WITHOUT fsync.
+    let rw_a = vfs.open(attr_a.inode, OpenFlags::WRITE).unwrap();
+    let patch_a = b"RELEASED-PATCH-19B!";
+    vfs.write(rw_a.fh, 1234, patch_a).unwrap();
+    data_a[1234..1234 + patch_a.len()].copy_from_slice(patch_a);
+    let ext_a = deterministic_bytes(0xD005, 96 * 1024);
+    vfs.write(rw_a.fh, data_a.len() as u64, &ext_a).unwrap();
+    data_a.extend_from_slice(&ext_a);
+    vfs.release(rw_a.fh).unwrap();
+
+    // File B: sub-block mid-file overwrite + tail extension, NO release, NO fsync.
+    let rw_b = vfs.open(attr_b.inode, OpenFlags::WRITE).unwrap();
+    let patch_b = b"UNRELEASED-PATCH-21B!";
+    vfs.write(rw_b.fh, 1234, patch_b).unwrap();
+    data_b[1234..1234 + patch_b.len()].copy_from_slice(patch_b);
+    let ext_b = deterministic_bytes(0xD006, 96 * 1024);
+    vfs.write(rw_b.fh, data_b.len() as u64, &ext_b).unwrap();
+    data_b.extend_from_slice(&ext_b);
+
+    // Crash without sealing.
+    drop(vfs);
+
+    let recovered = LocalVfs::open_with_keys(dir.path(), keys, clock).unwrap();
+
+    let ro_a = recovered.open(attr_a.inode, OpenFlags::READ).unwrap();
+    assert_eq!(
+        recovered.getattr(attr_a.inode).unwrap().size,
+        data_a.len() as u64
+    );
+    assert_eq!(read_all(&recovered, ro_a.fh, data_a.len()), data_a);
+    recovered.release(ro_a.fh).unwrap();
+
+    let ro_b = recovered.open(attr_b.inode, OpenFlags::READ).unwrap();
+    assert_eq!(
+        recovered.getattr(attr_b.inode).unwrap().size,
+        data_b.len() as u64
+    );
+    assert_eq!(read_all(&recovered, ro_b.fh, data_b.len()), data_b);
+    recovered.release(ro_b.fh).unwrap();
+}
+
+#[test]
+fn crash_recovery_preserves_zero_overwrite_and_explicit_setattr_truncations() {
+    let (dir, clock, keys, vfs) = setup_volume();
+    let owner = PrincipalId { uid: 501, gid: 20 };
+
+    // (a) Zero-byte overwrite over non-zero base region + release (no fsync) + crash.
+    let mut data_z = vec![0xAAu8; 512 * 1024];
+    let (attr_z, fh_z) = vfs
+        .create(
+            ROOT_INODE,
+            b"zero_overwrite.bin",
+            0o644,
+            OpenFlags::WRITE,
+            owner,
+        )
+        .unwrap();
+    vfs.write(fh_z.fh, 0, &data_z).unwrap();
+    vfs.release(fh_z.fh).unwrap();
+
+    // (b) Explicit shrink via setattr + crash (must not revive truncated tail).
+    let data_s = deterministic_bytes(0xD007, 512 * 1024);
+    let (attr_s, fh_s) = vfs
+        .create(ROOT_INODE, b"shrink.bin", 0o644, OpenFlags::WRITE, owner)
+        .unwrap();
+    vfs.write(fh_s.fh, 0, &data_s).unwrap();
+    vfs.release(fh_s.fh).unwrap();
+
+    // (c) Explicit shrink to 0 via setattr + crash.
+    let data_0 = deterministic_bytes(0xD008, 256 * 1024);
+    let (attr_0, fh_0) = vfs
+        .create(
+            ROOT_INODE,
+            b"shrink_zero.bin",
+            0o644,
+            OpenFlags::WRITE,
+            owner,
+        )
+        .unwrap();
+    vfs.write(fh_0.fh, 0, &data_0).unwrap();
+    vfs.release(fh_0.fh).unwrap();
+
+    // (d) Explicit shrink to 64 KiB, then un-fsynced/un-released write at 64..128 KiB + crash.
+    let data_re = deterministic_bytes(0xD009, 512 * 1024);
+    let (attr_re, fh_re) = vfs
+        .create(
+            ROOT_INODE,
+            b"shrink_then_write.bin",
+            0o644,
+            OpenFlags::WRITE,
+            owner,
+        )
+        .unwrap();
+    vfs.write(fh_re.fh, 0, &data_re).unwrap();
+    vfs.release(fh_re.fh).unwrap();
+
+    // (e) Explicit sparse extend via setattr + crash.
+    let data_ext = deterministic_bytes(0xD00A, 128 * 1024);
+    let (attr_ext, fh_ext) = vfs
+        .create(ROOT_INODE, b"extend.bin", 0o644, OpenFlags::WRITE, owner)
+        .unwrap();
+    vfs.write(fh_ext.fh, 0, &data_ext).unwrap();
+    vfs.release(fh_ext.fh).unwrap();
+
+    vfs.seal_all_now().unwrap();
+
+    // Perform mutations without sealing.
+    let rw_z = vfs.open(attr_z.inode, OpenFlags::WRITE).unwrap();
+    let zeros = vec![0u8; 8192];
+    vfs.write(rw_z.fh, 65536, &zeros).unwrap();
+    data_z[65536..65536 + 8192].fill(0);
+    vfs.release(rw_z.fh).unwrap();
+
+    let shrink_len = 200 * 1024usize;
+    vfs.setattr(
+        attr_s.inode,
+        SetAttr {
+            size: Some(shrink_len as u64),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    vfs.setattr(
+        attr_0.inode,
+        SetAttr {
+            size: Some(0),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    vfs.setattr(
+        attr_re.inode,
+        SetAttr {
+            size: Some(64 * 1024),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let rw_re = vfs.open(attr_re.inode, OpenFlags::WRITE).unwrap();
+    let new_tail = deterministic_bytes(0xD00B, 64 * 1024);
+    vfs.write(rw_re.fh, 64 * 1024, &new_tail).unwrap();
+    let mut expected_re = data_re[..64 * 1024].to_vec();
+    expected_re.extend_from_slice(&new_tail);
+
+    let ext_len = 256 * 1024usize;
+    vfs.setattr(
+        attr_ext.inode,
+        SetAttr {
+            size: Some(ext_len as u64),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut expected_ext = data_ext.clone();
+    expected_ext.resize(ext_len, 0);
+
+    // Crash without sealing.
+    drop(vfs);
+
+    let recovered = LocalVfs::open_with_keys(dir.path(), keys, clock).unwrap();
+
+    // (a) Zero overwrite preserved as zeros
+    let ro_z = recovered.open(attr_z.inode, OpenFlags::READ).unwrap();
+    assert_eq!(read_all(&recovered, ro_z.fh, data_z.len()), data_z);
+    recovered.release(ro_z.fh).unwrap();
+
+    // (b) Shrink preserved without reviving tail
+    assert_eq!(
+        recovered.getattr(attr_s.inode).unwrap().size,
+        shrink_len as u64
+    );
+    let ro_s = recovered.open(attr_s.inode, OpenFlags::READ).unwrap();
+    assert_eq!(
+        read_all(&recovered, ro_s.fh, shrink_len),
+        data_s[..shrink_len]
+    );
+    recovered.release(ro_s.fh).unwrap();
+
+    // (c) Shrink to 0 preserved
+    assert_eq!(recovered.getattr(attr_0.inode).unwrap().size, 0);
+    let ro_0 = recovered.open(attr_0.inode, OpenFlags::READ).unwrap();
+    assert!(recovered.read(ro_0.fh, 0, 64).unwrap().is_empty());
+    recovered.release(ro_0.fh).unwrap();
+
+    // (d) Shrink + un-fsynced re-extend preserves prefix + new tail, not old truncated tail
+    assert_eq!(
+        recovered.getattr(attr_re.inode).unwrap().size,
+        expected_re.len() as u64
+    );
+    let ro_re = recovered.open(attr_re.inode, OpenFlags::READ).unwrap();
+    assert_eq!(
+        read_all(&recovered, ro_re.fh, expected_re.len()),
+        expected_re
+    );
+    recovered.release(ro_re.fh).unwrap();
+
+    // (e) Sparse extend preserved
+    assert_eq!(
+        recovered.getattr(attr_ext.inode).unwrap().size,
+        ext_len as u64
+    );
+    let ro_ext = recovered.open(attr_ext.inode, OpenFlags::READ).unwrap();
+    assert_eq!(read_all(&recovered, ro_ext.fh, ext_len), expected_ext);
+    recovered.release(ro_ext.fh).unwrap();
+}

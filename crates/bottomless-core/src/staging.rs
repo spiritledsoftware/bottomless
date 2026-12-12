@@ -289,9 +289,11 @@ impl StagedFile {
 
     /// Open a surviving `work/<inode>.dat` during mount-time crash recovery.
     ///
-    /// Uses persisted [`StageMeta`] from `local.db` when present (preserving exact sub-block
-    /// `dirty_ranges` and `valid_base_len` across `O_TRUNC` + sparse extensions), falling back
-    /// to `SEEK_DATA`/`SEEK_HOLE` only when no `stage_meta` was recorded.
+    /// Reconciles persisted [`StageMeta`] from `local.db` (when present) against the actual
+    /// working file length and `SEEK_DATA`/`SEEK_HOLE` ranges so buffered writes made after the
+    /// last `persist_stage_meta` are preserved while still honoring `valid_base_len`, explicit
+    /// truncations, and recorded zero-byte overwrites. Falls back to `SEEK_DATA`/`SEEK_HOLE`
+    /// alone when no `stage_meta` was recorded.
     #[allow(clippy::too_many_arguments)]
     pub fn open_for_recovery(
         local_cache: &LocalCache,
@@ -329,9 +331,38 @@ impl StagedFile {
             // can never hit `UnexpectedEof` and brick mount. Unwritten bytes beyond `file_len`
             // (e.g. sparse extension) remain readable as zeros.
             clip_dirty_ranges(&mut meta.dirty_ranges, file_len);
+
+            // Reconcile against actual `work/<inode>.dat` contents so buffered writes made after
+            // the last `persist_stage_meta` (e.g. before `fsync`/`release`) are never silently
+            // discarded on crash recovery, without expanding `valid_base_len` past an earlier
+            // truncation or clobbering untouched base bytes with block-aligned `SEEK_DATA` zeros.
+            let staged_size = meta.staged_size.max(file_len);
+            let valid_base_len = meta.valid_base_len;
+
+            let detected = detect_data_ranges(&file, file_len)
+                .map_err(|e| VfsError::Io(format!("SEEK_DATA recovery failed: {e}")))?;
+            let persisted_dirty = meta.dirty_ranges.clone();
+            for (d_start, d_end) in detected {
+                if d_start < valid_base_len {
+                    let base_end = d_end.min(valid_base_len);
+                    for uncovered in subtract_ranges((d_start, base_end), &persisted_dirty) {
+                        if let Some((nz_start, nz_end)) =
+                            find_nonzero_span(&file, uncovered.0, uncovered.1).map_err(|e| {
+                                VfsError::Io(format!("scan work file for recovery failed: {e}"))
+                            })?
+                        {
+                            insert_dirty_range(&mut meta.dirty_ranges, nz_start, nz_end);
+                        }
+                    }
+                }
+                if d_end > valid_base_len {
+                    insert_dirty_range(&mut meta.dirty_ranges, d_start.max(valid_base_len), d_end);
+                }
+            }
+
             (
-                meta.staged_size,
-                meta.valid_base_len,
+                staged_size,
+                valid_base_len,
                 meta.dirty_ranges,
                 meta.mtime_ns,
                 meta.ctime_ns,
@@ -1083,4 +1114,81 @@ fn find_extent_containing(extents: &[FileExtent], pos: u64) -> Option<&FileExten
 
 fn has_non_hole_base_at(extents: &[FileExtent], pos: u64) -> bool {
     find_extent_containing(extents, pos).is_some_and(|e| e.chunk_id.is_some())
+}
+
+/// Return the sub-intervals of `[range.0, range.1)` not covered by sorted, non-overlapping
+/// `existing` intervals.
+fn subtract_ranges(range: (u64, u64), existing: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let (mut cur, end) = range;
+    if cur >= end {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let start_idx = existing.partition_point(|&(_, e)| e <= cur);
+    for &(es, ee) in &existing[start_idx..] {
+        if es >= end {
+            break;
+        }
+        if es > cur {
+            out.push((cur, es));
+        }
+        cur = cur.max(ee);
+        if cur >= end {
+            break;
+        }
+    }
+    if cur < end {
+        out.push((cur, end));
+    }
+    out
+}
+
+/// Find the tightest `[first_nonzero, last_nonzero + 1)` span within `[start, end)` of `file`,
+/// or `None` if every byte in `[start, end)` is zero.
+fn find_nonzero_span(file: &File, start: u64, end: u64) -> io::Result<Option<(u64, u64)>> {
+    if start >= end {
+        return Ok(None);
+    }
+    const SCAN_BUF_LEN: usize = 64 * 1024;
+    let mut buf = vec![0u8; SCAN_BUF_LEN.min((end - start) as usize)];
+
+    let mut pos = start;
+    let mut first_nonzero: Option<u64> = None;
+    let mut last_in_first_buf: Option<u64> = None;
+    while pos < end {
+        let to_read = (end - pos).min(buf.len() as u64) as usize;
+        file.read_exact_at(&mut buf[..to_read], pos)?;
+        if let Some(idx) = buf[..to_read].iter().position(|&b| b != 0) {
+            first_nonzero = Some(pos + idx as u64);
+            if pos + to_read as u64 == end {
+                let ridx = buf[..to_read]
+                    .iter()
+                    .rposition(|&b| b != 0)
+                    .expect("non-zero byte already found");
+                last_in_first_buf = Some(pos + ridx as u64);
+            }
+            break;
+        }
+        pos += to_read as u64;
+    }
+
+    let Some(first) = first_nonzero else {
+        return Ok(None);
+    };
+    if let Some(last) = last_in_first_buf {
+        return Ok(Some((first, last + 1)));
+    }
+
+    let mut rpos = end;
+    while rpos > first {
+        let to_read = (rpos - first).min(buf.len() as u64) as usize;
+        let read_start = rpos - to_read as u64;
+        file.read_exact_at(&mut buf[..to_read], read_start)?;
+        if let Some(ridx) = buf[..to_read].iter().rposition(|&b| b != 0) {
+            return Ok(Some((first, read_start + ridx as u64 + 1)));
+        }
+        rpos = read_start;
+    }
+
+    Ok(Some((first, first + 1)))
 }
