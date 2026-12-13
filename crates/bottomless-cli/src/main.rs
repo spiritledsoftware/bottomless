@@ -132,7 +132,7 @@ struct UpgradeArgs {
     #[arg(long, default_value_t = false)]
     from_release: bool,
 
-    /// Override configuration directory when checking for live mounts
+    /// Override configuration directory when checking for live mounted Volumes
     #[arg(long, env = "BOTTOMLESS_CONFIG_DIR")]
     config_dir: Option<PathBuf>,
 

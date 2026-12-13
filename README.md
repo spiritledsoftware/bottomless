@@ -52,7 +52,7 @@ bottomless upgrade          # upgrade to the latest release (delegates to brew /
 bottomless upgrade --check  # check if a newer release is available without modifying anything
 ```
 
-Pass `--version vX.Y.Z` to install a specific release tag, `--from-release` to replace a Cargo-installed binary directly from a verified GitHub Release tarball, or `--json` for machine-readable output.
+Pass `--version vX.Y.Z` to install a specific release tag (standalone or Cargo installs; Homebrew tracks the latest tap formula), `--from-release` to replace a Cargo-installed binary directly from a verified GitHub Release tarball, or `--json` for machine-readable output.
 
 ### Platform prerequisites
 

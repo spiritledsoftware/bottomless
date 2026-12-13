@@ -442,6 +442,7 @@ dependencies = [
 name = "bottomless-cli"
 version = "0.2.0"
 dependencies = [
+ "async-trait",
  "blake3",
  "bottomless-core",
  "bottomless-fuse",
