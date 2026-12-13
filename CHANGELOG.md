@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.0](https://github.com/spiritledsoftware/bottomless/compare/v0.2.0...v0.3.0) (2026-12-13)
+
+
+### Features
+
+* **cli:** add bottomless upgrade command ([#65](https://github.com/spiritledsoftware/bottomless/issues/65)) ([7999bdc](https://github.com/spiritledsoftware/bottomless/commit/7999bdc2ea6382eb3264367af02c6001a86e0a83))
+
 ## [0.2.0](https://github.com/spiritledsoftware/bottomless/compare/v0.1.1...v0.2.0) (2026-12-13)
 
 
