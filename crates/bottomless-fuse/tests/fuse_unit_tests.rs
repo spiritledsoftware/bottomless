@@ -20,8 +20,10 @@ use bottomless_fuse::platform::{
     macos_session_acl, parse_info_plist_version, parse_mdutil_status, preflight_macos_at,
     spotlight_guidance,
 };
-use bottomless_fuse::{MountConfig, build_fuser_config, effective_worker_threads};
-use fuser::{Errno, MountOption, SessionACL};
+use bottomless_fuse::{
+    FuseErrno as Errno, MountConfig, MountOption, SessionAcl as SessionACL, build_session_config,
+    effective_worker_threads,
+};
 use tempfile::tempdir;
 
 fn option_strings(opts: &[MountOption]) -> Vec<String> {
@@ -247,17 +249,17 @@ fn statfs_reports_1_pib_and_drops_bavail_to_zero_at_enospc_floor_with_headroom()
 }
 
 #[test]
-fn worker_thread_clamping_and_fuser_config_defaults() {
+fn worker_thread_clamping_and_session_config_defaults() {
     assert_eq!(effective_worker_threads(1), 4);
     assert_eq!(effective_worker_threads(4), 4);
     assert_eq!(effective_worker_threads(8), 8);
     assert_eq!(effective_worker_threads(64), 16);
 
     let cfg = MountConfig::new("work");
-    let fuser_cfg = build_fuser_config(&cfg, Some(MacFuseVersion::new(5, 5, 0)));
-    let n_threads = fuser_cfg.n_threads.expect("n_threads must be set");
+    let session_cfg = build_session_config(&cfg, Some(MacFuseVersion::new(5, 5, 0)));
+    let n_threads = session_cfg.n_threads.expect("n_threads must be set");
     assert!((4..=16).contains(&n_threads));
-    assert_eq!(fuser_cfg.clone_fd, cfg!(target_os = "linux"));
+    assert_eq!(session_cfg.clone_fd, cfg!(target_os = "linux"));
 }
 
 #[test]
@@ -639,8 +641,8 @@ fn apply_time_machine_exclusion_is_fast_and_sets_xattr_on_macos() {
 
 #[test]
 fn parse_rename_flags_accepts_noreplace_and_rejects_unsupported_flags() {
+    use bottomless_fuse::RenameFlags;
     use bottomless_fuse::fs::parse_rename_flags;
-    use fuser::{Errno, RenameFlags};
 
     assert_eq!(parse_rename_flags(RenameFlags::empty()), Ok(false));
 

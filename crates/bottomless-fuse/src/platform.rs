@@ -5,9 +5,8 @@ use std::fmt;
 use std::path::Path;
 use std::process::Command;
 
-use fuser::{MountOption, SessionACL};
-
 use crate::error::MountError;
+use crate::types::{MountOption, SessionAcl};
 
 /// Minimum macFUSE version required for FSKit mounts (`local`, `daemon_timeout`, `ro`).
 pub const MIN_MACFUSE_VERSION: MacFuseVersion = MacFuseVersion::new(5, 5, 0);
@@ -83,16 +82,16 @@ impl fmt::Display for MacFuseVersion {
     }
 }
 
-/// Choose the `fuser::SessionACL` for macOS based on the macOS major version.
+/// Choose the [`SessionAcl`] for macOS based on the macOS major version.
 ///
-/// Pinned `fuser`'s `mfmount.rs` rejects `SessionACL::Owner` on macOS `< 27` (`26.4+`)
-/// because FSKit did not forward caller uid/gid until macOS 27; use `SessionACL::All` on
-/// macOS `< 27` and `SessionACL::Owner` on macOS `>= 27`.
-pub const fn macos_session_acl(macos_major: u32) -> SessionACL {
+/// On macOS `< 27` (`26.4+`), FSKit does not forward caller uid/gid (every request arrives
+/// with `uid = 0`), so use [`SessionAcl::All`]; on macOS `>= 27`, use [`SessionAcl::Owner`]
+/// (which also permits macFUSE's internal `uid = 0` probes).
+pub const fn macos_session_acl(macos_major: u32) -> SessionAcl {
     if macos_major >= 27 {
-        SessionACL::Owner
+        SessionAcl::Owner
     } else {
-        SessionACL::All
+        SessionAcl::All
     }
 }
 
@@ -383,8 +382,8 @@ pub fn unmount_path(mountpoint: &Path) -> Result<(), MountError> {
 
     #[cfg(not(target_os = "macos"))]
     let candidates: &[(&str, &[&str])] = &[
-        ("fusermount3", &["-u"]),
-        ("fusermount", &["-u"]),
+        ("fusermount3", &["-u", "--"]),
+        ("fusermount", &["-u", "--"]),
         ("umount", &[]),
     ];
 
@@ -456,6 +455,10 @@ pub fn check_mount_prerequisites() -> Result<(), String> {
     {
         if !Path::new("/dev/fuse").exists() {
             return Err("/dev/fuse is not present on this host".to_string());
+        }
+        // Root can mount directly via `mount(2)` without `fusermount3` / `fusermount`.
+        if unsafe { libc::geteuid() } == 0 {
+            return Ok(());
         }
         let has_fusermount = Command::new("fusermount3")
             .arg("--version")

@@ -1,11 +1,17 @@
-//! FUSE mount adapter for Bottomless.
+//! In-house zero-external-FUSE-dependency mount adapter for Bottomless.
 //!
-//! Maps Linux FUSE3 and macOS macFUSE `5.5+` FSKit (`MFMount.framework`) calls onto
-//! [`bottomless_core::vfs::Vfs`] using a pinned `cberner/fuser` revision.
+//! Maps Linux FUSE3 (`/dev/fuse` + `fusermount3`/direct `mount(2)` + `FUSE_DEV_IOC_CLONE`)
+//! and macOS macFUSE `5.5+` FSKit (`MFMount.framework` with `FUSE_DARWIN_REPLY_BUF` /
+//! `FUSE_DARWIN_PAYLOAD_BUF`) calls onto [`bottomless_core::vfs::Vfs`] (ADR-0012).
 
+pub(crate) mod dispatch;
 pub mod error;
 pub mod fs;
 pub mod platform;
+pub(crate) mod reply;
+pub(crate) mod transport;
+pub mod types;
+pub(crate) mod wire;
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -15,9 +21,9 @@ use std::time::Duration;
 
 use bottomless_core::clock::Clock;
 pub use bottomless_core::vfs::Vfs;
-#[cfg(not(target_os = "macos"))]
-use fuser::SessionACL;
-use fuser::{BackgroundSession, Config};
+pub use types::{
+    FuseErrno, FuseFileAttr, FuseFileType, MountOption, RenameFlags, SessionAcl, SessionConfig,
+};
 
 use crate::error::MountError;
 use crate::fs::{BottomlessFs, DEFAULT_TTL, SpaceBudget};
@@ -28,8 +34,9 @@ use crate::platform::{
 };
 #[cfg(target_os = "macos")]
 use crate::platform::{build_macos_mount_options, detect_macos_major_version, macos_session_acl};
+use crate::transport::{BackgroundSession, TeardownHandle};
 
-/// Configuration for mounting a Bottomless Volume via `fuser`.
+/// Configuration for mounting a Bottomless Volume via `bottomless-fuse`.
 #[derive(Debug)]
 pub struct MountConfig {
     /// Human-readable Volume name (used in `fsname` and macOS `volname`).
@@ -43,7 +50,7 @@ pub struct MountConfig {
     pub fenced_flag: Option<Arc<AtomicBool>>,
     /// Optional explicit FUSE worker thread count (defaults to `available_parallelism().clamp(4, 16)`).
     pub worker_threads: Option<usize>,
-    /// Worker thread count for the dedicated Tokio `remote_rt` (clamped to `2..=4`).
+    /// Worker thread count for the dedicated Tokio `remote_rt` (clamped to `2..=8`).
     pub remote_worker_threads: usize,
     /// Entry cache TTL (defaults to `60s`).
     pub entry_ttl: Duration,
@@ -85,44 +92,57 @@ fn default_worker_threads() -> usize {
     effective_worker_threads(cpus)
 }
 
-/// Build a [`fuser::Config`] for the current target OS.
+/// Build a [`SessionConfig`] for the current target OS.
 ///
 /// Sets `n_threads = Some(clamp(4, 16))` on both Linux and macOS and `clone_fd = true` on Linux.
-/// On macOS, chooses [`SessionACL::All`] on macOS `< 27` (`26.4+`) and [`SessionACL::Owner`]
+/// On macOS, chooses [`SessionAcl::All`] on macOS `< 27` (`26.4+`) and [`SessionAcl::Owner`]
 /// on macOS `>= 27`.
-pub fn build_fuser_config(config: &MountConfig, macfuse_version: Option<MacFuseVersion>) -> Config {
-    let mut fuser_cfg = Config::default();
-    fuser_cfg.n_threads = Some(
+pub fn build_session_config(
+    config: &MountConfig,
+    macfuse_version: Option<MacFuseVersion>,
+) -> SessionConfig {
+    let n_threads = Some(
         config
             .worker_threads
             .map(effective_worker_threads)
             .unwrap_or_else(default_worker_threads),
     );
-    fuser_cfg.clone_fd = cfg!(target_os = "linux");
+    let clone_fd = cfg!(target_os = "linux");
 
     #[cfg(target_os = "macos")]
-    {
+    let (acl, mount_options) = {
         let macos_major = detect_macos_major_version().unwrap_or(26);
-        fuser_cfg.acl = macos_session_acl(macos_major);
         let ver = macfuse_version.unwrap_or(platform::MIN_MACFUSE_VERSION);
-        fuser_cfg.mount_options =
-            build_macos_mount_options(&config.volume_name, config.read_only, ver);
-    }
+        (
+            macos_session_acl(macos_major),
+            build_macos_mount_options(&config.volume_name, config.read_only, ver),
+        )
+    };
     #[cfg(not(target_os = "macos"))]
-    {
+    let (acl, mount_options) = {
         let _ = macfuse_version;
-        fuser_cfg.acl = SessionACL::Owner;
-        fuser_cfg.mount_options = build_linux_mount_options(&config.volume_name, config.read_only);
-    }
+        (
+            SessionAcl::Owner,
+            build_linux_mount_options(&config.volume_name, config.read_only),
+        )
+    };
 
-    fuser_cfg
+    SessionConfig {
+        n_threads,
+        clone_fd,
+        acl,
+        mount_options,
+    }
 }
 
 /// Handle to a live mounted Bottomless Volume. Dropping or calling [`MountedVolume::unmount`]
-/// cleanly unmounts the filesystem and joins the `fuser` background session.
+/// cleanly unmounts the filesystem and joins the background FUSE worker pool.
 pub struct MountedVolume {
     session: Option<BackgroundSession>,
+    teardown: TeardownHandle,
+    cleaned_up: bool,
     mountpoint: PathBuf,
+    negotiated_flags: u32,
     spotlight_warning: Option<String>,
     time_machine_warnings: Vec<String>,
 }
@@ -132,6 +152,10 @@ impl std::fmt::Debug for MountedVolume {
         f.debug_struct("MountedVolume")
             .field("mountpoint", &self.mountpoint)
             .field("mounted", &self.session.is_some())
+            .field(
+                "negotiated_flags",
+                &format_args!("0x{:08x}", self.negotiated_flags),
+            )
             .finish()
     }
 }
@@ -140,6 +164,14 @@ impl MountedVolume {
     /// Path where the Volume is mounted.
     pub fn mountpoint(&self) -> &Path {
         &self.mountpoint
+    }
+
+    /// Negotiated `FUSE_INIT` capability flags (`0` if `FUSE_INIT` has not completed yet).
+    pub fn negotiated_flags(&self) -> u32 {
+        self.session
+            .as_ref()
+            .map(|s| s.negotiated_flags())
+            .unwrap_or(self.negotiated_flags)
     }
 
     /// Optional macOS Spotlight guidance if `mdutil -s` reported indexing enabled.
@@ -155,8 +187,9 @@ impl MountedVolume {
     /// Cleanly unmount the Volume and wait for the FUSE session threads to exit.
     pub fn unmount(mut self) -> std::io::Result<()> {
         if let Some(session) = self.session.take() {
-            session.umount_and_join()?;
+            session.unmount_and_join()?;
         }
+        self.cleaned_up = true;
         Ok(())
     }
 
@@ -168,6 +201,7 @@ impl MountedVolume {
         F: Future<Output = Result<(), String>>,
     {
         let Some(session) = self.session.take() else {
+            self.cleaned_up = true;
             return Ok(());
         };
         let mountpoint = self.mountpoint.clone();
@@ -182,7 +216,7 @@ impl MountedVolume {
             })
             .map_err(MountError::Runtime)?;
 
-        tokio::select! {
+        let result = tokio::select! {
             res = &mut join_rx => {
                 res.map_err(|_| MountError::Unmount {
                     mountpoint: mountpoint.display().to_string(),
@@ -219,14 +253,26 @@ impl MountedVolume {
                     message: format!("mount session exited with error: {e}"),
                 })
             }
+        };
+
+        if result.is_ok() {
+            self.cleaned_up = true;
         }
+        result
     }
 }
 
 impl Drop for MountedVolume {
     fn drop(&mut self) {
         if let Some(session) = self.session.take() {
-            let _ = session.umount_and_join();
+            session.drop_cleanup();
+            self.cleaned_up = true;
+        } else if !self.cleaned_up {
+            // `wait_or_shutdown` failed (e.g., EBUSY) after taking `self.session`; force-clean
+            // the mount and channel via the shared teardown handle so we never leave an
+            // unserved zombie mountpoint behind on macOS.
+            self.teardown.force_cleanup_on_drop();
+            self.cleaned_up = true;
         }
     }
 }
@@ -259,20 +305,21 @@ pub fn mount_volume(
         time_machine_warnings.push(warn);
     }
 
-    let fuser_cfg = build_fuser_config(&config, macfuse_version);
+    let session_cfg = build_session_config(&config, macfuse_version);
     let fs = BottomlessFs::new(vfs, clock, config)?;
 
-    let session =
-        fuser::spawn_mount(fs, &mountpoint, &fuser_cfg).map_err(|source| MountError::Mount {
-            mountpoint: mountpoint.display().to_string(),
-            source,
-        })?;
+    let (session, canonical_mp, teardown) =
+        BackgroundSession::spawn(fs, &mountpoint, &session_cfg)?;
+    let negotiated_flags = session.negotiated_flags();
 
-    let spotlight_warning = check_spotlight_status(&mountpoint);
+    let spotlight_warning = check_spotlight_status(&canonical_mp);
 
     Ok(MountedVolume {
         session: Some(session),
-        mountpoint,
+        teardown,
+        cleaned_up: false,
+        mountpoint: canonical_mp,
+        negotiated_flags,
         spotlight_warning,
         time_machine_warnings,
     })

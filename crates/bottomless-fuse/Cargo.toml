@@ -9,7 +9,6 @@ homepage.workspace = true
 
 [dependencies]
 bottomless-core = { path = "../bottomless-core" }
-fuser.workspace = true
 libc.workspace = true
 parking_lot.workspace = true
 thiserror.workspace = true

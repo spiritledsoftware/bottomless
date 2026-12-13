@@ -1,0 +1,18 @@
+# In-house Linux FUSE3 and macOS `MFMount.framework` adapter replacing `fuser`
+
+`crates/bottomless-fuse` implements its own zero-external-FUSE-dependency Linux FUSE3 (`/dev/fuse` + `fusermount3`/direct `mount(2)`) and macOS macFUSE `5.5+` FSKit (`MFMount.framework` via `dlopen`) transport, wire codec, and dispatcher behind the `Vfs` seam instead of depending on `cberner/fuser`. Removing the pinned `cberner/fuser` `master` git revision immediately unblocks crates.io publishing while native macOS FSKit `.appex` signing (ADR-0010) remains blocked on Apple Developer account provisioning, and owning the transport directly unlocks true zero-copy macOS `FUSE_DARWIN_REPLY_BUF` / `FUSE_DARWIN_PAYLOAD_BUF` I/O against `Vfs::try_read_inline_into` without intermediate copies.
+
+## Considered Options
+
+- **Keep pinning `cberner/fuser` `master` until `0.20` ships on crates.io:** Zero protocol code to maintain, but blocks `cargo publish` indefinitely while upstream focuses on a macOS NFS backend, and `fuser::Filesystem::read`'s `reply.data(&[u8])` trait signature prevents true zero-copy into `MFMessageGetReplyBuffer`.
+- **Drop macOS from `bottomless-fuse` (crates.io `fuser 0.19` on Linux, native FSKit `.appex` only on macOS):** Unblocks crates.io immediately, but leaves macOS unusable without a signed Apple Developer Team ID / provisioning profiles and drops macOS `26.x` / unsigned CLI fallback.
+- **Hybrid split (crates.io `fuser 0.19` on Linux + custom `MFMount.framework` adapter on macOS):** Avoids writing the Linux `/dev/fuse` transport, but splits the crate into two unrelated FUSE dispatch implementations with divergent testing and reply models.
+- **Linux-only `rfuse3` / `fuse3`:** Still lacks macOS `MFMount.framework` support and forces an async-trait rewrite of all handlers.
+
+## Consequences
+
+- **Zero external FUSE dependencies & zero new workspace crates:** `crates/bottomless-fuse` retains only existing workspace dependencies (`bottomless-core`, `libc`, `parking_lot`, `thiserror`, `tokio`), uses 100% safe explicit byte-cursor wire codecs (`from_ne_bytes`/`to_ne_bytes`), and quarantines `unsafe` strictly to OS transport boundaries (`dlopen`/`MFMount` on macOS, `/dev/fuse` `ioctl`/`recvmsg`/`writev` on Linux).
+- **Always-compiled dual ABI dialects (`wire::Dialect::{Linux, Darwin}`):** Both wire codecs compile unconditionally on all targets so Linux CI tests Darwin struct layouts, `FUSE_INIT` bit `21..30` collision isolation (`docs/research/0004-in-house-fuse3-and-mfmount-abi.md`), `FUSE_DARWIN_RENAME_EXT`, and per-dialect wire errnos (and macOS dev tests Linux codecs).
+- **True zero-copy Local Cache reads & writes on macOS:** Negotiating `FUSE_DARWIN_REPLY_BUF` and `FUSE_DARWIN_PAYLOAD_BUF` lets warm Local Cache reads write directly into `MFMessageGetReplyBuffer` via `Vfs::try_read_inline_into` (replied via 24-byte `[fuse_out_header, fuse_reply_buf_out]`) and writes pass `MFMessageGetBodyBuffers`'s payload `iovec` directly to `Vfs::write`, with `MFMessageRef` retained through `MFChannelSendMessage` even across `remote_rt` cold `Hydrate` reads.
+- **Clean seam for future Linux `FUSE_PASSTHROUGH` (`#4`):** `fuse_open_out` preserves `backing_id: i32` and `LinuxDevFuse` owns `Arc<OwnedFd>` (with per-worker cloned fds also `Arc<OwnedFd>`-owned for reply affinity), localizing future `FUSE_INIT_EXT` / `FUSE_DEV_IOC_BACKING_OPEN`/`CLOSE` support to `transport::linux` and `wire`.
+- **Maintenance ownership:** Bottomless owns the in-house FUSE wire/transport code for its 37 supported opcodes, bounded by Tier 1 cross-platform ABI golden tests, Tier 2 in-memory dispatcher tests, and Tier 3 live Linux/macOS E2E mounts.

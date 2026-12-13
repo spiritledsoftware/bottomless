@@ -142,9 +142,47 @@ fn live_fuse_mount_posix_xattrs_locks_and_git_workflow() {
     let mounted = mount_volume(vfs, clock, &mountpoint, cfg)
         .expect("mount_volume failed despite satisfied host FUSE prerequisites");
 
-    // 1. POSIX file CRUD + mkdir + rename + unlink
+    // On macOS macFUSE 5.5+, verify zero-copy Darwin reply-buffer, thread-safety, and extended
+    // rename flags were negotiated during FUSE_INIT.
+    #[cfg(target_os = "macos")]
+    {
+        const DARWIN_FUSE_REPLY_BUF: u32 = 1 << 21;
+        const DARWIN_FUSE_THREAD_SAFE: u32 = 1 << 24;
+        const DARWIN_FUSE_RENAME_EXT: u32 = (1 << 25) | (1 << 26);
+        let flags = mounted.negotiated_flags();
+        assert_ne!(
+            flags & DARWIN_FUSE_REPLY_BUF,
+            0,
+            "expected FUSE_DARWIN_REPLY_BUF to be negotiated (flags=0x{flags:08x})"
+        );
+        assert_ne!(
+            flags & DARWIN_FUSE_THREAD_SAFE,
+            0,
+            "expected FUSE_DARWIN_THREAD_SAFE to be negotiated (flags=0x{flags:08x})"
+        );
+        assert_eq!(
+            flags & DARWIN_FUSE_RENAME_EXT,
+            DARWIN_FUSE_RENAME_EXT,
+            "expected FUSE_DARWIN_RENAME_EXT to be negotiated (flags=0x{flags:08x})"
+        );
+    }
+
+    // 1. POSIX file CRUD + 0-byte EOF + multi-MiB zero-copy I/O + mkdir + rename + unlink
     let sub = mountpoint.join("sub");
     fs::create_dir(&sub).unwrap();
+    let empty_file = sub.join("empty.bin");
+    fs::write(&empty_file, b"").unwrap();
+    assert!(fs::read(&empty_file).unwrap().is_empty());
+    fs::remove_file(&empty_file).unwrap();
+
+    let large_file = sub.join("large.bin");
+    let large_payload: Vec<u8> = (0..(2 * 1024 * 1024 + 137))
+        .map(|i| (i % 251) as u8)
+        .collect();
+    fs::write(&large_file, &large_payload).unwrap();
+    assert_eq!(fs::read(&large_file).unwrap(), large_payload);
+    fs::remove_file(&large_file).unwrap();
+
     let file_a = sub.join("a.txt");
     fs::write(&file_a, b"hello bottomless").unwrap();
     assert_eq!(fs::read(&file_a).unwrap(), b"hello bottomless");
