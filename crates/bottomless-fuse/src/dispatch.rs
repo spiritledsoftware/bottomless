@@ -524,8 +524,10 @@ pub(crate) fn dispatch_message<H: FuseHandler>(
             DispatchAction::Continue
         }
         other => {
-            // Drop any unused transport reply buffer before invoking non-READ handlers.
-            drop(darwin_reply_buf);
+            // Release any unused transport reply buffer before invoking non-READ handlers.
+            if let Some(rb) = darwin_reply_buf {
+                rb.release();
+            }
             let raw = ReplyRaw::new(hdr.unique, state.dialect, sink);
             let _ = catch_unwind(AssertUnwindSafe(|| {
                 dispatch_non_read(handler, &req, hdr.nodeid, other, raw);

@@ -88,6 +88,11 @@ impl ReplyBufOwner {
             match *self {}
         }
     }
+
+    /// Consume this reply buffer owner after reply transmission completes (releasing any
+    /// retained macOS `MFMessageRef` without triggering `clippy::drop_non_drop` on Linux).
+    #[inline]
+    pub(crate) fn release(self) {}
 }
 
 struct ReplyInner {
@@ -213,22 +218,22 @@ impl ReplyRead {
         let Some(inner) = self.raw.inner.take() else {
             return;
         };
-        let mut rb_opt = self.reply_buf.take();
-        if let Some(ref mut rb) = rb_opt {
+        let rb_opt = self.reply_buf.take();
+        if let Some(mut rb) = rb_opt {
             if !self.used_direct_reply_buf {
                 if rb.copy_from_slice(&scratch[..n]).is_err() {
                     send_error_inner(&inner, FuseErrno::EIO);
-                    drop(rb_opt);
+                    rb.release();
                     return;
                 }
             } else if n > rb.capacity() {
                 send_error_inner(&inner, FuseErrno::EIO);
-                drop(rb_opt);
+                rb.release();
                 return;
             }
             send_reply_buf_out(&inner, n);
-            // Explicitly drop `rb_opt` (`MFRelease`) strictly AFTER `send_iov` returns.
-            drop(rb_opt);
+            // Release `rb` (`MFRelease`) strictly AFTER `send_iov` returns.
+            rb.release();
         } else {
             send_inline_data(&inner, &scratch[..n]);
         }
@@ -239,15 +244,15 @@ impl ReplyRead {
         let Some(inner) = self.raw.inner.take() else {
             return;
         };
-        let mut rb_opt = self.reply_buf.take();
-        if let Some(ref mut rb) = rb_opt {
+        let rb_opt = self.reply_buf.take();
+        if let Some(mut rb) = rb_opt {
             if rb.copy_from_slice(bytes).is_err() {
                 send_error_inner(&inner, FuseErrno::EIO);
-                drop(rb_opt);
+                rb.release();
                 return;
             }
             send_reply_buf_out(&inner, bytes.len());
-            drop(rb_opt);
+            rb.release();
         } else {
             send_inline_data(&inner, bytes);
         }
@@ -257,7 +262,9 @@ impl ReplyRead {
     pub(crate) fn error(mut self, err: FuseErrno) {
         let rb_opt = self.reply_buf.take();
         self.raw.send_error(err);
-        drop(rb_opt);
+        if let Some(rb) = rb_opt {
+            rb.release();
+        }
     }
 }
 
