@@ -576,6 +576,14 @@ impl<'a> Cursor<'a> {
     }
 }
 
+/// Peek `fuse_in_header.opcode` (bytes `4..8`) without decoding the full header.
+#[cfg(target_os = "macos")]
+#[inline]
+pub fn peek_opcode(buf0: &[u8]) -> Option<u32> {
+    let bytes: [u8; 4] = buf0.get(4..8)?.try_into().ok()?;
+    Some(u32::from_ne_bytes(bytes))
+}
+
 /// Decode the 40-byte `fuse_in_header` from the front of `buf0`.
 pub fn decode_in_header(buf0: &[u8]) -> Result<(InHeader, &[u8]), FuseErrno> {
     let mut cur = Cursor::new(buf0);
@@ -617,19 +625,19 @@ pub fn decode_op<'a>(
         return Err(FuseErrno::EIO);
     }
 
-    // Bound body0 to the message length when single-buffer, or keep full body0 when split.
-    let bounded_body0 = if body1.is_none() {
-        &body0[..body_total_len]
-    } else {
-        body0
-    };
+    // Bound both body0 and optional body1 strictly to `hdr.len - 40`.
+    let bounded_body0 = &body0[..body0.len().min(body_total_len)];
+    let bounded_body1 = body1.map(|b1| {
+        let avail = body_total_len.saturating_sub(bounded_body0.len());
+        &b1[..b1.len().min(avail)]
+    });
 
     let Some(op) = Opcode::from_raw(hdr.opcode) else {
         return Ok(DecodedOp::Unsupported(hdr.opcode));
     };
 
     // Only FUSE_WRITE expects a separate payload buffer (body1) per macfuse/library.
-    if body1.is_some_and(|b| !b.is_empty()) && op != Opcode::Write {
+    if bounded_body1.is_some_and(|b| !b.is_empty()) && op != Opcode::Write {
         return Err(FuseErrno::EIO);
     }
 
@@ -781,7 +789,7 @@ pub fn decode_op<'a>(
             let lock_owner = cur.read_u64()?;
             let flags = cur.read_u32()? as i32;
             let _padding = cur.read_u32()?;
-            let raw_payload = match body1 {
+            let raw_payload = match bounded_body1 {
                 Some(p) if !p.is_empty() => p,
                 _ => cur.rest(),
             };
@@ -1772,6 +1780,63 @@ mod tests {
             }
             other => panic!("expected Write, got {other:?}"),
         }
+
+        // 2-iovec FUSE_WRITE whose `hdr.len` is smaller than `40 + 40 + write_in.size` must fail.
+        let mut short_w_msg0 = make_header(Opcode::Write as u32, w_body0.len() + 4);
+        short_w_msg0.extend_from_slice(&w_body0);
+        let (shdr, srest) = decode_in_header(&short_w_msg0).unwrap();
+        assert_eq!(
+            decode_op(
+                Dialect::Darwin,
+                init_flags::DARWIN_FUSE_PAYLOAD_BUF,
+                &shdr,
+                srest,
+                Some(payload),
+            ),
+            Err(FuseErrno::EINVAL)
+        );
+    }
+
+    #[test]
+    fn darwin_16_byte_setxattr_and_getxattr_decode_position() {
+        // Darwin SETXATTR (16 B header) with non-zero position
+        let mut dx = Vec::new();
+        dx.extend_from_slice(&3u32.to_ne_bytes()); // size
+        dx.extend_from_slice(&2u32.to_ne_bytes()); // Darwin XATTR_CREATE = 2
+        dx.extend_from_slice(&12u32.to_ne_bytes()); // position = 12
+        dx.extend_from_slice(&0u32.to_ne_bytes()); // setxattr_flags
+        dx.extend_from_slice(b"com.a\0val");
+        let mut dmsg = make_header(Opcode::Setxattr as u32, dx.len());
+        dmsg.extend_from_slice(&dx);
+        let (dhdr, drest) = decode_in_header(&dmsg).unwrap();
+        assert_eq!(
+            decode_op(Dialect::Darwin, 0, &dhdr, drest, None).unwrap(),
+            DecodedOp::Setxattr {
+                name: b"com.a",
+                value: b"val",
+                raw_flags: 2,
+                position: 12,
+            }
+        );
+
+        // Darwin GETXATTR (16 B header) with non-zero position
+        let mut gx = Vec::new();
+        gx.extend_from_slice(&64u32.to_ne_bytes()); // size
+        gx.extend_from_slice(&0u32.to_ne_bytes()); // padding
+        gx.extend_from_slice(&8u32.to_ne_bytes()); // position = 8
+        gx.extend_from_slice(&0u32.to_ne_bytes()); // padding2
+        gx.extend_from_slice(b"com.a\0");
+        let mut gmsg = make_header(Opcode::Getxattr as u32, gx.len());
+        gmsg.extend_from_slice(&gx);
+        let (ghdr, grest) = decode_in_header(&gmsg).unwrap();
+        assert_eq!(
+            decode_op(Dialect::Darwin, 0, &ghdr, grest, None).unwrap(),
+            DecodedOp::Getxattr {
+                name: b"com.a",
+                size: 64,
+                position: 8,
+            }
+        );
     }
 
     #[test]

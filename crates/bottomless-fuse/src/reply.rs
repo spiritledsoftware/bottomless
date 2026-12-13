@@ -42,33 +42,23 @@ impl ReplySink {
     }
 }
 
-/// Optional borrowed reply buffer owned by a retained macOS `MFMessageRef` (or test buffer).
+/// Optional borrowed reply buffer owned by an opaque macOS [`MacOsReplyBuf`] (or test buffer).
 ///
-/// The backing memory stays valid until this struct is dropped (strictly AFTER `send_iov`
-/// completes).
+/// Zero `unsafe` in `reply.rs`: all pointer ownership and bounds checks are encapsulated inside
+/// `transport::macos::MacOsReplyBuf`.
 pub(crate) enum ReplyBufOwner {
     #[cfg(target_os = "macos")]
-    MacOs {
-        _msg: crate::transport::macos::OwnedMfMessage,
-        ptr: *mut u8,
-        cap: usize,
-    },
+    MacOs(crate::transport::macos::MacOsReplyBuf),
     #[cfg(test)]
     Mock(std::sync::Arc<parking_lot::Mutex<Vec<u8>>>),
 }
-
-// SAFETY: On macOS, `ptr` points into the transport-owned reply buffer of `msg`
-// (`MFMessageRef`), which is uniquely owned by this `ReplyRead` instance and remains valid
-// until `msg` is released on drop (strictly after `MFChannelSendMessage` returns).
-#[cfg(target_os = "macos")]
-unsafe impl Send for ReplyBufOwner {}
 
 impl ReplyBufOwner {
     pub(crate) fn capacity(&self) -> usize {
         #[cfg(any(target_os = "macos", test))]
         match self {
             #[cfg(target_os = "macos")]
-            Self::MacOs { cap, .. } => *cap,
+            Self::MacOs(rb) => rb.capacity(),
             #[cfg(test)]
             Self::Mock(buf) => buf.lock().len(),
         }
@@ -76,31 +66,27 @@ impl ReplyBufOwner {
         match *self {}
     }
 
-    /// Copy `src` into the transport reply buffer. Caller must verify `src.len() <= self.capacity()`.
-    pub(crate) fn copy_from_slice(&mut self, src: &[u8]) {
-        if src.is_empty() {
-            return;
-        }
+    /// Copy `src` into the transport reply buffer with a runtime bounds check.
+    pub(crate) fn copy_from_slice(&mut self, src: &[u8]) -> Result<(), ()> {
         #[cfg(any(target_os = "macos", test))]
         match self {
             #[cfg(target_os = "macos")]
-            Self::MacOs { ptr, cap, .. } => {
-                debug_assert!(src.len() <= *cap);
-                debug_assert!(!ptr.is_null());
-                // SAFETY: `ptr` is valid for `cap` writable bytes owned exclusively by this
-                // `ReplyRead` until `_msg` drops, and `src` does not overlap `ptr`.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(src.as_ptr(), *ptr, src.len());
-                }
-            }
+            Self::MacOs(rb) => rb.copy_from_slice(src),
             #[cfg(test)]
             Self::Mock(buf) => {
                 let mut guard = buf.lock();
+                if src.len() > guard.len() {
+                    return Err(());
+                }
                 guard[..src.len()].copy_from_slice(src);
+                Ok(())
             }
         }
         #[cfg(not(any(target_os = "macos", test)))]
-        match *self {}
+        {
+            let _ = src;
+            match *self {}
+        }
     }
 }
 
@@ -136,39 +122,15 @@ impl ReplyRaw {
     }
 
     pub(crate) fn send_ok_payload(mut self, payload: &[u8]) {
-        let Some(inner) = self.inner.take() else {
-            return;
-        };
-        let total_len = match u32::try_from(FUSE_OUT_HEADER_SIZE + payload.len()) {
-            Ok(n) => n,
-            Err(_) => {
-                let hdr = encode_out_header(
-                    FUSE_OUT_HEADER_SIZE as u32,
-                    -FuseErrno::EIO.to_wire(inner.dialect),
-                    inner.unique,
-                );
-                let _ = inner.sink.send_iov(&[&hdr]);
-                return;
-            }
-        };
-        let hdr = encode_out_header(total_len, 0, inner.unique);
-        if payload.is_empty() {
-            let _ = inner.sink.send_iov(&[&hdr]);
-        } else {
-            let _ = inner.sink.send_iov(&[&hdr, payload]);
+        if let Some(inner) = self.inner.take() {
+            send_inline_data(&inner, payload);
         }
     }
 
     pub(crate) fn send_error(mut self, err: FuseErrno) {
-        let Some(inner) = self.inner.take() else {
-            return;
-        };
-        let hdr = encode_out_header(
-            FUSE_OUT_HEADER_SIZE as u32,
-            -err.to_wire(inner.dialect),
-            inner.unique,
-        );
-        let _ = inner.sink.send_iov(&[&hdr]);
+        if let Some(inner) = self.inner.take() {
+            send_error_inner(&inner, err);
+        }
     }
 }
 
@@ -233,20 +195,11 @@ impl ReplyRead {
         self.used_direct_reply_buf = false;
 
         #[cfg(target_os = "macos")]
-        if let Some(ReplyBufOwner::MacOs { ptr, cap, .. }) = self.reply_buf.as_mut()
-            && *cap >= len
+        if let Some(ReplyBufOwner::MacOs(rb)) = self.reply_buf.as_mut()
+            && let Some(slice) = rb.zeroed_slice_mut(len)
         {
             self.used_direct_reply_buf = true;
-            if len == 0 || ptr.is_null() {
-                return &mut [];
-            }
-            // SAFETY: `ptr` is valid for `cap >= len` writable bytes exclusively owned by
-            // `self` for lifetime `'a`. Zero-initializing before creating `&mut [u8]` ensures
-            // initialized memory under Rust 2024 even if `MFMount` hands out uninit pages.
-            unsafe {
-                std::ptr::write_bytes(*ptr, 0, len);
-                return std::slice::from_raw_parts_mut(*ptr, len);
-            }
+            return slice;
         }
 
         if scratch.len() < len {
@@ -263,12 +216,11 @@ impl ReplyRead {
         let mut rb_opt = self.reply_buf.take();
         if let Some(ref mut rb) = rb_opt {
             if !self.used_direct_reply_buf {
-                if n > rb.capacity() {
+                if rb.copy_from_slice(&scratch[..n]).is_err() {
                     send_error_inner(&inner, FuseErrno::EIO);
                     drop(rb_opt);
                     return;
                 }
-                rb.copy_from_slice(&scratch[..n]);
             } else if n > rb.capacity() {
                 send_error_inner(&inner, FuseErrno::EIO);
                 drop(rb_opt);
@@ -289,12 +241,11 @@ impl ReplyRead {
         };
         let mut rb_opt = self.reply_buf.take();
         if let Some(ref mut rb) = rb_opt {
-            if bytes.len() > rb.capacity() {
+            if rb.copy_from_slice(bytes).is_err() {
                 send_error_inner(&inner, FuseErrno::EIO);
                 drop(rb_opt);
                 return;
             }
-            rb.copy_from_slice(bytes);
             send_reply_buf_out(&inner, bytes.len());
             drop(rb_opt);
         } else {

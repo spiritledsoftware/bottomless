@@ -457,6 +457,7 @@ pub fn check_mount_prerequisites() -> Result<(), String> {
             return Err("/dev/fuse is not present on this host".to_string());
         }
         // Root can mount directly via `mount(2)` without `fusermount3` / `fusermount`.
+        // SAFETY: `geteuid()` has no preconditions and always succeeds.
         if unsafe { libc::geteuid() } == 0 {
             return Ok(());
         }

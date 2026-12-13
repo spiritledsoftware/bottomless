@@ -1148,11 +1148,7 @@ impl FuseHandler for BottomlessFs {
         }
     }
 
-    fn listxattr(&self, _req: &RequestCtx, ino: u64, size: u32, position: u32, reply: ReplyXattr) {
-        if position != 0 {
-            reply.error(FuseErrno::EINVAL);
-            return;
-        }
+    fn listxattr(&self, _req: &RequestCtx, ino: u64, size: u32, _position: u32, reply: ReplyXattr) {
         match self.vfs.listxattr(InodeId(ino)) {
             Ok(names) => {
                 let mut buf = Vec::new();
@@ -1847,5 +1843,149 @@ mod tests {
         assert_eq!(replies.len(), 1);
         assert_eq!(replies[0].unique, 77);
         assert_eq!(replies[0].error, -FuseErrno::EINTR.to_wire(Dialect::Linux));
+    }
+
+    #[test]
+    fn darwin_nonzero_xattr_position_returns_einval_and_contended_setlkw_offloads_to_remote_rt() {
+        let (_tmp, fs) = make_test_fs();
+        let state = SessionState::new(Dialect::Darwin, SessionAcl::All, 501, 4 * 1024 * 1024);
+        let sink = MockSink::new();
+        let mut scratch = Vec::new();
+
+        // 1. Darwin SETXATTR & GETXATTR with position != 0 -> -EINVAL
+        let mut sx = Vec::new();
+        sx.extend_from_slice(&3u32.to_ne_bytes()); // size
+        sx.extend_from_slice(&0u32.to_ne_bytes()); // flags
+        sx.extend_from_slice(&4u32.to_ne_bytes()); // position = 4
+        sx.extend_from_slice(&0u32.to_ne_bytes()); // setxattr_flags
+        sx.extend_from_slice(b"com.test\0abc");
+        let sx_msg = build_msg(Opcode::Setxattr, 10, ROOT_INODE.0, &sx);
+        dispatch_message(
+            &state,
+            &fs,
+            ReplySink::Mock(sink.clone()),
+            &sx_msg,
+            None,
+            None,
+            &mut scratch,
+        );
+        assert_eq!(
+            sink.take_all()[0].error,
+            -FuseErrno::EINVAL.to_wire(Dialect::Darwin)
+        );
+
+        let mut gx = Vec::new();
+        gx.extend_from_slice(&64u32.to_ne_bytes()); // size
+        gx.extend_from_slice(&0u32.to_ne_bytes()); // padding
+        gx.extend_from_slice(&4u32.to_ne_bytes()); // position = 4
+        gx.extend_from_slice(&0u32.to_ne_bytes()); // padding2
+        gx.extend_from_slice(b"com.test\0");
+        let gx_msg = build_msg(Opcode::Getxattr, 11, ROOT_INODE.0, &gx);
+        dispatch_message(
+            &state,
+            &fs,
+            ReplySink::Mock(sink.clone()),
+            &gx_msg,
+            None,
+            None,
+            &mut scratch,
+        );
+        assert_eq!(
+            sink.take_all()[0].error,
+            -FuseErrno::EINVAL.to_wire(Dialect::Darwin)
+        );
+
+        // 2. Contended blocking FUSE_SETLKW offloads onto remote_rt without blocking worker thread
+        let linux_state = SessionState::new(Dialect::Linux, SessionAcl::Owner, 501, 1024 * 1024);
+        let (attr, open1) = fs
+            .vfs
+            .create(
+                ROOT_INODE,
+                b"lockfile",
+                0o644,
+                VfsOpenFlags::READ.union(VfsOpenFlags::WRITE),
+                PrincipalId { uid: 501, gid: 20 },
+            )
+            .unwrap();
+        let open2 = fs
+            .vfs
+            .open(attr.inode, VfsOpenFlags::READ.union(VfsOpenFlags::WRITE))
+            .unwrap();
+
+        let make_lk = |fh: u64, owner: u64, typ: u32, lk_flags: u32| {
+            let mut b = Vec::new();
+            b.extend_from_slice(&fh.to_ne_bytes());
+            b.extend_from_slice(&owner.to_ne_bytes());
+            b.extend_from_slice(&0u64.to_ne_bytes()); // start
+            b.extend_from_slice(&u64::MAX.to_ne_bytes()); // end
+            b.extend_from_slice(&typ.to_ne_bytes());
+            b.extend_from_slice(&100u32.to_ne_bytes()); // pid
+            b.extend_from_slice(&lk_flags.to_ne_bytes());
+            b.extend_from_slice(&0u32.to_ne_bytes());
+            b
+        };
+
+        // Acquire exclusive flock on open1 (Linux F_WRLCK = 1, FUSE_LK_FLOCK = 1)
+        let lk1 = build_msg(
+            Opcode::Setlk,
+            20,
+            attr.inode.0,
+            &make_lk(open1.fh.0, 1, 1, 1),
+        );
+        dispatch_message(
+            &linux_state,
+            &fs,
+            ReplySink::Mock(sink.clone()),
+            &lk1,
+            None,
+            None,
+            &mut scratch,
+        );
+        assert_eq!(sink.take_all()[0].error, 0);
+
+        // Blocking SETLKW on open2 must return immediately (offloaded to remote_rt) while waiting!
+        let lk2 = build_msg(
+            Opcode::Setlkw,
+            21,
+            attr.inode.0,
+            &make_lk(open2.fh.0, 2, 1, 1),
+        );
+        dispatch_message(
+            &linux_state,
+            &fs,
+            ReplySink::Mock(sink.clone()),
+            &lk2,
+            None,
+            None,
+            &mut scratch,
+        );
+        assert!(
+            sink.take_all().is_empty(),
+            "contended blocking flock must offload rather than block the worker thread"
+        );
+
+        // Unlock open1 (Linux F_UNLCK = 2) -> offloaded open2 waiter acquires lock and replies Ok!
+        let unlk1 = build_msg(
+            Opcode::Setlk,
+            22,
+            attr.inode.0,
+            &make_lk(open1.fh.0, 1, 2, 1),
+        );
+        dispatch_message(
+            &linux_state,
+            &fs,
+            ReplySink::Mock(sink.clone()),
+            &unlk1,
+            None,
+            None,
+            &mut scratch,
+        );
+        let replies = sink.wait_for_count(2, Duration::from_secs(2));
+        assert_eq!(replies.len(), 2);
+        assert!(replies.iter().any(|r| r.unique == 21 && r.error == 0));
+        assert!(replies.iter().any(|r| r.unique == 22 && r.error == 0));
+
+        fs.vfs.release(open2.fh).unwrap();
+        fs.vfs.release(open1.fh).unwrap();
     }
 }

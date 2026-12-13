@@ -46,6 +46,29 @@ pub(crate) fn escape_mount_option_value(val: &str) -> String {
     out
 }
 
+/// Pack up to 4 byte slices into a stack `[libc::iovec; 4]` array for `writev` / `MFChannelSendMessage`.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn pack_iovecs(iovs: &[&[u8]]) -> ([libc::iovec; 4], usize) {
+    debug_assert!(!iovs.is_empty() && iovs.len() <= 4);
+    let mut c_iovs = [libc::iovec {
+        iov_base: std::ptr::null_mut(),
+        iov_len: 0,
+    }; 4];
+    let count = iovs.len().min(4);
+    for (dst, src) in c_iovs.iter_mut().zip(iovs.iter()).take(count) {
+        dst.iov_base = src.as_ptr() as *mut std::ffi::c_void;
+        dst.iov_len = src.len();
+    }
+    (c_iovs, count)
+}
+
+/// Query the host OS virtual memory page size in bytes (quarantined in `transport`).
+pub(crate) fn host_page_size() -> u32 {
+    // SAFETY: `sysconf(_SC_PAGESIZE)` has no preconditions and is thread-safe.
+    let ps = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if ps > 0 { ps as u32 } else { 4096 }
+}
+
 /// Active background FUSE session handle owned by [`crate::MountedVolume`].
 pub(crate) struct BackgroundSession {
     #[cfg(target_os = "macos")]

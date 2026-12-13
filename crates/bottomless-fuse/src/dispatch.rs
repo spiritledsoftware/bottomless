@@ -173,7 +173,7 @@ impl KernelConfig {
 
     pub(crate) fn to_init_out(&self) -> InitOut {
         let minor = self.in_minor.min(self.dialect.max_minor());
-        let page_size = host_page_size().max(4096);
+        let page_size = crate::transport::host_page_size().max(4096);
         let max_pages = if self.dialect == Dialect::Linux
             && (self.negotiated_flags & init_flags::LINUX_FUSE_MAX_PAGES) != 0
         {
@@ -201,12 +201,6 @@ impl KernelConfig {
             request_timeout: 0,
         }
     }
-}
-
-fn host_page_size() -> u32 {
-    // SAFETY: `sysconf(_SC_PAGESIZE)` is always safe to call.
-    let ps = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    if ps > 0 { ps as u32 } else { 4096 }
 }
 
 /// Request metadata carried into [`FuseHandler`] callbacks.
@@ -984,5 +978,351 @@ mod tests {
         );
         assert_eq!(action, DispatchAction::Continue);
         assert!(sink.take_all().is_empty());
+
+        // Unsupported Darwin opcodes 60..=63 (MONITOR, SETVOLNAME, GETXTIMES, EXCHANGE) -> -ENOSYS
+        for raw_op in [60u32, 61, 62, 63, 999] {
+            let mut msg = vec![0u8; 40];
+            msg[0..4].copy_from_slice(&40u32.to_ne_bytes());
+            msg[4..8].copy_from_slice(&raw_op.to_ne_bytes());
+            msg[8..16].copy_from_slice(&(raw_op as u64).to_ne_bytes());
+            msg[24..28].copy_from_slice(&1000u32.to_ne_bytes()); // uid
+            assert_eq!(
+                dispatch_message(
+                    &state,
+                    &DummyHandler,
+                    ReplySink::Mock(sink.clone()),
+                    &msg,
+                    None,
+                    None,
+                    &mut scratch,
+                ),
+                DispatchAction::Continue
+            );
+            let r = sink.take_all();
+            assert_eq!(r.len(), 1);
+            assert_eq!(r[0].error, -FuseErrno::ENOSYS.to_wire(Dialect::Linux));
+        }
+
+        // Malformed body on non-no-reply opcode (OPEN missing 8 B body) -> -EINVAL & worker survives
+        let mut bad_open = vec![0u8; 40];
+        bad_open[0..4].copy_from_slice(&40u32.to_ne_bytes());
+        bad_open[4..8].copy_from_slice(&(Opcode::Open as u32).to_ne_bytes());
+        bad_open[8..16].copy_from_slice(&55u64.to_ne_bytes());
+        bad_open[24..28].copy_from_slice(&1000u32.to_ne_bytes());
+        assert_eq!(
+            dispatch_message(
+                &state,
+                &DummyHandler,
+                ReplySink::Mock(sink.clone()),
+                &bad_open,
+                None,
+                None,
+                &mut scratch,
+            ),
+            DispatchAction::Continue
+        );
+        let r = sink.take_all();
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].error, -FuseErrno::EINVAL.to_wire(Dialect::Linux));
+    }
+
+    #[test]
+    fn handle_init_downgrade_eproto_duplicate_batch_forget_and_panic_recovery() {
+        use std::sync::atomic::AtomicU64;
+
+        struct RecordingHandler {
+            forgotten_sum: AtomicU64,
+        }
+        impl FuseHandler for RecordingHandler {
+            fn init(&self, cfg: &mut KernelConfig) -> Result<(), FuseErrno> {
+                cfg.negotiated_flags = init_flags::negotiate(cfg.dialect, cfg.offered_flags);
+                Ok(())
+            }
+            fn lookup(&self, _: &RequestCtx, _: u64, _: &[u8], _r: ReplyEntry) {
+                panic!("simulated handler panic");
+            }
+            fn forget(&self, _: &RequestCtx, ino: u64, nlookup: u64) {
+                self.forgotten_sum
+                    .fetch_add(ino * 100 + nlookup, Ordering::Relaxed);
+            }
+            fn getattr(&self, _: &RequestCtx, _: u64, _: Option<u64>, r: ReplyAttr) {
+                r.error(FuseErrno::ENOENT);
+            }
+            fn setattr(&self, _: &RequestCtx, _: u64, _: SetattrIn, r: ReplyAttr) {
+                r.error(FuseErrno::ENOENT);
+            }
+            fn readlink(&self, _: &RequestCtx, _: u64, r: ReplyData) {
+                r.error(FuseErrno::ENOENT);
+            }
+            fn symlink(&self, _: &RequestCtx, _: u64, _: &[u8], _: &[u8], r: ReplyEntry) {
+                r.error(FuseErrno::ENOENT);
+            }
+            fn mkdir(&self, _: &RequestCtx, _: u64, _: &[u8], _: u32, _: u32, r: ReplyEntry) {
+                r.error(FuseErrno::ENOENT);
+            }
+            fn unlink(&self, _: &RequestCtx, _: u64, _: &[u8], r: ReplyEmpty) {
+                r.error(FuseErrno::ENOENT);
+            }
+            fn rmdir(&self, _: &RequestCtx, _: u64, _: &[u8], r: ReplyEmpty) {
+                r.error(FuseErrno::ENOENT);
+            }
+            fn rename(
+                &self,
+                _: &RequestCtx,
+                _: u64,
+                _: &[u8],
+                _: u64,
+                _: &[u8],
+                _: RenameFlags,
+                r: ReplyEmpty,
+            ) {
+                r.error(FuseErrno::ENOENT);
+            }
+            fn link(&self, _: &RequestCtx, _: u64, _: u64, _: &[u8], r: ReplyEntry) {
+                r.error(FuseErrno::ENOENT);
+            }
+            fn open(&self, _: &RequestCtx, _: u64, _: i32, _: bool, r: ReplyOpen) {
+                r.error(FuseErrno::ENOENT);
+            }
+            fn read(
+                &self,
+                _: &RequestCtx,
+                _: u64,
+                _: ReadIn,
+                _: &mut Vec<u8>,
+                _: &Arc<InterruptRegistry>,
+                r: ReplyRead,
+            ) {
+                r.error(FuseErrno::ENOENT);
+            }
+            fn write(&self, _: &RequestCtx, _: u64, _: WriteIn<'_>, r: ReplyWrite) {
+                r.error(FuseErrno::ENOENT);
+            }
+            fn statfs(&self, _: &RequestCtx, _: u64, r: ReplyStatfs) {
+                r.error(FuseErrno::ENOENT);
+            }
+            fn release(
+                &self,
+                _: &RequestCtx,
+                _: u64,
+                _: u64,
+                _: i32,
+                _: bool,
+                _: u64,
+                r: ReplyEmpty,
+            ) {
+                r.error(FuseErrno::ENOENT);
+            }
+            fn fsync(&self, _: &RequestCtx, _: u64, _: u64, _: bool, r: ReplyEmpty) {
+                r.error(FuseErrno::ENOENT);
+            }
+            fn setxattr(
+                &self,
+                _: &RequestCtx,
+                _: u64,
+                _: &[u8],
+                _: &[u8],
+                _: i32,
+                _: u32,
+                r: ReplyEmpty,
+            ) {
+                r.error(FuseErrno::ENOENT);
+            }
+            fn getxattr(&self, _: &RequestCtx, _: u64, _: &[u8], _: u32, _: u32, r: ReplyXattr) {
+                r.error(FuseErrno::ENOENT);
+            }
+            fn listxattr(&self, _: &RequestCtx, _: u64, _: u32, _: u32, r: ReplyXattr) {
+                r.error(FuseErrno::ENOENT);
+            }
+            fn removexattr(&self, _: &RequestCtx, _: u64, _: &[u8], r: ReplyEmpty) {
+                r.error(FuseErrno::ENOENT);
+            }
+            fn flush(&self, _: &RequestCtx, _: u64, _: u64, _: u64, r: ReplyEmpty) {
+                r.error(FuseErrno::ENOENT);
+            }
+            fn opendir(&self, _: &RequestCtx, _: u64, _: i32, r: ReplyOpen) {
+                r.error(FuseErrno::ENOENT);
+            }
+            fn readdir(&self, _: &RequestCtx, _: u64, _: u64, _: u64, r: ReplyDirectory) {
+                r.error(FuseErrno::ENOENT);
+            }
+            fn readdirplus(&self, _: &RequestCtx, _: u64, _: u64, _: u64, r: ReplyDirectoryPlus) {
+                r.error(FuseErrno::ENOENT);
+            }
+            fn releasedir(&self, _: &RequestCtx, _: u64, _: u64, _: i32, r: ReplyEmpty) {
+                r.error(FuseErrno::ENOENT);
+            }
+            fn fsyncdir(&self, _: &RequestCtx, _: u64, _: u64, _: bool, r: ReplyEmpty) {
+                r.error(FuseErrno::ENOENT);
+            }
+            fn getlk(&self, _: &RequestCtx, _: u64, _: LockIn, r: ReplyLock) {
+                r.error(FuseErrno::ENOENT);
+            }
+            fn setlk(&self, _: &RequestCtx, _: u64, _: LockIn, _: bool, r: ReplyEmpty) {
+                r.error(FuseErrno::ENOENT);
+            }
+            fn access(&self, _: &RequestCtx, _: u64, _: AccessFlags, r: ReplyEmpty) {
+                r.error(FuseErrno::ENOENT);
+            }
+            fn create(
+                &self,
+                _: &RequestCtx,
+                _: u64,
+                _: &[u8],
+                _: u32,
+                _: u32,
+                _: i32,
+                _: bool,
+                r: ReplyCreate,
+            ) {
+                r.error(FuseErrno::ENOENT);
+            }
+        }
+
+        let handler = RecordingHandler {
+            forgotten_sum: AtomicU64::new(0),
+        };
+        let state = SessionState::new(Dialect::Linux, SessionAcl::Owner, 1000, 1024 * 1024);
+        let sink = MockSink::new();
+        let mut scratch = Vec::new();
+
+        let make_init = |unique: u64, major: u32, minor: u32| {
+            let mut m = vec![0u8; 56];
+            m[0..4].copy_from_slice(&56u32.to_ne_bytes());
+            m[4..8].copy_from_slice(&(Opcode::Init as u32).to_ne_bytes());
+            m[8..16].copy_from_slice(&unique.to_ne_bytes());
+            m[40..44].copy_from_slice(&major.to_ne_bytes());
+            m[44..48].copy_from_slice(&minor.to_ne_bytes());
+            m
+        };
+
+        // 1. major > 7 -> 64 B downgrade reply, stays uninitialized
+        assert_eq!(
+            dispatch_message(
+                &state,
+                &handler,
+                ReplySink::Mock(sink.clone()),
+                &make_init(1, 8, 0),
+                None,
+                None,
+                &mut scratch,
+            ),
+            DispatchAction::Continue
+        );
+        assert!(!state.is_initialized());
+        let r = sink.take_all();
+        assert_eq!(r[0].error, 0);
+        assert_eq!(r[0].payload.len(), 64);
+        assert_eq!(
+            u32::from_ne_bytes(r[0].payload[0..4].try_into().unwrap()),
+            7
+        );
+
+        // 2. minor < 19 -> -EPROTO + InitFailed
+        assert_eq!(
+            dispatch_message(
+                &state,
+                &handler,
+                ReplySink::Mock(sink.clone()),
+                &make_init(2, 7, 18),
+                None,
+                None,
+                &mut scratch,
+            ),
+            DispatchAction::InitFailed
+        );
+        let r = sink.take_all();
+        assert_eq!(r[0].error, -FuseErrno::EPROTO.to_wire(Dialect::Linux));
+
+        // 3. Valid 7.36 INIT succeeds; duplicate INIT replies -EIO
+        assert_eq!(
+            dispatch_message(
+                &state,
+                &handler,
+                ReplySink::Mock(sink.clone()),
+                &make_init(3, 7, 36),
+                None,
+                None,
+                &mut scratch,
+            ),
+            DispatchAction::Continue
+        );
+        assert!(state.is_initialized());
+        let r = sink.take_all();
+        assert_eq!(r[0].error, 0);
+        assert_eq!(r[0].payload.len(), 64);
+        // time_gran == 1 at offset 24..28
+        assert_eq!(
+            u32::from_ne_bytes(r[0].payload[24..28].try_into().unwrap()),
+            1
+        );
+
+        assert_eq!(
+            dispatch_message(
+                &state,
+                &handler,
+                ReplySink::Mock(sink.clone()),
+                &make_init(4, 7, 36),
+                None,
+                None,
+                &mut scratch,
+            ),
+            DispatchAction::Continue
+        );
+        assert_eq!(
+            sink.take_all()[0].error,
+            -FuseErrno::EIO.to_wire(Dialect::Linux)
+        );
+
+        // 4. BATCH_FORGET invokes forget() for every entry with no reply
+        let mut bf = vec![0u8; 40 + 8 + 32];
+        let bf_len = bf.len() as u32;
+        bf[0..4].copy_from_slice(&bf_len.to_ne_bytes());
+        bf[4..8].copy_from_slice(&(Opcode::BatchForget as u32).to_ne_bytes());
+        bf[8..16].copy_from_slice(&5u64.to_ne_bytes());
+        bf[40..44].copy_from_slice(&2u32.to_ne_bytes()); // count = 2
+        bf[48..56].copy_from_slice(&10u64.to_ne_bytes()); // nodeid 10
+        bf[56..64].copy_from_slice(&3u64.to_ne_bytes()); // nlookup 3
+        bf[64..72].copy_from_slice(&20u64.to_ne_bytes()); // nodeid 20
+        bf[72..80].copy_from_slice(&5u64.to_ne_bytes()); // nlookup 5
+        assert_eq!(
+            dispatch_message(
+                &state,
+                &handler,
+                ReplySink::Mock(sink.clone()),
+                &bf,
+                None,
+                None,
+                &mut scratch,
+            ),
+            DispatchAction::Continue
+        );
+        assert!(sink.take_all().is_empty());
+        assert_eq!(handler.forgotten_sum.load(Ordering::Relaxed), 3008);
+
+        // 5. Handler panic is caught by catch_unwind, Reply* drop guard sends -EIO, worker survives
+        let mut panic_lookup = vec![0u8; 40 + 2];
+        let pl_len = panic_lookup.len() as u32;
+        panic_lookup[0..4].copy_from_slice(&pl_len.to_ne_bytes());
+        panic_lookup[4..8].copy_from_slice(&(Opcode::Lookup as u32).to_ne_bytes());
+        panic_lookup[8..16].copy_from_slice(&6u64.to_ne_bytes());
+        panic_lookup[24..28].copy_from_slice(&1000u32.to_ne_bytes());
+        panic_lookup[40..42].copy_from_slice(b"a\0");
+        assert_eq!(
+            dispatch_message(
+                &state,
+                &handler,
+                ReplySink::Mock(sink.clone()),
+                &panic_lookup,
+                None,
+                None,
+                &mut scratch,
+            ),
+            DispatchAction::Continue
+        );
+        let r = sink.take_all();
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].unique, 6);
+        assert_eq!(r[0].error, -FuseErrno::EIO.to_wire(Dialect::Linux));
     }
 }

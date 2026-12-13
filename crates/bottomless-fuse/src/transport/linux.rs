@@ -1,7 +1,7 @@
 //! Linux FUSE3 (`/dev/fuse`, direct `mount(2)` / `fusermount3`, and `FUSE_DEV_IOC_CLONE`)
 //! transport.
 
-use std::ffi::{CString, c_void};
+use std::ffi::CString;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
@@ -15,7 +15,7 @@ use crate::dispatch::{DispatchAction, FuseHandler, SessionState, dispatch_messag
 use crate::fs::DEFAULT_MAX_IO_BYTES;
 use crate::platform::unmount_path;
 use crate::reply::ReplySink;
-use crate::transport::{escape_mount_option_value, resolve_mountpoint};
+use crate::transport::{escape_mount_option_value, pack_iovecs, resolve_mountpoint};
 use crate::types::{MountOption, SessionAcl, SessionConfig};
 use crate::wire::Dialect;
 
@@ -35,16 +35,7 @@ const LINUX_DROP_POLL_TIMEOUT_MS: i32 = 5_000;
 ///
 /// Retries `EINTR` and treats `ENOENT` (interrupted/aborted request) as benign `Ok(())`.
 pub(crate) fn writev_reply(fd: &OwnedFd, iovs: &[&[u8]]) -> io::Result<()> {
-    debug_assert!(!iovs.is_empty() && iovs.len() <= 4);
-    let mut c_iovs = [libc::iovec {
-        iov_base: std::ptr::null_mut(),
-        iov_len: 0,
-    }; 4];
-    let count = iovs.len().min(4);
-    for (dst, src) in c_iovs.iter_mut().zip(iovs.iter()).take(count) {
-        dst.iov_base = src.as_ptr() as *mut c_void;
-        dst.iov_len = src.len();
-    }
+    let (c_iovs, count) = pack_iovecs(iovs);
     loop {
         // SAFETY: `fd` is a valid open `/dev/fuse` descriptor and `c_iovs[..count]` borrow live
         // slices for the duration of the syscall.
@@ -198,6 +189,7 @@ fn try_direct_mount(
     let dev_fd = open_dev_fuse()?;
     let c_mp = CString::new(mountpoint.as_os_str().as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "mountpoint has NUL byte"))?;
+    // SAFETY: `libc::stat` is a C POD struct where all-zero bytes are valid before `stat(2)`.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     // SAFETY: `c_mp` is valid and `st` is writable.
     if unsafe { libc::stat(c_mp.as_ptr(), &mut st) } != 0 {
@@ -239,21 +231,16 @@ fn try_direct_mount(
     }
 
     let err = io::Error::last_os_error();
-    if err.raw_os_error() == Some(libc::ENODEV)
-        && let Some(sub) = &parsed.subtype
-    {
-        data_parts.push(format!("subtype={}", escape_mount_option_value(sub)));
-        let c_fallback_data = CString::new(data_parts.join(",")).map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidInput, "fallback mount data has NUL")
-        })?;
-        // SAFETY: Valid NUL-terminated strings.
+    if err.raw_os_error() == Some(libc::ENODEV) && parsed.subtype.is_some() {
+        // Retry with bare `"fuse"` fstype (Linux `fs/fuse/inode.c` rejects `subtype=` in `data`).
+        // SAFETY: All C strings are NUL-terminated for the duration of `mount(2)`.
         let rc2 = unsafe {
             libc::mount(
                 c_source.as_ptr(),
                 c_mp.as_ptr(),
                 c"fuse".as_ptr(),
                 parsed.ms_flags,
-                c_fallback_data.as_ptr().cast(),
+                c_data.as_ptr().cast(),
             )
         };
         if rc2 == 0 {
@@ -277,11 +264,13 @@ fn recv_fuse_fd(sock: &OwnedFd) -> io::Result<OwnedFd> {
         iov_len: data_byte.len(),
     };
     let mut cmsg_buf = AlignedCmsgBuf([0u8; 64]);
+    // SAFETY: `libc::msghdr` is a C POD struct where all-zero bytes are valid before `recvmsg(2)`.
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
     msg.msg_iov = &mut iov;
     msg.msg_iovlen = 1;
     msg.msg_control = cmsg_buf.0.as_mut_ptr().cast();
-    msg.msg_controllen = cmsg_buf.0.len();
+    // `msg_controllen` is `size_t` on glibc and `socklen_t` (`u32`) on musl.
+    msg.msg_controllen = cmsg_buf.0.len() as _;
 
     let n = loop {
         // SAFETY: `sock` is valid and `msg` points to live aligned buffers.
@@ -513,11 +502,11 @@ impl LinuxTeardown {
     }
 
     pub(crate) fn unmount_clean(&self) -> io::Result<()> {
-        self.state.mark_shutting_down();
-        if self.is_dead() {
-            return Ok(());
+        if !self.is_dead() {
+            unmount_path(&self.mountpoint).map_err(|e| io::Error::other(e.to_string()))?;
         }
-        unmount_path(&self.mountpoint).map_err(|e| io::Error::other(e.to_string()))
+        self.state.mark_shutting_down();
+        Ok(())
     }
 
     pub(crate) fn force_cleanup_on_drop(&self) {

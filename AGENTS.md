@@ -6,7 +6,7 @@ Local-first, object-storage-backed virtual filesystem in Rust for macOS and Linu
 
 - **System design:** `docs/DESIGN.md`
 - **Canonical vocabulary (mandatory; avoid listed `_Avoid_` terms):** `GLOSSARY.md`
-- **Architecture decisions:** `docs/adr/0001`–`0011`
+- **Architecture decisions:** `docs/adr/0001`–`0012`
 - **Primary-source API/OS research:** `docs/research/`
 - **Workspace crates:**
   - `crates/bottomless-core` — crypto/KDF, SQLite (`meta.db` + `local.db`), hot cache, `LocalVfs`, chunking/cache/packing/replication, and the 4 explicit seams (`Vfs`, `RemoteStore`, `KeyStore`, `Clock`).

@@ -14,9 +14,9 @@ use crate::dispatch::{DispatchAction, FuseHandler, SessionState, dispatch_messag
 use crate::fs::DEFAULT_MAX_IO_BYTES;
 use crate::platform::DEFAULT_MACFUSE_FRAMEWORK_PATHS;
 use crate::reply::{ReplyBufOwner, ReplySink};
-use crate::transport::{escape_mount_option_value, resolve_mountpoint};
+use crate::transport::{escape_mount_option_value, pack_iovecs, resolve_mountpoint};
 use crate::types::{MountOption, SessionAcl, SessionConfig};
-use crate::wire::{Dialect, FUSE_IN_HEADER_SIZE, Opcode};
+use crate::wire::{Dialect, FUSE_IN_HEADER_SIZE, Opcode, peek_opcode};
 
 /// Maximum time to wait for macFUSE's `MFMount()` helper during startup.
 const MFMOUNT_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -162,24 +162,42 @@ impl OwnedMfMessage {
         // SAFETY: `MFMessageGetBodyBuffers` returned `count > 0` valid `iovec` entries borrowed
         // from `self.raw` for the lifetime of `&self`.
         let iovecs = unsafe { std::slice::from_raw_parts(bufs, count as usize) };
-        let b0 = iovec_to_slice(&iovecs[0]);
+        let b0 = self.iovec_slice(&iovecs[0]);
         let b1 = if iovecs.len() >= 2 {
-            Some(iovec_to_slice(&iovecs[1]))
+            Some(self.iovec_slice(&iovecs[1]))
         } else {
             None
         };
         Ok((b0, b1))
     }
 
-    /// Inspect the optional transport-attached reply buffer (`MFMessageGetReplyBuffer`).
-    pub(crate) fn reply_buffer_raw(&self) -> Option<(*mut u8, usize)> {
+    #[inline]
+    fn iovec_slice<'a>(&'a self, iov: &libc::iovec) -> &'a [u8] {
+        if iov.iov_len == 0 || iov.iov_base.is_null() {
+            &[]
+        } else {
+            // SAFETY: `iov.iov_base` is non-null and valid for `iov.iov_len` readable bytes
+            // borrowed from `self.raw` for lifetime `'a` (tied to `&'a self`).
+            unsafe { std::slice::from_raw_parts(iov.iov_base.cast::<u8>(), iov.iov_len) }
+        }
+    }
+
+    /// Consume this message into an opaque [`MacOsReplyBuf`] if `MFMessageGetReplyBuffer`
+    /// attached a non-empty reply buffer.
+    pub(crate) fn into_reply_buf(self) -> Result<MacOsReplyBuf, Self> {
         let mut ptr: *mut c_void = std::ptr::null_mut();
         // SAFETY: `self.raw` is a valid retained `MFMessageRef`; `ptr` is a valid out-pointer.
         let len = unsafe { (self.api.MFMessageGetReplyBuffer)(self.raw.as_ptr(), &mut ptr) };
-        if len > 0 && !ptr.is_null() {
-            Some((ptr.cast::<u8>(), len as usize))
+        if len > 0
+            && let Some(nn) = NonNull::new(ptr.cast::<u8>())
+        {
+            Ok(MacOsReplyBuf {
+                _msg: self,
+                ptr: nn,
+                cap: len as usize,
+            })
         } else {
-            None
+            Err(self)
         }
     }
 }
@@ -193,14 +211,57 @@ impl Drop for OwnedMfMessage {
     }
 }
 
-#[inline]
-fn iovec_to_slice<'a>(iov: &libc::iovec) -> &'a [u8] {
-    if iov.iov_len == 0 || iov.iov_base.is_null() {
-        &[]
-    } else {
-        // SAFETY: `iov.iov_base` is non-null and valid for `iov.iov_len` readable bytes
-        // borrowed from the live `OwnedMfMessage`.
-        unsafe { std::slice::from_raw_parts(iov.iov_base.cast::<u8>(), iov.iov_len) }
+/// Opaque, memory-safe owner of a macOS `MFMessageRef`'s borrowed reply buffer.
+///
+/// All raw pointer access and `unsafe` operations are encapsulated here inside `transport::macos`
+/// with runtime bounds checks; `_msg` is dropped strictly after `MFChannelSendMessage` returns.
+pub(crate) struct MacOsReplyBuf {
+    _msg: OwnedMfMessage,
+    ptr: NonNull<u8>,
+    cap: usize,
+}
+
+// SAFETY: `ptr` points into the transport-owned reply buffer of `_msg` (`MFMessageRef`),
+// which is exclusively owned by this `MacOsReplyBuf` and remains valid until `_msg` drops.
+unsafe impl Send for MacOsReplyBuf {}
+
+impl MacOsReplyBuf {
+    #[inline]
+    pub(crate) fn capacity(&self) -> usize {
+        self.cap
+    }
+
+    /// Zero-initialize and borrow `&mut [u8]` of exact length `len` if `len <= self.cap`.
+    pub(crate) fn zeroed_slice_mut(&mut self, len: usize) -> Option<&mut [u8]> {
+        if len > self.cap {
+            return None;
+        }
+        if len == 0 {
+            return Some(&mut []);
+        }
+        // SAFETY: `self.ptr` is non-null and valid for `self.cap >= len` writable bytes
+        // exclusively owned by `&mut self`. Zero-initializing before creating `&mut [u8]`
+        // guarantees initialized memory under Rust 2024 even if `MFMount` hands out uninit pages.
+        unsafe {
+            std::ptr::write_bytes(self.ptr.as_ptr(), 0, len);
+            Some(std::slice::from_raw_parts_mut(self.ptr.as_ptr(), len))
+        }
+    }
+
+    /// Copy `src` into the reply buffer with a runtime bounds check.
+    pub(crate) fn copy_from_slice(&mut self, src: &[u8]) -> Result<(), ()> {
+        if src.len() > self.cap {
+            return Err(());
+        }
+        if src.is_empty() {
+            return Ok(());
+        }
+        // SAFETY: `self.ptr` is non-null and valid for `self.cap >= src.len()` writable bytes
+        // exclusively owned by `&mut self`, and `src` cannot alias `self.ptr`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(src.as_ptr(), self.ptr.as_ptr(), src.len());
+        }
+        Ok(())
     }
 }
 
@@ -240,16 +301,7 @@ impl MfChannel {
     }
 
     pub(crate) fn send_iov(&self, iovs: &[&[u8]]) -> io::Result<()> {
-        debug_assert!(!iovs.is_empty() && iovs.len() <= 4);
-        let mut c_iovs = [libc::iovec {
-            iov_base: std::ptr::null_mut(),
-            iov_len: 0,
-        }; 4];
-        let count = iovs.len().min(4);
-        for (dst, src) in c_iovs.iter_mut().zip(iovs.iter()).take(count) {
-            dst.iov_base = src.as_ptr() as *mut c_void;
-            dst.iov_len = src.len();
-        }
+        let (c_iovs, count) = pack_iovecs(iovs);
         // SAFETY: `self.raw` is valid and `c_iovs[..count]` borrow live slices for the call duration.
         let rc =
             unsafe { (self.api.MFChannelSendMessage)(self.raw.as_ptr(), c_iovs.as_ptr(), count) };
@@ -405,6 +457,7 @@ fn fsid_to_bytes(fsid: libc::fsid_t) -> FsidBytes {
 
 fn statfs_fsid(path: &Path) -> Option<FsidBytes> {
     let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    // SAFETY: `libc::statfs` is a C POD struct where all-zero bytes are valid before `statfs(2)`.
     let mut st: libc::statfs = unsafe { std::mem::zeroed() };
     // SAFETY: `c_path` is valid NUL-terminated and `st` is writable.
     let rc = unsafe { libc::statfs(c_path.as_ptr(), &mut st) };
@@ -422,6 +475,7 @@ fn fsid_is_mounted(target: FsidBytes) -> bool {
         return false;
     }
     let cap = (count as usize).saturating_add(8);
+    // SAFETY: `libc::statfs` is a C POD struct where all-zero bytes are valid.
     let mut list: Vec<libc::statfs> = vec![unsafe { std::mem::zeroed() }; cap];
     let bufsize = (list.len() * std::mem::size_of::<libc::statfs>()) as libc::c_int;
     // SAFETY: `list` is allocated for `bufsize` bytes.
@@ -670,7 +724,7 @@ fn macos_worker_loop<H: FuseHandler>(
     }
 }
 
-/// Dispatch one `OwnedMfMessage`, moving `+1` `OwnedMfMessage` directly into `ReplyBufOwner`
+/// Dispatch one `OwnedMfMessage`, moving `+1` `OwnedMfMessage` directly into `MacOsReplyBuf`
 /// for `FUSE_READ` (zero `MFRetain` calls!) by copying only the fixed 80-byte `FUSE_READ`
 /// header+args onto the stack before ending all borrows of `msg`.
 fn dispatch_macos_message<H: FuseHandler>(
@@ -680,49 +734,27 @@ fn dispatch_macos_message<H: FuseHandler>(
     msg: OwnedMfMessage,
     scratch: &mut Vec<u8>,
 ) -> DispatchAction {
-    // Check if this is a FUSE_READ with an attached transport reply buffer.
-    let read_fast_copy: Option<([u8; 80], usize, *mut u8, usize)> = {
+    // Inspect body buffers once; if this is a FUSE_READ with FUSE_DARWIN_REPLY_BUF negotiated,
+    // copy the 80-byte header+args onto the stack so `msg` can be moved into `MacOsReplyBuf`.
+    let hdr_and_read: [u8; FUSE_IN_HEADER_SIZE + 40] = {
         let Ok((b0, b1)) = msg.body_buffers() else {
             return DispatchAction::Continue;
         };
         if b1.is_none()
             && b0.len() >= FUSE_IN_HEADER_SIZE + 40
-            && u32::from_ne_bytes(b0[4..8].try_into().unwrap()) == Opcode::Read as u32
+            && peek_opcode(b0) == Some(Opcode::Read as u32)
             && state.darwin_reply_buf_negotiated()
         {
-            if let Some((ptr, cap)) = msg.reply_buffer_raw() {
-                let mut hdr_and_read = [0u8; 80];
-                hdr_and_read.copy_from_slice(&b0[..80]);
-                Some((hdr_and_read, 80, ptr, cap))
-            } else {
-                None
-            }
+            let mut copy = [0u8; FUSE_IN_HEADER_SIZE + 40];
+            copy.copy_from_slice(&b0[..FUSE_IN_HEADER_SIZE + 40]);
+            copy
         } else {
-            None
+            return dispatch_message(state, handler, sink, b0, b1, None, scratch);
         }
     };
 
-    if let Some((hdr_and_read, len, ptr, cap)) = read_fast_copy {
-        let rb = ReplyBufOwner::MacOs {
-            _msg: msg,
-            ptr,
-            cap,
-        };
-        return dispatch_message(
-            state,
-            handler,
-            sink,
-            &hdr_and_read[..len],
-            None,
-            Some(rb),
-            scratch,
-        );
-    }
-
-    let Ok((b0, b1)) = msg.body_buffers() else {
-        return DispatchAction::Continue;
-    };
-    dispatch_message(state, handler, sink, b0, b1, None, scratch)
+    let rb = msg.into_reply_buf().ok().map(ReplyBufOwner::MacOs);
+    dispatch_message(state, handler, sink, &hdr_and_read, None, rb, scratch)
 }
 
 #[cfg(test)]
