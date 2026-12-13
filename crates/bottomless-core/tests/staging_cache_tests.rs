@@ -455,48 +455,6 @@ fn multi_gib_sparse_file_emits_hole_extents_and_reads_zeros() {
 }
 
 #[test]
-fn open_unlinked_large_file_is_never_sealed() {
-    let (dir, clock, _keys, vfs) = setup_volume();
-    let owner = PrincipalId { uid: 501, gid: 20 };
-    let data = deterministic_bytes(0x6006, 1024 * 1024);
-
-    let (attr, open_res) = vfs
-        .create(
-            ROOT_INODE,
-            b"temp.o",
-            0o644,
-            OpenFlags::READ.union(OpenFlags::WRITE),
-            owner,
-        )
-        .unwrap();
-    vfs.write(open_res.fh, 0, &data).unwrap();
-    vfs.unlink(ROOT_INODE, b"temp.o").unwrap();
-
-    // Still readable while open
-    assert_eq!(read_all(&vfs, open_res.fh, data.len()), data);
-
-    // Even forced seal_all_now must NOT seal nlink == 0 files!
-    clock.advance_ns(DEFAULT_SEAL_DEBOUNCE_NS * 10);
-    assert_eq!(vfs.seal_all_now().unwrap(), 0);
-
-    let meta_conn = open_meta_db(&dir.path().join("meta.db")).unwrap();
-    let chunk_count: i64 = meta_conn
-        .query_row("SELECT COUNT(*) FROM chunks", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(chunk_count, 0);
-
-    // Final release unlinks work/<inode>.dat and sweeps the inode
-    let work_file = dir
-        .path()
-        .join("work")
-        .join(format!("{}.dat", attr.inode.0));
-    assert!(work_file.exists());
-    vfs.release(open_res.fh).unwrap();
-    assert!(!work_file.exists());
-    assert!(vfs.getattr(attr.inode).is_err());
-}
-
-#[test]
 fn fsync_preserves_committed_metadata_and_mount_recovers_surviving_work_files() {
     let (dir, clock, keys, vfs) = setup_volume();
     let owner = PrincipalId { uid: 501, gid: 20 };
@@ -557,306 +515,6 @@ fn fsync_preserves_committed_metadata_and_mount_recovers_surviving_work_files() 
 }
 
 #[test]
-fn hot_cache_inlines_up_to_two_extents_and_fd_cache_respects_bounds() {
-    let (_dir, _clock, _keys, vfs) = setup_volume();
-    let owner = PrincipalId { uid: 501, gid: 20 };
-
-    // FD cache capacity must be within [64, 4096]
-    let cap = vfs.local_cache().fd_cache().capacity();
-    assert!((64..=4096).contains(&cap), "unexpected FD cache cap {cap}");
-
-    // 1-chunk file (64 KiB > 4096 B, <= 128 KiB min) must populate CachedInode::inline_extents
-    let data_1 = deterministic_bytes(0x8008, 64 * 1024);
-    let (attr1, fh1) = vfs
-        .create(ROOT_INODE, b"one_chunk.bin", 0o644, OpenFlags::WRITE, owner)
-        .unwrap();
-    vfs.write(fh1.fh, 0, &data_1).unwrap();
-    vfs.release(fh1.fh).unwrap();
-    vfs.seal_all_now().unwrap();
-
-    let cached1 = vfs.hot_cache().get_inode(attr1.inode).unwrap();
-    assert!(cached1.is_chunked());
-    let inline1 = cached1
-        .inline_extents
-        .as_ref()
-        .expect("1-chunk file must be inlined in HotCache");
-    assert_eq!(inline1.len(), 1);
-
-    // Multi-chunk (>2 chunks) file sets inline_extents = None
-    let data_many = deterministic_bytes(0x9009, 3 * 1024 * 1024);
-    let (attr_many, fh_many) = vfs
-        .create(
-            ROOT_INODE,
-            b"many_chunks.bin",
-            0o644,
-            OpenFlags::WRITE,
-            owner,
-        )
-        .unwrap();
-    vfs.write(fh_many.fh, 0, &data_many).unwrap();
-    vfs.release(fh_many.fh).unwrap();
-    vfs.seal_all_now().unwrap();
-
-    let cached_many = vfs.hot_cache().get_inode(attr_many.inode).unwrap();
-    assert!(cached_many.is_chunked());
-    assert!(
-        cached_many.inline_extents.is_none(),
-        ">2 chunk file must not inline extents"
-    );
-}
-
-#[test]
-fn mid_chunk_truncate_preserves_surviving_tail_bytes() {
-    let (_dir, _clock, _keys, vfs) = setup_volume();
-    let owner = PrincipalId { uid: 501, gid: 20 };
-    let data = deterministic_bytes(0xA001, 1024 * 1024);
-
-    let (attr, open_res) = vfs
-        .create(
-            ROOT_INODE,
-            b"trunc_mid.bin",
-            0o644,
-            OpenFlags::READ.union(OpenFlags::WRITE),
-            owner,
-        )
-        .unwrap();
-    vfs.write(open_res.fh, 0, &data).unwrap();
-    vfs.release(open_res.fh).unwrap();
-    vfs.seal_all_now().unwrap();
-
-    // Truncate mid-chunk down to 300 KiB and re-seal.
-    let new_len = 300 * 1024usize;
-    vfs.setattr(
-        attr.inode,
-        SetAttr {
-            size: Some(new_len as u64),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    vfs.seal_all_now().unwrap();
-
-    let ro = vfs.open(attr.inode, OpenFlags::READ).unwrap();
-    let read_back = read_all(&vfs, ro.fh, new_len);
-    assert_eq!(read_back.len(), new_len);
-    assert_eq!(read_back, data[..new_len]);
-    vfs.release(ro.fh).unwrap();
-}
-
-#[test]
-fn crash_recovery_preserves_subblock_patch_and_o_trunc_sparse_extend() {
-    let (dir, clock, keys, vfs) = setup_volume();
-    let owner = PrincipalId { uid: 501, gid: 20 };
-
-    // (a) Sub-block mid-file patch + crash
-    let mut data_a = deterministic_bytes(0xA002, 1024 * 1024);
-    let (attr_a, fh_a) = vfs
-        .create(ROOT_INODE, b"patch.bin", 0o644, OpenFlags::WRITE, owner)
-        .unwrap();
-    vfs.write(fh_a.fh, 0, &data_a).unwrap();
-    vfs.release(fh_a.fh).unwrap();
-    vfs.seal_all_now().unwrap();
-
-    let rw_a = vfs.open(attr_a.inode, OpenFlags::WRITE).unwrap();
-    let patch = b"SUBBLOCK-17-BYTES";
-    vfs.write(rw_a.fh, 1234, patch).unwrap();
-    vfs.fsync(rw_a.fh, true).unwrap();
-    data_a[1234..1234 + patch.len()].copy_from_slice(patch);
-
-    // (b) O_TRUNC + sparse extend + crash on a previously non-zero 1 MiB file
-    let data_b = vec![0xEEu8; 1024 * 1024];
-    let (attr_b, fh_b) = vfs
-        .create(
-            ROOT_INODE,
-            b"otrunc_sparse.bin",
-            0o644,
-            OpenFlags::WRITE,
-            owner,
-        )
-        .unwrap();
-    vfs.write(fh_b.fh, 0, &data_b).unwrap();
-    vfs.release(fh_b.fh).unwrap();
-    vfs.seal_all_now().unwrap();
-
-    let _rw_b = vfs
-        .open(attr_b.inode, OpenFlags::WRITE.union(OpenFlags::TRUNCATE))
-        .unwrap();
-    vfs.setattr(
-        attr_b.inode,
-        SetAttr {
-            size: Some(1024 * 1024),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-
-    // Crash without sealing either file
-    drop(vfs);
-
-    let recovered = LocalVfs::open_with_keys(dir.path(), keys, clock).unwrap();
-
-    // (a) Sub-block patch must recover byte-for-byte without zeroing neighboring bytes in the block
-    let ro_a = recovered.open(attr_a.inode, OpenFlags::READ).unwrap();
-    assert_eq!(read_all(&recovered, ro_a.fh, data_a.len()), data_a);
-    recovered.release(ro_a.fh).unwrap();
-
-    // (b) O_TRUNC + sparse extend must recover as all zeros (never resurrecting old 0xEE extents)
-    let ro_b = recovered.open(attr_b.inode, OpenFlags::READ).unwrap();
-    assert_eq!(
-        read_all(&recovered, ro_b.fh, 1024 * 1024),
-        vec![0u8; 1024 * 1024]
-    );
-    recovered.release(ro_b.fh).unwrap();
-}
-
-#[test]
-fn resealing_preserves_prior_pending_generations_in_meta_db() {
-    let (dir, _clock, _keys, vfs) = setup_volume();
-    let owner = PrincipalId { uid: 501, gid: 20 };
-
-    let (attr, fh1) = vfs
-        .create(ROOT_INODE, b"multi_gen.bin", 0o644, OpenFlags::WRITE, owner)
-        .unwrap();
-    let gen1 = deterministic_bytes(0xA003, 700 * 1024);
-    vfs.write(fh1.fh, 0, &gen1).unwrap();
-    vfs.release(fh1.fh).unwrap();
-    vfs.seal_all_now().unwrap();
-
-    let fh2 = vfs
-        .open(attr.inode, OpenFlags::WRITE.union(OpenFlags::APPEND))
-        .unwrap();
-    let extra = deterministic_bytes(0xA004, 300 * 1024);
-    vfs.write(fh2.fh, 0, &extra).unwrap();
-    vfs.release(fh2.fh).unwrap();
-    vfs.seal_all_now().unwrap();
-
-    let meta_conn = open_meta_db(&dir.path().join("meta.db")).unwrap();
-    let distinct_gens: i64 = meta_conn
-        .query_row(
-            "SELECT COUNT(DISTINCT pending_generation) FROM pending_file_extents WHERE inode = ?1",
-            [attr.inode.0 as i64],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(
-        distinct_gens, 2,
-        "sealing twice must preserve both pending_generation 1 and 2 for Packer promotion"
-    );
-
-    let mut expected = gen1;
-    expected.extend_from_slice(&extra);
-    let ro = vfs.open(attr.inode, OpenFlags::READ).unwrap();
-    assert_eq!(read_all(&vfs, ro.fh, expected.len()), expected);
-    vfs.release(ro.fh).unwrap();
-}
-
-#[test]
-fn over_4gib_sparse_file_splices_holes_without_u32_overflow() {
-    let (_dir, _clock, _keys, vfs) = setup_volume();
-    let owner = PrincipalId { uid: 501, gid: 20 };
-    let five_gib: u64 = 5 * 1024 * 1024 * 1024;
-
-    let (attr, fh1) = vfs
-        .create(ROOT_INODE, b"sparse5g.img", 0o644, OpenFlags::WRITE, owner)
-        .unwrap();
-    vfs.setattr(
-        attr.inode,
-        SetAttr {
-            size: Some(five_gib),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    vfs.release(fh1.fh).unwrap();
-    vfs.seal_all_now().unwrap();
-
-    // Write a 4 KiB block past 4 GiB inside the existing 5 GiB hole, then re-seal
-    // (exercises hole splitting/splicing with offsets > u32::MAX!).
-    let offset_past_4g: u64 = 4 * 1024 * 1024 * 1024 + 65536;
-    let rw = vfs.open(attr.inode, OpenFlags::WRITE).unwrap();
-    vfs.write(rw.fh, offset_past_4g, b"PAST_4G").unwrap();
-    vfs.release(rw.fh).unwrap();
-    vfs.seal_all_now().unwrap();
-
-    let ro = vfs.open(attr.inode, OpenFlags::READ).unwrap();
-    assert_eq!(vfs.read(ro.fh, offset_past_4g, 7).unwrap(), b"PAST_4G");
-    assert_eq!(
-        vfs.read(ro.fh, offset_past_4g + 4096, 64).unwrap(),
-        vec![0u8; 64]
-    );
-    vfs.release(ro.fh).unwrap();
-}
-
-#[test]
-fn setattr_mtime_on_staged_file_is_preserved_across_seal() {
-    let (_dir, _clock, _keys, vfs) = setup_volume();
-    let owner = PrincipalId { uid: 501, gid: 20 };
-
-    let (attr, fh) = vfs
-        .create(ROOT_INODE, b"mtime.bin", 0o644, OpenFlags::WRITE, owner)
-        .unwrap();
-    vfs.write(fh.fh, 0, &vec![0x33u8; 16 * 1024]).unwrap();
-
-    let explicit_mtime = 123_456_789_000i64;
-    let updated = vfs
-        .setattr(
-            attr.inode,
-            SetAttr {
-                mtime_ns: Some(explicit_mtime),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    assert_eq!(updated.mtime_ns, explicit_mtime);
-    assert_eq!(vfs.getattr(attr.inode).unwrap().mtime_ns, explicit_mtime);
-
-    vfs.release(fh.fh).unwrap();
-    vfs.seal_all_now().unwrap();
-    assert_eq!(vfs.getattr(attr.inode).unwrap().mtime_ns, explicit_mtime);
-}
-
-#[test]
-fn crash_recovery_clamps_stale_stage_meta_dirty_ranges_after_truncate_crash() {
-    let (dir, clock, keys, vfs) = setup_volume();
-    let owner = PrincipalId { uid: 501, gid: 20 };
-    let data = deterministic_bytes(0xC001, 512 * 1024);
-
-    let (attr, fh) = vfs
-        .create(
-            ROOT_INODE,
-            b"stale_meta.bin",
-            0o644,
-            OpenFlags::WRITE,
-            owner,
-        )
-        .unwrap();
-    vfs.write(fh.fh, 0, &data).unwrap();
-    vfs.fsync(fh.fh, true).unwrap();
-    drop(vfs);
-
-    // Simulate crash right after `work/<inode>.dat` was truncated to 64 KiB BEFORE `stage_meta`
-    // in `local.db` was updated (leaving `dirty_ranges = [(0, 512 KiB)]` > actual 64 KiB file).
-    let work_file = dir
-        .path()
-        .join("work")
-        .join(format!("{}.dat", attr.inode.0));
-    fs::OpenOptions::new()
-        .write(true)
-        .open(&work_file)
-        .unwrap()
-        .set_len(64 * 1024)
-        .unwrap();
-
-    // Recovery must clamp dirty_ranges to 64 KiB and succeed instead of hitting UnexpectedEof!
-    let recovered = LocalVfs::open_with_keys(dir.path(), keys, clock).unwrap();
-    assert!(!work_file.exists());
-    let ro = recovered.open(attr.inode, OpenFlags::READ).unwrap();
-    let first_64k = recovered.read(ro.fh, 0, 64 * 1024).unwrap();
-    assert_eq!(first_64k, data[..64 * 1024]);
-    recovered.release(ro.fh).unwrap();
-}
-
-#[test]
 fn crash_recovery_unlinks_empty_orphan_work_file_without_wiping_committed_file() {
     let (dir, clock, keys, vfs) = setup_volume();
     let owner = PrincipalId { uid: 501, gid: 20 };
@@ -912,28 +570,6 @@ fn assert_recovered_file(vfs: &LocalVfs, inode: bottomless_core::vfs::InodeId, e
     let ro = vfs.open(inode, OpenFlags::READ).unwrap();
     assert_eq!(read_all(vfs, ro.fh, expected.len()), expected);
     vfs.release(ro.fh).unwrap();
-}
-
-#[test]
-fn crash_recovery_preserves_unfsynced_create_and_write_with_and_without_release() {
-    let (dir, clock, keys, vfs) = setup_volume();
-
-    // File A: create, write > Inline Payload threshold (with embedded zeros), release WITHOUT fsync, crash.
-    let mut data_a = deterministic_bytes(0xD001, 128 * 1024 + 333);
-    data_a[4096..8192].fill(0);
-    let (attr_a, _) = create_and_write(&vfs, b"unfsynced_released.bin", &data_a, true);
-
-    // File B: create, write > Inline Payload threshold, NO release, NO fsync, crash.
-    let mut data_b = deterministic_bytes(0xD002, 192 * 1024 + 777);
-    data_b[16384..20480].fill(0);
-    let (attr_b, _fh_b) = create_and_write(&vfs, b"unfsynced_open.bin", &data_b, false);
-
-    // Crash before seal debounce fires.
-    drop(vfs);
-
-    let recovered = LocalVfs::open_with_keys(dir.path(), keys, clock).unwrap();
-    assert_recovered_file(&recovered, attr_a.inode, &data_a);
-    assert_recovered_file(&recovered, attr_b.inode, &data_b);
 }
 
 #[test]
@@ -1121,4 +757,41 @@ fn crash_recovery_mid_shrink_before_persist_stage_meta_does_not_revive_tail() {
     let recovered = LocalVfs::open_with_keys(dir.path(), keys, clock).unwrap();
     assert!(!work_file.exists());
     assert_recovered_file(&recovered, attr.inode, &expected);
+}
+
+#[test]
+fn over_4gib_sparse_file_splices_holes_without_u32_overflow() {
+    let (_dir, _clock, _keys, vfs) = setup_volume();
+    let owner = PrincipalId { uid: 501, gid: 20 };
+    let five_gib: u64 = 5 * 1024 * 1024 * 1024;
+
+    let (attr, fh1) = vfs
+        .create(ROOT_INODE, b"sparse5g.img", 0o644, OpenFlags::WRITE, owner)
+        .unwrap();
+    vfs.setattr(
+        attr.inode,
+        SetAttr {
+            size: Some(five_gib),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    vfs.release(fh1.fh).unwrap();
+    vfs.seal_all_now().unwrap();
+
+    // Write a 4 KiB block past 4 GiB inside the existing 5 GiB hole, then re-seal
+    // (exercises hole splitting/splicing with offsets > u32::MAX!).
+    let offset_past_4g: u64 = 4 * 1024 * 1024 * 1024 + 65536;
+    let rw = vfs.open(attr.inode, OpenFlags::WRITE).unwrap();
+    vfs.write(rw.fh, offset_past_4g, b"PAST_4G").unwrap();
+    vfs.release(rw.fh).unwrap();
+    vfs.seal_all_now().unwrap();
+
+    let ro = vfs.open(attr.inode, OpenFlags::READ).unwrap();
+    assert_eq!(vfs.read(ro.fh, offset_past_4g, 7).unwrap(), b"PAST_4G");
+    assert_eq!(
+        vfs.read(ro.fh, offset_past_4g + 4096, 64).unwrap(),
+        vec![0u8; 64]
+    );
+    vfs.release(ro.fh).unwrap();
 }

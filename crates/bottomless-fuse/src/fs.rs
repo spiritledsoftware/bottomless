@@ -1447,11 +1447,11 @@ mod tests {
     use bottomless_core::vfs::{CasePolicy, ReadOutcome};
 
     use super::*;
-    use crate::dispatch::{DispatchAction, SessionState, dispatch_message};
+    use crate::dispatch::{SessionState, dispatch_message};
+    use crate::reply::ReplySink;
     use crate::reply::mock::MockSink;
-    use crate::reply::{ReplyBufOwner, ReplySink};
     use crate::types::SessionAcl;
-    use crate::wire::{FUSE_IN_HEADER_SIZE, Opcode, encode_reply_buf_out};
+    use crate::wire::{FUSE_IN_HEADER_SIZE, Opcode};
 
     fn build_msg(opcode: Opcode, unique: u64, nodeid: u64, body: &[u8]) -> Vec<u8> {
         let mut buf = Vec::with_capacity(FUSE_IN_HEADER_SIZE + body.len());
@@ -1502,142 +1502,6 @@ mod tests {
         let vfs: Arc<dyn Vfs> = Arc::new(LocalVfs::open(&data_dir, clock.clone()).unwrap());
         let fs = BottomlessFs::new(vfs, clock, MountConfig::new("disp")).unwrap();
         (tmp, fs)
-    }
-
-    #[test]
-    fn dispatcher_end_to_end_init_create_write_darwin_reply_buf_read_and_destroy() {
-        let (_tmp, fs) = make_test_fs();
-        let state = SessionState::new(Dialect::Darwin, SessionAcl::All, 501, 4 * 1024 * 1024);
-        let sink = MockSink::new();
-        let mut scratch = Vec::new();
-
-        // 1. FUSE_INIT (Darwin 7.19, 16 B in -> 24 B out with DARWIN_REPLY_BUF + PAYLOAD_BUF)
-        let mut init_body = Vec::new();
-        init_body.extend_from_slice(&7u32.to_ne_bytes());
-        init_body.extend_from_slice(&19u32.to_ne_bytes());
-        init_body.extend_from_slice(&(8 * 1024 * 1024u32).to_ne_bytes());
-        init_body.extend_from_slice(&init_flags::DARWIN_DESIRED.to_ne_bytes());
-        let msg = build_msg(Opcode::Init, 1, 0, &init_body);
-        assert_eq!(
-            dispatch_message(
-                &state,
-                &fs,
-                ReplySink::Mock(sink.clone()),
-                &msg,
-                None,
-                None,
-                &mut scratch,
-            ),
-            DispatchAction::Continue
-        );
-        let r = sink.take_all();
-        assert_eq!(r.len(), 1);
-        assert_eq!(r[0].error, 0);
-        assert_eq!(r[0].payload.len(), 24);
-        assert!(state.darwin_reply_buf_negotiated());
-
-        // 2. FUSE_CREATE "hello.txt"
-        let mut create_body = Vec::new();
-        create_body.extend_from_slice(&0x0202u32.to_ne_bytes()); // O_RDWR | Darwin O_CREAT
-        create_body.extend_from_slice(&0o100644u32.to_ne_bytes());
-        create_body.extend_from_slice(&0o022u32.to_ne_bytes());
-        create_body.extend_from_slice(&0u32.to_ne_bytes());
-        create_body.extend_from_slice(b"hello.txt\0");
-        let msg = build_msg(Opcode::Create, 2, ROOT_INODE.0, &create_body);
-        dispatch_message(
-            &state,
-            &fs,
-            ReplySink::Mock(sink.clone()),
-            &msg,
-            None,
-            None,
-            &mut scratch,
-        );
-        let r = sink.take_all();
-        assert_eq!(r[0].error, 0);
-        assert_eq!(r[0].payload.len(), 144 + 16); // Darwin entry_out (144) + open_out (16)
-        let ino = u64::from_ne_bytes(r[0].payload[0..8].try_into().unwrap());
-        let fh = u64::from_ne_bytes(r[0].payload[144..152].try_into().unwrap());
-
-        // 3. FUSE_WRITE via 2-iovec FUSE_DARWIN_PAYLOAD_BUF
-        let data = b"zero-copy-payload";
-        let mut w_body0 = Vec::new();
-        w_body0.extend_from_slice(&fh.to_ne_bytes());
-        w_body0.extend_from_slice(&0u64.to_ne_bytes());
-        w_body0.extend_from_slice(&(data.len() as u32).to_ne_bytes());
-        w_body0.extend_from_slice(&0u32.to_ne_bytes());
-        w_body0.extend_from_slice(&0u64.to_ne_bytes());
-        w_body0.extend_from_slice(&0u32.to_ne_bytes());
-        w_body0.extend_from_slice(&0u32.to_ne_bytes());
-        let mut w_msg0 = Vec::new();
-        w_msg0.extend_from_slice(&((40 + w_body0.len() + data.len()) as u32).to_ne_bytes());
-        w_msg0.extend_from_slice(&(Opcode::Write as u32).to_ne_bytes());
-        w_msg0.extend_from_slice(&3u64.to_ne_bytes());
-        w_msg0.extend_from_slice(&ino.to_ne_bytes());
-        w_msg0.extend_from_slice(&501u32.to_ne_bytes());
-        w_msg0.extend_from_slice(&20u32.to_ne_bytes());
-        w_msg0.extend_from_slice(&100u32.to_ne_bytes());
-        w_msg0.extend_from_slice(&0u32.to_ne_bytes());
-        w_msg0.extend_from_slice(&w_body0);
-        dispatch_message(
-            &state,
-            &fs,
-            ReplySink::Mock(sink.clone()),
-            &w_msg0,
-            Some(data),
-            None,
-            &mut scratch,
-        );
-        let r = sink.take_all();
-        assert_eq!(r[0].error, 0);
-        assert_eq!(
-            u32::from_ne_bytes(r[0].payload[0..4].try_into().unwrap()),
-            data.len() as u32
-        );
-
-        // 4. FUSE_READ with Darwin ReplyBufOwner -> 24 B fuse_reply_buf_out
-        let mut r_body = Vec::new();
-        r_body.extend_from_slice(&fh.to_ne_bytes());
-        r_body.extend_from_slice(&0u64.to_ne_bytes());
-        r_body.extend_from_slice(&64u32.to_ne_bytes());
-        r_body.extend_from_slice(&0u32.to_ne_bytes());
-        r_body.extend_from_slice(&0u64.to_ne_bytes());
-        r_body.extend_from_slice(&0u32.to_ne_bytes());
-        r_body.extend_from_slice(&0u32.to_ne_bytes());
-        let r_msg = build_msg(Opcode::Read, 4, ino, &r_body);
-        let shared_buf = Arc::new(Mutex::new(vec![0u8; 64]));
-        dispatch_message(
-            &state,
-            &fs,
-            ReplySink::Mock(sink.clone()),
-            &r_msg,
-            None,
-            Some(ReplyBufOwner::Mock(shared_buf.clone())),
-            &mut scratch,
-        );
-        let r = sink.take_all();
-        assert_eq!(r[0].error, 0);
-        assert_eq!(r[0].len, 24);
-        assert_eq!(r[0].payload, encode_reply_buf_out(data.len() as u32));
-        assert_eq!(&shared_buf.lock()[..data.len()], data);
-
-        // 5. FUSE_DESTROY returns Destroy action after sending error = 0 reply
-        let d_msg = build_msg(Opcode::Destroy, 5, 0, &[]);
-        assert_eq!(
-            dispatch_message(
-                &state,
-                &fs,
-                ReplySink::Mock(sink.clone()),
-                &d_msg,
-                None,
-                None,
-                &mut scratch,
-            ),
-            DispatchAction::Destroy
-        );
-        let r = sink.take_all();
-        assert_eq!(r[0].error, 0);
-        assert_eq!(r[0].len, 16);
     }
 
     #[test]

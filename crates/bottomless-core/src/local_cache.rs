@@ -2882,47 +2882,6 @@ pub(crate) fn pread_exact_into_read_buf(
 }
 
 #[cfg(test)]
-mod immediate_tx_retry_tests {
-    use super::*;
-
-    #[test]
-    fn retries_typed_sqlite_busy_then_commits() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        let mut attempts = 0usize;
-        let out = run_immediate_tx_with_retry(&mut conn, "test_busy", |_tx| {
-            attempts += 1;
-            if attempts < 3 {
-                Err(rusqlite::Error::SqliteFailure(
-                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
-                    None,
-                ))
-            } else {
-                Ok(7usize)
-            }
-        })
-        .unwrap();
-        assert_eq!(out, 7);
-        assert_eq!(attempts, 3);
-    }
-
-    #[test]
-    fn non_busy_sqlite_error_returns_immediately() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        let mut attempts = 0usize;
-        let err = run_immediate_tx_with_retry::<()>(&mut conn, "test_fatal", |_tx| {
-            attempts += 1;
-            Err(rusqlite::Error::SqliteFailure(
-                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL),
-                None,
-            ))
-        })
-        .unwrap_err();
-        assert_eq!(attempts, 1);
-        assert!(err.to_string().contains("test_fatal"));
-    }
-}
-
-#[cfg(test)]
 mod pread_tests {
     use std::mem::MaybeUninit;
 

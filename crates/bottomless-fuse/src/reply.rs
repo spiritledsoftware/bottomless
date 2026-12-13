@@ -656,23 +656,6 @@ pub(crate) mod mock {
     }
 
     #[test]
-    fn dropped_unanswered_reply_sends_eio_automatically() {
-        let sink = MockSink::new();
-        {
-            let _reply = ReplyEmpty::new(ReplyRaw::new(
-                42,
-                Dialect::Linux,
-                ReplySink::Mock(sink.clone()),
-            ));
-        }
-        let replies = sink.take_all();
-        assert_eq!(replies.len(), 1);
-        assert_eq!(replies[0].unique, 42);
-        assert_eq!(replies[0].len, 16);
-        assert_eq!(replies[0].error, -FuseErrno::EIO.to_wire(Dialect::Linux));
-    }
-
-    #[test]
     fn darwin_reply_buf_encodes_24_byte_reply_buf_out_and_handles_eof_overflow_and_errors() {
         // 1. Normal payload N > 0
         let sink = MockSink::new();

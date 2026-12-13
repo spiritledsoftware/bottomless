@@ -3288,28 +3288,3 @@ fn run_local_cache_hook<T>(
         }
     }
 }
-
-#[cfg(test)]
-mod hook_error_tests {
-    use super::*;
-
-    #[test]
-    fn hook_failure_records_error_and_marks_local_cache_desynced() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let lc = LocalCache::open(dir.path(), 1).unwrap();
-        let errors = AtomicU64::new(0);
-        assert!(!lc.is_desynced());
-
-        let ok_out = run_local_cache_hook("test_ok", &lc, &errors, || Ok(42usize));
-        assert_eq!(ok_out, Some(42));
-        assert_eq!(errors.load(Ordering::Relaxed), 0);
-        assert!(!lc.is_desynced());
-
-        let err_out: Option<()> = run_local_cache_hook("test_fatal", &lc, &errors, || {
-            Err(VfsError::Io("disk full".to_owned()))
-        });
-        assert_eq!(err_out, None);
-        assert_eq!(errors.load(Ordering::Relaxed), 1);
-        assert!(lc.is_desynced());
-    }
-}

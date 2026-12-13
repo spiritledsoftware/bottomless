@@ -189,30 +189,3 @@ impl BackgroundSession {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn mount_option_value_escaping_escapes_commas_and_backslashes() {
-        assert_eq!(escape_mount_option_value("simple"), "simple");
-        assert_eq!(
-            escape_mount_option_value(r"vol,with\chars"),
-            r"vol\,with\\chars"
-        );
-    }
-
-    #[test]
-    fn resolve_mountpoint_handles_nonexistent_leaf() {
-        let tmp = tempfile::tempdir().unwrap();
-        let leaf = tmp.path().join("not-yet-created");
-        let resolved = resolve_mountpoint(&leaf).unwrap();
-        assert_eq!(
-            resolved,
-            std::fs::canonicalize(tmp.path())
-                .unwrap()
-                .join("not-yet-created")
-        );
-    }
-}

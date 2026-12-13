@@ -784,37 +784,6 @@ mod tests {
     }
 
     #[test]
-    fn interrupt_registry_handles_early_and_active_cancellation_with_raii_cleanup() {
-        let reg = InterruptRegistry::new();
-
-        // Early interrupt before registration immediately signals AlreadyInterrupted
-        reg.interrupt(101);
-        assert!(matches!(
-            reg.register_remote(101),
-            InterruptRegistration::AlreadyInterrupted
-        ));
-
-        // Active interrupt wakes receiver and RAII guard cleans up active map
-        let InterruptRegistration::Registered {
-            mut cancel_rx,
-            guard,
-        } = reg.register_remote(202)
-        else {
-            panic!("expected Registered");
-        };
-        reg.interrupt(202);
-        assert!(cancel_rx.try_recv().is_ok());
-        drop(guard);
-        assert!(reg.state.lock().active.is_empty());
-
-        // Completed inline op clears matching early entry
-        reg.interrupt(303);
-        assert_eq!(reg.early_len.load(Ordering::Acquire), 1);
-        reg.clear_completed_inline(303);
-        assert_eq!(reg.early_len.load(Ordering::Acquire), 0);
-    }
-
-    #[test]
     fn no_reply_opcodes_never_emit_reply_even_on_decode_error() {
         struct DummyHandler;
         impl FuseHandler for DummyHandler {

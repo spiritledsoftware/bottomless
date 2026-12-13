@@ -3,6 +3,9 @@
 //! and `meta.db` / `local.db` / `SpaceManager` / `Evictor` stay strictly consistent under
 //! concurrent `Pin`, `Unpin`, `Packer::flush`, and `LeaseManager` writes.
 
+use std::collections::HashSet;
+use std::fs;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -17,7 +20,7 @@ use bottomless_core::manifest::LeaseRecord;
 use bottomless_core::packer::{Packer, PackerConfig};
 use bottomless_core::remote::{OpenDalRemoteStore, RemoteStore};
 use bottomless_core::replicator::{Replicator, ReplicatorConfig};
-use bottomless_core::space_manager::SpaceManagerConfig;
+use bottomless_core::space_manager::{SpaceManager, SpaceManagerConfig};
 use bottomless_core::vfs::{CasePolicy, InodeId, OpenFlags, PrincipalId, ROOT_INODE, Vfs};
 use rusqlite::params;
 use tempfile::TempDir;
@@ -620,4 +623,202 @@ async fn desynced_local_cache_blocks_eviction_and_reconciles_on_remount() {
     assert_eq!(sm2.dirty_bytes(), db_dirty);
     assert_eq!(db_unpinned, 0);
     assert!(db_pinned > 0);
+}
+
+fn setup_local_cache() -> (TempDir, Arc<LocalCache>, Arc<SpaceManager>, i64) {
+    let dir = TempDir::new().unwrap();
+    let data_dir = dir.path().to_path_buf();
+    let clock = Arc::new(SystemClock::new());
+    let now_ns = clock.now_ns();
+    init_local_db(&data_dir.join("local.db"), Uuid::new_v4(), now_ns).unwrap();
+    let local_cache = Arc::new(LocalCache::open(&data_dir, now_ns).unwrap());
+    let sm = Arc::new(
+        SpaceManager::from_local_cache(
+            &local_cache,
+            clock,
+            SpaceManagerConfig {
+                cache_max_bytes: 64 * 1024 * 1024,
+                host_free_floor_bytes: 0,
+                host_free_bytes_override: None,
+            },
+        )
+        .unwrap(),
+    );
+    local_cache.attach_space_manager(sm.clone());
+    (dir, local_cache, sm, now_ns)
+}
+
+fn count_tmp_entries(data_dir: &Path) -> usize {
+    fs::read_dir(data_dir.join("tmp"))
+        .unwrap()
+        .flatten()
+        .count()
+}
+
+fn collect_on_disk_chunk_ids(data_dir: &Path) -> HashSet<ChunkId> {
+    let mut out = HashSet::new();
+    let chunks_dir = data_dir.join("chunks");
+    if let Ok(buckets) = fs::read_dir(&chunks_dir) {
+        for bucket in buckets.flatten() {
+            let bp = bucket.path();
+            if !bp.is_dir() {
+                continue;
+            }
+            if let Ok(files) = fs::read_dir(&bp) {
+                for entry in files.flatten() {
+                    let path = entry.path();
+                    if !path.is_file() {
+                        continue;
+                    }
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    let bytes = hex::decode(&name).expect("valid chunk hex filename");
+                    let arr: [u8; 32] = bytes.try_into().expect("32-byte chunk id");
+                    out.insert(ChunkId::from_bytes(arr));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn collect_db_chunk_ids(data_dir: &Path) -> HashSet<ChunkId> {
+    let conn = open_local_db(&data_dir.join("local.db")).unwrap();
+    let mut stmt = conn.prepare("SELECT chunk_id FROM local_chunks").unwrap();
+    let mut rows = stmt.query([]).unwrap();
+    let mut out = HashSet::new();
+    while let Some(r) = rows.next().unwrap() {
+        let raw_id: Vec<u8> = r.get(0).unwrap();
+        let arr: [u8; 32] = raw_id.try_into().unwrap();
+        out.insert(ChunkId::from_bytes(arr));
+    }
+    out
+}
+
+#[test]
+fn concurrent_hydration_pin_sync_and_eviction_preserves_disk_db_and_space_invariants() {
+    let (dir, local_cache, sm, now_ns) = setup_local_cache();
+    let stop = Arc::new(AtomicBool::new(false));
+
+    let all_chunks: Vec<(ChunkId, Arc<[u8]>)> = (0u8..48)
+        .map(|i| {
+            let cid = ChunkId::from_bytes([i.wrapping_add(1); 32]);
+            let data: Arc<[u8]> = Arc::from(vec![i; 4096]);
+            (cid, data)
+        })
+        .collect();
+
+    // Thread 1: continuously bump `pin_sync_gen` via `sync_chunk_pin_states`.
+    let pin_thread = {
+        let lc = local_cache.clone();
+        let stop = stop.clone();
+        let cids: Vec<ChunkId> = all_chunks.iter().map(|(c, _)| *c).collect();
+        std::thread::spawn(move || {
+            let mut tick = 0usize;
+            while !stop.load(Ordering::Relaxed) {
+                let slice = &cids[(tick % 6) * 8..((tick % 6) + 1) * 8];
+                if tick.is_multiple_of(2) {
+                    lc.sync_chunk_pin_states(slice, &[]).unwrap();
+                } else {
+                    lc.sync_chunk_pin_states(&[], slice).unwrap();
+                }
+                tick += 1;
+            }
+        })
+    };
+
+    // Thread 2: continuously evict Clean, unpinned Chunks.
+    let evict_thread = {
+        let lc = local_cache.clone();
+        let stop = stop.clone();
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                let candidates = lc.list_eviction_candidates(16).unwrap();
+                for (cid, _) in candidates {
+                    let _ = lc.evict_clean_chunk(&cid).unwrap();
+                }
+                std::thread::yield_now();
+            }
+        })
+    };
+
+    // Thread 3: hammer single `write_clean_chunk_if_pin_gen_matches` with racing gens.
+    let single_writer = {
+        let lc = local_cache.clone();
+        let chunks = all_chunks[..24].to_vec();
+        std::thread::spawn(move || {
+            for round in 0..120usize {
+                let (cid, data) = &chunks[round % chunks.len()];
+                let observed_gen = lc.pin_sync_gen().unwrap();
+                let target_gen = if round.is_multiple_of(3) {
+                    // Deliberately pass a stale gen on every 3rd call to exercise aborts.
+                    observed_gen.saturating_sub(1)
+                } else {
+                    observed_gen
+                };
+                let _ = lc
+                    .write_clean_chunk_if_pin_gen_matches(
+                        *cid,
+                        data,
+                        round.is_multiple_of(4),
+                        target_gen,
+                        now_ns + round as i64,
+                    )
+                    .unwrap();
+            }
+        })
+    };
+
+    // Thread 4: hammer batched `write_clean_chunks_batch_if_pin_gen_matches` (both small & parallel).
+    let batch_writer = {
+        let lc = local_cache.clone();
+        let chunks = all_chunks[24..].to_vec();
+        std::thread::spawn(move || {
+            for round in 0..80usize {
+                let batch_len = if round.is_multiple_of(2) { 10 } else { 4 };
+                let start = (round * 3) % (chunks.len() - batch_len);
+                let batch: Vec<(ChunkId, Arc<[u8]>, bool)> = chunks[start..start + batch_len]
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, (cid, data))| (*cid, data.clone(), (round + idx).is_multiple_of(3)))
+                    .collect();
+                let observed_gen = lc.pin_sync_gen().unwrap();
+                let target_gen = if round.is_multiple_of(3) {
+                    observed_gen.saturating_sub(1)
+                } else {
+                    observed_gen
+                };
+                let _ = lc
+                    .write_clean_chunks_batch_if_pin_gen_matches(
+                        &batch,
+                        Some(target_gen),
+                        now_ns + round as i64,
+                    )
+                    .unwrap();
+            }
+        })
+    };
+
+    single_writer.join().unwrap();
+    batch_writer.join().unwrap();
+    stop.store(true, Ordering::Relaxed);
+    pin_thread.join().unwrap();
+    evict_thread.join().unwrap();
+
+    // Verify invariants once all concurrent writers/evictors have stopped:
+    // 1. Every finalized Chunk file on disk has a matching `local_chunks` row (and vice versa).
+    let on_disk = collect_on_disk_chunk_ids(dir.path());
+    let in_db = collect_db_chunk_ids(dir.path());
+    assert_eq!(
+        on_disk, in_db,
+        "on-disk Chunk files and local_chunks rows must match exactly (no untracked orphans)"
+    );
+
+    // 2. No leaked temp files in tmp/.
+    assert_eq!(count_tmp_entries(dir.path()), 0, "tmp/ must be empty");
+
+    // 3. SpaceManager counters match local.db totals exactly.
+    let (clean_unpinned, clean_pinned, dirty) = local_cache.local_chunk_byte_totals().unwrap();
+    assert_eq!(sm.clean_unpinned_bytes(), clean_unpinned);
+    assert_eq!(sm.clean_pinned_bytes(), clean_pinned);
+    assert_eq!(sm.dirty_bytes(), dirty);
 }

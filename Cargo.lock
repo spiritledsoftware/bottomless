@@ -442,7 +442,6 @@ dependencies = [
 name = "bottomless-cli"
 version = "0.2.0"
 dependencies = [
- "async-trait",
  "blake3",
  "bottomless-core",
  "bottomless-fuse",
@@ -450,17 +449,13 @@ dependencies = [
  "flate2",
  "hex",
  "libc",
- "parking_lot",
  "reqwest",
- "rusqlite",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tar",
  "tempfile",
  "tokio",
- "toml",
- "url",
  "zeroize",
 ]
 
