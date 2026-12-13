@@ -7,7 +7,7 @@ import { isProdSite, PROD_URL, REPO_URL } from "../lib/site";
 const isProd = isProdSite(Astro.site);
 const title = "bottomless: Local speed. Bottomless disk.";
 const description =
-  "Mount an encrypted POSIX Volume backed by S3, Cloudflare R2, Backblaze B2, or Google Drive while SQLite metadata stays on local NVMe.";
+  "Mount an encrypted POSIX Volume backed by S3, Cloudflare R2, Backblaze B2, or Google Drive. SQLite metadata stays on local NVMe so git, builds, and IDEs stay fast while your local cache stays capped.";
 
 const installSkillPath = "/install-bottomless/SKILL.md";
 const installSkillUrl = `${PROD_URL}${installSkillPath}`;
@@ -53,9 +53,9 @@ const traceTabs = [
     lines: [
       "$ cd ~/work/service && cargo build && rm -rf target",
       "vfs     1,842 build files staged locally in work/<inode>.dat",
-      "sealer  2-5s debounce active; unlinked files skipped before FastCDC",
+      "sealer  2-5s debounce active, unlinked files skipped before FastCDC",
       "packer  0 Dirty Chunks promoted, 0 remote Pack PUTs issued",
-      "meta.db git status: 4.1 ms via 64-shard hot cache (0 network calls)",
+      "meta.db git status: served from 64-shard hot cache (0 network calls)",
     ],
   },
   {
@@ -81,7 +81,7 @@ const traceTabs = [
       "lease   Host B writes meta/leases/000005_<holder_b>.json.enc",
       "lease   Host A reconnects -> verify_lease() detects epoch 000005",
       "fence   Host A sets lease_fenced = 1, halts uploads and deletes",
-      "mount   Host A switches to local read-only (EROFS); edits readable",
+      "mount   Host A switches to local read-only (EROFS), local edits stay readable",
     ],
   },
 ] as const;
@@ -96,7 +96,7 @@ const strata = [
   {
     step: "2",
     title: "Bound local disk with Pins and LRU eviction",
-    body: "A dual-guard budget enforces both a cache ceiling and a host free-space floor. Cold Chunks Evict automatically via LRU while inode-anchored Pins keep active project subtrees local across renames and hardlinks.",
+    body: "A dual-guard budget enforces both a cache ceiling and a host free-space floor. Cold Chunks Evict automatically via LRU while inode-anchored Pins keep active project subtrees local across renames and hardlinks. Because the Local Cache is content-addressed, identical node_modules and Cargo Chunks across repos are stored once on your SSD.",
     detail: "128 MiB RAM Chunk cache + dual-guard LRU Evict + inode Pins",
   },
   {
@@ -125,7 +125,7 @@ const providers = [
   {
     scheme: "gdrive://",
     name: "Google Drive",
-    summary: "24 MiB Pack target, direct Drive v3 client, OAuth2 PKCE, two-lane AIMD limiter.",
+    summary: "24 MiB Pack target, direct Drive v3 client, OAuth2 PKCE, and two-lane AIMD rate limiting so multi-TB Google One storage works without per-file API throttling.",
     cmd: "bottomless auth gdrive --volume personal && bottomless init --name personal --remote gdrive://bottomless-personal",
     href: "/docs/storage/google-drive/",
   },
@@ -314,7 +314,9 @@ const jsonLd = {
         <div class="shell hero-inner">
           <h1 class="hero-display">Local speed. Bottomless disk.</h1>
           <p class="hero-lead">
-            Mount an encrypted POSIX Volume backed by S3, R2, B2, or Google Drive while SQLite metadata stays on local NVMe.
+            Mount an encrypted POSIX Volume backed by S3, R2, B2, or Google Drive. SQLite metadata
+            stays on local NVMe so git, builds, and IDEs stay fast while your local cache stays
+            capped.
           </p>
 
           <div class="install-switcher" data-switcher="hero">
@@ -396,7 +398,7 @@ const jsonLd = {
       <section class="band band-rule">
         <div class="shell split-editorial">
           <div class="editorial-copy">
-            <h2>Built for active code trees, not cold file sync</h2>
+            <h2>Keep git, cargo, and IDEs at local NVMe speed</h2>
             <p>
               Cloud mounts slow down compilers, git, and IDEs because every <code>stat</code> and{" "}
               <code>readdir</code> crosses the network. Bottomless keeps your entire namespace in
@@ -483,8 +485,9 @@ const jsonLd = {
           <div class="band-head">
             <h2>Bring your own object storage</h2>
             <p>
-              Zero vendor control plane and zero secrets in <code>config.toml</code>. Keys stay in
-              your OS keychain or Argon2id keyfile while remote storage holds only encrypted objects.
+              Bottomless talks straight to your own S3 bucket, Google Drive account, or NAS with no
+              intermediary server. Keys stay in your OS keychain or Argon2id keyfile (never in{" "}
+              <code>config.toml</code>), and remote storage sees only encrypted objects.
             </p>
           </div>
 
@@ -624,6 +627,7 @@ const jsonLd = {
 
           <div class="closing-cta-wrap">
             <a href="/docs/quickstart/" class="cta-primary">Open the Quickstart</a>
+            <a href={REPO_URL} class="cta-secondary" rel="noopener noreferrer">View on GitHub</a>
           </div>
         </div>
       </section>
@@ -1577,6 +1581,11 @@ const jsonLd = {
 
       .closing-cta-wrap {
         margin-top: 1.75rem;
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: center;
+        gap: 0.85rem;
       }
 
       .cta-primary {
@@ -1597,6 +1606,27 @@ const jsonLd = {
       .cta-primary:hover {
         background: #85caff;
         color: #04101c;
+      }
+
+      .cta-secondary {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        min-height: 44px;
+        padding: 0.72rem 1.45rem;
+        border-radius: var(--radius-md);
+        border: 1px solid var(--bm-field-rule);
+        background: transparent;
+        color: var(--bm-field-ink);
+        font-size: var(--text-body);
+        font-weight: 600;
+        text-decoration: none;
+        transition: border-color var(--dur-fast) ease, color var(--dur-fast) ease;
+      }
+
+      .cta-secondary:hover {
+        border-color: var(--bm-field-accent);
+        color: var(--bm-field-accent);
       }
 
       /* ─── Footer ─── */

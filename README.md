@@ -1,8 +1,15 @@
 # bottomless
 
-Local-first, object-storage-backed virtual filesystem for developer workstations.
+Local-first, encrypted, object-storage-backed virtual filesystem for macOS and Linux developer workstations.
 
-Mount an encrypted, POSIX-compliant **Volume** backed by S3, Cloudflare R2, Backblaze B2, MinIO, or Google Drive. Metadata and small files live locally in SQLite for NVMe-speed `git`, `cargo`, and IDE operations, while larger files are split with FastCDC, compressed with Zstd, encrypted client-side with XChaCha20-Poly1305, and packed into immutable `.bpack` **Packs** under a bounded **Local Cache**.
+Mount a POSIX **Volume** backed by S3, Cloudflare R2, Backblaze B2, MinIO, Google Drive, or a local NAS without giving up local NVMe metadata speed or filling your laptop SSD. `meta.db` (SQLite WAL) and `<= 4 KiB` **Inline Payloads** stay local behind a 64-shard hot cache, while larger files split with FastCDC, compress with Zstd, encrypt client-side with XChaCha20-Poly1305, and coalesce into immutable `.bpack` **Packs** under a bounded **Local Cache**.
+
+- **NVMe metadata speed:** `stat`, `readdir`, symlinks, xattrs, and `<= 4 KiB` **Inline Payloads** never cross the network.
+- **Zero remote churn on temp builds:** Open writes stage locally behind a 2-5s debounce and 10s Packer quiet window, so an ephemeral `cargo build && rm -rf target` issues 0 remote **Pack** PUTs.
+- **Bounded, deduplicated Local Cache:** Dual-guard LRU **Evict** enforces both a cache cap and a host free-space floor, inode-anchored **Pins** keep active repos local across renames, and content-addressed **Chunks** deduplicate across repos on both SSD and remote storage.
+- **Zero-knowledge & offline-first:** Remote storage never sees plaintext bytes, filenames, directory trees, or plain content hashes. Local `fsync` works offline, cold **Hydrate** misses fail in `< 1 ms` with `EIO`, and a monotonic **Lease** fences stale hosts into local read-only (`EROFS`).
+
+**Current status (`v0.1.1`):** Single-writer per **Volume** by design (see [ADR-0001](docs/adr/0001-single-host-local-first-fencing-lease.md)). Supports macOS `26.4+`/`27+` (`macFUSE 5.5+` FSKit, plus an in-tree native macOS 27 FSKit V3 `.appex`) and unprivileged Linux FUSE3. Windows seams (`Vfs`, `KeyStore`, `RemoteStore`) are in-tree and tracked for a future release.
 
 Documentation: **[bottomless.spiritledsoftware.com](https://bottomless.spiritledsoftware.com)**
 
@@ -66,7 +73,7 @@ bottomless init \
   --s3-region auto
 ```
 
-Save the printed `bkey1...` recovery key in your password manager — it is the only way to recover the **Volume** on a new machine.
+Save the printed `bkey1...` recovery key in your password manager. It is the only way to recover the **Volume** on a new machine.
 
 Mount it as a background daemon:
 
@@ -103,9 +110,9 @@ BOTTOMLESS_RECOVERY_KEY="bkey1..." bottomless restore \
 | Layer | Design |
 | --- | --- |
 | **Local metadata** | Split SQLite WAL databases (`meta.db` replicated, `local.db` host-local) fronted by a 64-shard in-memory hot cache and group-commit writer. |
-| **Hybrid storage** | Files `<= 4 KiB` live as **Inline Payloads** in `meta.db`; larger files are content-addressed with FastCDC (`128 KiB–2 MiB`), compressed with Zstd, and coalesced into `.bpack` **Packs**. |
+| **Hybrid storage** | Files `<= 4 KiB` live as **Inline Payloads** in `meta.db`; larger files are content-addressed with FastCDC (`128 KiB` to `2 MiB`), compressed with Zstd, and coalesced into `.bpack` **Packs**. |
 | **Client-side encryption** | Day-one `XChaCha20-Poly1305` with contextual AAD and keyed BLAKE3 `ChunkId` derivation. Remote storage never sees plaintext bytes, filenames, or directory trees. |
-| **Bounded Local Cache** | Dual-guard budget (cache cap + host free-space floor) with 64-shard `128 MiB` RAM `Chunk` cache, FD cache, LRU **Evict**, and inode-anchored **Pin** refcounting. |
+| **Bounded Local Cache** | Dual-guard budget (cache cap + host free-space floor) with 64-shard `128 MiB` RAM `Chunk` cache, content-addressed cross-repo SSD deduplication, FD cache, LRU **Evict**, and inode-anchored **Pin** refcounting. |
 | **Single-writer Lease** | Monotonic fencing epochs (`meta/leases/`) prevent split-brain writes and guard every remote `DELETE` during 6-step **Pack** compaction and orphan sweeps. |
 | **Offline-first** | Local reads/writes and `fsync` stay fast while offline; a transport-only circuit breaker fails uncached remote **Hydrate** misses immediately and resumes `.bwal`/`.bsnap` replication on reconnect. |
 | **Daemon & services** | `bottomless mount --daemon` plus `bottomless service template` generating ready-to-install `launchd` (macOS) and `systemd --user` (Linux) definitions. |
