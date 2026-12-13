@@ -31,6 +31,14 @@ Local-first, object-storage-backed virtual filesystem in Rust for macOS and Linu
 - **SQLite `checkpoint_guard` barrier:** `MetaStore::checkpoint_truncate_quiesced()` acquires an exclusive `RwLock` across `ReadPool` on the dedicated writer thread before `PRAGMA wal_checkpoint(TRUNCATE)` and strictly asserts `busy == 0 && log == checkpointed`; `needs_full_snapshot = 1` is always persisted to `local.db` (`synchronous = FULL`) before touching `meta.db-wal` and cleared only after `.manifest.json.enc` lands remotely.
 - **Daemon mode, service templates, E2E & benchmarks:** `bottomless mount --daemon` (detached `setsid` re-exec via `--daemon-child` with `0700`/`0600` log and IPC readiness polling), `bottomless service template` + `contrib/{launchd,systemd}/`, `crates/bottomless-cli/tests/developer_e2e.rs`, `crates/bottomless-core/benches/core_benchmarks.rs`, and `scripts/bench_fuse.sh`.
 
+## Testing
+
+Every test must earn its keep — **when in doubt, throw it out.**
+
+- **Write tests only for high-risk invariants:** security/crypto/AEAD/checksum boundaries, silent data loss or corruption, crash recovery, Lease fencing, concurrency races, unsafe/FFI/binary-wire ABI layouts, and real end-to-end flows.
+- **Test through real seams:** exercise real SQLite/VFS/wire/OS boundaries rather than hand-rolled mock HTTP servers, stub transports, or white-box assertions on internal helpers and data structures.
+- **Skip low-value coverage:** leave out tests for constants, getters, defaults, error-mapping match tables, flag/option/CLI/template string formatting, third-party crate guarantees, tunable heuristics, and narrow cases already subsumed by an integration or E2E test.
+
 ## Agent skills
 
 ### Issue tracker
