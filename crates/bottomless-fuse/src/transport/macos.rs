@@ -2,6 +2,7 @@
 
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::io;
+use std::mem::MaybeUninit;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
@@ -231,8 +232,11 @@ impl MacOsReplyBuf {
         self.cap
     }
 
-    /// Zero-initialize and borrow `&mut [u8]` of exact length `len` if `len <= self.cap`.
-    pub(crate) fn zeroed_slice_mut(&mut self, len: usize) -> Option<&mut [u8]> {
+    /// Borrow `&mut [MaybeUninit<u8>]` of exact length `len` if `len <= self.cap`.
+    ///
+    /// Avoids pre-zeroing the transport reply buffer before `Vfs::try_read_inline_into`
+    /// populates `0..n`.
+    pub(crate) fn uninit_slice_mut(&mut self, len: usize) -> Option<&mut [MaybeUninit<u8>]> {
         if len > self.cap {
             return None;
         }
@@ -240,11 +244,13 @@ impl MacOsReplyBuf {
             return Some(&mut []);
         }
         // SAFETY: `self.ptr` is non-null and valid for `self.cap >= len` writable bytes
-        // exclusively owned by `&mut self`. Zero-initializing before creating `&mut [u8]`
-        // guarantees initialized memory under Rust 2024 even if `MFMount` hands out uninit pages.
+        // exclusively owned by `&mut self`; `MaybeUninit<u8>` imposes no initialization
+        // requirement on the underlying `MFMount` reply buffer pages.
         unsafe {
-            std::ptr::write_bytes(self.ptr.as_ptr(), 0, len);
-            Some(std::slice::from_raw_parts_mut(self.ptr.as_ptr(), len))
+            Some(std::slice::from_raw_parts_mut(
+                self.ptr.as_ptr().cast::<MaybeUninit<u8>>(),
+                len,
+            ))
         }
     }
 

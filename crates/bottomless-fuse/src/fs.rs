@@ -818,13 +818,16 @@ impl FuseHandler for BottomlessFs {
         // scratch slice (Linux) via `Vfs::try_read_inline_into`. Only cold `Hydrate` misses
         // move `ReplyRead` onto `remote_rt` with `FUSE_INTERRUPT` cancellation support.
         let vfs_fh = VfsFileHandle(read_in.fh);
-        let inline_res = {
-            let target = reply.inline_buf(read_in.size, scratch);
-            self.vfs
-                .try_read_inline_into(vfs_fh, read_in.offset, target)
+        let (inline_res, filled) = {
+            let mut target = reply.inline_buf(read_in.size, scratch);
+            let res = self
+                .vfs
+                .try_read_inline_into(vfs_fh, read_in.offset, &mut target);
+            (res, target.filled().len())
         };
         match inline_res {
-            Ok(ReadIntoOutcome::Ready(n)) => reply.finish_inline(n, scratch),
+            Ok(ReadIntoOutcome::Ready(n)) if n <= filled => reply.finish_inline(n, scratch),
+            Ok(ReadIntoOutcome::Ready(_)) => reply.error(FuseErrno::EIO),
             Ok(ReadIntoOutcome::NeedsHydrate(missing_chunks)) => {
                 let unique = reply.unique();
                 match interrupts.register_remote(unique) {
@@ -1687,6 +1690,22 @@ mod tests {
                     [1u8; 32],
                 )]))
             }
+            fn try_read_inline_into(
+                &self,
+                fh: VfsFileHandle,
+                _offset: u64,
+                buf: &mut bottomless_core::vfs::ReadBuf<'_>,
+            ) -> Result<ReadIntoOutcome, VfsError> {
+                // Sentinel fh == 99 simulates a buggy safe Vfs impl overreporting Ready(n)
+                // beyond ReadBuf::filled().len().
+                if fh.0 == 99 {
+                    buf.put_slice(b"ok");
+                    return Ok(ReadIntoOutcome::Ready(16));
+                }
+                Ok(ReadIntoOutcome::NeedsHydrate(vec![ChunkId::from_bytes(
+                    [1u8; 32],
+                )]))
+            }
             fn read_cold_async(
                 &self,
                 _: VfsFileHandle,
@@ -1843,6 +1862,34 @@ mod tests {
         assert_eq!(replies.len(), 1);
         assert_eq!(replies[0].unique, 77);
         assert_eq!(replies[0].error, -FuseErrno::EINTR.to_wire(Dialect::Linux));
+
+        // Verify ReadBuf initialization watermark enforcement across safe `dyn Vfs`:
+        // fh == 99 writes only 2 bytes into ReadBuf but reports Ready(16) -> must reply -EIO.
+        let mut over_body = Vec::new();
+        over_body.extend_from_slice(&99u64.to_ne_bytes()); // fh
+        over_body.extend_from_slice(&0u64.to_ne_bytes()); // offset
+        over_body.extend_from_slice(&64u32.to_ne_bytes()); // size
+        over_body.extend_from_slice(&0u32.to_ne_bytes());
+        over_body.extend_from_slice(&0u64.to_ne_bytes());
+        over_body.extend_from_slice(&0u32.to_ne_bytes());
+        over_body.extend_from_slice(&0u32.to_ne_bytes());
+        let over_msg = build_msg(Opcode::Read, 79, 2, &over_body);
+        dispatch_message(
+            &state,
+            &fs,
+            ReplySink::Mock(sink.clone()),
+            &over_msg,
+            None,
+            None,
+            &mut scratch,
+        );
+        let over_replies = sink.take_all();
+        assert_eq!(over_replies.len(), 1);
+        assert_eq!(over_replies[0].unique, 79);
+        assert_eq!(
+            over_replies[0].error,
+            -FuseErrno::EIO.to_wire(Dialect::Linux)
+        );
     }
 
     #[test]
