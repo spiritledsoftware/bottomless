@@ -16,6 +16,9 @@ use bottomless_cli::service::{
     ServicePlatform, ServiceTemplateOptions, render_service_template,
     resolve_embedded_config_dir_from_env,
 };
+use bottomless_cli::upgrade::{
+    DEFAULT_DOWNLOAD_BASE, DEFAULT_LATEST_URL, UpgradeOptions, format_upgrade_report, run_upgrade,
+};
 use bottomless_core::clock::SystemClock;
 use bottomless_core::config::{
     AppConfig, KeyStoreConfig, MountBackend, PlatformPaths, VolumeConfig, resolve_app_group_id,
@@ -100,6 +103,8 @@ enum Commands {
     Service(ServiceArgs),
     /// Diagnose OS support, signing entitlements, FSKit extension status, and FUSE fallback
     Doctor(DoctorArgs),
+    /// Upgrade bottomless to the latest release (or a specific version)
+    Upgrade(UpgradeArgs),
 }
 
 #[derive(Debug, Parser)]
@@ -107,6 +112,41 @@ struct DoctorArgs {
     /// Open macOS System Settings -> File System Extensions
     #[arg(long, default_value_t = false)]
     open_settings: bool,
+}
+
+#[derive(Debug, Parser)]
+struct UpgradeArgs {
+    /// Check whether a newer release is available without modifying anything
+    #[arg(long, default_value_t = false)]
+    check: bool,
+
+    /// Install a specific release version or tag (e.g. v0.1.1 or 0.1.1)
+    #[arg(long, value_name = "TAG")]
+    version: Option<String>,
+
+    /// Reinstall even if already on the target version
+    #[arg(long, default_value_t = false)]
+    force: bool,
+
+    /// Download the prebuilt GitHub Release binary even for Cargo installs
+    #[arg(long, default_value_t = false)]
+    from_release: bool,
+
+    /// Override configuration directory when checking for live mounted Volumes
+    #[arg(long, env = "BOTTOMLESS_CONFIG_DIR")]
+    config_dir: Option<PathBuf>,
+
+    /// Emit machine-readable JSON output
+    #[arg(long, default_value_t = false)]
+    json: bool,
+
+    /// Override latest-release redirect URL (for testing)
+    #[arg(long, hide = true, default_value = DEFAULT_LATEST_URL)]
+    latest_url: String,
+
+    /// Override release download base URL (for testing)
+    #[arg(long, hide = true, default_value = DEFAULT_DOWNLOAD_BASE)]
+    download_base_url: String,
 }
 
 #[derive(Debug, Parser)]
@@ -633,7 +673,31 @@ async fn run(cli: Cli) -> Result<(), String> {
             ServiceCommands::Template(t) => run_service_template(t),
         },
         Commands::Doctor(args) => run_doctor(args.open_settings),
+        Commands::Upgrade(args) => run_upgrade_cmd(args).await,
     }
+}
+
+async fn run_upgrade_cmd(args: UpgradeArgs) -> Result<(), String> {
+    let opts = UpgradeOptions {
+        check_only: args.check,
+        target_version: args.version,
+        force: args.force,
+        from_release: args.from_release,
+        json: args.json,
+        config_dir: args.config_dir,
+        latest_url: args.latest_url,
+        download_base_url: args.download_base_url,
+        ..Default::default()
+    };
+    let report = run_upgrade(&opts).await?;
+    if args.json {
+        let json = serde_json::to_string_pretty(&report)
+            .map_err(|e| format!("failed to serialize upgrade report: {e}"))?;
+        println!("{json}");
+    } else {
+        println!("{}", format_upgrade_report(&report));
+    }
+    Ok(())
 }
 
 fn build_volume_keystore(

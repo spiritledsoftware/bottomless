@@ -45,6 +45,15 @@ brew install spiritledsoftware/tap/bottomless
 cargo install --git https://github.com/spiritledsoftware/bottomless bottomless-cli
 ```
 
+### Upgrading
+
+```sh
+bottomless upgrade          # upgrade to the latest release (delegates to brew / cargo where applicable)
+bottomless upgrade --check  # check if a newer release is available without modifying anything
+```
+
+Pass `--version vX.Y.Z` to install a specific release tag (standalone or Cargo installs; Homebrew tracks the latest tap formula), `--from-release` to replace a Cargo-installed binary directly from a verified GitHub Release tarball, or `--json` for machine-readable output.
+
 ### Platform prerequisites
 
 - **macOS (`26.4+` / `27+`):** Install [macFUSE](https://macfuse.github.io/) `5.5+` (`brew install --cask macfuse`) and enable its File System Extension in **System Settings → General → Login Items & Extensions → File System Extensions**. *(A native macOS 27.0+ FSKit V3 `.appex` host app is also in-tree under `macos/` and `scripts/build-macos-app.sh` for signed Apple Developer builds.)*
