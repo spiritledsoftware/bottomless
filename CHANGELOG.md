@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.2.0](https://github.com/spiritledsoftware/bottomless/compare/v0.1.1...v0.2.0) (2026-12-13)
+
+
+### Features
+
+* **fuse:** replace fuser with in-house FUSE3 and MFMount.framework adapter ([#63](https://github.com/spiritledsoftware/bottomless/issues/63)) ([c108503](https://github.com/spiritledsoftware/bottomless/commit/c10850326882fb7e70e93a27fc1a4d933a17bf7c))
+
+
+### Performance
+
+* **vfs:** eliminate pre-zeroing on inline reads via ReadBuf/MaybeUninit ([#64](https://github.com/spiritledsoftware/bottomless/issues/64)) ([ff6a967](https://github.com/spiritledsoftware/bottomless/commit/ff6a96791e4d5677c4da36c904f6f5398239306c))
+
+
+### Documentation
+
+* add product marketing context and sharpen site/README copy ([ddccae0](https://github.com/spiritledsoftware/bottomless/commit/ddccae07211ebbb47401df4b32380ba7f1d42c65))
+
 ## [0.1.1](https://github.com/spiritledsoftware/bottomless/compare/v0.1.0...v0.1.1) (2026-12-12)
 
 
