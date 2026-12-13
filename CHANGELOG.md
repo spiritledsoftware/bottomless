@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.1](https://github.com/spiritledsoftware/bottomless/compare/v0.3.0...v0.3.1) (2026-12-13)
+
+
+### Documentation
+
+* add testing discipline rule to AGENTS.md ([#68](https://github.com/spiritledsoftware/bottomless/issues/68)) ([8391ab6](https://github.com/spiritledsoftware/bottomless/commit/8391ab6f9d5c3645d81b51f52d84dc99281c5834))
+
 ## [0.3.0](https://github.com/spiritledsoftware/bottomless/compare/v0.2.0...v0.3.0) (2026-12-13)
 
 
