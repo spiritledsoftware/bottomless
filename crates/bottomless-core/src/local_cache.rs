@@ -5,7 +5,6 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::num::NonZeroUsize;
 use std::os::unix::fs::{FileExt, OpenOptionsExt, PermissionsExt};
-#[cfg(target_os = "macos")]
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -18,7 +17,7 @@ use rusqlite::{Connection, ErrorCode, OptionalExtension, TransactionBehavior, pa
 use crate::crypto::ChunkId;
 use crate::db::ensure_local_db;
 use crate::space_manager::SpaceManager;
-use crate::vfs::{InodeId, VfsError};
+use crate::vfs::{InodeId, ReadBuf, VfsError};
 
 /// Number of shards in [`ChunkFdCache`].
 pub const FD_CACHE_SHARDS: usize = 64;
@@ -1544,11 +1543,41 @@ impl LocalCache {
         buf: &mut [u8],
         now_ns: i64,
     ) -> Result<bool, VfsError> {
+        let len = buf.len();
+        let mut rb = ReadBuf::new(buf);
+        self.pread_chunk_with_ref_guard_into(chunk_id, offset, &mut rb, len, now_ns)
+    }
+
+    /// Attempt an inline `pread` of `len` bytes from a cached `Chunk` directly into `buf`
+    /// without requiring `buf`'s unfilled region to be zero-initialized.
+    ///
+    /// - Returns `Ok(true)` if all `len` bytes were appended to `buf` locally (and records
+    ///   coalesced `last_access_ns`).
+    /// - Returns `Ok(false)` if the `Chunk` file is missing from `Local Cache` (`NotFound`),
+    ///   signaling the caller to `Hydrate` it from remote storage.
+    pub fn pread_chunk_with_ref_guard_into(
+        &self,
+        chunk_id: &ChunkId,
+        offset: u64,
+        buf: &mut ReadBuf<'_>,
+        len: usize,
+        now_ns: i64,
+    ) -> Result<bool, VfsError> {
+        if len > buf.remaining() {
+            return Err(VfsError::InvalidArgument(format!(
+                "read length {len} exceeds ReadBuf remaining capacity {}",
+                buf.remaining()
+            )));
+        }
+        if len == 0 {
+            return Ok(true);
+        }
+
         if let Some(cached) = self.data_cache.get(chunk_id) {
             let start = offset as usize;
-            let end = start.saturating_add(buf.len());
+            let end = start.saturating_add(len);
             if end <= cached.len() {
-                buf.copy_from_slice(&cached[start..end]);
+                buf.put_slice(&cached[start..end]);
                 self.record_chunk_access(*chunk_id, now_ns);
                 return Ok(true);
             }
@@ -1568,24 +1597,17 @@ impl LocalCache {
                 )));
             }
         };
-        let mut filled = 0usize;
-        while filled < buf.len() {
-            match file.read_at(&mut buf[filled..], offset + filled as u64) {
-                Ok(0) => {
-                    return Err(VfsError::Io(format!(
-                        "unexpected EOF reading chunk {} at offset {}",
-                        chunk_id.to_hex(),
-                        offset + filled as u64
-                    )));
-                }
-                Ok(n) => filled += n,
-                Err(e) => {
-                    return Err(VfsError::Io(format!(
-                        "read chunk {} failed: {e}",
-                        chunk_id.to_hex()
-                    )));
-                }
+        if let Err(e) = pread_exact_into_read_buf(&file, offset, buf, len) {
+            if e.kind() == io::ErrorKind::UnexpectedEof {
+                return Err(VfsError::Io(format!(
+                    "unexpected EOF reading chunk {} at offset {offset}",
+                    chunk_id.to_hex()
+                )));
             }
+            return Err(VfsError::Io(format!(
+                "read chunk {} failed: {e}",
+                chunk_id.to_hex()
+            )));
         }
         drop(_read_guard);
         self.record_chunk_access(*chunk_id, now_ns);
@@ -2790,6 +2812,74 @@ fn sweep_dir_entries(dir: &Path) -> Result<(), VfsError> {
     Ok(())
 }
 
+/// Read exactly `len` bytes from `file` at `offset` directly into `buf`'s unfilled region
+/// using `pread(2)`, without requiring `buf` to be pre-zeroed.
+pub(crate) fn pread_exact_into_read_buf(
+    file: &File,
+    offset: u64,
+    buf: &mut ReadBuf<'_>,
+    len: usize,
+) -> io::Result<()> {
+    if len > buf.remaining() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "pread length exceeds ReadBuf remaining capacity",
+        ));
+    }
+    let fd = file.as_raw_fd();
+    let mut filled = 0usize;
+    while filled < len {
+        let cur_off = offset
+            .checked_add(filled as u64)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "pread offset overflow"))?;
+        let c_off = libc::off_t::try_from(cur_off)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "pread off_t overflow"))?;
+        // Clamp each single `pread` to `i32::MAX` (macOS rejects `nbyte > INT_MAX` with `EINVAL`).
+        let to_read = (len - filled).min(i32::MAX as usize);
+        let rc = {
+            // SAFETY: `unfilled_mut()` exposes writable `MaybeUninit<u8>` bytes for `buf`;
+            // we only pass initialized bytes written by `libc::pread` and never write uninit
+            // back over previously initialized memory. `to_read <= unfilled.len()`.
+            let unfilled = unsafe { buf.unfilled_mut() };
+            debug_assert!(to_read <= unfilled.len());
+            // SAFETY: `fd` is a valid open file descriptor borrowed from `file`, and
+            // `unfilled.as_mut_ptr()` is valid for `to_read` writable bytes.
+            unsafe {
+                libc::pread(
+                    fd,
+                    unfilled.as_mut_ptr().cast::<libc::c_void>(),
+                    to_read,
+                    c_off,
+                )
+            }
+        };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        if rc == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "unexpected EOF in pread",
+            ));
+        }
+        let n = rc as usize;
+        if n > to_read {
+            return Err(io::Error::other("pread returned more bytes than requested"));
+        }
+        // SAFETY: `libc::pread` initialized the first `n` bytes of `buf`'s unfilled region.
+        unsafe {
+            buf.assume_init(n);
+        }
+        buf.advance(n);
+        filled += n;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod immediate_tx_retry_tests {
     use super::*;
@@ -2828,5 +2918,43 @@ mod immediate_tx_retry_tests {
         .unwrap_err();
         assert_eq!(attempts, 1);
         assert!(err.to_string().contains("test_fatal"));
+    }
+
+    #[test]
+    fn pread_exact_into_read_buf_populates_uninit_and_handles_eof() {
+        use std::mem::MaybeUninit;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("sample.bin");
+        let payload: Vec<u8> = (0..10_000).map(|i| (i % 251) as u8).collect();
+        fs::write(&path, &payload).unwrap();
+        let file = File::open(&path).unwrap();
+
+        // Fill backing storage with a non-zero sentinel wrapped in MaybeUninit to prove
+        // pread writes every requested byte without pre-zeroing and leaves trailing bytes intact.
+        let mut backing = vec![MaybeUninit::new(0xDDu8); 4096];
+        let mut rb = ReadBuf::uninit(&mut backing);
+        pread_exact_into_read_buf(&file, 1234, &mut rb, 3000).unwrap();
+        assert_eq!(rb.filled().len(), 3000);
+        assert_eq!(rb.filled(), &payload[1234..4234]);
+
+        // Zero-length read succeeds without advancing.
+        pread_exact_into_read_buf(&file, 0, &mut rb, 0).unwrap();
+        assert_eq!(rb.filled().len(), 3000);
+        // Trailing bytes beyond 3000 must still hold the untouched 0xDD sentinel.
+        // SAFETY: `backing` was explicitly initialized with `0xDD` above.
+        assert_eq!(unsafe { backing[3000].assume_init() }, 0xDD);
+
+        // Requesting past EOF returns UnexpectedEof.
+        let mut eof_backing = [MaybeUninit::<u8>::uninit(); 64];
+        let mut eof_rb = ReadBuf::uninit(&mut eof_backing);
+        let err = pread_exact_into_read_buf(&file, 9990, &mut eof_rb, 32).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+
+        // Requesting more than remaining capacity returns InvalidInput.
+        let mut small = [MaybeUninit::<u8>::uninit(); 8];
+        let mut small_rb = ReadBuf::uninit(&mut small);
+        let err = pread_exact_into_read_buf(&file, 0, &mut small_rb, 16).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 }

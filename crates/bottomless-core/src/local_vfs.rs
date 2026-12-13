@@ -21,7 +21,7 @@ use crate::crypto::{ChunkId, MasterKey, VolumeKeys};
 use crate::evictor::Evictor;
 use crate::hot_cache::HotCache;
 use crate::hydrate::{HydrateBudgetMode, HydrateError, Hydrator};
-use crate::local_cache::{ChunkSyncMode, LocalCache};
+use crate::local_cache::{ChunkSyncMode, LocalCache, pread_exact_into_read_buf};
 use crate::locks::LockManager;
 use crate::meta_store::{HandleHooks, MetaStore, WriteOp, WriteOutcome};
 use crate::pin::{PinPropagator, spawn_background_pin_hydrate};
@@ -31,9 +31,9 @@ use crate::staging::{SealPlan, StagedFile, StagingTable, compute_sealed_extents_
 use crate::vfs::{
     ByteRangeLock, CasePolicy, DEFAULT_VIRTUAL_CAPACITY_BYTES, DirEntry, DirEntryPlus, FileAttr,
     FileExtent, FileHandle, FlockOp, INLINE_MAX_BYTES, InodeId, LockOwner, NodeKind, OpenFlags,
-    OpenResult, PrincipalId, ReadIntoOutcome, ReadOutcome, SetAttr, StatFs, VFS_BLOCK_SIZE,
-    VFS_MAX_NAME_LEN, Vfs, VfsError, XattrFlags, fold_filename, validate_filename_bytes,
-    validate_xattr_name,
+    OpenResult, PrincipalId, ReadBuf, ReadIntoOutcome, ReadOutcome, SetAttr, StatFs,
+    VFS_BLOCK_SIZE, VFS_MAX_NAME_LEN, Vfs, VfsError, XattrFlags, fold_filename,
+    validate_filename_bytes, validate_xattr_name,
 };
 
 /// Default sealing debounce after the last writable handle closes (`3s`, within DESIGN.md §5 `2–5s`).
@@ -2139,7 +2139,7 @@ impl Vfs for LocalVfs {
         &self,
         fh: FileHandle,
         offset: u64,
-        buf: &mut [u8],
+        buf: &mut ReadBuf<'_>,
     ) -> Result<ReadIntoOutcome, VfsError> {
         self.note_activity();
         let (outcome, inode, extents) = try_read_inline_into_parts(
@@ -3029,6 +3029,15 @@ fn try_read_staged_inline(
 
 type InlineReadIntoDetailed = (ReadIntoOutcome, InodeId, Option<Arc<[FileExtent]>>);
 
+fn put_zeros_read_buf(buf: &mut ReadBuf<'_>, mut n: usize) {
+    const ZEROS: [u8; 4096] = [0u8; 4096];
+    while n > 0 {
+        let take = n.min(ZEROS.len());
+        buf.put_slice(&ZEROS[..take]);
+        n -= take;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn try_read_inline_into_parts(
     handles: &RwLock<HandleTable>,
@@ -3039,7 +3048,7 @@ fn try_read_inline_into_parts(
     has_hydrator: bool,
     fh: FileHandle,
     offset: u64,
-    buf: &mut [u8],
+    buf: &mut ReadBuf<'_>,
 ) -> Result<InlineReadIntoDetailed, VfsError> {
     let state = handles.read().get(fh).ok_or(VfsError::BadFileHandle)?;
     let inode = state.inode;
@@ -3101,12 +3110,12 @@ fn try_read_inline_into_parts(
 
     let payload = meta.read_inline_payload_arc(inode)?;
     let start = usize::try_from(offset).unwrap_or(usize::MAX);
-    if start >= payload.len() || buf.is_empty() {
+    if start >= payload.len() || buf.remaining() == 0 {
         return Ok((ReadIntoOutcome::Ready(0), inode, None));
     }
-    let end = start.saturating_add(buf.len()).min(payload.len());
+    let end = start.saturating_add(buf.remaining()).min(payload.len());
     let n = end - start;
-    buf[..n].copy_from_slice(&payload[start..end]);
+    buf.put_slice(&payload[start..end]);
     Ok((ReadIntoOutcome::Ready(n), inode, None))
 }
 
@@ -3114,15 +3123,14 @@ fn try_read_from_extents_inline_into(
     extents: &[FileExtent],
     file_size: u64,
     offset: u64,
-    buf: &mut [u8],
+    buf: &mut ReadBuf<'_>,
     local_cache: &LocalCache,
     now_ns: i64,
 ) -> Result<ReadIntoOutcome, VfsError> {
-    if offset >= file_size || buf.is_empty() {
+    if offset >= file_size || buf.remaining() == 0 {
         return Ok(ReadIntoOutcome::Ready(0));
     }
-    let to_read = (file_size - offset).min(buf.len() as u64) as usize;
-    let out = &mut buf[..to_read];
+    let to_read = (file_size - offset).min(buf.remaining() as u64) as usize;
     let mut missing: Vec<ChunkId> = Vec::new();
     let mut missing_seen: HashSet<ChunkId> = HashSet::new();
 
@@ -3134,18 +3142,22 @@ fn try_read_from_extents_inline_into(
         if let Some(ext) = find_extent_containing(extents, pos) {
             let take = (ext.end() - pos).min(remaining) as usize;
             if let Some(chunk_id) = ext.chunk_id {
-                let chunk_off = ext.chunk_offset as u64 + (pos - ext.logical_offset);
-                let hit = local_cache.pread_chunk_with_ref_guard(
-                    &chunk_id,
-                    chunk_off,
-                    &mut out[out_idx..out_idx + take],
-                    now_ns,
-                )?;
-                if !hit && missing_seen.insert(chunk_id) {
+                if missing.is_empty() {
+                    let chunk_off = ext.chunk_offset as u64 + (pos - ext.logical_offset);
+                    let hit = local_cache
+                        .pread_chunk_with_ref_guard_into(&chunk_id, chunk_off, buf, take, now_ns)?;
+                    if !hit && missing_seen.insert(chunk_id) {
+                        missing.push(chunk_id);
+                    }
+                } else if !missing_seen.contains(&chunk_id)
+                    && local_cache.get_cached_chunk_arc(&chunk_id).is_none()
+                    && !local_cache.is_chunk_cached(&chunk_id)
+                {
+                    missing_seen.insert(chunk_id);
                     missing.push(chunk_id);
                 }
-            } else {
-                out[out_idx..out_idx + take].fill(0);
+            } else if missing.is_empty() {
+                put_zeros_read_buf(buf, take);
             }
             pos += take as u64;
         } else {
@@ -3155,7 +3167,9 @@ fn try_read_from_extents_inline_into(
                 .map_or(end, |e| e.logical_offset.min(end));
             let gap = (next_start.max(pos + 1) - pos) as usize;
             let fill_len = gap.min(to_read - out_idx);
-            out[out_idx..out_idx + fill_len].fill(0);
+            if missing.is_empty() {
+                put_zeros_read_buf(buf, fill_len);
+            }
             pos += fill_len as u64;
         }
     }
@@ -3170,15 +3184,14 @@ fn try_read_from_extents_inline_into(
 fn try_read_staged_inline_into(
     stage: &StagedFile,
     offset: u64,
-    buf: &mut [u8],
+    buf: &mut ReadBuf<'_>,
     local_cache: &LocalCache,
     now_ns: i64,
 ) -> Result<ReadIntoOutcome, VfsError> {
-    if offset >= stage.staged_size || buf.is_empty() {
+    if offset >= stage.staged_size || buf.remaining() == 0 {
         return Ok(ReadIntoOutcome::Ready(0));
     }
-    let to_read = (stage.staged_size - offset).min(buf.len() as u64) as usize;
-    let out = &mut buf[..to_read];
+    let to_read = (stage.staged_size - offset).min(buf.remaining() as u64) as usize;
     let mut missing: Vec<ChunkId> = Vec::new();
     let mut missing_seen: HashSet<ChunkId> = HashSet::new();
 
@@ -3190,10 +3203,10 @@ fn try_read_staged_inline_into(
 
         if let Some((_, d_end)) = find_dirty_containing(&stage.dirty_ranges, pos) {
             let take = (d_end - pos).min(remaining as u64) as usize;
-            stage
-                .file
-                .read_exact_at(&mut out[out_idx..out_idx + take], pos)
-                .map_err(|e| VfsError::Io(format!("pread work file failed: {e}")))?;
+            if missing.is_empty() {
+                pread_exact_into_read_buf(&stage.file, pos, buf, take)
+                    .map_err(|e| VfsError::Io(format!("pread work file failed: {e}")))?;
+            }
             pos += take as u64;
             continue;
         }
@@ -3206,18 +3219,23 @@ fn try_read_staged_inline_into(
             if let Some(ext) = find_extent_containing(&stage.base_extents, pos) {
                 let ext_take = (ext.end().min(base_limit) - pos) as usize;
                 if let Some(chunk_id) = ext.chunk_id {
-                    let chunk_off = ext.chunk_offset as u64 + (pos - ext.logical_offset);
-                    let hit = local_cache.pread_chunk_with_ref_guard(
-                        &chunk_id,
-                        chunk_off,
-                        &mut out[out_idx..out_idx + ext_take],
-                        now_ns,
-                    )?;
-                    if !hit && missing_seen.insert(chunk_id) {
+                    if missing.is_empty() {
+                        let chunk_off = ext.chunk_offset as u64 + (pos - ext.logical_offset);
+                        let hit = local_cache.pread_chunk_with_ref_guard_into(
+                            &chunk_id, chunk_off, buf, ext_take, now_ns,
+                        )?;
+                        if !hit && missing_seen.insert(chunk_id) {
+                            missing.push(chunk_id);
+                        }
+                    } else if !missing_seen.contains(&chunk_id)
+                        && local_cache.get_cached_chunk_arc(&chunk_id).is_none()
+                        && !local_cache.is_chunk_cached(&chunk_id)
+                    {
+                        missing_seen.insert(chunk_id);
                         missing.push(chunk_id);
                     }
-                } else {
-                    out[out_idx..out_idx + ext_take].fill(0);
+                } else if missing.is_empty() {
+                    put_zeros_read_buf(buf, ext_take);
                 }
                 pos += ext_take as u64;
                 continue;
@@ -3229,13 +3247,17 @@ fn try_read_staged_inline_into(
                 .map_or(base_limit, |e| e.logical_offset.min(base_limit));
             let gap = (next_base.max(pos + 1) - pos) as usize;
             let fill_len = gap.min(to_read - out_idx);
-            out[out_idx..out_idx + fill_len].fill(0);
+            if missing.is_empty() {
+                put_zeros_read_buf(buf, fill_len);
+            }
             pos += fill_len as u64;
             continue;
         }
 
         let zero_len = (seg_end - pos) as usize;
-        out[out_idx..out_idx + zero_len].fill(0);
+        if missing.is_empty() {
+            put_zeros_read_buf(buf, zero_len);
+        }
         pos = seg_end;
     }
 

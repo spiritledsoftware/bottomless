@@ -1,3 +1,4 @@
+use std::mem::MaybeUninit;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Arc;
@@ -29,8 +30,8 @@ use bottomless_core::packer::{Packer, PackerConfig};
 use bottomless_core::remote::OpenDalRemoteStore;
 use bottomless_core::space_manager::SpaceManagerConfig;
 use bottomless_core::vfs::{
-    CasePolicy, InodeId, OpenFlags, PrincipalId, ROOT_INODE, ReadIntoOutcome, SetAttr, Vfs,
-    VfsError,
+    CasePolicy, InodeId, OpenFlags, PrincipalId, ROOT_INODE, ReadBuf, ReadIntoOutcome, SetAttr,
+    Vfs, VfsError,
 };
 
 struct TestVolume {
@@ -118,16 +119,17 @@ async fn try_read_inline_into_covers_inline_staged_chunked_and_evicted() {
         .unwrap();
     let small_payload = b"hello inline zero-copy";
     vfs.write(inline_open.fh, 0, small_payload).unwrap();
-    let mut buf = [0u8; 64];
+    let mut buf = [MaybeUninit::new(0xCCu8); 64];
+    let mut rb = ReadBuf::uninit(&mut buf);
     let res = vfs
-        .try_read_inline_into(inline_open.fh, 0, &mut buf)
+        .try_read_inline_into(inline_open.fh, 0, &mut rb)
         .unwrap();
     assert_eq!(res, ReadIntoOutcome::Ready(small_payload.len()));
-    assert_eq!(&buf[..small_payload.len()], small_payload);
+    assert_eq!(rb.filled(), small_payload);
     vfs.release(inline_open.fh).unwrap();
     let _ = inline_attr;
 
-    // 2. Staged (> 4 KiB) read into caller buffer
+    // 2. Staged (> 4 KiB) read into uninitialized caller buffer
     let (big_attr, big_open) = vfs
         .create(
             ROOT_INODE,
@@ -139,12 +141,13 @@ async fn try_read_inline_into_covers_inline_staged_chunked_and_evicted() {
         .unwrap();
     let large_payload: Vec<u8> = (0..16 * 1024).map(|i| (i % 251) as u8).collect();
     vfs.write(big_open.fh, 0, &large_payload).unwrap();
-    let mut staged_buf = vec![0xAAu8; large_payload.len()];
+    let mut staged_buf = vec![MaybeUninit::new(0xAAu8); large_payload.len()];
+    let mut staged_rb = ReadBuf::uninit(&mut staged_buf);
     let res = vfs
-        .try_read_inline_into(big_open.fh, 0, &mut staged_buf)
+        .try_read_inline_into(big_open.fh, 0, &mut staged_rb)
         .unwrap();
     assert_eq!(res, ReadIntoOutcome::Ready(large_payload.len()));
-    assert_eq!(staged_buf, large_payload);
+    assert_eq!(staged_rb.filled(), large_payload.as_slice());
     vfs.release(big_open.fh).unwrap();
 
     // 3. Seal + Pack to remote so Chunks become clean, then verify chunked Local Cache hit
@@ -167,10 +170,11 @@ async fn try_read_inline_into_covers_inline_staged_chunked_and_evicted() {
     packer.flush().await.unwrap();
 
     let ro = vfs.open(big_attr.inode, OpenFlags::READ).unwrap();
-    let mut chunk_buf = vec![0u8; large_payload.len()];
-    let res = vfs.try_read_inline_into(ro.fh, 0, &mut chunk_buf).unwrap();
+    let mut chunk_buf = vec![MaybeUninit::new(0xBBu8); large_payload.len()];
+    let mut chunk_rb = ReadBuf::uninit(&mut chunk_buf);
+    let res = vfs.try_read_inline_into(ro.fh, 0, &mut chunk_rb).unwrap();
     assert_eq!(res, ReadIntoOutcome::Ready(large_payload.len()));
-    assert_eq!(chunk_buf, large_payload);
+    assert_eq!(chunk_rb.filled(), large_payload.as_slice());
 
     // 4. Evict Chunks from Local Cache and verify NeedsHydrate
     let evictor = vfs.evictor().unwrap();
@@ -180,12 +184,95 @@ async fn try_read_inline_into_covers_inline_staged_chunked_and_evicted() {
             evictor.evict_chunk(cid).unwrap();
         }
     }
-    let res = vfs.try_read_inline_into(ro.fh, 0, &mut chunk_buf).unwrap();
+    let mut evict_rb = ReadBuf::uninit(&mut chunk_buf);
+    let res = vfs.try_read_inline_into(ro.fh, 0, &mut evict_rb).unwrap();
     match res {
         ReadIntoOutcome::NeedsHydrate(missing) => assert!(!missing.is_empty()),
         ReadIntoOutcome::Ready(_) => panic!("expected NeedsHydrate after eviction"),
     }
     vfs.release(ro.fh).unwrap();
+}
+
+#[tokio::test]
+async fn try_read_inline_into_uninit_initializes_sparse_holes_and_staged_tail_zeros() {
+    let tv = create_test_volume(CasePolicy::Sensitive).await;
+    let vfs = open_vfs(&tv);
+    let owner = PrincipalId { uid: 501, gid: 20 };
+
+    // Create a file with a sparse zero hole in the middle and tail zeros past base_extents.
+    let (attr, open_res) = vfs
+        .create(
+            ROOT_INODE,
+            b"sparse.bin",
+            0o644,
+            OpenFlags::READ.union(OpenFlags::WRITE),
+            owner,
+        )
+        .unwrap();
+    let head = vec![0x42u8; 8192];
+    let tail = vec![0x79u8; 4096];
+    vfs.write(open_res.fh, 0, &head).unwrap();
+    vfs.write(open_res.fh, 16384, &tail).unwrap();
+    vfs.release(open_res.fh).unwrap();
+
+    // Seal + flush so extents become chunked (head + zero gap + tail).
+    let lease = Arc::new(
+        LeaseManager::open(
+            &tv.data_dir,
+            tv.remote.clone(),
+            tv.volume_id,
+            tv.keys.clone(),
+            tv.clock.clone(),
+        )
+        .unwrap(),
+    );
+    let packer = Packer::new(
+        vfs.clone(),
+        tv.remote.clone(),
+        PackerConfig::for_data_dir(&tv.data_dir),
+    )
+    .with_lease_manager(lease);
+    packer.flush().await.unwrap();
+
+    let total_len = 20480;
+    let mut expected = vec![0u8; total_len];
+    expected[..8192].copy_from_slice(&head);
+    expected[16384..20480].copy_from_slice(&tail);
+
+    // Read chunked sparse file into non-zero sentinel MaybeUninit buffer: hole bytes MUST be 0.
+    let ro = vfs.open(attr.inode, OpenFlags::READ).unwrap();
+    let mut uninit_buf = vec![MaybeUninit::new(0xEEu8); total_len + 128];
+    let mut rb = ReadBuf::uninit(&mut uninit_buf);
+    let res = vfs.try_read_inline_into(ro.fh, 0, &mut rb).unwrap();
+    assert_eq!(res, ReadIntoOutcome::Ready(total_len));
+    assert_eq!(rb.filled(), expected.as_slice());
+    vfs.release(ro.fh).unwrap();
+
+    // Re-open writable, extend file via setattr (tail zeros past valid_base_len) + dirty patch.
+    let rw = vfs
+        .open(attr.inode, OpenFlags::READ.union(OpenFlags::WRITE))
+        .unwrap();
+    vfs.setattr(
+        attr.inode,
+        SetAttr {
+            size: Some(24576),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    vfs.write(rw.fh, 4096, &[0x99u8; 1024]).unwrap();
+
+    let mut expected_staged = vec![0u8; 24576];
+    expected_staged[..8192].copy_from_slice(&head);
+    expected_staged[4096..5120].fill(0x99);
+    expected_staged[16384..20480].copy_from_slice(&tail);
+
+    let mut staged_uninit = vec![MaybeUninit::new(0xFFu8); 24576];
+    let mut staged_rb = ReadBuf::uninit(&mut staged_uninit);
+    let res = vfs.try_read_inline_into(rw.fh, 0, &mut staged_rb).unwrap();
+    assert_eq!(res, ReadIntoOutcome::Ready(24576));
+    assert_eq!(staged_rb.filled(), expected_staged.as_slice());
+    vfs.release(rw.fh).unwrap();
 }
 
 #[tokio::test]
@@ -298,10 +385,11 @@ async fn downgrade_handle_readonly_keeps_open_unlinked_file_readable_and_blocks_
 
     // Reads must still succeed
     let expected = b"still readable after unlink";
-    let mut buf = [0u8; 64];
-    let res = vfs.try_read_inline_into(open_res.fh, 0, &mut buf).unwrap();
+    let mut buf = [MaybeUninit::<u8>::uninit(); 64];
+    let mut rb = ReadBuf::uninit(&mut buf);
+    let res = vfs.try_read_inline_into(open_res.fh, 0, &mut rb).unwrap();
     assert_eq!(res, ReadIntoOutcome::Ready(expected.len()));
-    assert_eq!(&buf[..expected.len()], expected);
+    assert_eq!(rb.filled(), expected);
 
     // Writes must fail with BadFileHandle
     let write_err = vfs.write(open_res.fh, 0, b"nope").unwrap_err();
@@ -338,13 +426,12 @@ async fn seal_idle_staged_seals_open_writable_file_and_restages_cleanly() {
     // Subsequent write on the same open handle re-stages cleanly
     let tail = b"appended-after-seal";
     vfs.write(open_res.fh, 8192, tail).unwrap();
-    let mut read_back = vec![0u8; 8192 + tail.len()];
-    let res = vfs
-        .try_read_inline_into(open_res.fh, 0, &mut read_back)
-        .unwrap();
-    assert_eq!(res, ReadIntoOutcome::Ready(read_back.len()));
-    assert_eq!(&read_back[..8192], first_chunk.as_slice());
-    assert_eq!(&read_back[8192..], tail);
+    let mut read_back = vec![MaybeUninit::<u8>::uninit(); 8192 + tail.len()];
+    let mut rb = ReadBuf::uninit(&mut read_back);
+    let res = vfs.try_read_inline_into(open_res.fh, 0, &mut rb).unwrap();
+    assert_eq!(res, ReadIntoOutcome::Ready(rb.capacity()));
+    assert_eq!(&rb.filled()[..8192], first_chunk.as_slice());
+    assert_eq!(&rb.filled()[8192..], tail);
 
     vfs.release(open_res.fh).unwrap();
 }
@@ -546,15 +633,17 @@ async fn trim_memory_runs_cleanly_without_corrupting_subsequent_io() {
     vfs.trim_memory(false);
     vfs.trim_memory(true);
 
-    let mut buf = [0u8; 32];
-    let res = vfs.try_read_inline_into(open_res.fh, 0, &mut buf).unwrap();
+    let mut buf = [MaybeUninit::<u8>::uninit(); 32];
+    let mut rb = ReadBuf::uninit(&mut buf);
+    let res = vfs.try_read_inline_into(open_res.fh, 0, &mut rb).unwrap();
     assert_eq!(res, ReadIntoOutcome::Ready(11));
-    assert_eq!(&buf[..11], b"before trim");
+    assert_eq!(rb.filled(), b"before trim");
 
     vfs.write(open_res.fh, 11, b" and after").unwrap();
-    let res2 = vfs.try_read_inline_into(open_res.fh, 0, &mut buf).unwrap();
+    let mut rb2 = ReadBuf::uninit(&mut buf);
+    let res2 = vfs.try_read_inline_into(open_res.fh, 0, &mut rb2).unwrap();
     assert_eq!(res2, ReadIntoOutcome::Ready(21));
-    assert_eq!(&buf[..21], b"before trim and after");
+    assert_eq!(rb2.filled(), b"before trim and after");
 
     let looked_up = vfs.lookup(ROOT_INODE, b"trim-me.txt").unwrap();
     assert_eq!(looked_up.inode, attr.inode);

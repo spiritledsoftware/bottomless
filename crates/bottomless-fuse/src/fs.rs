@@ -819,9 +819,9 @@ impl FuseHandler for BottomlessFs {
         // move `ReplyRead` onto `remote_rt` with `FUSE_INTERRUPT` cancellation support.
         let vfs_fh = VfsFileHandle(read_in.fh);
         let inline_res = {
-            let target = reply.inline_buf(read_in.size, scratch);
+            let mut target = reply.inline_buf(read_in.size, scratch);
             self.vfs
-                .try_read_inline_into(vfs_fh, read_in.offset, target)
+                .try_read_inline_into(vfs_fh, read_in.offset, &mut target)
         };
         match inline_res {
             Ok(ReadIntoOutcome::Ready(n)) => reply.finish_inline(n, scratch),

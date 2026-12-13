@@ -4,7 +4,7 @@
 use std::io;
 use std::time::Duration;
 
-use bottomless_core::vfs::{ByteRangeLockKind, StatFs};
+use bottomless_core::vfs::{ByteRangeLockKind, ReadBuf, StatFs};
 
 use crate::types::{FopenFlags, FuseErrno, FuseFileAttr, FuseFileType};
 use crate::wire::{
@@ -187,30 +187,34 @@ impl ReplyRead {
         self.raw.unique()
     }
 
-    /// Obtain a `&mut [u8]` slice of exact length `req_size` for inline `Vfs::try_read_inline_into`.
+    /// Obtain a [`ReadBuf`] of capacity `req_size` for inline `Vfs::try_read_inline_into`.
+    ///
+    /// On macOS with `FUSE_DARWIN_REPLY_BUF`, wraps the transport's uninitialized reply buffer
+    /// directly via [`ReadBuf::uninit`] (zero allocation, zero pre-zeroing). Otherwise falls back
+    /// to the reusable per-worker `scratch` buffer.
     ///
     /// Because this borrows `&mut self`, Rust's borrow checker statically guarantees the
-    /// `ReplyRead` (and any retained `MFMessageRef`) cannot move or drop while the slice is live.
+    /// `ReplyRead` (and any retained `MFMessageRef`) cannot move or drop while the buffer is live.
     pub(crate) fn inline_buf<'a>(
         &'a mut self,
         req_size: u32,
         scratch: &'a mut Vec<u8>,
-    ) -> &'a mut [u8] {
+    ) -> ReadBuf<'a> {
         let len = req_size as usize;
         self.used_direct_reply_buf = false;
 
         #[cfg(target_os = "macos")]
         if let Some(ReplyBufOwner::MacOs(rb)) = self.reply_buf.as_mut()
-            && let Some(slice) = rb.zeroed_slice_mut(len)
+            && let Some(slice) = rb.uninit_slice_mut(len)
         {
             self.used_direct_reply_buf = true;
-            return slice;
+            return ReadBuf::uninit(slice);
         }
 
         if scratch.len() < len {
             scratch.resize(len, 0);
         }
-        &mut scratch[..len]
+        ReadBuf::new(&mut scratch[..len])
     }
 
     /// Complete an inline read that wrote `n` bytes into the slice returned by [`Self::inline_buf`].
@@ -732,5 +736,19 @@ pub(crate) mod mock {
         assert_eq!(r[0].len, 22);
         assert_eq!(r[0].error, 0);
         assert_eq!(r[0].payload, b"inline");
+
+        // 6. inline_buf + finish_inline populates scratch and sends exact bytes
+        let mut scratch = Vec::new();
+        let mut reply = ReplyRead::new(12, Dialect::Linux, ReplySink::Mock(sink.clone()), None);
+        {
+            let mut rb = reply.inline_buf(16, &mut scratch);
+            rb.put_slice(b"zero-copy");
+            assert_eq!(rb.filled(), b"zero-copy");
+        }
+        reply.finish_inline(9, &scratch);
+        let r = sink.take_all();
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].unique, 12);
+        assert_eq!(r[0].payload, b"zero-copy");
     }
 }

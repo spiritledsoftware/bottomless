@@ -6,6 +6,7 @@ use std::pin::Pin;
 use icu_casemap::CaseMapper;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+pub use tokio::io::ReadBuf;
 use unicode_normalization::UnicodeNormalization;
 
 use crate::crypto::ChunkId;
@@ -517,18 +518,22 @@ pub trait Vfs: Send + Sync {
     }
 
     /// Attempt an inline `Local Cache` read directly into `buf` without allocating an intermediate
-    /// `Vec<u8>` on warm cache hits.
+    /// `Vec<u8>` or requiring the caller to pre-zero uninitialized memory on warm cache hits.
+    ///
+    /// On [`ReadIntoOutcome::Ready(n)`], exactly `n` bytes (`n <= old_remaining`) have been
+    /// appended to `buf` and initialized in `buf.filled()`.
+    /// On [`ReadIntoOutcome::NeedsHydrate`], `buf` contents are unspecified and must be ignored.
     fn try_read_inline_into(
         &self,
         fh: FileHandle,
         offset: u64,
-        buf: &mut [u8],
+        buf: &mut ReadBuf<'_>,
     ) -> Result<ReadIntoOutcome, VfsError> {
-        let size = u32::try_from(buf.len()).unwrap_or(u32::MAX);
+        let size = u32::try_from(buf.remaining()).unwrap_or(u32::MAX);
         match self.try_read_inline(fh, offset, size)? {
             ReadOutcome::Ready(data) => {
-                let n = data.len().min(buf.len());
-                buf[..n].copy_from_slice(&data[..n]);
+                let n = data.len().min(buf.remaining());
+                buf.put_slice(&data[..n]);
                 Ok(ReadIntoOutcome::Ready(n))
             }
             ReadOutcome::NeedsHydrate(missing) => Ok(ReadIntoOutcome::NeedsHydrate(missing)),

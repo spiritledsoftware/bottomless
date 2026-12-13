@@ -11,6 +11,7 @@
 pub mod session;
 
 use std::ffi::{CStr, c_char, c_void};
+use std::mem::MaybeUninit;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::ptr;
@@ -18,7 +19,7 @@ use std::sync::Arc;
 
 use bottomless_core::vfs::{
     CasePolicy, FileAttr, FileHandle, InodeFlags, InodeId, NodeKind, OpenFlags, OwnerUpdate,
-    PrincipalId, ReadIntoOutcome, SetAttr, StatFs, Vfs, VfsError, XattrFlags,
+    PrincipalId, ReadBuf, ReadIntoOutcome, SetAttr, StatFs, Vfs, VfsError, XattrFlags,
 };
 
 use session::OpenParams;
@@ -804,15 +805,21 @@ pub unsafe extern "C" fn bottomless_vfs_try_read_inline_into(
         }) else {
             return libc::EINVAL;
         };
-        let slice = if buf_len == 0 {
-            &mut []
+        let mut read_buf = if buf_len == 0 {
+            ReadBuf::uninit(&mut [])
         } else if buf.is_null() {
             return libc::EINVAL;
         } else {
-            // SAFETY: Caller provides writable buffer of length `buf_len`.
-            unsafe { std::slice::from_raw_parts_mut(buf, buf_len) }
+            // SAFETY: Caller provides a writable buffer of length `buf_len` (which need not be
+            // initialized prior to this call).
+            let uninit =
+                unsafe { std::slice::from_raw_parts_mut(buf.cast::<MaybeUninit<u8>>(), buf_len) };
+            ReadBuf::uninit(uninit)
         };
-        match s.vfs.try_read_inline_into(FileHandle(fh), offset, slice) {
+        match s
+            .vfs
+            .try_read_inline_into(FileHandle(fh), offset, &mut read_buf)
+        {
             Ok(ReadIntoOutcome::Ready(n)) => {
                 *read_out = n;
                 0
