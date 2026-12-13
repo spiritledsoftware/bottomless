@@ -239,13 +239,36 @@ async fn try_read_inline_into_uninit_initializes_sparse_holes_and_staged_tail_ze
     expected[..8192].copy_from_slice(&head);
     expected[16384..20480].copy_from_slice(&tail);
 
-    // Read chunked sparse file into non-zero sentinel MaybeUninit buffer: hole bytes MUST be 0.
+    // Read chunked sparse file into non-zero sentinel MaybeUninit buffer (after trimming RAM
+    // chunk cache so the disk `pread_chunk_with_ref_guard_into` -> `pread_exact_into_read_buf`
+    // path is exercised through LocalVfs): hole bytes MUST be 0.
+    vfs.trim_memory(true);
     let ro = vfs.open(attr.inode, OpenFlags::READ).unwrap();
     let mut uninit_buf = vec![MaybeUninit::new(0xEEu8); total_len + 128];
     let mut rb = ReadBuf::uninit(&mut uninit_buf);
     let res = vfs.try_read_inline_into(ro.fh, 0, &mut rb).unwrap();
     assert_eq!(res, ReadIntoOutcome::Ready(total_len));
     assert_eq!(rb.filled(), expected.as_slice());
+
+    // EOF (offset >= file_size) on chunked file returns Ready(0) and leaves buffer unfilled.
+    let mut eof_buf = [MaybeUninit::new(0xCCu8); 32];
+    let mut eof_rb = ReadBuf::uninit(&mut eof_buf);
+    let res = vfs
+        .try_read_inline_into(ro.fh, total_len as u64, &mut eof_rb)
+        .unwrap();
+    assert_eq!(res, ReadIntoOutcome::Ready(0));
+    assert!(eof_rb.filled().is_empty());
+
+    // Appending into a pre-filled ReadBuf preserves the prefix and reports only newly read bytes.
+    let mut prefilled_backing = [MaybeUninit::new(0xAAu8); 64];
+    let mut prefilled_rb = ReadBuf::uninit(&mut prefilled_backing);
+    prefilled_rb.put_slice(b"HDR:");
+    let res = vfs
+        .try_read_inline_into(ro.fh, 0, &mut prefilled_rb)
+        .unwrap();
+    assert_eq!(res, ReadIntoOutcome::Ready(60));
+    assert_eq!(&prefilled_rb.filled()[..4], b"HDR:");
+    assert_eq!(&prefilled_rb.filled()[4..64], &head[..60]);
     vfs.release(ro.fh).unwrap();
 
     // Re-open writable, extend file via setattr (tail zeros past valid_base_len) + dirty patch.
@@ -267,11 +290,153 @@ async fn try_read_inline_into_uninit_initializes_sparse_holes_and_staged_tail_ze
     expected_staged[4096..5120].fill(0x99);
     expected_staged[16384..20480].copy_from_slice(&tail);
 
+    vfs.trim_memory(true);
     let mut staged_uninit = vec![MaybeUninit::new(0xFFu8); 24576];
     let mut staged_rb = ReadBuf::uninit(&mut staged_uninit);
     let res = vfs.try_read_inline_into(rw.fh, 0, &mut staged_rb).unwrap();
     assert_eq!(res, ReadIntoOutcome::Ready(24576));
     assert_eq!(staged_rb.filled(), expected_staged.as_slice());
+
+    // EOF on staged file returns Ready(0) without advancing ReadBuf.
+    let mut staged_eof_buf = [MaybeUninit::new(0xCCu8); 32];
+    let mut staged_eof_rb = ReadBuf::uninit(&mut staged_eof_buf);
+    let res = vfs
+        .try_read_inline_into(rw.fh, 24576, &mut staged_eof_rb)
+        .unwrap();
+    assert_eq!(res, ReadIntoOutcome::Ready(0));
+    assert!(staged_eof_rb.filled().is_empty());
+    vfs.release(rw.fh).unwrap();
+
+    // EOF on inline payload file returns Ready(0) without advancing ReadBuf.
+    let (_, inl_open) = vfs
+        .create(
+            ROOT_INODE,
+            b"eof-inline.txt",
+            0o644,
+            OpenFlags::READ.union(OpenFlags::WRITE),
+            owner,
+        )
+        .unwrap();
+    vfs.write(inl_open.fh, 0, b"abc").unwrap();
+    let mut inl_eof_buf = [MaybeUninit::new(0xCCu8); 16];
+    let mut inl_eof_rb = ReadBuf::uninit(&mut inl_eof_buf);
+    let res = vfs
+        .try_read_inline_into(inl_open.fh, 3, &mut inl_eof_rb)
+        .unwrap();
+    assert_eq!(res, ReadIntoOutcome::Ready(0));
+    assert!(inl_eof_rb.filled().is_empty());
+    vfs.release(inl_open.fh).unwrap();
+}
+
+#[tokio::test]
+async fn try_read_inline_into_partial_eviction_collects_all_missing_chunks_chunked_and_staged() {
+    let tv = create_test_volume(CasePolicy::Sensitive).await;
+    let vfs = open_vfs(&tv);
+    let owner = PrincipalId { uid: 501, gid: 20 };
+
+    // Generate 4 MiB of deterministic high-entropy data so FastCDC splits into >= 3 chunks.
+    let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+    let total_len = 4 * 1024 * 1024;
+    let mut payload = vec![0u8; total_len];
+    for chunk in payload.as_chunks_mut::<8>().0 {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        *chunk = seed.to_le_bytes();
+    }
+
+    let (attr, open_res) = vfs
+        .create(
+            ROOT_INODE,
+            b"multi-chunk.bin",
+            0o644,
+            OpenFlags::READ.union(OpenFlags::WRITE),
+            owner,
+        )
+        .unwrap();
+    vfs.write(open_res.fh, 0, &payload).unwrap();
+    vfs.release(open_res.fh).unwrap();
+
+    let lease = Arc::new(
+        LeaseManager::open(
+            &tv.data_dir,
+            tv.remote.clone(),
+            tv.volume_id,
+            tv.keys.clone(),
+            tv.clock.clone(),
+        )
+        .unwrap(),
+    );
+    let packer = Packer::new(
+        vfs.clone(),
+        tv.remote.clone(),
+        PackerConfig::for_data_dir(&tv.data_dir),
+    )
+    .with_lease_manager(lease);
+    packer.flush().await.unwrap();
+
+    let extents = vfs.meta_store().read_extents(attr.inode).unwrap();
+    let chunk_ids: Vec<_> = extents.iter().filter_map(|e| e.chunk_id).collect();
+    assert!(
+        chunk_ids.len() >= 3,
+        "expected >= 3 FastCDC chunks for 4 MiB random payload, got {}",
+        chunk_ids.len()
+    );
+
+    // Evict chunk 0 and the last chunk while keeping chunk 1 cached in Local Cache.
+    let first_evicted = chunk_ids[0];
+    let kept_cached = chunk_ids[1];
+    let last_evicted = *chunk_ids.last().unwrap();
+    assert_ne!(first_evicted, kept_cached);
+    assert_ne!(last_evicted, kept_cached);
+    assert_ne!(first_evicted, last_evicted);
+
+    let evictor = vfs.evictor().unwrap();
+    evictor.evict_chunk(first_evicted).unwrap();
+    evictor.evict_chunk(last_evicted).unwrap();
+    vfs.trim_memory(true);
+
+    // 1. Chunked path must report BOTH evicted chunks without duplicates and exclude cached chunk 1.
+    let ro = vfs.open(attr.inode, OpenFlags::READ).unwrap();
+    let mut backing = vec![MaybeUninit::<u8>::uninit(); total_len];
+    let mut rb = ReadBuf::uninit(&mut backing);
+    match vfs.try_read_inline_into(ro.fh, 0, &mut rb).unwrap() {
+        ReadIntoOutcome::NeedsHydrate(missing) => {
+            assert_eq!(
+                missing.len(),
+                2,
+                "expected exactly 2 missing chunks: {missing:?}"
+            );
+            assert_eq!(missing[0], first_evicted);
+            assert_eq!(missing[1], last_evicted);
+            assert!(!missing.contains(&kept_cached));
+        }
+        ReadIntoOutcome::Ready(_) => {
+            panic!("expected NeedsHydrate for partially evicted chunked file")
+        }
+    }
+    vfs.release(ro.fh).unwrap();
+
+    // 2. Staged path (dirty write at tail past base_extents) must also report BOTH evicted base chunks.
+    let rw = vfs
+        .open(attr.inode, OpenFlags::READ.union(OpenFlags::WRITE))
+        .unwrap();
+    vfs.write(rw.fh, total_len as u64, b"dirty-tail").unwrap();
+    let mut staged_backing = vec![MaybeUninit::<u8>::uninit(); total_len + 10];
+    let mut staged_rb = ReadBuf::uninit(&mut staged_backing);
+    match vfs.try_read_inline_into(rw.fh, 0, &mut staged_rb).unwrap() {
+        ReadIntoOutcome::NeedsHydrate(missing) => {
+            assert_eq!(
+                missing.len(),
+                2,
+                "expected exactly 2 missing base chunks: {missing:?}"
+            );
+            assert_eq!(missing[0], first_evicted);
+            assert_eq!(missing[1], last_evicted);
+            assert!(!missing.contains(&kept_cached));
+        }
+        ReadIntoOutcome::Ready(_) => {
+            panic!("expected NeedsHydrate for partially evicted staged file")
+        }
+    }
     vfs.release(rw.fh).unwrap();
 }
 

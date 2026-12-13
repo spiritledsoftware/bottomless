@@ -1573,8 +1573,9 @@ impl LocalCache {
             return Ok(true);
         }
 
-        if let Some(cached) = self.data_cache.get(chunk_id) {
-            let start = offset as usize;
+        if let Some(cached) = self.data_cache.get(chunk_id)
+            && let Ok(start) = usize::try_from(offset)
+        {
             let end = start.saturating_add(len);
             if end <= cached.len() {
                 buf.put_slice(&cached[start..end]);
@@ -2919,11 +2920,16 @@ mod immediate_tx_retry_tests {
         assert_eq!(attempts, 1);
         assert!(err.to_string().contains("test_fatal"));
     }
+}
+
+#[cfg(test)]
+mod pread_tests {
+    use std::mem::MaybeUninit;
+
+    use super::*;
 
     #[test]
     fn pread_exact_into_read_buf_populates_uninit_and_handles_eof() {
-        use std::mem::MaybeUninit;
-
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("sample.bin");
         let payload: Vec<u8> = (0..10_000).map(|i| (i % 251) as u8).collect();

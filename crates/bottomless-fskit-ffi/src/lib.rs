@@ -807,11 +807,11 @@ pub unsafe extern "C" fn bottomless_vfs_try_read_inline_into(
         };
         let mut read_buf = if buf_len == 0 {
             ReadBuf::uninit(&mut [])
-        } else if buf.is_null() {
+        } else if buf.is_null() || buf_len > isize::MAX as usize {
             return libc::EINVAL;
         } else {
-            // SAFETY: Caller provides a writable buffer of length `buf_len` (which need not be
-            // initialized prior to this call).
+            // SAFETY: Caller provides a writable buffer of length `buf_len <= isize::MAX`
+            // (which need not be initialized prior to this call).
             let uninit =
                 unsafe { std::slice::from_raw_parts_mut(buf.cast::<MaybeUninit<u8>>(), buf_len) };
             ReadBuf::uninit(uninit)
@@ -821,6 +821,10 @@ pub unsafe extern "C" fn bottomless_vfs_try_read_inline_into(
             .try_read_inline_into(FileHandle(fh), offset, &mut read_buf)
         {
             Ok(ReadIntoOutcome::Ready(n)) => {
+                if n > read_buf.filled().len() {
+                    *read_out = 0;
+                    return libc::EIO;
+                }
                 *read_out = n;
                 0
             }

@@ -217,7 +217,8 @@ impl ReplyRead {
         ReadBuf::new(&mut scratch[..len])
     }
 
-    /// Complete an inline read that wrote `n` bytes into the slice returned by [`Self::inline_buf`].
+    /// Complete an inline read that wrote `n` bytes into the [`ReadBuf`] returned by
+    /// [`Self::inline_buf`].
     pub(crate) fn finish_inline(mut self, n: usize, scratch: &[u8]) {
         let Some(inner) = self.raw.inner.take() else {
             return;
