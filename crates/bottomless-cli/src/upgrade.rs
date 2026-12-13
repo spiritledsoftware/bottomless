@@ -1599,6 +1599,39 @@ mod tests {
     use flate2::write::GzEncoder;
 
     #[test]
+    fn checksum_parsers_filename_validation_and_verifier() {
+        let data = b"bottomless release tarball payload";
+        let digest = hex::encode(Sha256::digest(data));
+        let tarball = "bottomless-v0.1.1-aarch64-apple-darwin.tar.gz";
+
+        let single = format!("{digest}  {tarball}\n");
+        assert_eq!(parse_single_sha256(&single, tarball).unwrap(), digest);
+        // Reject mismatched filename in .sha256
+        assert!(parse_single_sha256(&single, "other.tar.gz").is_err());
+        // Bare hash without filename still accepted
+        assert_eq!(parse_single_sha256(&digest, tarball).unwrap(), digest);
+
+        let sums = format!(
+            "0000000000000000000000000000000000000000000000000000000000000000  other.tar.gz\n\
+             {digest}  *./{tarball}\n"
+        );
+        assert_eq!(parse_sha256sums(&sums, tarball).unwrap(), digest);
+        let sums_dot = format!("{digest}  ./{tarball}\n");
+        assert_eq!(parse_sha256sums(&sums_dot, tarball).unwrap(), digest);
+        assert!(parse_sha256sums(&sums, "missing.tar.gz").is_err());
+
+        verify_sha256(data, &digest).unwrap();
+        assert!(
+            verify_sha256(
+                data,
+                "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+            )
+            .is_err()
+        );
+        assert!(verify_sha256(data, "not-hex").is_err());
+    }
+
+    #[test]
     fn tar_extraction_rejects_symlinks_and_decompression_bombs() {
         let pkg = "bottomless-v0.2.0-aarch64-apple-darwin";
 

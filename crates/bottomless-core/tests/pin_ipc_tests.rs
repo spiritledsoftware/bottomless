@@ -14,6 +14,9 @@ use bottomless_core::ipc::{
     ProgressSender,
 };
 use bottomless_core::local_vfs::LocalVfs;
+use bottomless_core::macos_sandbox::{
+    BootstrapClient, BootstrapError, BootstrapSecretPayload, BootstrapServer,
+};
 use bottomless_core::packer::{Packer, PackerConfig};
 use bottomless_core::remote::OpenDalRemoteStore;
 use bottomless_core::space_manager::SpaceManagerConfig;
@@ -604,4 +607,58 @@ async fn ipc_permissions_stale_cleanup_peer_uid_half_close_and_disconnect_cancel
         "mismatched peer UID must close connection, got: {err:?}"
     );
     server2.shutdown().await;
+}
+
+#[test]
+fn bootstrap_server_and_client_round_trip_wrong_nonce_and_drop_cleanup() {
+    let tmp = tempdir().unwrap();
+
+    // 1. Successful round-trip + socket cleanup on Drop
+    let server = BootstrapServer::bind(tmp.path()).unwrap();
+    let sock_path = server.socket_path().to_path_buf();
+    let nonce = server.nonce().to_owned();
+    assert!(sock_path.exists());
+
+    let expected = BootstrapSecretPayload {
+        nonce: nonce.clone(),
+        master_key_hex: Some("ab".repeat(32)),
+        gdrive_creds_json: Some(r#"{"refresh_token":"tok"}"#.into()),
+        s3_access_key_id: Some("AKIAEXAMPLE".into()),
+        s3_secret_access_key: Some("secret-key".into()),
+        s3_session_token: None,
+        s3_region: Some("us-west-2".into()),
+        s3_endpoint: None,
+        volume_name: Some("work".into()),
+        volume_config_json: None,
+        mountpoint: Some(tmp.path().join("mnt")),
+        read_only: false,
+        config_path: Some(tmp.path().join("config.toml")),
+    };
+    let expected_clone = expected.clone();
+    let handle = std::thread::spawn(move || {
+        server
+            .serve_once(expected_clone, Duration::from_secs(5))
+            .unwrap();
+    });
+
+    let received = BootstrapClient::exchange(&sock_path, &nonce).unwrap();
+    handle.join().unwrap();
+    assert_eq!(received, expected);
+    assert!(!sock_path.exists(), "socket must be unlinked on Drop");
+
+    // 2. Wrong nonce rejected and socket cleaned up
+    let server2 = BootstrapServer::bind(tmp.path()).unwrap();
+    let sock_path2 = server2.socket_path().to_path_buf();
+    let handle2 = std::thread::spawn(move || {
+        server2.serve_once(BootstrapSecretPayload::default(), Duration::from_secs(5))
+    });
+
+    let client_res = BootstrapClient::exchange(&sock_path2, "00000000000000000000000000000000");
+    assert!(client_res.is_err());
+    let server_res = handle2.join().unwrap();
+    assert!(matches!(server_res, Err(BootstrapError::InvalidNonce)));
+    assert!(
+        !sock_path2.exists(),
+        "socket must be unlinked on error Drop"
+    );
 }

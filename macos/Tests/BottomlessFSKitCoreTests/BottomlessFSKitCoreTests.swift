@@ -12,7 +12,6 @@ private final class MockVolumeBackend: VolumeBackend, @unchecked Sendable {
         case open(inode: UInt64, flags: UInt32, assignedFh: UInt64)
         case release(fh: UInt64)
         case downgradeReadonly(fh: UInt64)
-        case write(fh: UInt64, offset: UInt64, byteCount: Int, preserveMtime: Bool)
     }
 
     private struct State {
@@ -82,7 +81,6 @@ private final class MockVolumeBackend: VolumeBackend, @unchecked Sendable {
             guard entry.writable else {
                 return .failure(PosixErrno(EROFS))
             }
-            s.events.append(.write(fh: fh, offset: offset, byteCount: data.count, preserveMtime: preserveMtime))
             var attr = BottomlessFileAttr()
             attr.inode = entry.inode
             attr.size = offset + UInt64(data.count)
@@ -252,7 +250,7 @@ struct CacheControlReentrancyTests {
 // MARK: - 4. PackedDirEntryDecoder Tests
 
 @Suite("PackedDirEntryDecoder")
-struct UtilityTests {
+struct PackedDirEntryDecoderTests {
     @Test("PackedDirEntryDecoder decodes aligned entries and rejects truncated payloads")
     func decodePackedDirEntries() throws {
         var bytes = Data()

@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use bottomless_core::clock::{ManualClock, SystemClock};
+use bottomless_core::clock::{Clock, ManualClock, SystemClock};
 use bottomless_core::init::{InitOptions, init_volume};
 use bottomless_core::local_vfs::LocalVfs;
 use bottomless_core::remote::OpenDalRemoteStore;
@@ -9,15 +9,13 @@ use bottomless_core::vfs::{
 };
 use bottomless_fuse::MountConfig;
 use bottomless_fuse::fs::BottomlessFs;
-use tempfile::tempdir;
+use tempfile::{TempDir, tempdir};
 
-#[test]
-fn writeback_flush_preserves_kernel_driven_mtime() {
+fn setup_bottomless_fs(name: &str, clock: Arc<dyn Clock>) -> (TempDir, Arc<dyn Vfs>, BottomlessFs) {
     let tmp = tempdir().unwrap();
     let config_dir = tmp.path().join("cfg");
     let data_dir = tmp.path().join("data");
     let remote = OpenDalRemoteStore::from_uri("memory://").unwrap();
-    let clock = Arc::new(ManualClock::new(1_000_000_000));
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -26,7 +24,7 @@ fn writeback_flush_preserves_kernel_driven_mtime() {
     rt.block_on(async {
         init_volume(
             InitOptions {
-                name: "wb".into(),
+                name: name.into(),
                 remote_uri: "memory://".into(),
                 config_dir: Some(config_dir),
                 data_dir: Some(data_dir.clone()),
@@ -46,7 +44,14 @@ fn writeback_flush_preserves_kernel_driven_mtime() {
     });
 
     let vfs: Arc<dyn Vfs> = Arc::new(LocalVfs::open(&data_dir, clock.clone()).unwrap());
-    let fs = BottomlessFs::new(vfs.clone(), clock.clone(), MountConfig::new("wb")).unwrap();
+    let fs = BottomlessFs::new(vfs.clone(), clock, MountConfig::new(name)).unwrap();
+    (tmp, vfs, fs)
+}
+
+#[test]
+fn writeback_flush_preserves_kernel_driven_mtime() {
+    let clock = Arc::new(ManualClock::new(1_000_000_000));
+    let (_tmp, vfs, fs) = setup_bottomless_fs("wb", clock.clone());
     fs.set_writeback_cache_enabled(true);
 
     let (attr, opened) = vfs
@@ -93,40 +98,7 @@ fn writeback_flush_preserves_kernel_driven_mtime() {
 
 #[test]
 fn clear_killpriv_strips_suid_sgid_and_security_capability() {
-    let tmp = tempdir().unwrap();
-    let config_dir = tmp.path().join("cfg");
-    let data_dir = tmp.path().join("data");
-    let remote = OpenDalRemoteStore::from_uri("memory://").unwrap();
-    let clock = Arc::new(SystemClock::new());
-
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    rt.block_on(async {
-        init_volume(
-            InitOptions {
-                name: "kp".into(),
-                remote_uri: "memory://".into(),
-                config_dir: Some(config_dir),
-                data_dir: Some(data_dir.clone()),
-                case_policy: CasePolicy::Sensitive,
-                allow_spotlight: true,
-                key_store_config: bottomless_core::config::KeyStoreConfig::Env,
-                s3_endpoint: None,
-                s3_region: None,
-                gdrive_account: None,
-            },
-            &remote,
-            None,
-            clock.as_ref(),
-        )
-        .await
-        .unwrap();
-    });
-
-    let vfs: Arc<dyn Vfs> = Arc::new(LocalVfs::open(&data_dir, clock.clone()).unwrap());
-    let fs = BottomlessFs::new(vfs.clone(), clock, MountConfig::new("kp")).unwrap();
+    let (_tmp, vfs, fs) = setup_bottomless_fs("kp", Arc::new(SystemClock::new()));
 
     let (attr, opened) = vfs
         .create(

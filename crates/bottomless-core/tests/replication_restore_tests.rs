@@ -1320,3 +1320,87 @@ async fn wal_stage_partial_reuse_flushes_both_staged_seq1_and_newer_frames_as_se
     assert!(restored_vfs.lookup(ROOT_INODE, b"batch1.txt").is_ok());
     assert!(restored_vfs.lookup(ROOT_INODE, b"batch2.txt").is_ok());
 }
+
+#[tokio::test]
+async fn unsealed_fsync_crash_ocreat_otrunc_unlink_and_committed_zero_byte_rollback() {
+    let env = setup_volume("ever-committed-semantics").await;
+    let cfg = ReplicatorConfig {
+        retry_base_backoff: Duration::ZERO,
+        ..Default::default()
+    };
+    let (vfs, _lm, packer, replicator) = open_vfs_and_services(&env, cfg);
+    let owner = PrincipalId {
+        uid: 1000,
+        gid: 1000,
+    };
+
+    // 1. Pre-existing committed 0-byte file (`touch .gitkeep`), closed cleanly at 0 bytes.
+    let gitkeep_inode = create_and_write_file(&vfs, ROOT_INODE, ".gitkeep", b"");
+    // 2. Pre-existing committed inline file.
+    let inline_inode = create_and_write_file(&vfs, ROOT_INODE, "notes.txt", b"committed-v1");
+    packer.flush().await.unwrap();
+    replicator.flush().await.unwrap();
+
+    // Grow `.gitkeep` to > 4 KiB and seal (WITHOUT packing) -> must roll back to 0 bytes, NOT unlink!
+    {
+        let h = vfs.open(gitkeep_inode, rw_flags()).unwrap();
+        vfs.write(h.fh, 0, &vec![0xAAu8; 8 * 1024]).unwrap();
+        vfs.release(h.fh).unwrap();
+    }
+    vfs.seal_closed_staged_now().unwrap();
+
+    // Grow `notes.txt` to > 4 KiB and call `fsync()` ONLY (unsealed: `size != committed_size, has_pending == 0`).
+    let h_notes = vfs.open(inline_inode, rw_flags()).unwrap();
+    vfs.write(h_notes.fh, 0, &vec![0xBBu8; 8 * 1024]).unwrap();
+    vfs.fsync(h_notes.fh, false).unwrap();
+
+    // Brand-new `O_CREAT | O_TRUNC` + `> 4 KiB` write + `fsync()` only (unsealed) -> must be unlinked!
+    let (_new_attr, h_new) = vfs
+        .create(
+            ROOT_INODE,
+            b"brand_new_trunc_fsync.bin",
+            0o644,
+            OpenFlags(OpenFlags::READ.0 | OpenFlags::WRITE.0 | OpenFlags::TRUNCATE.0),
+            owner,
+        )
+        .unwrap();
+    vfs.write(h_new.fh, 0, &vec![0xCCu8; 8 * 1024]).unwrap();
+    vfs.fsync(h_new.fh, false).unwrap();
+
+    replicator.flush().await.unwrap();
+    vfs.release(h_notes.fh).unwrap();
+    vfs.release(h_new.fh).unwrap();
+    drop(vfs);
+
+    let restore_tmp = tempdir().unwrap();
+    let restored_data = restore_tmp.path().join("data");
+    let mut r_opts = RestoreOptions::new("semantics-restored", "memory://")
+        .with_recovery_key(env.recovery_key.clone());
+    r_opts.config_dir = Some(restore_tmp.path().join("cfg"));
+    r_opts.data_dir = Some(restored_data.clone());
+    r_opts.settle_window = Duration::ZERO;
+    let report = restore_volume(r_opts, env.remote.as_ref(), None, env.clock.as_ref())
+        .await
+        .unwrap();
+
+    assert_eq!(
+        report.reconcile.unlinked_uncommitted_paths,
+        vec!["/brand_new_trunc_fsync.bin".to_string()],
+        "only the brand-new never-committed >4 KiB file should be unlinked; .gitkeep must be preserved!"
+    );
+
+    let restored_meta = restored_data.join("meta.db");
+    let got_gitkeep = read_restored_file_bytes(
+        &restored_meta,
+        gitkeep_inode,
+        &env.keys,
+        env.remote.as_ref(),
+    )
+    .await;
+    assert_eq!(got_gitkeep, b"");
+
+    let got_notes =
+        read_restored_file_bytes(&restored_meta, inline_inode, &env.keys, env.remote.as_ref())
+            .await;
+    assert_eq!(got_notes, b"committed-v1");
+}

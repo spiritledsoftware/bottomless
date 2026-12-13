@@ -21,7 +21,7 @@ use bottomless_core::remote::{
     BackendProfile, FaultInjectingRemoteStore, OpenDalRemoteStore, RemoteError, RemoteStore,
 };
 use bottomless_core::replicator::{
-    Replicator, ReplicatorConfig, snapshot_manifest_path, snapshots_prefix,
+    Replicator, ReplicatorConfig, SnapshotManifest, snapshot_manifest_path, snapshots_prefix,
 };
 use bottomless_core::restore::{RestoreOptions, restore_volume};
 use bottomless_core::space_manager::SpaceManagerConfig;
@@ -1215,4 +1215,95 @@ async fn orphan_sweep_preserves_bwal_only_packs_and_corrupt_snapshot_aborts_with
         "Step 6 must abort conservatively on tampered retained manifest, got {err_s6:?}"
     );
     assert_eq!(env.remote.counts().delete, deletes_before_s6);
+}
+
+#[tokio::test]
+async fn backward_clock_step_after_snapshot_reopen_preserves_step6_barrier() {
+    let env = setup_env("gc-backward-clock-reopen").await;
+    let p_old_id;
+    let p_old_path;
+    let s1_created_at_ns;
+
+    {
+        let (vfs, lm, packer, rep, _pack_gc) = open_services(&env);
+        write_chunked_file(&vfs, "keep.bin", 131, 64 * 1024);
+        write_chunked_file(&vfs, "drop1.bin", 132, 128 * 1024);
+        write_chunked_file(&vfs, "drop2.bin", 133, 128 * 1024);
+        packer.flush().await.unwrap();
+
+        let packs = vfs.meta_store().list_packs().unwrap();
+        assert_eq!(packs.len(), 1);
+        p_old_id = packs[0].pack_id;
+        p_old_path = pack_remote_path(packs[0].created_epoch, p_old_id);
+
+        vfs.unlink(ROOT_INODE, b"drop1.bin").unwrap();
+        vfs.unlink(ROOT_INODE, b"drop2.bin").unwrap();
+
+        // Advance past min pack age and take snapshot S1 at T_s1.
+        env.clock
+            .advance_ns(DEFAULT_GC_MIN_PACK_AGE_NS + 2_000_000_000);
+        let s1_sum = rep.force_snapshot().await.unwrap();
+        let s1_gen = s1_sum.snapshot_uploaded.expect("S1 uploaded");
+        let s1_manifest_path =
+            snapshot_manifest_path(lm.local_epoch(), lm.local_holder_id(), s1_gen);
+        let s1_raw = env.remote.get(&s1_manifest_path).await.unwrap();
+        let s1_manifest = SnapshotManifest::decrypt(&s1_manifest_path, &s1_raw, &env.keys).unwrap();
+        s1_created_at_ns = s1_manifest.created_at_ns;
+
+        assert_eq!(
+            vfs.local_cache().last_checkpoint_ts_ns().unwrap(),
+            s1_created_at_ns,
+            "local.db must persist last_checkpoint_ts_ns for S1"
+        );
+    }
+
+    // Close & reopen with ManualClock stepped backward below S1.created_at_ns (while P_old is
+    // still older than DEFAULT_GC_MIN_PACK_AGE_NS).
+    env.clock.set_ns(s1_created_at_ns - 500_000_000);
+    let (vfs, _lm, _packer, rep, pack_gc) = open_services(&env);
+
+    // Run GC cutover on P_old; persisted `last_checkpoint_ts_ns` floor MUST guarantee
+    // `P_old.cutover_commit_ns > S1.created_at_ns`.
+    let r1 = pack_gc.run(false).await.unwrap();
+    assert_eq!(r1.packs_compacted, 1);
+    assert_eq!(r1.packs_deleted, 0);
+
+    let draining = vfs
+        .meta_store()
+        .list_packs_by_state(PACK_STATE_DRAINING_GRACE)
+        .unwrap();
+    let p_old_row = draining
+        .iter()
+        .find(|p| p.pack_id == p_old_id)
+        .expect("P_old must be in DrainingGrace");
+    let cutover_ns = p_old_row.cutover_commit_ns.expect("cutover_commit_ns set");
+    assert!(
+        cutover_ns > s1_created_at_ns,
+        "cutover_commit_ns ({cutover_ns}) must strictly exceed S1.created_at_ns ({s1_created_at_ns}) even after reopen + backward clock step"
+    );
+
+    // Advance past 24h grace; Step 6 MUST still defer deletion of P_old because S1 is retained
+    // and S1.created_at_ns < cutover_commit_ns.
+    env.clock.advance_ns(DEFAULT_GC_GRACE_NS + 2_000_000_000);
+    let r2 = pack_gc.run(false).await.unwrap();
+    assert_eq!(r2.packs_deleted, 0);
+    assert!(
+        r2.packs_deferred_by_snapshot_barrier >= 1,
+        "Step 6 must defer P_old until S1 is pruned"
+    );
+    assert!(
+        env.remote.exists(&p_old_path).await.unwrap(),
+        "P_old must remain remotely while S1 is retained"
+    );
+
+    // Take S2 and S3 so S1 is pruned (retain_snapshots = 2), unblocking Step 6 deletion.
+    rep.force_snapshot().await.unwrap();
+    rep.force_snapshot().await.unwrap();
+
+    let r3 = pack_gc.run(false).await.unwrap();
+    assert_eq!(r3.packs_deleted, 1);
+    assert!(
+        !env.remote.exists(&p_old_path).await.unwrap(),
+        "P_old must be deleted once S1 is pruned"
+    );
 }

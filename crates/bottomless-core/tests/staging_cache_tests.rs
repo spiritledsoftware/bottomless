@@ -758,3 +758,40 @@ fn crash_recovery_mid_shrink_before_persist_stage_meta_does_not_revive_tail() {
     assert!(!work_file.exists());
     assert_recovered_file(&recovered, attr.inode, &expected);
 }
+
+#[test]
+fn over_4gib_sparse_file_splices_holes_without_u32_overflow() {
+    let (_dir, _clock, _keys, vfs) = setup_volume();
+    let owner = PrincipalId { uid: 501, gid: 20 };
+    let five_gib: u64 = 5 * 1024 * 1024 * 1024;
+
+    let (attr, fh1) = vfs
+        .create(ROOT_INODE, b"sparse5g.img", 0o644, OpenFlags::WRITE, owner)
+        .unwrap();
+    vfs.setattr(
+        attr.inode,
+        SetAttr {
+            size: Some(five_gib),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    vfs.release(fh1.fh).unwrap();
+    vfs.seal_all_now().unwrap();
+
+    // Write a 4 KiB block past 4 GiB inside the existing 5 GiB hole, then re-seal
+    // (exercises hole splitting/splicing with offsets > u32::MAX!).
+    let offset_past_4g: u64 = 4 * 1024 * 1024 * 1024 + 65536;
+    let rw = vfs.open(attr.inode, OpenFlags::WRITE).unwrap();
+    vfs.write(rw.fh, offset_past_4g, b"PAST_4G").unwrap();
+    vfs.release(rw.fh).unwrap();
+    vfs.seal_all_now().unwrap();
+
+    let ro = vfs.open(attr.inode, OpenFlags::READ).unwrap();
+    assert_eq!(vfs.read(ro.fh, offset_past_4g, 7).unwrap(), b"PAST_4G");
+    assert_eq!(
+        vfs.read(ro.fh, offset_past_4g + 4096, 64).unwrap(),
+        vec![0u8; 64]
+    );
+    vfs.release(ro.fh).unwrap();
+}
