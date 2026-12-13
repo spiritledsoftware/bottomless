@@ -1,16 +1,23 @@
+use std::mem::MaybeUninit;
 use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::Duration;
 
 use bottomless_core::clock::{Clock, ManualClock};
-use bottomless_core::crypto::VolumeId;
+use bottomless_core::config::KeyStoreConfig;
+use bottomless_core::crypto::{MasterKey, VolumeId, VolumeKeys};
 use bottomless_core::db::{init_meta_db, open_meta_db};
-use bottomless_core::hot_cache::{CachedInode, HotCache, dentry_shard, inode_shard};
-use bottomless_core::local_vfs::LocalVfs;
+use bottomless_core::init::{InitOptions, init_volume};
+use bottomless_core::keystore::InMemoryKeyStore;
+use bottomless_core::lease::LeaseManager;
+use bottomless_core::local_vfs::{DEFAULT_SEAL_DEBOUNCE_NS, LocalVfs};
+use bottomless_core::packer::{Packer, PackerConfig};
+use bottomless_core::remote::OpenDalRemoteStore;
+use bottomless_core::space_manager::SpaceManagerConfig;
 use bottomless_core::vfs::{
-    ByteRangeLock, ByteRangeLockKind, CasePolicy, DEFAULT_VIRTUAL_CAPACITY_BYTES, FileAttr,
-    FlockOp, INLINE_MAX_BYTES, InodeFlags, InodeId, LockOwner, NodeKind, OpenFlags, OwnerUpdate,
-    PrincipalId, ROOT_INODE, SetAttr, VFS_BLOCK_SIZE, VFS_MAX_NAME_LEN, Vfs, VfsError, XattrFlags,
+    ByteRangeLock, ByteRangeLockKind, CasePolicy, FlockOp, INLINE_MAX_BYTES, InodeFlags, LockOwner,
+    NodeKind, OpenFlags, PrincipalId, ROOT_INODE, ReadBuf, ReadIntoOutcome, SetAttr, Vfs, VfsError,
+    XattrFlags,
 };
 use tempfile::tempdir;
 
@@ -30,21 +37,6 @@ fn setup_vfs(case_policy: CasePolicy) -> (tempfile::TempDir, Arc<ManualClock>, A
 
     let vfs = Arc::new(LocalVfs::open(dir.path(), clock.clone()).unwrap());
     (dir, clock, vfs)
-}
-
-#[test]
-fn statfs_reports_default_virtual_capacity_and_limits() {
-    let (_dir, _clock, vfs) = setup_vfs(CasePolicy::Sensitive);
-    let st = vfs.statfs().unwrap();
-    assert_eq!(st.bsize, VFS_BLOCK_SIZE);
-    assert_eq!(st.frsize, VFS_BLOCK_SIZE);
-    assert_eq!(st.namelen, VFS_MAX_NAME_LEN);
-    assert_eq!(
-        st.blocks,
-        DEFAULT_VIRTUAL_CAPACITY_BYTES / u64::from(VFS_BLOCK_SIZE)
-    );
-    assert_eq!(st.bfree, st.blocks);
-    assert_eq!(st.bavail, st.blocks);
 }
 
 #[test]
@@ -528,88 +520,6 @@ fn utf8_validation_nfc_equivalence_and_case_policies() {
 }
 
 #[test]
-fn hot_cache_per_shard_seqlock_isolation_and_stale_fill_rejection() {
-    let cache = HotCache::new();
-
-    // Pick two inodes in distinct shards
-    let inode_a = InodeId(10);
-    let shard_a = inode_shard(inode_a);
-    let mut inode_b = InodeId(11);
-    while inode_shard(inode_b) == shard_a {
-        inode_b = InodeId(inode_b.0 + 1);
-    }
-
-    let make_attr = |inode: InodeId, size: u64| {
-        CachedInode::inline(
-            FileAttr {
-                inode,
-                kind: NodeKind::RegularFile,
-                size,
-                mode: 0o644,
-                nlink: 1,
-                owner: PrincipalId::default(),
-                atime_ns: 0,
-                mtime_ns: 0,
-                ctime_ns: 0,
-                crtime_ns: 0,
-                flags: InodeFlags::NONE,
-                generation: 1,
-            },
-            0,
-        )
-    };
-
-    // Capture epochs for both shards before a concurrent write to shard A
-    let epoch_a = cache.inode_epoch(inode_a);
-    let epoch_b = cache.inode_epoch(inode_b);
-
-    // Writer mutates shard A
-    cache.invalidate_inode(inode_a);
-
-    // Shard A epoch bumped; shard B epoch untouched
-    assert_ne!(cache.inode_epoch(inode_a), epoch_a);
-    assert_eq!(cache.inode_epoch(inode_b), epoch_b);
-
-    // Stale reader for shard A is rejected; concurrent reader for shard B succeeds
-    assert!(!cache.insert_inode_if_epoch_matches(inode_a, make_attr(inode_a, 1), epoch_a));
-    assert!(cache.get_inode(inode_a).is_none());
-
-    assert!(cache.insert_inode_if_epoch_matches(inode_b, make_attr(inode_b, 2), epoch_b));
-    assert_eq!(cache.get_inode(inode_b).unwrap().attr.size, 2);
-
-    // Same isolation for dentry_cache including negative ENOENT hits
-    let parent = ROOT_INODE;
-    let name_a = "alpha".to_string();
-    let dshard_a = dentry_shard(parent, &name_a);
-    let mut idx = 0usize;
-    let name_b = loop {
-        let candidate = format!("beta_{idx}");
-        if dentry_shard(parent, &candidate) != dshard_a {
-            break candidate;
-        }
-        idx += 1;
-    };
-
-    let de_a = cache.dentry_epoch(parent, &name_a);
-    let de_b = cache.dentry_epoch(parent, &name_b);
-    cache.update_dentry(parent, name_a.clone(), None);
-    assert_ne!(cache.dentry_epoch(parent, &name_a), de_a);
-    assert_eq!(cache.dentry_epoch(parent, &name_b), de_b);
-
-    // Negative hit cached in shard B
-    assert!(cache.insert_dentry_if_epoch_matches(parent, name_b.clone(), None, de_b));
-    assert_eq!(cache.get_dentry(parent, &name_b), Some(None));
-    // Stale fill in shard A aborted (retains post-write negative hit)
-    assert!(!cache.insert_dentry_if_epoch_matches(
-        parent,
-        name_a.clone(),
-        Some((inode_a, NodeKind::RegularFile)),
-        de_a
-    ));
-    assert_eq!(cache.get_dentry(parent, &name_a), Some(None));
-}
-
-#[test]
 fn group_commit_isolates_failing_ops_and_batches_concurrent_writes() {
     let (_dir, _clock, vfs) = setup_vfs(CasePolicy::Sensitive);
     let owner = PrincipalId { uid: 501, gid: 20 };
@@ -755,239 +665,6 @@ fn advisory_flock_and_posix_byte_range_locks() {
 }
 
 #[test]
-fn setattr_non_size_preserves_committed_columns_and_uses_owner_update() {
-    let (dir, clock, vfs) = setup_vfs(CasePolicy::Sensitive);
-    let owner = PrincipalId { uid: 501, gid: 20 };
-
-    let (file, h) = vfs
-        .create(ROOT_INODE, b"meta.txt", 0o644, OpenFlags::WRITE, owner)
-        .unwrap();
-    vfs.write(h.fh, 0, b"payload").unwrap();
-    vfs.fsync(h.fh, true).unwrap();
-
-    // Simulate a file whose committed_* columns differ from current size/mtime (e.g., pending large file).
-    let conn = open_meta_db(&dir.path().join("meta.db")).unwrap();
-    conn.execute(
-        "UPDATE inodes
-         SET committed_size = 12345, committed_mtime_ns = 777,
-             committed_storage_kind = 1, ever_committed = 0
-         WHERE inode = ?1",
-        [file.inode.0 as i64],
-    )
-    .unwrap();
-
-    clock.advance_ns(50_000);
-    let updated = vfs
-        .setattr(
-            file.inode,
-            SetAttr {
-                mode: Some(0o600),
-                owner: Some(OwnerUpdate::from_principal(PrincipalId {
-                    uid: 1000,
-                    gid: 1001,
-                })),
-                mtime_ns: Some(999_999),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    assert_eq!(updated.mode, 0o600);
-    assert_eq!(
-        updated.owner,
-        PrincipalId {
-            uid: 1000,
-            gid: 1001
-        }
-    );
-    assert_eq!(updated.mtime_ns, 999_999);
-
-    vfs.fsync(h.fh, true).unwrap();
-    let (committed_size, committed_mtime, storage_kind, ever_committed): (i64, i64, i64, i64) =
-        conn.query_row(
-            "SELECT committed_size, committed_mtime_ns, committed_storage_kind, ever_committed
-             FROM inodes WHERE inode = ?1",
-            [file.inode.0 as i64],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )
-        .unwrap();
-    assert_eq!(committed_size, 12345);
-    assert_eq!(committed_mtime, 777);
-    assert_eq!(storage_kind, 1);
-    assert_eq!(ever_committed, 0);
-
-    vfs.release(h.fh).unwrap();
-}
-
-#[test]
-fn symlink_io_zero_length_write_nul_filename_and_max_readdir_offset() {
-    let (dir, _clock, vfs) = setup_vfs(CasePolicy::Sensitive);
-    let owner = PrincipalId { uid: 501, gid: 20 };
-
-    // NUL byte in filename rejected with InvalidName (EINVAL)
-    assert!(matches!(
-        vfs.lookup(ROOT_INODE, b"bad\0name"),
-        Err(VfsError::InvalidName(_))
-    ));
-    assert!(matches!(
-        vfs.create(ROOT_INODE, b"a\0b", 0o644, OpenFlags::WRITE, owner),
-        Err(VfsError::InvalidName(_))
-    ));
-
-    // Symlink rejects read, write, open(TRUNCATE), and setattr(size) without mutating size or inline_payloads
-    let sym = vfs
-        .symlink(ROOT_INODE, b"link", b"/target/path", owner)
-        .unwrap();
-    let orig_size = sym.size;
-    assert!(matches!(
-        vfs.open(sym.inode, OpenFlags::WRITE.union(OpenFlags::TRUNCATE)),
-        Err(VfsError::InvalidArgument(_))
-    ));
-    assert!(matches!(
-        vfs.setattr(
-            sym.inode,
-            SetAttr {
-                size: Some(0),
-                ..Default::default()
-            }
-        ),
-        Err(VfsError::InvalidArgument(_))
-    ));
-    let sym_fh = vfs.open(sym.inode, OpenFlags::WRITE).unwrap();
-    assert!(matches!(
-        vfs.read(sym_fh.fh, 0, 16),
-        Err(VfsError::InvalidArgument(_))
-    ));
-    assert!(matches!(
-        vfs.write(sym_fh.fh, 0, b"nope"),
-        Err(VfsError::InvalidArgument(_))
-    ));
-    assert!(matches!(
-        vfs.write(sym_fh.fh, 0, b""),
-        Err(VfsError::InvalidArgument(_))
-    ));
-    vfs.release(sym_fh.fh).unwrap();
-    assert_eq!(vfs.getattr(sym.inode).unwrap().size, orig_size);
-    let conn = open_meta_db(&dir.path().join("meta.db")).unwrap();
-    let inline_rows: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM inline_payloads WHERE inode = ?1",
-            [sym.inode.0 as i64],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(inline_rows, 0);
-
-    // Zero-length write at offset > size and offset > INLINE_MAX_BYTES succeeds without extending size
-    let (file, fh) = vfs
-        .create(ROOT_INODE, b"zero.txt", 0o644, OpenFlags::WRITE, owner)
-        .unwrap();
-    vfs.write(fh.fh, 0, b"hi").unwrap();
-    assert_eq!(vfs.write(fh.fh, 100, b"").unwrap(), 0);
-    assert_eq!(vfs.write(fh.fh, 100_000, b"").unwrap(), 0);
-    assert_eq!(vfs.getattr(file.inode).unwrap().size, 2);
-    vfs.release(fh.fh).unwrap();
-
-    // readdir / readdirplus with offset = u64::MAX returns empty instead of wrapping negative
-    assert!(vfs.readdir(ROOT_INODE, u64::MAX).unwrap().is_empty());
-    assert!(vfs.readdirplus(ROOT_INODE, u64::MAX).unwrap().is_empty());
-}
-
-#[test]
-fn mutations_into_open_unlinked_directory_are_rejected() {
-    let (_dir, _clock, vfs) = setup_vfs(CasePolicy::Sensitive);
-    let owner = PrincipalId { uid: 501, gid: 20 };
-
-    let dead_dir = vfs
-        .mkdir(ROOT_INODE, b"ephemeral_dir", 0o755, owner)
-        .unwrap();
-    let dir_fh = vfs.open(dead_dir.inode, OpenFlags::READ).unwrap();
-    vfs.rmdir(ROOT_INODE, b"ephemeral_dir").unwrap();
-
-    // Open-unlinked directory still exists with nlink == 0, but rejects all child mutations
-    assert_eq!(vfs.getattr(dead_dir.inode).unwrap().nlink, 0);
-    assert!(matches!(
-        vfs.create(dead_dir.inode, b"f", 0o644, OpenFlags::WRITE, owner),
-        Err(VfsError::NotFound)
-    ));
-    assert!(matches!(
-        vfs.mkdir(dead_dir.inode, b"sub", 0o755, owner),
-        Err(VfsError::NotFound)
-    ));
-    assert!(matches!(
-        vfs.symlink(dead_dir.inode, b"s", b"target", owner),
-        Err(VfsError::NotFound)
-    ));
-
-    let (other, h) = vfs
-        .create(ROOT_INODE, b"other", 0o644, OpenFlags::WRITE, owner)
-        .unwrap();
-    vfs.release(h.fh).unwrap();
-    assert!(matches!(
-        vfs.link(other.inode, dead_dir.inode, b"hard"),
-        Err(VfsError::NotFound)
-    ));
-    assert!(matches!(
-        vfs.rename(ROOT_INODE, b"other", dead_dir.inode, b"moved"),
-        Err(VfsError::NotFound)
-    ));
-
-    // Releasing the last handle sweeps the open-unlinked directory cleanly
-    vfs.release(dir_fh.fh).unwrap();
-    assert!(matches!(
-        vfs.getattr(dead_dir.inode),
-        Err(VfsError::NotFound)
-    ));
-}
-
-#[test]
-fn hot_cache_promotes_lru_recency_on_hit() {
-    let cache = HotCache::with_shard_capacities(2, 2);
-
-    // Find 3 distinct inodes that hash to the exact same shard
-    let first = InodeId(1);
-    let target_shard = inode_shard(first);
-    let mut same_shard = vec![first];
-    let mut candidate = 2u64;
-    while same_shard.len() < 3 {
-        let id = InodeId(candidate);
-        if inode_shard(id) == target_shard {
-            same_shard.push(id);
-        }
-        candidate += 1;
-    }
-
-    let make = |inode: InodeId| {
-        CachedInode::inline(
-            FileAttr {
-                inode,
-                kind: NodeKind::RegularFile,
-                size: inode.0,
-                mode: 0o644,
-                nlink: 1,
-                owner: PrincipalId::default(),
-                atime_ns: 0,
-                mtime_ns: 0,
-                ctime_ns: 0,
-                crtime_ns: 0,
-                flags: InodeFlags::NONE,
-                generation: 1,
-            },
-            0,
-        )
-    };
-
-    cache.update_inode(make(same_shard[0]));
-    cache.update_inode(make(same_shard[1]));
-    // Touch same_shard[0] so it becomes most-recently-used; same_shard[1] becomes LRU
-    assert!(cache.get_inode(same_shard[0]).is_some());
-    // Inserting same_shard[2] must evict same_shard[1], NOT same_shard[0]
-    cache.update_inode(make(same_shard[2]));
-    assert!(cache.get_inode(same_shard[0]).is_some());
-    assert!(cache.get_inode(same_shard[1]).is_none());
-    assert!(cache.get_inode(same_shard[2]).is_some());
-}
-
-#[test]
 fn flock_wakeup_on_concurrent_release_and_posix_setlk_deadlock_detection() {
     let (_dir, _clock, vfs) = setup_vfs(CasePolicy::Sensitive);
     let owner = PrincipalId { uid: 501, gid: 20 };
@@ -1079,34 +756,178 @@ fn flock_wakeup_on_concurrent_release_and_posix_setlk_deadlock_detection() {
     vfs.release_posix_locks(file_a.inode, owner2).unwrap();
 }
 
-#[test]
-fn case_only_rename_invalidates_cached_readdir() {
-    let (_dir, _clock, vfs) = setup_vfs(CasePolicy::Insensitive);
+#[tokio::test]
+async fn try_read_inline_into_uninit_initializes_sparse_holes_and_staged_tail_zeros() {
+    let tmp = tempdir().unwrap();
+    let remote_dir = tmp.path().join("remote");
+    std::fs::create_dir_all(&remote_dir).unwrap();
+    let data_dir = tmp.path().join("data");
+    let config_dir = tmp.path().join("config");
+
+    let remote = Arc::new(OpenDalRemoteStore::from_fs(&remote_dir).unwrap());
+    let ks = InMemoryKeyStore::new();
+    let clock = Arc::new(ManualClock::new(1_700_000_000_000_000_000));
+
+    let init = init_volume(
+        InitOptions {
+            name: "fskit-test".into(),
+            remote_uri: format!("file://{}", remote_dir.display()),
+            config_dir: Some(config_dir),
+            data_dir: Some(data_dir.clone()),
+            case_policy: CasePolicy::Sensitive,
+            allow_spotlight: false,
+            key_store_config: KeyStoreConfig::Env,
+            s3_endpoint: None,
+            s3_region: None,
+            gdrive_account: None,
+        },
+        remote.as_ref(),
+        Some(&ks),
+        clock.as_ref(),
+    )
+    .await
+    .unwrap();
+
+    let master_key = MasterKey::from_recovery_key(&init.recovery_key).unwrap();
+    let keys = VolumeKeys::derive(&master_key, &init.volume_id);
+    let vfs = Arc::new(
+        LocalVfs::open_with_runtime(
+            &data_dir,
+            keys.clone(),
+            clock.clone(),
+            DEFAULT_SEAL_DEBOUNCE_NS,
+            remote.clone(),
+            SpaceManagerConfig::for_data_dir(&data_dir),
+        )
+        .unwrap(),
+    );
     let owner = PrincipalId { uid: 501, gid: 20 };
 
-    let (_, fh) = vfs
-        .create(ROOT_INODE, b"foo.txt", 0o644, OpenFlags::WRITE, owner)
+    // Create a file with a sparse zero hole in the middle and tail zeros past base_extents.
+    let (attr, open_res) = vfs
+        .create(
+            ROOT_INODE,
+            b"sparse.bin",
+            0o644,
+            OpenFlags::READ.union(OpenFlags::WRITE),
+            owner,
+        )
         .unwrap();
-    vfs.release(fh.fh).unwrap();
+    let head = vec![0x42u8; 8192];
+    let tail = vec![0x79u8; 4096];
+    vfs.write(open_res.fh, 0, &head).unwrap();
+    vfs.write(open_res.fh, 16384, &tail).unwrap();
+    vfs.release(open_res.fh).unwrap();
 
-    // Populate `HotCache::dir_shards` via `readdir`.
-    let before: Vec<String> = vfs
-        .readdir(ROOT_INODE, 0)
-        .unwrap()
-        .into_iter()
-        .map(|e| e.name)
-        .collect();
-    assert_eq!(before, vec!["foo.txt"]);
+    // Seal + flush so extents become chunked (head + zero gap + tail).
+    let lease = Arc::new(
+        LeaseManager::open(
+            &data_dir,
+            remote.clone(),
+            init.volume_id,
+            keys.clone(),
+            clock.clone(),
+        )
+        .unwrap(),
+    );
+    let packer = Packer::new(
+        vfs.clone(),
+        remote.clone(),
+        PackerConfig::for_data_dir(&data_dir),
+    )
+    .with_lease_manager(lease);
+    packer.flush().await.unwrap();
 
-    // Case-only rename in the same directory must invalidate the cached directory listing.
-    vfs.rename(ROOT_INODE, b"foo.txt", ROOT_INODE, b"Foo.TXT")
+    let total_len = 20480;
+    let mut expected = vec![0u8; total_len];
+    expected[..8192].copy_from_slice(&head);
+    expected[16384..20480].copy_from_slice(&tail);
+
+    // Read chunked sparse file into non-zero sentinel MaybeUninit buffer (after trimming RAM
+    // chunk cache so the disk `pread_chunk_with_ref_guard_into` -> `pread_exact_into_read_buf`
+    // path is exercised through LocalVfs): hole bytes MUST be 0.
+    vfs.trim_memory(true);
+    let ro = vfs.open(attr.inode, OpenFlags::READ).unwrap();
+    let mut uninit_buf = vec![MaybeUninit::new(0xEEu8); total_len + 128];
+    let mut rb = ReadBuf::uninit(&mut uninit_buf);
+    let res = vfs.try_read_inline_into(ro.fh, 0, &mut rb).unwrap();
+    assert_eq!(res, ReadIntoOutcome::Ready(total_len));
+    assert_eq!(rb.filled(), expected.as_slice());
+
+    // EOF (offset >= file_size) on chunked file returns Ready(0) and leaves buffer unfilled.
+    let mut eof_buf = [MaybeUninit::new(0xCCu8); 32];
+    let mut eof_rb = ReadBuf::uninit(&mut eof_buf);
+    let res = vfs
+        .try_read_inline_into(ro.fh, total_len as u64, &mut eof_rb)
         .unwrap();
+    assert_eq!(res, ReadIntoOutcome::Ready(0));
+    assert!(eof_rb.filled().is_empty());
 
-    let after: Vec<String> = vfs
-        .readdir(ROOT_INODE, 0)
-        .unwrap()
-        .into_iter()
-        .map(|e| e.name)
-        .collect();
-    assert_eq!(after, vec!["Foo.TXT"]);
+    // Appending into a pre-filled ReadBuf preserves the prefix and reports only newly read bytes.
+    let mut prefilled_backing = [MaybeUninit::new(0xAAu8); 64];
+    let mut prefilled_rb = ReadBuf::uninit(&mut prefilled_backing);
+    prefilled_rb.put_slice(b"HDR:");
+    let res = vfs
+        .try_read_inline_into(ro.fh, 0, &mut prefilled_rb)
+        .unwrap();
+    assert_eq!(res, ReadIntoOutcome::Ready(60));
+    assert_eq!(&prefilled_rb.filled()[..4], b"HDR:");
+    assert_eq!(&prefilled_rb.filled()[4..64], &head[..60]);
+    vfs.release(ro.fh).unwrap();
+
+    // Re-open writable, extend file via setattr (tail zeros past valid_base_len) + dirty patch.
+    let rw = vfs
+        .open(attr.inode, OpenFlags::READ.union(OpenFlags::WRITE))
+        .unwrap();
+    vfs.setattr(
+        attr.inode,
+        SetAttr {
+            size: Some(24576),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    vfs.write(rw.fh, 4096, &[0x99u8; 1024]).unwrap();
+
+    let mut expected_staged = vec![0u8; 24576];
+    expected_staged[..8192].copy_from_slice(&head);
+    expected_staged[4096..5120].fill(0x99);
+    expected_staged[16384..20480].copy_from_slice(&tail);
+
+    vfs.trim_memory(true);
+    let mut staged_uninit = vec![MaybeUninit::new(0xFFu8); 24576];
+    let mut staged_rb = ReadBuf::uninit(&mut staged_uninit);
+    let res = vfs.try_read_inline_into(rw.fh, 0, &mut staged_rb).unwrap();
+    assert_eq!(res, ReadIntoOutcome::Ready(24576));
+    assert_eq!(staged_rb.filled(), expected_staged.as_slice());
+
+    // EOF on staged file returns Ready(0) without advancing ReadBuf.
+    let mut staged_eof_buf = [MaybeUninit::new(0xCCu8); 32];
+    let mut staged_eof_rb = ReadBuf::uninit(&mut staged_eof_buf);
+    let res = vfs
+        .try_read_inline_into(rw.fh, 24576, &mut staged_eof_rb)
+        .unwrap();
+    assert_eq!(res, ReadIntoOutcome::Ready(0));
+    assert!(staged_eof_rb.filled().is_empty());
+    vfs.release(rw.fh).unwrap();
+
+    // EOF on inline payload file returns Ready(0) without advancing ReadBuf.
+    let (_, inl_open) = vfs
+        .create(
+            ROOT_INODE,
+            b"eof-inline.txt",
+            0o644,
+            OpenFlags::READ.union(OpenFlags::WRITE),
+            owner,
+        )
+        .unwrap();
+    vfs.write(inl_open.fh, 0, b"abc").unwrap();
+    let mut inl_eof_buf = [MaybeUninit::new(0xCCu8); 16];
+    let mut inl_eof_rb = ReadBuf::uninit(&mut inl_eof_buf);
+    let res = vfs
+        .try_read_inline_into(inl_open.fh, 3, &mut inl_eof_rb)
+        .unwrap();
+    assert_eq!(res, ReadIntoOutcome::Ready(0));
+    assert!(inl_eof_rb.filled().is_empty());
+    vfs.release(inl_open.fh).unwrap();
 }

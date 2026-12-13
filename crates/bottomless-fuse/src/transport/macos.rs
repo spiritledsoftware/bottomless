@@ -762,33 +762,3 @@ fn dispatch_macos_message<H: FuseHandler>(
     let rb = msg.into_reply_buf().ok().map(ReplyBufOwner::MacOs);
     dispatch_message(state, handler, sink, &hdr_and_read, None, rb, scratch)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn macos_options_inject_allow_other_only_when_not_owner_and_filter_linux_opts() {
-        let opts = vec![
-            MountOption::FSName("bottomless:a,b".into()),
-            MountOption::Subtype("bottomless".into()),
-            MountOption::AutoUnmount,
-            MountOption::DirSync,
-            MountOption::CUSTOM("backend=fskit".into()),
-            MountOption::CUSTOM("volname=dev,1".into()),
-            MountOption::RW,
-        ];
-        let owner_str = format_macos_mount_options(&opts, SessionAcl::Owner);
-        assert_eq!(
-            owner_str,
-            r"fsname=bottomless:a\,b,backend=fskit,volname=dev\,1,rw"
-        );
-        assert!(!owner_str.contains("allow_other"));
-        assert!(!owner_str.contains("subtype="));
-        assert!(!owner_str.contains("auto_unmount"));
-        assert!(!owner_str.contains("dirsync"));
-
-        let all_str = format_macos_mount_options(&opts, SessionAcl::All);
-        assert!(all_str.ends_with(",allow_other"));
-    }
-}

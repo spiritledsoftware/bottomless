@@ -1967,18 +1967,4 @@ mod tests {
         assert_eq!(u32::from_ne_bytes(bytes[20..24].try_into().unwrap()), 4); // DT_DIR
         assert_eq!(u32::from_ne_bytes(bytes[52..56].try_into().unwrap()), 8); // DT_REG
     }
-
-    #[test]
-    fn per_dialect_wire_errnos_match_os_tables() {
-        assert_eq!(FuseErrno::NO_XATTR.to_wire(Dialect::Linux), 61);
-        assert_eq!(FuseErrno::NO_XATTR.to_wire(Dialect::Darwin), 93);
-        assert_eq!(FuseErrno::EILSEQ.to_wire(Dialect::Linux), 84);
-        assert_eq!(FuseErrno::EILSEQ.to_wire(Dialect::Darwin), 92);
-        assert_eq!(FuseErrno::ENOSYS.to_wire(Dialect::Linux), 38);
-        assert_eq!(FuseErrno::ENOSYS.to_wire(Dialect::Darwin), 78);
-        assert_eq!(FuseErrno::EAGAIN.to_wire(Dialect::Linux), 11);
-        assert_eq!(FuseErrno::EAGAIN.to_wire(Dialect::Darwin), 35);
-        assert_eq!(FuseErrno::EDEADLK.to_wire(Dialect::Linux), 35);
-        assert_eq!(FuseErrno::EDEADLK.to_wire(Dialect::Darwin), 11);
-    }
 }

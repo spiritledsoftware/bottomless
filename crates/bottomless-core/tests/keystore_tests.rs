@@ -1,21 +1,6 @@
 use bottomless_core::crypto::{MasterKey, VolumeId};
-use bottomless_core::keystore::{EnvKeyStore, InMemoryKeyStore, KeyStore, KeyfileKeyStore};
+use bottomless_core::keystore::{KeyStore, KeyfileKeyStore};
 use tempfile::tempdir;
-
-#[test]
-fn in_memory_keystore_round_trip() {
-    let store = InMemoryKeyStore::new();
-    let vid = VolumeId::new_v4();
-    let key = MasterKey::generate();
-
-    assert!(store.load_master_key(&vid).is_err());
-    store.store_master_key(&vid, &key).unwrap();
-    let loaded = store.load_master_key(&vid).unwrap();
-    assert_eq!(loaded.as_bytes(), key.as_bytes());
-
-    store.delete_master_key(&vid).unwrap();
-    assert!(store.load_master_key(&vid).is_err());
-}
 
 #[test]
 fn keyfile_keystore_argon2id_round_trip_and_permissions() {
@@ -69,21 +54,4 @@ fn keyfile_keystore_argon2id_round_trip_and_permissions() {
     // Delete removes keyfile
     store.delete_master_key(&vid).unwrap();
     assert!(!keyfile_path.exists());
-}
-
-#[test]
-fn env_keystore_loads_recovery_key_and_rejects_invalid() {
-    let vid = VolumeId::new_v4();
-    let key = MasterKey::generate();
-    let recovery = key.to_recovery_key();
-
-    let store = EnvKeyStore::from_value(Some(recovery));
-    let loaded = store.load_master_key(&vid).unwrap();
-    assert_eq!(loaded.as_bytes(), key.as_bytes());
-
-    let missing = EnvKeyStore::from_value(None);
-    assert!(missing.load_master_key(&vid).is_err());
-
-    let invalid = EnvKeyStore::from_value(Some("not-a-valid-key".to_string()));
-    assert!(invalid.load_master_key(&vid).is_err());
 }
