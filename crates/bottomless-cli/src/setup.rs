@@ -3,7 +3,7 @@
 
 use std::fmt;
 use std::io::{self, BufRead, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command as ProcessCommand;
 use std::time::Duration;
 
@@ -109,16 +109,34 @@ fn canonical_gdrive_account(account: &str) -> String {
     }
 }
 
-/// Execute the shared Google Drive OAuth2 PKCE (`S256`) flow, racing the loopback redirect
-/// listener against stdin callback-URL paste, exchanging the code, and storing credentials in
-/// `keystore`.
-pub async fn run_auth_gdrive_flow(
-    opts: AuthGdriveFlowOptions,
-    keystore: &dyn KeyStore,
-) -> Result<AuthGdriveFlowResult, String> {
+/// Read optional BYO Google Drive OAuth2 credentials strictly from environment variables
+/// (`BOTTOMLESS_GDRIVE_CLIENT_ID` / `BOTTOMLESS_GDRIVE_CLIENT_SECRET`), avoiding secret argv flags.
+pub fn gdrive_client_from_env() -> (Option<String>, Option<String>) {
+    let id = std::env::var("BOTTOMLESS_GDRIVE_CLIENT_ID")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let secret = std::env::var("BOTTOMLESS_GDRIVE_CLIENT_SECRET")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    (id, secret)
+}
+
+struct PreparedOAuthSession {
+    client_id: String,
+    client_secret: Zeroizing<String>,
+    is_default_client: bool,
+    listener: LoopbackRedirectListener,
+    redirect_uri: String,
+    pkce: PkceChallenge,
+    state: String,
+    auth_url: String,
+}
+
+async fn prepare_auth_gdrive_session(
+    opts: &AuthGdriveFlowOptions,
+) -> Result<PreparedOAuthSession, String> {
     let resolved = resolve_gdrive_oauth_client(opts.client_id.clone(), opts.client_secret.clone())
         .map_err(|e| e.to_string())?;
-
     let listener = LoopbackRedirectListener::bind()
         .await
         .map_err(|e| format!("failed to bind OAuth2 loopback listener: {e}"))?;
@@ -134,31 +152,60 @@ pub async fn run_auth_gdrive_flow(
     )
     .map_err(|e| e.to_string())?;
 
+    Ok(PreparedOAuthSession {
+        client_id: resolved.client_id.clone(),
+        client_secret: Zeroizing::new(resolved.client_secret.clone()),
+        is_default_client: resolved.is_default_client,
+        listener,
+        redirect_uri,
+        pkce,
+        state,
+        auth_url,
+    })
+}
+
+/// Execute the shared Google Drive OAuth2 PKCE (`S256`) flow, racing the loopback redirect
+/// listener against stdin callback-URL paste, exchanging the code, and storing credentials in
+/// `keystore`.
+pub async fn run_auth_gdrive_flow(
+    opts: AuthGdriveFlowOptions,
+    keystore: &dyn KeyStore,
+) -> Result<AuthGdriveFlowResult, String> {
+    let session = prepare_auth_gdrive_session(&opts).await?;
+
     println!("Authorize Bottomless for Google Drive by opening this URL in your browser:");
-    println!("  {auth_url}");
+    println!("  {}", session.auth_url);
     if !opts.no_browser {
-        try_open_browser(&auth_url);
+        try_open_browser(&session.auth_url);
     }
-    println!("Waiting for OAuth2 callback on {redirect_uri} ...");
+    println!(
+        "Waiting for OAuth2 callback on {} ...",
+        session.redirect_uri
+    );
     println!("Or paste the redirected callback URL (or query string) here and press Enter:");
 
-    let code = wait_for_oauth_code_loopback_or_stdin(listener, &state, opts.timeout, |msg| {
-        eprintln!(
-            "Invalid callback input ({msg}). Paste the redirected `/callback?...` URL or complete authorization in your browser:"
-        );
-    })
+    let code = wait_for_oauth_code_loopback_or_stdin(
+        session.listener,
+        &session.state,
+        opts.timeout,
+        |msg| {
+            eprintln!(
+                "Invalid callback input ({msg}). Paste the redirected `/callback?...` URL or complete authorization in your browser:"
+            );
+        },
+    )
     .await
     .map_err(|e| e.to_string())?;
 
     finish_auth_gdrive_exchange(
         &opts,
         keystore,
-        &resolved.client_id,
-        &resolved.client_secret,
-        resolved.is_default_client,
+        &session.client_id,
+        &session.client_secret,
+        session.is_default_client,
         &code,
-        &redirect_uri,
-        pkce.verifier(),
+        &session.redirect_uri,
+        session.pkce.verifier(),
     )
     .await
 }
@@ -175,42 +222,30 @@ where
     R: BufRead + Send + 'static,
     F: FnOnce(&str, &str),
 {
-    let resolved = resolve_gdrive_oauth_client(opts.client_id.clone(), opts.client_secret.clone())
-        .map_err(|e| e.to_string())?;
+    let session = prepare_auth_gdrive_session(&opts).await?;
+    on_auth_url(&session.auth_url, &session.redirect_uri);
 
-    let listener = LoopbackRedirectListener::bind()
-        .await
-        .map_err(|e| format!("failed to bind OAuth2 loopback listener: {e}"))?;
-    let redirect_uri = listener.redirect_uri().to_string();
-    let pkce = PkceChallenge::generate();
-    let state = generate_oauth_state();
-    let auth_url = build_authorization_url(
-        &opts.auth_endpoint,
-        &resolved.client_id,
-        &redirect_uri,
-        &pkce,
-        &state,
-    )
-    .map_err(|e| e.to_string())?;
-
-    on_auth_url(&auth_url, &redirect_uri);
-
-    let code =
-        wait_for_oauth_code_loopback_or_reader(listener, &state, opts.timeout, reader, |msg| {
+    let code = wait_for_oauth_code_loopback_or_reader(
+        session.listener,
+        &session.state,
+        opts.timeout,
+        reader,
+        |msg| {
             eprintln!("Invalid callback input ({msg}).");
-        })
-        .await
-        .map_err(|e| e.to_string())?;
+        },
+    )
+    .await
+    .map_err(|e| e.to_string())?;
 
     finish_auth_gdrive_exchange(
         &opts,
         keystore,
-        &resolved.client_id,
-        &resolved.client_secret,
-        resolved.is_default_client,
+        &session.client_id,
+        &session.client_secret,
+        session.is_default_client,
         &code,
-        &redirect_uri,
-        pkce.verifier(),
+        &session.redirect_uri,
+        session.pkce.verifier(),
     )
     .await
 }
@@ -490,6 +525,7 @@ pub async fn run_setup(opts: SetupOptions) -> Result<(), String> {
         true
     };
 
+    let mut keyfile_passphrase: Option<Zeroizing<String>> = None;
     let (keystore, key_store_config, sync_dp_keychain): (Box<dyn KeyStore>, KeyStoreConfig, bool) =
         if use_keyfile {
             let paths =
@@ -497,12 +533,14 @@ pub async fn run_setup(opts: SetupOptions) -> Result<(), String> {
             let default_kf = paths.config_dir.join(format!("{volume_name}.key.json"));
             let kf_raw = prompt_line("Keyfile path", Some(&default_kf.display().to_string()))?;
             let kf_path = expand_tilde(&kf_raw);
-            let passphrase = Zeroizing::new(prompt_line("Keyfile passphrase", None)?);
+            let passphrase = prompt_secret("Keyfile passphrase")?;
             if passphrase.is_empty() {
                 return Err("keyfile passphrase must not be empty".to_string());
             }
+            let ks = KeyfileKeyStore::new(kf_path.clone(), (*passphrase).clone());
+            keyfile_passphrase = Some(passphrase);
             (
-                Box::new(KeyfileKeyStore::new(kf_path.clone(), (*passphrase).clone())),
+                Box::new(ks),
                 KeyStoreConfig::Keyfile { path: kf_path },
                 false,
             )
@@ -547,8 +585,8 @@ pub async fn run_setup(opts: SetupOptions) -> Result<(), String> {
                 } else {
                     println!("{BYO_GDRIVE_TESTING_MODE_WARNING}");
                     let cid = prompt_line("Google Cloud Desktop OAuth Client ID", None)?;
-                    let csec = prompt_line("Google Cloud Desktop OAuth Client Secret", None)?;
-                    (Some(cid), Some(csec))
+                    let csec = prompt_secret("Google Cloud Desktop OAuth Client Secret")?;
+                    (Some(cid), Some((*csec).clone()))
                 }
             } else {
                 println!(
@@ -556,8 +594,8 @@ pub async fn run_setup(opts: SetupOptions) -> Result<(), String> {
                 );
                 println!("{BYO_GDRIVE_TESTING_MODE_WARNING}");
                 let cid = prompt_line("Google Cloud Desktop OAuth Client ID", None)?;
-                let csec = prompt_line("Google Cloud Desktop OAuth Client Secret", None)?;
-                (Some(cid), Some(csec))
+                let csec = prompt_secret("Google Cloud Desktop OAuth Client Secret")?;
+                (Some(cid), Some((*csec).clone()))
             };
 
             run_auth_gdrive_flow(
@@ -669,6 +707,11 @@ pub async fn run_setup(opts: SetupOptions) -> Result<(), String> {
 
     match mount_choice.as_str() {
         "1" => {
+            if use_keyfile {
+                println!(
+                    "Note: this Volume uses a keyfile KeyStore; ensure BOTTOMLESS_KEYFILE_PASSPHRASE is available to your login service environment (or use OS Keychain for unattended login mounts)."
+                );
+            }
             let installed = install_service(&ServiceInstallOptions {
                 volume: volume_name.clone(),
                 mountpoint: Some(mountpoint.clone()),
@@ -698,6 +741,9 @@ pub async fn run_setup(opts: SetupOptions) -> Result<(), String> {
             if let Some(ref cfg_dir) = opts.config_dir {
                 cmd.arg("--config-dir").arg(cfg_dir);
             }
+            if let Some(ref pw) = keyfile_passphrase {
+                cmd.env("BOTTOMLESS_KEYFILE_PASSPHRASE", pw.as_str());
+            }
             let status = cmd
                 .status()
                 .map_err(|e| format!("failed to launch `bottomless mount --daemon`: {e}"))?;
@@ -722,25 +768,144 @@ pub async fn run_setup(opts: SetupOptions) -> Result<(), String> {
     Ok(())
 }
 
+/// Prompt for a secret value on stdin with terminal echo disabled on Unix.
+fn prompt_secret(prompt: &str) -> Result<Zeroizing<String>, String> {
+    let mut stdout = io::stdout();
+    write!(stdout, "{prompt}: ").map_err(|e| format!("failed to write prompt: {e}"))?;
+    stdout
+        .flush()
+        .map_err(|e| format!("failed to flush prompt: {e}"))?;
+
+    #[cfg(unix)]
+    struct EchoGuard {
+        orig: libc::termios,
+        active: bool,
+    }
+    #[cfg(unix)]
+    impl Drop for EchoGuard {
+        fn drop(&mut self) {
+            if self.active {
+                // SAFETY: Restoring previously captured `termios` for `STDIN_FILENO`.
+                unsafe {
+                    let _ = libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &self.orig);
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    let _echo_guard = {
+        let mut term: libc::termios = unsafe { std::mem::zeroed() };
+        // SAFETY: Querying terminal attributes for `STDIN_FILENO`.
+        let got = unsafe { libc::tcgetattr(libc::STDIN_FILENO, &mut term) == 0 };
+        if got {
+            let orig = term;
+            term.c_lflag &= !libc::ECHO;
+            // SAFETY: Disabling echo while reading the secret line.
+            let disabled =
+                unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &term) == 0 };
+            Some(EchoGuard {
+                orig,
+                active: disabled,
+            })
+        } else {
+            None
+        }
+    };
+
+    let mut line = Zeroizing::new(String::new());
+    let n = io::stdin()
+        .read_line(&mut line)
+        .map_err(|e| format!("failed to read secret input: {e}"))?;
+    #[cfg(unix)]
+    {
+        drop(_echo_guard);
+        println!();
+    }
+    if n == 0 {
+        return Err("setup aborted (unexpected EOF on stdin)".to_string());
+    }
+    let trimmed = line.trim().to_owned();
+    Ok(Zeroizing::new(trimmed))
+}
+
+/// Bundled parameters for inline Google Drive OAuth during `bottomless init`.
+pub struct InlineOAuthParams {
+    pub client_id: Option<String>,
+    pub client_secret: Option<String>,
+    pub sync_macos_data_protection_keychain: bool,
+    pub no_browser: bool,
+    pub auth_endpoint: String,
+    pub token_endpoint: String,
+    pub interactive: bool,
+}
+
+impl Drop for InlineOAuthParams {
+    fn drop(&mut self) {
+        if let Some(ref mut sec) = self.client_secret {
+            sec.zeroize();
+        }
+    }
+}
+
 /// Ensure Google Drive credentials exist for `bottomless init --remote gdrive://...`, running
 /// inline OAuth when credentials are absent and either `stdin` is a TTY or explicit BYO client
 /// credentials were provided; fails fast when non-interactive without credentials.
-#[allow(clippy::too_many_arguments)]
 pub async fn ensure_gdrive_credentials_for_init(
     remote_uri: &str,
     volume_name: &str,
     gdrive_account: Option<&str>,
     keystore: Option<&dyn KeyStore>,
-    sync_macos_data_protection_keychain: bool,
-    client_id: Option<String>,
-    client_secret: Option<String>,
-    no_browser: bool,
-    auth_endpoint: &str,
-    token_endpoint: &str,
-    interactive: bool,
+    params: InlineOAuthParams,
 ) -> Result<(), String> {
-    if !remote_uri.starts_with("gdrive://") {
+    let Some((ks, flow_opts)) =
+        prepare_inline_init_auth(remote_uri, volume_name, gdrive_account, keystore, &params)?
+    else {
         return Ok(());
+    };
+
+    println!(
+        "No Google Drive credentials found for '{}'; starting inline OAuth2 flow...",
+        flow_opts.account
+    );
+    run_auth_gdrive_flow(flow_opts, ks).await?;
+    Ok(())
+}
+
+/// Testable variant of [`ensure_gdrive_credentials_for_init`] accepting an injectable `BufRead`
+/// and authorization URL observer.
+pub async fn ensure_gdrive_credentials_for_init_with_reader<R, F>(
+    remote_uri: &str,
+    volume_name: &str,
+    gdrive_account: Option<&str>,
+    keystore: Option<&dyn KeyStore>,
+    params: InlineOAuthParams,
+    reader: R,
+    on_auth_url: F,
+) -> Result<(), String>
+where
+    R: BufRead + Send + 'static,
+    F: FnOnce(&str, &str),
+{
+    let Some((ks, flow_opts)) =
+        prepare_inline_init_auth(remote_uri, volume_name, gdrive_account, keystore, &params)?
+    else {
+        return Ok(());
+    };
+
+    run_auth_gdrive_flow_with_reader(flow_opts, ks, reader, on_auth_url).await?;
+    Ok(())
+}
+
+fn prepare_inline_init_auth<'a>(
+    remote_uri: &str,
+    volume_name: &str,
+    gdrive_account: Option<&str>,
+    keystore: Option<&'a dyn KeyStore>,
+    params: &InlineOAuthParams,
+) -> Result<Option<(&'a dyn KeyStore, AuthGdriveFlowOptions)>, String> {
+    if !remote_uri.starts_with("gdrive://") {
+        return Ok(None);
     }
 
     let account = OpenDalRemoteStore::resolve_gdrive_keystore_account(
@@ -755,41 +920,35 @@ pub async fn ensure_gdrive_credentials_for_init(
     };
 
     if load_gdrive_credentials(ks, &account).is_ok() {
-        return Ok(());
+        return Ok(None);
     }
 
-    let has_explicit_client = client_id.as_deref().is_some_and(|s| !s.trim().is_empty())
-        && client_secret
+    let has_explicit_client = params
+        .client_id
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+        && params
+            .client_secret
             .as_deref()
             .is_some_and(|s| !s.trim().is_empty());
 
-    if !interactive && !has_explicit_client {
+    if !params.interactive && !has_explicit_client {
         return Err(format!(
-            "Google Drive credentials for '{account}' were not found in KeyStore. Run `bottomless auth gdrive --volume {volume_name}` first (or re-run `bottomless init` interactively / with --gdrive-client-id & --gdrive-client-secret)."
+            "Google Drive credentials for '{account}' were not found in KeyStore. Run `bottomless auth gdrive --volume {volume_name}` first (or re-run `bottomless init` interactively or with BOTTOMLESS_GDRIVE_CLIENT_ID & BOTTOMLESS_GDRIVE_CLIENT_SECRET set)."
         ));
     }
 
-    println!("No Google Drive credentials found for '{account}'; starting inline OAuth2 flow...");
-    run_auth_gdrive_flow(
+    Ok(Some((
+        ks,
         AuthGdriveFlowOptions {
-            client_id,
-            client_secret,
+            client_id: params.client_id.clone(),
+            client_secret: params.client_secret.clone(),
             account,
-            sync_macos_data_protection_keychain,
-            no_browser,
-            auth_endpoint: auth_endpoint.to_string(),
-            token_endpoint: token_endpoint.to_string(),
+            sync_macos_data_protection_keychain: params.sync_macos_data_protection_keychain,
+            no_browser: params.no_browser,
+            auth_endpoint: params.auth_endpoint.clone(),
+            token_endpoint: params.token_endpoint.clone(),
             timeout: DEFAULT_OAUTH_CALLBACK_TIMEOUT,
         },
-        ks,
-    )
-    .await?;
-
-    Ok(())
-}
-
-/// Pure helper returning whether a configured path is inside an existing directory (used in tests).
-#[allow(dead_code)]
-fn _path_exists_dir(path: &Path) -> bool {
-    path.is_dir()
+    )))
 }

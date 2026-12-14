@@ -3,7 +3,6 @@ use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::time::Duration;
 
 use bottomless_cli::fskit::{
     DoctorReport, ExtensionStatus, IpcSocketKind, LiveIpcSocket, MACFUSE_FSKIT_EXTENSION_BUNDLE_ID,
@@ -11,14 +10,14 @@ use bottomless_cli::fskit::{
     probe_keystore_health_with,
 };
 use bottomless_cli::paths::{
-    LiveMountInfo, prepare_mountpoint, resolve_host_path_under_mount,
-    select_best_live_mount_for_host_path,
+    MountedVolumeInfo, prepare_mountpoint, resolve_cli_volume_and_path_with_cwd,
+    resolve_host_path_under_mount, select_best_mounted_volume_for_host_path,
 };
 use bottomless_cli::service::{
     launchd_label, parse_launchctl_disabled, parse_launchctl_print, parse_systemctl_show,
     remove_service_definition_idempotent, systemd_unit_name, write_service_definition_atomic,
 };
-use bottomless_cli::setup::{AuthGdriveFlowOptions, run_auth_gdrive_flow_with_reader};
+use bottomless_cli::setup::{InlineOAuthParams, ensure_gdrive_credentials_for_init_with_reader};
 use bottomless_core::clock::SystemClock;
 use bottomless_core::config::{AppConfig, KeyStoreConfig, VolumeConfig};
 use bottomless_core::crypto::VolumeId;
@@ -364,7 +363,7 @@ fn host_path_resolution_and_prepare_mountpoint_invariants() {
 
         // Longest canonical live mountpoint prefix inference:
         let mounts = vec![
-            LiveMountInfo {
+            MountedVolumeInfo {
                 volume: "outer".into(),
                 mountpoint: vol_mp.clone(),
                 canonical_mountpoint: fs::canonicalize(&vol_mp).unwrap(),
@@ -373,7 +372,7 @@ fn host_path_resolution_and_prepare_mountpoint_invariants() {
                     kind: IpcSocketKind::FuseDaemon,
                 },
             },
-            LiveMountInfo {
+            MountedVolumeInfo {
                 volume: "inner".into(),
                 mountpoint: nested_mp.clone(),
                 canonical_mountpoint: fs::canonicalize(&nested_mp).unwrap(),
@@ -383,7 +382,7 @@ fn host_path_resolution_and_prepare_mountpoint_invariants() {
                 },
             },
         ];
-        let picked = select_best_live_mount_for_host_path(
+        let picked = select_best_mounted_volume_for_host_path(
             &alias_base.join("vol/sub/data.bin"),
             &mounts,
             cwd,
@@ -411,7 +410,7 @@ fn host_path_resolution_and_prepare_mountpoint_invariants() {
     // Regular file rejected.
     assert!(prepare_mountpoint(&outside_file).is_err());
 
-    // Leaf symlink rejected.
+    // Leaf symlink rejected (both with and without trailing slash — POSIX lstat trap).
     #[cfg(unix)]
     {
         use std::os::unix::fs::symlink;
@@ -420,7 +419,54 @@ fn host_path_resolution_and_prepare_mountpoint_invariants() {
         let leaf_symlink = tmp.path().join("link-mp");
         symlink(&empty_dir, &leaf_symlink).unwrap();
         assert!(prepare_mountpoint(&leaf_symlink).is_err());
+        let with_trailing_slash = PathBuf::from(format!("{}/", leaf_symlink.display()));
+        assert!(prepare_mountpoint(&with_trailing_slash).is_err());
     }
+}
+
+#[tokio::test]
+async fn resolve_cli_volume_and_path_two_arg_compatibility_when_cwd_inside_mount() {
+    let tmp = tempdir().unwrap();
+    let mountpoint = tmp.path().join("work-mp");
+    let sub_cwd = mountpoint.join("sub");
+    fs::create_dir_all(&sub_cwd).unwrap();
+
+    // 2-arg backwards-compatible Volume-relative paths stay Volume-relative even when cwd is inside mount.
+    let rel_res = resolve_cli_volume_and_path_with_cwd(
+        "work",
+        Some("projects/file.bin"),
+        Some(tmp.path().to_path_buf()),
+        &sub_cwd,
+    )
+    .await
+    .unwrap();
+    assert_eq!(rel_res.volume, "work");
+    assert_eq!(rel_res.volume_path, "/projects/file.bin");
+
+    let rooted_res = resolve_cli_volume_and_path_with_cwd(
+        "work",
+        Some("/projects/file.bin"),
+        Some(tmp.path().to_path_buf()),
+        &sub_cwd,
+    )
+    .await
+    .unwrap();
+    assert_eq!(rooted_res.volume, "work");
+    assert_eq!(rooted_res.volume_path, "/projects/file.bin");
+
+    // 1-arg path with no mounted Volumes returns a clear actionable error.
+    let err = resolve_cli_volume_and_path_with_cwd(
+        sub_cwd.join("file.bin").to_str().unwrap(),
+        None,
+        Some(tmp.path().to_path_buf()),
+        &sub_cwd,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.contains("not inside any mounted") || err.contains("no mounted Bottomless Volumes"),
+        "unexpected error: {err}"
+    );
 }
 
 #[tokio::test]
@@ -483,19 +529,22 @@ async fn inline_gdrive_oauth_flow_persists_creds_and_non_interactive_init_fails_
     let keyfile_path = tmp.path().join("inline.key.json");
     let keystore = KeyfileKeyStore::new(keyfile_path.clone(), "test-passphrase");
 
-    // Extract the generated CSRF state from the printed auth URL and feed the callback via loopback.
-    let auth_res = run_auth_gdrive_flow_with_reader(
-        AuthGdriveFlowOptions {
+    // Extract the generated CSRF state from the authorization URL and exercise
+    // `ensure_gdrive_credentials_for_init_with_reader` (the shared inline init OAuth entry point).
+    ensure_gdrive_credentials_for_init_with_reader(
+        "gdrive://bottomless-inline",
+        "inline-vol",
+        Some("inline-vol"),
+        Some(&keystore),
+        InlineOAuthParams {
             client_id: Some("mock-client-id".into()),
             client_secret: Some("mock-client-secret".into()),
-            account: "inline-vol".into(),
             sync_macos_data_protection_keychain: false,
             no_browser: true,
             auth_endpoint: "https://accounts.google.com/o/oauth2/v2/auth".into(),
             token_endpoint,
-            timeout: Duration::from_secs(5),
+            interactive: false,
         },
-        &keystore,
         Cursor::new(Vec::<u8>::new()),
         |auth_url, redirect_uri| {
             let query = auth_url.split_once('?').map(|(_, q)| q).unwrap();
@@ -524,9 +573,6 @@ async fn inline_gdrive_oauth_flow_persists_creds_and_non_interactive_init_fails_
     .await
     .unwrap();
     token_server.await.unwrap();
-
-    assert_eq!(auth_res.account, "gdrive:inline-vol");
-    assert!(!auth_res.used_default_client);
 
     let stored = load_gdrive_credentials(&keystore, "gdrive:inline-vol").unwrap();
     assert_eq!(stored.client_id, "mock-client-id");

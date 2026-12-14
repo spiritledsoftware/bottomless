@@ -12,15 +12,15 @@ use bottomless_cli::fskit::{
     query_fskit_extension_status, resolve_requested_backend, run_doctor, run_mount_fskit,
     select_mount_backend, unmount_fskit_volume,
 };
-use bottomless_cli::paths::{prepare_mountpoint, resolve_cli_volume_and_path};
+use bottomless_cli::paths::{absolutize_with_cwd, prepare_mountpoint, resolve_cli_volume_and_path};
 use bottomless_cli::service::{
     ServiceInstallOptions, ServicePlatform, ServiceStatusReport, ServiceTemplateOptions,
     install_service, query_service_status, render_service_template,
     resolve_embedded_config_dir_from_env, uninstall_service,
 };
 use bottomless_cli::setup::{
-    AuthGdriveFlowOptions, SetupOptions, ensure_gdrive_credentials_for_init, run_auth_gdrive_flow,
-    run_setup, stdin_is_tty,
+    AuthGdriveFlowOptions, InlineOAuthParams, SetupOptions, ensure_gdrive_credentials_for_init,
+    gdrive_client_from_env, run_auth_gdrive_flow, run_setup, stdin_is_tty,
 };
 use bottomless_cli::upgrade::{
     DEFAULT_DOWNLOAD_BASE, DEFAULT_LATEST_URL, UpgradeOptions, format_upgrade_report, run_upgrade,
@@ -127,7 +127,7 @@ struct DoctorArgs {
     json: bool,
 }
 
-#[derive(Parser)]
+#[derive(Debug, Parser)]
 struct SetupArgs {
     /// Override configuration directory (defaults to platform config dir)
     #[arg(long, env = "BOTTOMLESS_CONFIG_DIR")]
@@ -137,14 +137,6 @@ struct SetupArgs {
     #[arg(long, default_value_t = false)]
     no_browser: bool,
 
-    /// Optional BYO Google Drive OAuth2 client ID (overrides built-in default client)
-    #[arg(long, env = "BOTTOMLESS_GDRIVE_CLIENT_ID")]
-    gdrive_client_id: Option<String>,
-
-    /// Optional BYO Google Drive OAuth2 client secret (overrides built-in default client)
-    #[arg(long, env = "BOTTOMLESS_GDRIVE_CLIENT_SECRET")]
-    gdrive_client_secret: Option<String>,
-
     /// Override OAuth2 authorization endpoint (for testing)
     #[arg(long, hide = true, default_value = GDRIVE_AUTH_ENDPOINT)]
     auth_endpoint: String,
@@ -152,28 +144,6 @@ struct SetupArgs {
     /// Override OAuth2 token endpoint (for testing)
     #[arg(long, hide = true, default_value = GDRIVE_TOKEN_ENDPOINT)]
     token_endpoint: String,
-}
-
-impl Drop for SetupArgs {
-    fn drop(&mut self) {
-        if let Some(ref mut sec) = self.gdrive_client_secret {
-            sec.zeroize();
-        }
-    }
-}
-
-impl fmt::Debug for SetupArgs {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SetupArgs")
-            .field("config_dir", &self.config_dir)
-            .field("no_browser", &self.no_browser)
-            .field("gdrive_client_id", &self.gdrive_client_id)
-            .field(
-                "gdrive_client_secret",
-                &self.gdrive_client_secret.as_ref().map(|_| "<redacted>"),
-            )
-            .finish_non_exhaustive()
-    }
 }
 
 #[derive(Debug, Parser)]
@@ -331,7 +301,7 @@ impl From<MountBackendArg> for MountBackend {
     }
 }
 
-#[derive(Parser)]
+#[derive(Debug, Parser)]
 struct InitArgs {
     /// Local Volume name in config.toml
     #[arg(long, default_value = "default")]
@@ -352,14 +322,6 @@ struct InitArgs {
     /// Optional KeyStore account name for Google Drive OAuth credentials (non-secret)
     #[arg(long)]
     gdrive_account: Option<String>,
-
-    /// Optional BYO Google Drive OAuth2 client ID for inline OAuth during init
-    #[arg(long, env = "BOTTOMLESS_GDRIVE_CLIENT_ID")]
-    gdrive_client_id: Option<String>,
-
-    /// Optional BYO Google Drive OAuth2 client secret for inline OAuth during init
-    #[arg(long, env = "BOTTOMLESS_GDRIVE_CLIENT_SECRET")]
-    gdrive_client_secret: Option<String>,
 
     /// Do not open the system browser automatically if inline Google Drive OAuth runs
     #[arg(long, default_value_t = false)]
@@ -400,30 +362,6 @@ struct InitArgs {
     /// Environment variable holding the keyfile passphrase (used with --key-store keyfile)
     #[arg(long, default_value = DEFAULT_PASSPHRASE_ENV)]
     passphrase_env: String,
-}
-
-impl Drop for InitArgs {
-    fn drop(&mut self) {
-        if let Some(ref mut sec) = self.gdrive_client_secret {
-            sec.zeroize();
-        }
-    }
-}
-
-impl fmt::Debug for InitArgs {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("InitArgs")
-            .field("name", &self.name)
-            .field("remote", &self.remote)
-            .field("gdrive_account", &self.gdrive_account)
-            .field("gdrive_client_id", &self.gdrive_client_id)
-            .field(
-                "gdrive_client_secret",
-                &self.gdrive_client_secret.as_ref().map(|_| "<redacted>"),
-            )
-            .field("no_browser", &self.no_browser)
-            .finish_non_exhaustive()
-    }
 }
 
 #[derive(Debug, Parser)]
@@ -831,13 +769,14 @@ async fn run(cli: Cli) -> Result<(), String> {
     match cli.command {
         Commands::Init(args) => run_init(args).await,
         Commands::Setup(args) => {
+            let (gdrive_client_id, gdrive_client_secret) = gdrive_client_from_env();
             run_setup(SetupOptions {
-                config_dir: args.config_dir.clone(),
+                config_dir: args.config_dir,
                 no_browser: args.no_browser,
-                gdrive_client_id: args.gdrive_client_id.clone(),
-                gdrive_client_secret: args.gdrive_client_secret.clone(),
-                auth_endpoint: args.auth_endpoint.clone(),
-                token_endpoint: args.token_endpoint.clone(),
+                gdrive_client_id,
+                gdrive_client_secret,
+                auth_endpoint: args.auth_endpoint,
+                token_endpoint: args.token_endpoint,
             })
             .await
         }
@@ -1095,18 +1034,21 @@ async fn run_init(args: InitArgs) -> Result<(), String> {
             KeyStoreArg::Env => (None, KeyStoreConfig::Env),
         };
 
+    let (gdrive_client_id, gdrive_client_secret) = gdrive_client_from_env();
     ensure_gdrive_credentials_for_init(
         &args.remote,
         &args.name,
         args.gdrive_account.as_deref(),
         keystore.as_deref(),
-        matches!(args.key_store, KeyStoreArg::Keychain),
-        args.gdrive_client_id.clone(),
-        args.gdrive_client_secret.clone(),
-        args.no_browser,
-        &args.auth_endpoint,
-        &args.token_endpoint,
-        stdin_is_tty(),
+        InlineOAuthParams {
+            client_id: gdrive_client_id,
+            client_secret: gdrive_client_secret,
+            sync_macos_data_protection_keychain: matches!(args.key_store, KeyStoreArg::Keychain),
+            no_browser: args.no_browser,
+            auth_endpoint: args.auth_endpoint.clone(),
+            token_endpoint: args.token_endpoint.clone(),
+            interactive: stdin_is_tty(),
+        },
     )
     .await?;
 
@@ -1696,28 +1638,30 @@ async fn run_status(args: StatusArgs) -> Result<(), String> {
     Ok(())
 }
 
-async fn run_pin(args: PinArgs) -> Result<(), String> {
-    let resolved = resolve_cli_volume_and_path(
-        &args.volume_or_path,
-        args.path.as_deref(),
-        args.config_dir.clone(),
-    )
-    .await?;
+async fn resolve_volume_path_and_socket(
+    volume_or_path: &str,
+    optional_path: Option<&str>,
+    config_dir: Option<PathBuf>,
+) -> Result<(LiveIpcSocket, String), String> {
+    let resolved =
+        resolve_cli_volume_and_path(volume_or_path, optional_path, config_dir.clone()).await?;
     let live = match resolved.live_socket {
         Some(sock) => sock,
-        None => resolve_live_ipc_socket_or_fallback(args.config_dir, &resolved.volume).await?,
+        None => resolve_live_ipc_socket_or_fallback(config_dir, &resolved.volume).await?,
     };
+    Ok((live, resolved.volume_path))
+}
+
+async fn run_pin(args: PinArgs) -> Result<(), String> {
+    let (live, volume_path) =
+        resolve_volume_path_and_socket(&args.volume_or_path, args.path.as_deref(), args.config_dir)
+            .await?;
     let client = IpcClient::new(&live.path);
     let suppress_progress = args.json;
     let data = client
-        .request(
-            &IpcRequest::Pin {
-                path: resolved.volume_path,
-            },
-            |p| {
-                emit_progress_stderr(p, suppress_progress);
-            },
-        )
+        .request(&IpcRequest::Pin { path: volume_path }, |p| {
+            emit_progress_stderr(p, suppress_progress);
+        })
         .await
         .map_err(|e| e.to_string())?;
 
@@ -1750,27 +1694,15 @@ async fn run_pin(args: PinArgs) -> Result<(), String> {
 }
 
 async fn run_unpin(args: UnpinArgs) -> Result<(), String> {
-    let resolved = resolve_cli_volume_and_path(
-        &args.volume_or_path,
-        args.path.as_deref(),
-        args.config_dir.clone(),
-    )
-    .await?;
-    let live = match resolved.live_socket {
-        Some(sock) => sock,
-        None => resolve_live_ipc_socket_or_fallback(args.config_dir, &resolved.volume).await?,
-    };
+    let (live, volume_path) =
+        resolve_volume_path_and_socket(&args.volume_or_path, args.path.as_deref(), args.config_dir)
+            .await?;
     let client = IpcClient::new(&live.path);
     let suppress_progress = args.json;
     let data = client
-        .request(
-            &IpcRequest::Unpin {
-                path: resolved.volume_path,
-            },
-            |p| {
-                emit_progress_stderr(p, suppress_progress);
-            },
-        )
+        .request(&IpcRequest::Unpin { path: volume_path }, |p| {
+            emit_progress_stderr(p, suppress_progress);
+        })
         .await
         .map_err(|e| e.to_string())?;
 
@@ -1803,27 +1735,15 @@ async fn run_unpin(args: UnpinArgs) -> Result<(), String> {
 }
 
 async fn run_hydrate(args: HydrateArgs) -> Result<(), String> {
-    let resolved = resolve_cli_volume_and_path(
-        &args.volume_or_path,
-        args.path.as_deref(),
-        args.config_dir.clone(),
-    )
-    .await?;
-    let live = match resolved.live_socket {
-        Some(sock) => sock,
-        None => resolve_live_ipc_socket_or_fallback(args.config_dir, &resolved.volume).await?,
-    };
+    let (live, volume_path) =
+        resolve_volume_path_and_socket(&args.volume_or_path, args.path.as_deref(), args.config_dir)
+            .await?;
     let client = IpcClient::new(&live.path);
     let suppress_progress = args.json;
     let data = client
-        .request(
-            &IpcRequest::Hydrate {
-                path: resolved.volume_path,
-            },
-            |p| {
-                emit_progress_stderr(p, suppress_progress);
-            },
-        )
+        .request(&IpcRequest::Hydrate { path: volume_path }, |p| {
+            emit_progress_stderr(p, suppress_progress);
+        })
         .await
         .map_err(|e| e.to_string())?;
 
@@ -1854,17 +1774,13 @@ async fn run_evict(args: EvictArgs) -> Result<(), String> {
             resolve_live_ipc_socket_or_fallback(args.config_dir, &args.volume_or_path).await?;
         (live, None)
     } else {
-        let resolved = resolve_cli_volume_and_path(
+        let (live, volume_path) = resolve_volume_path_and_socket(
             &args.volume_or_path,
             args.path.as_deref(),
-            args.config_dir.clone(),
+            args.config_dir,
         )
         .await?;
-        let live = match resolved.live_socket {
-            Some(sock) => sock,
-            None => resolve_live_ipc_socket_or_fallback(args.config_dir, &resolved.volume).await?,
-        };
-        (live, Some(resolved.volume_path))
+        (live, Some(volume_path))
     };
 
     let client = IpcClient::new(&live.path);
@@ -2326,13 +2242,9 @@ async fn run_verify(args: VerifyArgs) -> Result<(), String> {
 }
 
 fn absolutize_path(path: &Path) -> Result<PathBuf, String> {
-    if path.is_absolute() {
-        Ok(path.to_path_buf())
-    } else {
-        let cwd = std::env::current_dir()
-            .map_err(|e| format!("failed to resolve current directory: {e}"))?;
-        Ok(cwd.join(path))
-    }
+    let cwd =
+        std::env::current_dir().map_err(|e| format!("failed to resolve current directory: {e}"))?;
+    Ok(absolutize_with_cwd(path, &cwd))
 }
 
 async fn run_mount_daemon(args: MountArgs, abs_mountpoint: PathBuf) -> Result<(), String> {

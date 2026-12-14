@@ -55,10 +55,39 @@ pub fn absolutize_with_cwd(path: &Path, cwd: &Path) -> PathBuf {
     }
 }
 
+fn validate_existing_mountpoint_dir(mountpoint: &Path) -> Result<(), String> {
+    let meta = std::fs::symlink_metadata(mountpoint).map_err(|err| {
+        format_mountpoint_io_error(mountpoint, "failed to inspect mountpoint", &err)
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "mountpoint '{}' must not be a symlink",
+            mountpoint.display()
+        ));
+    }
+    if !meta.is_dir() {
+        return Err(format!(
+            "mountpoint '{}' exists and is not a directory",
+            mountpoint.display()
+        ));
+    }
+    let mut entries = std::fs::read_dir(mountpoint).map_err(|err| {
+        format_mountpoint_io_error(mountpoint, "failed to inspect mountpoint", &err)
+    })?;
+    if entries.next().is_some() {
+        return Err(format!(
+            "mountpoint '{}' is not empty; pass an empty directory or a new leaf directory path",
+            mountpoint.display()
+        ));
+    }
+    Ok(())
+}
+
 /// Safely prepare a mountpoint directory before mounting a Volume.
 ///
 /// Rules:
-/// - Inspects the leaf with `symlink_metadata` (never following a leaf symlink).
+/// - Strips trailing separators before calling `symlink_metadata` so POSIX `lstat` never follows
+///   a leaf symlink via trailing `/`.
 /// - Rejects leaf symlinks, non-directories, and non-empty directories.
 /// - Surfaces an actionable stale-mount hint when inspecting or reading the mountpoint
 ///   fails with `ENOTCONN` (e.g. a crashed or disconnected FUSE daemon).
@@ -69,40 +98,18 @@ pub fn prepare_mountpoint(mountpoint: &Path) -> Result<(), String> {
         return Err("mountpoint path must not be empty".to_string());
     }
 
-    match std::fs::symlink_metadata(mountpoint) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(format!(
-                    "mountpoint '{}' must not be a symlink",
-                    mountpoint.display()
-                ));
-            }
-            if !meta.is_dir() {
-                return Err(format!(
-                    "mountpoint '{}' exists and is not a directory",
-                    mountpoint.display()
-                ));
-            }
-            let mut entries = std::fs::read_dir(mountpoint).map_err(|err| {
-                format_mountpoint_io_error(mountpoint, "failed to inspect mountpoint", &err)
-            })?;
-            if entries.next().is_some() {
-                return Err(format!(
-                    "mountpoint '{}' is not empty; pass an empty directory or a new leaf directory path",
-                    mountpoint.display()
-                ));
-            }
-            Ok(())
-        }
+    // Normalize away trailing separators so POSIX `lstat("/path/link/")` cannot follow a leaf symlink.
+    let normalized = lexical_normalize(mountpoint);
+    let target = normalized.as_path();
+
+    match std::fs::symlink_metadata(target) {
+        Ok(_) => validate_existing_mountpoint_dir(target),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            let parent = mountpoint
+            let parent = target
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
                 .ok_or_else(|| {
-                    format!(
-                        "mountpoint '{}' has no parent directory",
-                        mountpoint.display()
-                    )
+                    format!("mountpoint '{}' has no parent directory", target.display())
                 })?;
 
             let parent_meta = std::fs::metadata(parent).map_err(|perr| {
@@ -110,7 +117,7 @@ pub fn prepare_mountpoint(mountpoint: &Path) -> Result<(), String> {
                     format!(
                         "parent directory '{}' of mountpoint '{}' does not exist; create it first",
                         parent.display(),
-                        mountpoint.display()
+                        target.display()
                     )
                 } else {
                     format_mountpoint_io_error(parent, "failed to inspect mountpoint parent", &perr)
@@ -120,43 +127,24 @@ pub fn prepare_mountpoint(mountpoint: &Path) -> Result<(), String> {
                 return Err(format!(
                     "parent '{}' of mountpoint '{}' is not a directory",
                     parent.display(),
-                    mountpoint.display()
+                    target.display()
                 ));
             }
 
-            match std::fs::create_dir(mountpoint) {
+            match std::fs::create_dir(target) {
                 Ok(()) => Ok(()),
                 Err(cerr) if cerr.kind() == std::io::ErrorKind::AlreadyExists => {
-                    // Re-validate if created concurrently.
-                    let meta = std::fs::symlink_metadata(mountpoint).map_err(|e| {
-                        format_mountpoint_io_error(mountpoint, "failed to inspect mountpoint", &e)
-                    })?;
-                    if meta.file_type().is_symlink() || !meta.is_dir() {
-                        return Err(format!(
-                            "mountpoint '{}' must be an empty directory (not a symlink or file)",
-                            mountpoint.display()
-                        ));
-                    }
-                    let mut entries = std::fs::read_dir(mountpoint).map_err(|e| {
-                        format_mountpoint_io_error(mountpoint, "failed to inspect mountpoint", &e)
-                    })?;
-                    if entries.next().is_some() {
-                        return Err(format!(
-                            "mountpoint '{}' is not empty; pass an empty directory or a new leaf directory path",
-                            mountpoint.display()
-                        ));
-                    }
-                    Ok(())
+                    validate_existing_mountpoint_dir(target)
                 }
                 Err(cerr) => Err(format_mountpoint_io_error(
-                    mountpoint,
+                    target,
                     "failed to create mountpoint directory",
                     &cerr,
                 )),
             }
         }
         Err(err) => Err(format_mountpoint_io_error(
-            mountpoint,
+            target,
             "failed to inspect mountpoint",
             &err,
         )),
@@ -251,9 +239,9 @@ pub fn normalize_volume_relative_path(path: &str) -> String {
     }
 }
 
-/// Live mount descriptor used for longest-prefix Volume inference.
+/// Live mounted Volume descriptor used for longest-prefix Volume inference.
 #[derive(Debug, Clone)]
-pub struct LiveMountInfo {
+pub struct MountedVolumeInfo {
     pub volume: String,
     pub mountpoint: PathBuf,
     pub canonical_mountpoint: PathBuf,
@@ -262,21 +250,21 @@ pub struct LiveMountInfo {
 
 /// Pure selector picking the live mounted Volume whose canonical mountpoint is the longest
 /// prefix matching `host_path`.
-pub fn select_best_live_mount_for_host_path(
+pub fn select_best_mounted_volume_for_host_path(
     host_path: &Path,
-    live_mounts: &[LiveMountInfo],
+    mounted_volumes: &[MountedVolumeInfo],
     cwd: &Path,
 ) -> Option<ResolvedVolumePath> {
     let mut best: Option<(usize, usize, ResolvedVolumePath)> = None;
 
-    for mount in live_mounts {
-        if let Some(rel) = resolve_host_path_under_mount(host_path, &mount.mountpoint, cwd) {
-            let comp_len = mount.canonical_mountpoint.components().count();
-            let byte_len = mount.canonical_mountpoint.as_os_str().len();
+    for mounted in mounted_volumes {
+        if let Some(rel) = resolve_host_path_under_mount(host_path, &mounted.mountpoint, cwd) {
+            let comp_len = mounted.canonical_mountpoint.components().count();
+            let byte_len = mounted.canonical_mountpoint.as_os_str().len();
             let candidate = ResolvedVolumePath {
-                volume: mount.volume.clone(),
+                volume: mounted.volume.clone(),
                 volume_path: rel,
-                live_socket: Some(mount.live_socket.clone()),
+                live_socket: Some(mounted.live_socket.clone()),
             };
             let is_better = match &best {
                 None => true,
@@ -295,9 +283,9 @@ pub fn select_best_live_mount_for_host_path(
 
 /// Discover all currently mounted Volumes (combining `config.toml` entries and any live sockets
 /// in the platform runtime directory) and query their live `StatusReport.mountpoint`.
-pub async fn discover_live_mounts(
+pub async fn discover_mounted_volumes(
     config_dir: Option<PathBuf>,
-) -> Result<Vec<LiveMountInfo>, String> {
+) -> Result<Vec<MountedVolumeInfo>, String> {
     let paths = PlatformPaths::resolve(config_dir.clone(), None).map_err(|e| e.to_string())?;
     let mut candidate_volumes = BTreeSet::new();
 
@@ -323,7 +311,7 @@ pub async fn discover_live_mounts(
         }
     }
 
-    let mut live_mounts = Vec::new();
+    let mut mounted_volumes = Vec::new();
     for volume in candidate_volumes {
         let Ok(Some(live_socket)) = probe_live_ipc_socket(config_dir.clone(), &volume).await else {
             continue;
@@ -339,7 +327,7 @@ pub async fn discover_live_mounts(
             let mountpoint = PathBuf::from(&mp);
             let canonical_mountpoint = std::fs::canonicalize(&mountpoint)
                 .unwrap_or_else(|_| lexical_normalize(&mountpoint));
-            live_mounts.push(LiveMountInfo {
+            mounted_volumes.push(MountedVolumeInfo {
                 volume,
                 mountpoint,
                 canonical_mountpoint,
@@ -348,17 +336,18 @@ pub async fn discover_live_mounts(
         }
     }
 
-    Ok(live_mounts)
+    Ok(mounted_volumes)
 }
 
 /// Resolve 1-arg `<host_path>` or 2-arg `<volume> <path>` CLI arguments for `pin`, `unpin`,
 /// `hydrate`, and `evict`.
 ///
 /// - 2-arg form (`volume_or_path` + `Some(raw_path)`): preserves backwards-compatible
-///   `<volume> <volume_relative_path>`, while also stripping the Volume's live mountpoint prefix
-///   if `raw_path` is a full host path inside that mounted Volume.
-/// - 1-arg form (`volume_or_path` + `None`): treats `volume_or_path` as a host path and infers
-///   the mounted Volume via longest canonical live mountpoint prefix.
+///   `<volume> <volume_relative_path>` (including relative paths when `cwd` is inside the mounted
+///   Volume), while stripping the Volume's live mountpoint prefix when `raw_path` is an absolute
+///   host path inside that mounted Volume.
+/// - 1-arg form (`volume_or_path` + `None`): treats `volume_or_path` as a host path (relative to
+///   `cwd` or absolute) and infers the mounted Volume via longest canonical live mountpoint prefix.
 pub async fn resolve_cli_volume_and_path(
     volume_or_path: &str,
     optional_path: Option<&str>,
@@ -366,18 +355,32 @@ pub async fn resolve_cli_volume_and_path(
 ) -> Result<ResolvedVolumePath, String> {
     let cwd =
         std::env::current_dir().map_err(|e| format!("failed to resolve current directory: {e}"))?;
+    resolve_cli_volume_and_path_with_cwd(volume_or_path, optional_path, config_dir, &cwd).await
+}
 
+/// Testable implementation of [`resolve_cli_volume_and_path`] accepting an explicit `cwd`.
+pub async fn resolve_cli_volume_and_path_with_cwd(
+    volume_or_path: &str,
+    optional_path: Option<&str>,
+    config_dir: Option<PathBuf>,
+    cwd: &Path,
+) -> Result<ResolvedVolumePath, String> {
     if let Some(raw_path) = optional_path {
         let volume = volume_or_path;
         let live_socket = probe_live_ipc_socket(config_dir.clone(), volume).await?;
 
-        if let Some(ref sock) = live_socket {
+        // In 2-arg mode, only check whether `raw_path` is a host path under the live mountpoint
+        // when `raw_path` is absolute; relative 2-arg paths (`bottomless pin work projects/a.bin`)
+        // must always stay Volume-relative even if `cwd` is inside the mountpoint.
+        if Path::new(raw_path).is_absolute()
+            && let Some(ref sock) = live_socket
+        {
             let client = IpcClient::new(&sock.path);
             if let Ok(data) = client.request(&IpcRequest::Status, |_| {}).await
                 && let Ok(report) = serde_json::from_value::<StatusReport>(data)
                 && let Some(mp) = report.mountpoint
                 && let Some(stripped) =
-                    resolve_host_path_under_mount(Path::new(raw_path), Path::new(&mp), &cwd)
+                    resolve_host_path_under_mount(Path::new(raw_path), Path::new(&mp), cwd)
             {
                 return Ok(ResolvedVolumePath {
                     volume: volume.to_owned(),
@@ -402,18 +405,20 @@ pub async fn resolve_cli_volume_and_path(
 
     // 1-arg form: infer Volume from live mounted Volumes by longest canonical mountpoint prefix.
     let host_path = Path::new(volume_or_path);
-    let live_mounts = discover_live_mounts(config_dir).await?;
-    if let Some(resolved) = select_best_live_mount_for_host_path(host_path, &live_mounts, &cwd) {
+    let mounted_volumes = discover_mounted_volumes(config_dir).await?;
+    if let Some(resolved) =
+        select_best_mounted_volume_for_host_path(host_path, &mounted_volumes, cwd)
+    {
         return Ok(resolved);
     }
 
-    if live_mounts.is_empty() {
+    if mounted_volumes.is_empty() {
         Err(format!(
             "cannot infer Volume for path '{}': no mounted Bottomless Volumes found (pass `<volume> <path>` or mount the Volume first)",
             host_path.display()
         ))
     } else {
-        let mounted_list = live_mounts
+        let mounted_list = mounted_volumes
             .iter()
             .map(|m| format!("{} ({})", m.volume, m.mountpoint.display()))
             .collect::<Vec<_>>()

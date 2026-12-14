@@ -5,6 +5,8 @@
 
 use std::fmt;
 use std::io::BufRead;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -561,10 +563,12 @@ pub fn parse_oauth_callback_input(
 }
 
 /// Race a local [`LoopbackRedirectListener`] against pasted callback URLs read from a detached
-/// OS thread reading `std::io::stdin()`.
+/// OS thread reading `stdin`.
 ///
-/// Uses a detached OS thread (never `tokio::io::stdin()`) so Tokio runtime shutdown never hangs
-/// when the loopback callback wins. Immediate stdin EOF stays pending so automated loopback flows
+/// On Unix, the OS thread polls `STDIN_FILENO` with a 50ms timeout and checks a cancellation flag
+/// before reading so that once the loopback callback wins (or times out), the thread exits cleanly
+/// without leaking or stealing subsequent prompts (e.g., in `bottomless setup`) and without ever
+/// hanging Tokio runtime shutdown. Immediate stdin EOF stays pending so automated loopback flows
 /// continue uninterrupted; malformed paste lines invoke `on_invalid_input` and re-prompt without
 /// aborting the listener.
 pub async fn wait_for_oauth_code_loopback_or_stdin<F>(
@@ -576,15 +580,175 @@ pub async fn wait_for_oauth_code_loopback_or_stdin<F>(
 where
     F: Fn(&str) + Send + 'static,
 {
-    let reader = std::io::BufReader::new(std::io::stdin());
-    wait_for_oauth_code_loopback_or_reader(
-        listener,
-        expected_state,
-        timeout,
-        reader,
-        on_invalid_input,
-    )
-    .await
+    #[cfg(unix)]
+    {
+        wait_for_oauth_code_loopback_or_unix_stdin(
+            listener,
+            expected_state,
+            timeout,
+            on_invalid_input,
+        )
+        .await
+    }
+    #[cfg(not(unix))]
+    {
+        let reader = std::io::BufReader::new(std::io::stdin());
+        wait_for_oauth_code_loopback_or_reader(
+            listener,
+            expected_state,
+            timeout,
+            reader,
+            on_invalid_input,
+        )
+        .await
+    }
+}
+
+#[cfg(unix)]
+async fn wait_for_oauth_code_loopback_or_unix_stdin<F>(
+    listener: LoopbackRedirectListener,
+    expected_state: &str,
+    timeout: Duration,
+    on_invalid_input: F,
+) -> Result<Zeroizing<String>, GdriveAuthError>
+where
+    F: Fn(&str) + Send + 'static,
+{
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Zeroizing<String>, GdriveAuthError>>(1);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_for_thread = Arc::clone(&stop);
+    let expected_for_thread = expected_state.to_owned();
+
+    let handle = std::thread::Builder::new()
+        .name("bottomless-oauth-stdin".to_string())
+        .spawn(move || {
+            let mut pending = Zeroizing::new(Vec::<u8>::new());
+            let mut chunk = Zeroizing::new([0u8; 512]);
+            while !stop_for_thread.load(Ordering::Acquire) && !tx.is_closed() {
+                let mut pfd = libc::pollfd {
+                    fd: libc::STDIN_FILENO,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: `pfd` points to a single valid `pollfd` struct.
+                let rc = unsafe { libc::poll(&mut pfd, 1, 50) };
+                if rc < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    break;
+                }
+                if rc == 0 {
+                    continue;
+                }
+                if stop_for_thread.load(Ordering::Acquire) || tx.is_closed() {
+                    break;
+                }
+                if pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) == 0 {
+                    continue;
+                }
+                // SAFETY: Reading up to `chunk.len()` bytes from `STDIN_FILENO` into `chunk`.
+                let n = unsafe {
+                    libc::read(
+                        libc::STDIN_FILENO,
+                        chunk.as_mut_ptr().cast::<libc::c_void>(),
+                        chunk.len(),
+                    )
+                };
+                if n <= 0 {
+                    if !pending.is_empty() && !stop_for_thread.load(Ordering::Acquire) {
+                        let mut line = String::from_utf8_lossy(&pending).into_owned();
+                        pending.zeroize();
+                        pending.clear();
+                        if !line.trim().is_empty() {
+                            let parsed = parse_oauth_callback_input(&line, &expected_for_thread);
+                            line.zeroize();
+                            match parsed {
+                                Ok(code) => {
+                                    let _ = tx.blocking_send(Ok(code));
+                                }
+                                Err(GdriveAuthError::InvalidCallbackInput(msg)) => {
+                                    if !stop_for_thread.load(Ordering::Acquire) && !tx.is_closed() {
+                                        on_invalid_input(&msg);
+                                    }
+                                }
+                                Err(err) => {
+                                    let _ = tx.blocking_send(Err(err));
+                                }
+                            }
+                        } else {
+                            line.zeroize();
+                        }
+                    }
+                    break;
+                }
+
+                pending.extend_from_slice(&chunk[..n as usize]);
+                chunk.zeroize();
+
+                while let Some(nl_pos) = pending.iter().position(|&b| b == b'\n') {
+                    let mut raw_line: Vec<u8> = pending.drain(..=nl_pos).collect();
+                    let mut line = String::from_utf8_lossy(&raw_line).into_owned();
+                    raw_line.zeroize();
+                    if stop_for_thread.load(Ordering::Acquire) || tx.is_closed() {
+                        line.zeroize();
+                        return;
+                    }
+                    if line.trim().is_empty() {
+                        line.zeroize();
+                        continue;
+                    }
+                    let parsed = parse_oauth_callback_input(&line, &expected_for_thread);
+                    line.zeroize();
+                    match parsed {
+                        Ok(code) => {
+                            let _ = tx.blocking_send(Ok(code));
+                            return;
+                        }
+                        Err(GdriveAuthError::InvalidCallbackInput(msg)) => {
+                            if !stop_for_thread.load(Ordering::Acquire) && !tx.is_closed() {
+                                on_invalid_input(&msg);
+                            }
+                        }
+                        Err(err) => {
+                            let _ = tx.blocking_send(Err(err));
+                            return;
+                        }
+                    }
+                }
+            }
+            pending.zeroize();
+        })
+        .ok();
+
+    let loopback_fut = listener.wait_for_code_with_timeout(expected_state, timeout);
+    tokio::pin!(loopback_fut);
+    let mut stdin_closed = false;
+
+    let result = loop {
+        tokio::select! {
+            res = &mut loopback_fut => break res.map(Zeroizing::new),
+            maybe_stdin = rx.recv(), if !stdin_closed => {
+                match maybe_stdin {
+                    Some(res) => break res,
+                    None => stdin_closed = true,
+                }
+            }
+        }
+    };
+
+    stop.store(true, Ordering::Release);
+    drop(rx);
+    if let Some(h) = handle {
+        // The OS thread wakes from `poll(..., 50ms)` promptly so joining guarantees it has
+        // stopped touching `STDIN_FILENO` before subsequent interactive prompts (e.g. `setup`).
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = h.join();
+        })
+        .await;
+    }
+    result
 }
 
 /// Testable implementation of [`wait_for_oauth_code_loopback_or_stdin`] accepting any `BufRead`.
@@ -600,25 +764,27 @@ where
     F: Fn(&str) + Send + 'static,
 {
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Zeroizing<String>, GdriveAuthError>>(1);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_for_thread = Arc::clone(&stop);
     let expected_for_thread = expected_state.to_owned();
 
-    // Spawn a detached OS thread rather than `tokio::task::spawn_blocking` so runtime teardown
-    // never blocks waiting for a terminal line when the loopback listener wins.
     let _ = std::thread::Builder::new()
         .name("bottomless-oauth-stdin".to_string())
         .spawn(move || {
             let mut line = String::new();
-            loop {
+            while !stop_for_thread.load(Ordering::Acquire) && !tx.is_closed() {
                 line.zeroize();
                 line.clear();
                 match reader.read_line(&mut line) {
                     Ok(0) => {
-                        // Immediate or eventual stdin EOF: exit thread quietly; receiver stays
-                        // pending so the loopback listener can still complete.
                         line.zeroize();
                         break;
                     }
                     Ok(_) => {
+                        if stop_for_thread.load(Ordering::Acquire) || tx.is_closed() {
+                            line.zeroize();
+                            break;
+                        }
                         if line.trim().is_empty() {
                             line.zeroize();
                             continue;
@@ -631,7 +797,9 @@ where
                                 break;
                             }
                             Err(GdriveAuthError::InvalidCallbackInput(msg)) => {
-                                on_invalid_input(&msg);
+                                if !stop_for_thread.load(Ordering::Acquire) && !tx.is_closed() {
+                                    on_invalid_input(&msg);
+                                }
                             }
                             Err(err) => {
                                 let _ = tx.blocking_send(Err(err));
@@ -651,17 +819,20 @@ where
     tokio::pin!(loopback_fut);
     let mut stdin_closed = false;
 
-    loop {
+    let result = loop {
         tokio::select! {
-            res = &mut loopback_fut => return res.map(Zeroizing::new),
+            res = &mut loopback_fut => break res.map(Zeroizing::new),
             maybe_stdin = rx.recv(), if !stdin_closed => {
                 match maybe_stdin {
-                    Some(res) => return res,
+                    Some(res) => break res,
                     None => stdin_closed = true,
                 }
             }
         }
-    }
+    };
+
+    stop.store(true, Ordering::Release);
+    result
 }
 
 /// Token response returned by [`exchange_authorization_code`].

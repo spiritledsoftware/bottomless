@@ -893,11 +893,9 @@ fn wait_for_launchd_unload(service_target: &str, timeout: Duration) {
 }
 
 #[cfg(target_os = "macos")]
-fn launchctl_load_idempotent(label: &str, plist_path: &Path) -> Result<(), String> {
+fn launchctl_bootout_and_wait(label: &str) {
     let domain = launchd_domain_target();
     let service_target = format!("{domain}/{label}");
-
-    // Best-effort bootout if already loaded, waiting up to 5s for launchd to release the job.
     let bootout = ProcessCommand::new("launchctl")
         .args(["bootout", &service_target])
         .output();
@@ -906,6 +904,12 @@ fn launchctl_load_idempotent(label: &str, plist_path: &Path) -> Result<(), Strin
     {
         wait_for_launchd_unload(&service_target, Duration::from_secs(5));
     }
+}
+
+#[cfg(target_os = "macos")]
+fn launchctl_bootstrap_and_enable(label: &str, plist_path: &Path) -> Result<(), String> {
+    let domain = launchd_domain_target();
+    let service_target = format!("{domain}/{label}");
 
     // Ensure the service is not blocked in launchd's disabled override map before bootstrap.
     let _ = ProcessCommand::new("launchctl")
@@ -953,17 +957,18 @@ fn launchctl_load_idempotent(label: &str, plist_path: &Path) -> Result<(), Strin
 
 #[cfg(target_os = "macos")]
 fn launchctl_unload_idempotent(label: &str) {
+    launchctl_bootout_and_wait(label);
     let domain = launchd_domain_target();
     let service_target = format!("{domain}/{label}");
-    if let Ok(out) = ProcessCommand::new("launchctl")
-        .args(["bootout", &service_target])
-        .output()
-        && out.status.success()
-    {
-        wait_for_launchd_unload(&service_target, Duration::from_secs(5));
-    }
     let _ = ProcessCommand::new("launchctl")
         .args(["disable", &service_target])
+        .output();
+}
+
+#[cfg(target_os = "linux")]
+fn systemctl_stop_best_effort(unit_name: &str) {
+    let _ = ProcessCommand::new("systemctl")
+        .args(["--user", "stop", unit_name])
         .output();
 }
 
@@ -1043,8 +1048,6 @@ pub fn install_service(opts: &ServiceInstallOptions) -> Result<ServiceInstallRes
         }
     };
 
-    prepare_mountpoint(&mountpoint)?;
-
     let embedded_config_dir =
         resolve_embedded_config_dir_from_env(&paths.config_dir, explicit_config_dir, platform)?;
 
@@ -1072,11 +1075,22 @@ pub fn install_service(opts: &ServiceInstallOptions) -> Result<ServiceInstallRes
     })?;
 
     let definition_path = service_definition_path_from_env(platform, &opts.volume)?;
+    let service_name = service_name_for_platform(platform, &opts.volume);
+
+    // If reinstalling/reloading an existing service, unload/stop it BEFORE inspecting
+    // `mountpoint` so an active mount of this Volume unmounts cleanly before `prepare_mountpoint`.
+    if definition_path.exists() {
+        #[cfg(target_os = "macos")]
+        launchctl_bootout_and_wait(&service_name);
+        #[cfg(target_os = "linux")]
+        systemctl_stop_best_effort(&service_name);
+    }
+
+    prepare_mountpoint(&mountpoint)?;
     write_service_definition_atomic(&definition_path, &rendered)?;
 
-    let service_name = service_name_for_platform(platform, &opts.volume);
     #[cfg(target_os = "macos")]
-    launchctl_load_idempotent(&service_name, &definition_path)?;
+    launchctl_bootstrap_and_enable(&service_name, &definition_path)?;
     #[cfg(target_os = "linux")]
     systemctl_load_idempotent(&service_name)?;
 
@@ -1143,6 +1157,14 @@ pub async fn query_service_status(
     Ok(reports)
 }
 
+struct ServiceManagerQuery {
+    enabled: Option<bool>,
+    active: bool,
+    state: String,
+    pid: Option<u32>,
+    last_exit_code: Option<i32>,
+}
+
 async fn query_single_service_status(
     platform: ServicePlatform,
     volume: &str,
@@ -1152,7 +1174,7 @@ async fn query_single_service_status(
     let definition_path = service_definition_path_from_env(platform, volume)?;
     let installed = definition_path.exists();
 
-    let (enabled, active, state, pid, last_exit_code) = match platform {
+    let mgr = match platform {
         ServicePlatform::Macos => query_macos_service_manager(&service_name, installed),
         ServicePlatform::Linux => query_linux_service_manager(&service_name, installed),
     };
@@ -1181,21 +1203,18 @@ async fn query_single_service_status(
         service_name,
         definition_path,
         installed,
-        enabled,
-        active,
-        state,
-        pid,
-        last_exit_code,
+        enabled: mgr.enabled,
+        active: mgr.active,
+        state: mgr.state,
+        pid: mgr.pid,
+        last_exit_code: mgr.last_exit_code,
         ipc_live,
         ipc_socket,
         mountpoint,
     })
 }
 
-fn query_macos_service_manager(
-    label: &str,
-    installed: bool,
-) -> (Option<bool>, bool, String, Option<u32>, Option<i32>) {
+fn query_macos_service_manager(label: &str, installed: bool) -> ServiceManagerQuery {
     #[cfg(target_os = "macos")]
     {
         let domain = launchd_domain_target();
@@ -1225,7 +1244,13 @@ fn query_macos_service_manager(
                     "loaded".to_string()
                 }
             });
-            return (enabled, info.active, state, info.pid, info.last_exit_code);
+            return ServiceManagerQuery {
+                enabled,
+                active: info.active,
+                state,
+                pid: info.pid,
+                last_exit_code: info.last_exit_code,
+            };
         }
 
         let state = if installed {
@@ -1233,7 +1258,13 @@ fn query_macos_service_manager(
         } else {
             "not-installed".to_string()
         };
-        (enabled, false, state, None, None)
+        ServiceManagerQuery {
+            enabled,
+            active: false,
+            state,
+            pid: None,
+            last_exit_code: None,
+        }
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -1243,14 +1274,17 @@ fn query_macos_service_manager(
         } else {
             "not-installed".to_string()
         };
-        (None, false, state, None, None)
+        ServiceManagerQuery {
+            enabled: None,
+            active: false,
+            state,
+            pid: None,
+            last_exit_code: None,
+        }
     }
 }
 
-fn query_linux_service_manager(
-    unit_name: &str,
-    installed: bool,
-) -> (Option<bool>, bool, String, Option<u32>, Option<i32>) {
+fn query_linux_service_manager(unit_name: &str, installed: bool) -> ServiceManagerQuery {
     #[cfg(target_os = "linux")]
     {
         let out = ProcessCommand::new("systemctl")
@@ -1274,7 +1308,13 @@ fn query_linux_service_manager(
                 _ if installed => "inactive".to_string(),
                 _ => "not-installed".to_string(),
             };
-            return (enabled, active, state, info.main_pid, info.exec_main_status);
+            return ServiceManagerQuery {
+                enabled,
+                active,
+                state,
+                pid: info.main_pid,
+                last_exit_code: info.exec_main_status,
+            };
         }
 
         let state = if installed {
@@ -1282,7 +1322,13 @@ fn query_linux_service_manager(
         } else {
             "not-installed".to_string()
         };
-        (None, false, state, None, None)
+        ServiceManagerQuery {
+            enabled: None,
+            active: false,
+            state,
+            pid: None,
+            last_exit_code: None,
+        }
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -1292,6 +1338,12 @@ fn query_linux_service_manager(
         } else {
             "not-installed".to_string()
         };
-        (None, false, state, None, None)
+        ServiceManagerQuery {
+            enabled: None,
+            active: false,
+            state,
+            pid: None,
+            last_exit_code: None,
+        }
     }
 }

@@ -27,9 +27,7 @@ bottomless init --remote <URI> [OPTIONS]
 | `--s3-endpoint <URL>` | none | Non-secret S3-compatible endpoint override (e.g. Cloudflare R2 or MinIO URL). |
 | `--s3-region <REGION>` | none | Non-secret S3-compatible region override (e.g. `auto` for R2). |
 | `--gdrive-account <NAME>` | none | Non-secret `KeyStore` account name for Google Drive OAuth credentials. |
-| `--gdrive-client-id <ID>` | built-in / `BOTTOMLESS_GDRIVE_CLIENT_ID` | Optional BYO Google Drive OAuth2 client ID for inline OAuth during `init`. |
-| `--gdrive-client-secret <SECRET>` | built-in / `BOTTOMLESS_GDRIVE_CLIENT_SECRET` | Optional BYO Google Drive OAuth2 client secret for inline OAuth during `init`. |
-| `--no-browser` | `false` | Do not launch a browser if inline Google Drive OAuth runs. |
+| `--no-browser` | `false` | Do not launch a browser if inline Google Drive OAuth runs (BYO client overrides read from `BOTTOMLESS_GDRIVE_CLIENT_ID` / `BOTTOMLESS_GDRIVE_CLIENT_SECRET`). |
 | `--data-dir <PATH>` | platform default | Override per-Volume local state and **Local Cache** directory. |
 | `--case-policy <sensitive\|insensitive>` | `sensitive` | Filename case sensitivity policy for the **Volume**. |
 | `--allow-spotlight` | `false` | Opt out of seeding `.metadata_never_index` at the Volume root. |
