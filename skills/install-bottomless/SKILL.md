@@ -44,8 +44,8 @@ bottomless doctor
 ```
 
 - **macOS (`26.4+` / `27+`):** Prebuilt releases mount through `macFUSE 5.5+` (FSKit backend). If macFUSE is not installed or its extension is disabled:
-  1. Install it (`brew install --cask macfuse`) with the user's approval.
-  2. Have the user enable the macFUSE File System Extension in **System Settings → General → Login Items & Extensions → File System Extensions**.
+  1. Install it (`brew install --cask macfuse`) with the user's approval (if `doctor` reports an uninstalled Homebrew Caskroom `.pkg`, run the exact `sudo installer -pkg ... -target /` command it prints).
+  2. Have the user enable the macFUSE File System Extension via `bottomless doctor --open-settings` (opens **System Settings → File System Extensions** directly).
   3. Re-run `bottomless doctor` until `Auto Backend: fuse` (or `fskit` if a signed `/Applications/Bottomless.app` is installed) is ready.
 - **Linux:** Ensure `fuse3` (`fusermount3`) is installed and `/dev/fuse` is accessible (`sudo apt-get install -y fuse3`, `sudo dnf install -y fuse3`, or `sudo pacman -S fuse3`).
 
@@ -70,7 +70,7 @@ Fetch the chosen provider's guide before configuring it.
 **Secret handling rules (mandatory):**
 - Never print, log, or paste AWS keys, Google OAuth client secrets, keyfile passphrases, or `bkey1...` recovery keys into chat, shell history, `config.toml`, or checked-in files.
 - For S3/R2/B2, have the user export `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` (or configure `~/.aws/credentials`) in their own secret manager or environment.
-- For Google Drive, run `bottomless auth gdrive --volume <name>` (reminding the user to retain their OAuth `client_id` and `client_secret` for future `restore` due to `drive.file` scope affinity).
+- For Google Drive, run `bottomless auth gdrive --volume <name>` (official release/Homebrew binaries use the built-in verified `drive.file` Desktop OAuth2 client; pass `--client-id`/`--client-secret` only if the user prefers a BYO Google Cloud app, and remind BYO users to retain their client credentials for `restore` and publish out of Testing mode to avoid 7-day refresh-token expiry). For headless/SSH sessions, `--no-browser` accepts pasting the redirected callback URL on stdin.
 - On headless Linux without a Secret Service daemon, pass `--key-store keyfile --keyfile <path>` (encrypted with Argon2id via `BOTTOMLESS_KEYFILE_PASSPHRASE`) or `--key-store env`.
 
 ## 5. Initialize (or restore) the Volume
@@ -94,10 +94,9 @@ For an existing **Volume**, run `bottomless restore` with `BOTTOMLESS_RECOVERY_K
 
 ## 6. Mount and verify end-to-end
 
-Create the target mountpoint directory and start the **Volume** as a background daemon:
+Mount the **Volume** as a background daemon (Bottomless automatically creates the leaf mountpoint directory if its parent exists):
 
 ```sh
-mkdir -p <mountpoint>
 bottomless mount <name> <mountpoint> --daemon
 bottomless status <name>
 ```
@@ -116,26 +115,14 @@ bottomless verify <name>
 
 ## 7. Offer optional auto-mount at login
 
-Ask the user if they want the **Volume** to mount automatically at login via `launchd` (macOS) or `systemd --user` (Linux):
+Ask the user if they want the **Volume** to mount automatically at login via `launchd` (macOS) or `systemd --user` (Linux). If yes, unmount the manual daemon first (never run both simultaneously), then install the login service:
 
-- **macOS (`launchd`):**
-  ```sh
-  bottomless service template \
-    --platform macos \
-    --volume <name> \
-    --mountpoint "<mountpoint>" \
-    --output "$HOME/Library/LaunchAgents/com.bottomless.mount.<name>.plist"
-  ```
-  Then unmount the manual daemon (`bottomless unmount <name>`) and load the LaunchAgent with `launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.bottomless.mount.<name>.plist"`.
-- **Linux (`systemd --user`):**
-  ```sh
-  mkdir -p "$HOME/.config/systemd/user"
-  bottomless service template \
-    --platform linux \
-    --volume <name> \
-    --mountpoint "<mountpoint>" \
-    --output "$HOME/.config/systemd/user/bottomless-<name>.service"
-  ```
-  Then unmount the manual daemon and enable with `systemctl --user daemon-reload && systemctl --user enable --now bottomless-<name>.service`.
+```sh
+bottomless unmount <name>
+bottomless service install <name> "<mountpoint>"
+bottomless service status <name>
+```
+
+Use `bottomless service uninstall <name>` to remove the login service later (leaving `config.toml` and **Local Cache** intact).
 
 Report the installed `bottomless` version, configured **Volume** name, mountpoint, provider, verification result, and whether a login service was installed.

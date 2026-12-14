@@ -48,8 +48,8 @@ kind = "keychain" # "keychain", "env", or "keyfile" (with `path = "..."`)
 | `BOTTOMLESS_CONFIG_DIR` | Override the directory containing `config.toml`. |
 | `BOTTOMLESS_RECOVERY_KEY` | Supply the `bkey1...` recovery key for `--key-store env` or `bottomless restore`. |
 | `BOTTOMLESS_KEYFILE_PASSPHRASE` | Default passphrase env var for `--key-store keyfile` (overridable via `--passphrase-env`). |
-| `BOTTOMLESS_GDRIVE_CLIENT_ID` | Default OAuth2 client ID for `bottomless auth gdrive`. |
-| `BOTTOMLESS_GDRIVE_CLIENT_SECRET` | Default OAuth2 client secret for `bottomless auth gdrive`. |
+| `BOTTOMLESS_GDRIVE_CLIENT_ID` | Optional BYO OAuth2 client ID override for `bottomless auth gdrive` / `init` / `setup` (defaults to the built-in official client in release binaries). |
+| `BOTTOMLESS_GDRIVE_CLIENT_SECRET` | Optional BYO OAuth2 client secret override for `bottomless auth gdrive` / `init` / `setup`. |
 | `BOTTOMLESS_APP_GROUP_ID` | Override the macOS App Group ID (`<TeamID>.bottomless`) for signed FSKit `.appex` builds. |
 | `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `AWS_SESSION_TOKEN` | S3 / R2 / B2 credentials (also read from `~/.aws/credentials` via `AWS_PROFILE` / `AWS_SHARED_CREDENTIALS_FILE`). |
 | `AWS_ENDPOINT_URL` / `AWS_REGION` / `AWS_DEFAULT_REGION` | Fallback S3 endpoint and region when not set in `config.toml` or URI query params. |

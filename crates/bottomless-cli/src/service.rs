@@ -1,7 +1,18 @@
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use std::process::Command as ProcessCommand;
+#[cfg(target_os = "macos")]
+use std::time::{Duration, Instant};
 
-use bottomless_core::config::MountBackend;
+use bottomless_core::config::{AppConfig, MountBackend, PlatformPaths};
+use bottomless_core::ipc::{IpcClient, IpcRequest, StatusReport};
 use clap::ValueEnum;
+use serde::{Deserialize, Serialize};
+
+use crate::fskit::probe_live_ipc_socket;
+use crate::paths::{absolutize_with_cwd, prepare_mountpoint};
 
 /// Target service manager platform for `bottomless service template`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -38,6 +49,86 @@ pub fn host_service_platform() -> ServicePlatform {
     {
         ServicePlatform::Linux
     }
+}
+
+/// Detect the current host's supported service manager platform, returning an explicit error on
+/// unsupported operating systems (such as Windows).
+pub fn detect_current_service_platform() -> Result<ServicePlatform, String> {
+    #[cfg(target_os = "macos")]
+    {
+        Ok(ServicePlatform::Macos)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Ok(ServicePlatform::Linux)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        Err(format!(
+            "service management is only supported on macOS (launchd) and Linux (systemd --user), not '{}'",
+            std::env::consts::OS
+        ))
+    }
+}
+
+/// Canonical macOS `launchd` label for a Volume (`com.bottomless.mount.<sanitized>`).
+pub fn launchd_label(volume: &str) -> String {
+    format!(
+        "com.bottomless.mount.{}",
+        sanitize_launchd_label_segment(volume)
+    )
+}
+
+/// Canonical Linux `systemd --user` unit filename for a Volume (`bottomless-<sanitized>.service`).
+pub fn systemd_unit_name(volume: &str) -> String {
+    format!(
+        "bottomless-{}.service",
+        sanitize_launchd_label_segment(volume)
+    )
+}
+
+/// Compute the target service definition path for a Volume on the given platform.
+pub fn service_definition_path(
+    platform: ServicePlatform,
+    volume: &str,
+    home: &Path,
+    xdg_config_home: Option<&Path>,
+) -> PathBuf {
+    match platform {
+        ServicePlatform::Macos => home
+            .join("Library")
+            .join("LaunchAgents")
+            .join(format!("{}.plist", launchd_label(volume))),
+        ServicePlatform::Linux => {
+            let base = xdg_config_home
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| home.join(".config"));
+            base.join("systemd")
+                .join("user")
+                .join(systemd_unit_name(volume))
+        }
+    }
+}
+
+/// Resolve the host's service definition path from `HOME` and `XDG_CONFIG_HOME`.
+pub fn service_definition_path_from_env(
+    platform: ServicePlatform,
+    volume: &str,
+) -> Result<PathBuf, String> {
+    let home = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .ok_or_else(|| "unable to determine HOME directory".to_string())?;
+    let xdg = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    Ok(service_definition_path(
+        platform,
+        volume,
+        &home,
+        xdg.as_deref(),
+    ))
 }
 
 /// Compute the bare platform default configuration directory for a given platform
@@ -340,10 +431,7 @@ fn backend_cli_value(backend: MountBackend) -> &'static str {
 }
 
 fn render_launchd_plist(opts: &ServiceTemplateOptions) -> String {
-    let label = format!(
-        "com.bottomless.mount.{}",
-        sanitize_launchd_label_segment(&opts.volume)
-    );
+    let label = launchd_label(&opts.volume);
 
     let mut args = vec![
         opts.binary.to_string_lossy().into_owned(),
@@ -448,6 +536,7 @@ fn render_systemd_unit(opts: &ServiceTemplateOptions) -> String {
         None => String::new(),
     };
     let desc_vol = escape_systemd_specifiers(&opts.volume);
+    let unit_name = systemd_unit_name(&opts.volume);
 
     format!(
         r#"# Bottomless systemd --user unit for Volume '{vol_raw}'
@@ -455,9 +544,9 @@ fn render_systemd_unit(opts: &ServiceTemplateOptions) -> String {
 #
 # Install:
 #   mkdir -p ~/.config/systemd/user
-#   cp bottomless-{vol_raw}.service ~/.config/systemd/user/
+#   cp {unit_name} ~/.config/systemd/user/
 #   systemctl --user daemon-reload
-#   systemctl --user enable --now bottomless-{vol_raw}.service
+#   systemctl --user enable --now {unit_name}
 
 [Unit]
 Description=Bottomless Volume ({desc_vol})
@@ -475,9 +564,734 @@ TimeoutStopSec=30
 WantedBy=default.target
 "#,
         vol_raw = opts.volume,
+        unit_name = unit_name,
         desc_vol = desc_vol,
         exec_start = exec_start,
         exec_stop = exec_stop,
         log_directives = log_directives,
     )
+}
+
+/// Parameters for `bottomless service install`.
+#[derive(Debug, Clone)]
+pub struct ServiceInstallOptions {
+    pub volume: String,
+    pub mountpoint: Option<PathBuf>,
+    pub binary: Option<PathBuf>,
+    pub log_file: Option<PathBuf>,
+    pub config_dir: Option<PathBuf>,
+    pub readonly: bool,
+    pub backend: Option<MountBackend>,
+}
+
+/// Result returned after installing and loading a service definition.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServiceInstallResult {
+    pub volume: String,
+    pub platform: String,
+    pub service_name: String,
+    pub definition_path: PathBuf,
+    pub mountpoint: PathBuf,
+}
+
+/// Result returned after uninstalling a service definition.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServiceUninstallResult {
+    pub volume: String,
+    pub platform: String,
+    pub service_name: String,
+    pub definition_path: PathBuf,
+    pub removed_definition: bool,
+}
+
+/// Live and configured service status for a single Volume (`bottomless service status`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceStatusReport {
+    pub volume: String,
+    pub platform: String,
+    pub service_name: String,
+    pub definition_path: PathBuf,
+    pub installed: bool,
+    pub enabled: Option<bool>,
+    pub active: bool,
+    pub state: String,
+    pub pid: Option<u32>,
+    pub last_exit_code: Option<i32>,
+    pub ipc_live: bool,
+    pub ipc_socket: Option<PathBuf>,
+    pub mountpoint: Option<String>,
+}
+
+/// Parsed fields from `launchctl print gui/<uid>/<label>`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LaunchctlPrintInfo {
+    pub state: Option<String>,
+    pub pid: Option<u32>,
+    pub last_exit_code: Option<i32>,
+    pub active: bool,
+}
+
+/// Parse `launchctl print gui/<uid>/<label>` output into structured service status fields.
+pub fn parse_launchctl_print(output: &str) -> LaunchctlPrintInfo {
+    let mut info = LaunchctlPrintInfo::default();
+    let mut active_count: u32 = 0;
+
+    for raw_line in output.lines() {
+        let line = raw_line.trim();
+        if let Some(rest) = line.strip_prefix("state =") {
+            let val = rest.trim();
+            if !val.is_empty() {
+                info.state = Some(val.to_string());
+                if val.eq_ignore_ascii_case("running") {
+                    info.active = true;
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix("pid =") {
+            if let Ok(pid) = rest.trim().parse::<u32>()
+                && pid > 0
+            {
+                info.pid = Some(pid);
+                info.active = true;
+            }
+        } else if let Some(rest) = line.strip_prefix("last exit code =") {
+            let val = rest.trim();
+            if let Ok(code) = val.parse::<i32>() {
+                info.last_exit_code = Some(code);
+            }
+        } else if let Some(rest) = line.strip_prefix("active count =")
+            && let Ok(count) = rest.trim().parse::<u32>()
+        {
+            active_count = count;
+        }
+    }
+
+    if active_count > 0 {
+        info.active = true;
+    }
+
+    info
+}
+
+/// Parse `launchctl print-disabled gui/<uid>` output for a specific `label`.
+///
+/// Returns:
+/// - `Some(true)` if the label is explicitly enabled (`=> enabled` or `=> false`),
+/// - `Some(false)` if the label is explicitly disabled (`=> disabled` or `=> true`),
+/// - `None` if the label does not appear in the disabled-override table.
+pub fn parse_launchctl_disabled(output: &str, label: &str) -> Option<bool> {
+    let quoted_target = format!("\"{label}\"");
+    for raw_line in output.lines() {
+        let line = raw_line.trim();
+        let Some((lhs, rhs)) = line.split_once("=>") else {
+            continue;
+        };
+        let key = lhs.trim();
+        if key != quoted_target && key != label {
+            continue;
+        }
+        let val = rhs.trim().trim_end_matches(';').trim();
+        return match val {
+            "enabled" | "false" => Some(true),
+            "disabled" | "true" => Some(false),
+            _ => None,
+        };
+    }
+    None
+}
+
+/// Parsed fields from `systemctl --user show --property=... <unit>`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SystemctlShowInfo {
+    pub load_state: Option<String>,
+    pub unit_file_state: Option<String>,
+    pub active_state: Option<String>,
+    pub sub_state: Option<String>,
+    pub main_pid: Option<u32>,
+    pub exec_main_status: Option<i32>,
+}
+
+impl SystemctlShowInfo {
+    pub fn is_enabled(&self) -> Option<bool> {
+        match self.unit_file_state.as_deref() {
+            Some("enabled" | "enabled-runtime" | "static" | "indirect" | "alias") => Some(true),
+            Some("disabled" | "masked" | "masked-runtime") => Some(false),
+            _ => None,
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        matches!(
+            self.active_state.as_deref(),
+            Some("active" | "reloading" | "activating")
+        )
+    }
+}
+
+/// Parse `Key=Value` lines emitted by `systemctl --user show`.
+pub fn parse_systemctl_show(output: &str) -> SystemctlShowInfo {
+    let mut info = SystemctlShowInfo::default();
+    for raw_line in output.lines() {
+        let Some((key, val)) = raw_line.trim().split_once('=') else {
+            continue;
+        };
+        let val = val.trim();
+        if val.is_empty() {
+            continue;
+        }
+        match key.trim() {
+            "LoadState" => info.load_state = Some(val.to_string()),
+            "UnitFileState" => info.unit_file_state = Some(val.to_string()),
+            "ActiveState" => info.active_state = Some(val.to_string()),
+            "SubState" => info.sub_state = Some(val.to_string()),
+            "MainPID" => {
+                if let Ok(pid) = val.parse::<u32>()
+                    && pid > 0
+                {
+                    info.main_pid = Some(pid);
+                }
+            }
+            "ExecMainStatus" => {
+                if let Ok(code) = val.parse::<i32>() {
+                    info.exec_main_status = Some(code);
+                }
+            }
+            _ => {}
+        }
+    }
+    info
+}
+
+/// Atomically write a service definition file (`0644` on Unix) via a sibling temporary file
+/// followed by `sync_all` and `rename`.
+pub fn write_service_definition_atomic(path: &Path, content: &str) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| format!("invalid service definition path '{}'", path.display()))?;
+    std::fs::create_dir_all(parent).map_err(|e| {
+        format!(
+            "failed to create service directory '{}': {e}",
+            parent.display()
+        )
+    })?;
+
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("invalid service filename '{}'", path.display()))?;
+    let pid = std::process::id();
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{pid}"));
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o644);
+    }
+
+    let write_res = (|| -> Result<(), std::io::Error> {
+        let mut file = opts.open(&tmp_path)?;
+        file.write_all(content.as_bytes())?;
+        file.sync_all()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o644))?;
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!(
+            "failed to write temporary service file '{}': {err}",
+            tmp_path.display()
+        ));
+    }
+
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!(
+            "failed to install service file '{}': {err}",
+            path.display()
+        ));
+    }
+
+    Ok(())
+}
+
+/// Idempotently remove a service definition file from disk, returning `true` if a file was removed.
+pub fn remove_service_definition_idempotent(path: &Path) -> Result<bool, String> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(format!(
+            "failed to remove service definition '{}': {err}",
+            path.display()
+        )),
+    }
+}
+
+fn default_service_binary() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        let app_cli = PathBuf::from(crate::fskit::MACOS_APP_CLI_PATH);
+        if app_cli.exists() {
+            return app_cli;
+        }
+    }
+    std::env::current_exe()
+        .ok()
+        .unwrap_or_else(|| PathBuf::from("/usr/local/bin/bottomless"))
+}
+
+fn default_service_mountpoint(volume: &str) -> Result<PathBuf, String> {
+    let home = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .ok_or_else(|| "unable to determine HOME directory for default mountpoint".to_string())?;
+    Ok(home.join("bottomless").join(volume))
+}
+
+fn platform_slug(platform: ServicePlatform) -> &'static str {
+    match platform {
+        ServicePlatform::Macos => "macos",
+        ServicePlatform::Linux => "linux",
+    }
+}
+
+fn service_name_for_platform(platform: ServicePlatform, volume: &str) -> String {
+    match platform {
+        ServicePlatform::Macos => launchd_label(volume),
+        ServicePlatform::Linux => systemd_unit_name(volume),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn launchd_domain_target() -> String {
+    // SAFETY: `getuid()` is always safe to call on Unix.
+    let uid = unsafe { libc::getuid() };
+    format!("gui/{uid}")
+}
+
+#[cfg(target_os = "macos")]
+fn wait_for_launchd_unload(service_target: &str, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        let status = ProcessCommand::new("launchctl")
+            .args(["print", service_target])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        match status {
+            Ok(st) if !st.success() => return,
+            Err(_) => return,
+            Ok(_) => std::thread::sleep(Duration::from_millis(100)),
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn launchctl_load_idempotent(label: &str, plist_path: &Path) -> Result<(), String> {
+    let domain = launchd_domain_target();
+    let service_target = format!("{domain}/{label}");
+
+    // Best-effort bootout if already loaded, waiting up to 5s for launchd to release the job.
+    let bootout = ProcessCommand::new("launchctl")
+        .args(["bootout", &service_target])
+        .output();
+    if let Ok(out) = bootout
+        && out.status.success()
+    {
+        wait_for_launchd_unload(&service_target, Duration::from_secs(5));
+    }
+
+    // Ensure the service is not blocked in launchd's disabled override map before bootstrap.
+    let _ = ProcessCommand::new("launchctl")
+        .args(["enable", &service_target])
+        .output();
+
+    let bootstrap = ProcessCommand::new("launchctl")
+        .args(["bootstrap", &domain])
+        .arg(plist_path)
+        .output()
+        .map_err(|e| format!("failed to run `launchctl bootstrap`: {e}"))?;
+    if !bootstrap.status.success() {
+        let stderr = String::from_utf8_lossy(&bootstrap.stderr)
+            .trim()
+            .to_string();
+        return Err(format!(
+            "`launchctl bootstrap {domain} {}` failed: {}",
+            plist_path.display(),
+            if stderr.is_empty() {
+                bootstrap.status.to_string()
+            } else {
+                stderr
+            }
+        ));
+    }
+
+    let enable = ProcessCommand::new("launchctl")
+        .args(["enable", &service_target])
+        .output()
+        .map_err(|e| format!("failed to run `launchctl enable`: {e}"))?;
+    if !enable.status.success() {
+        let stderr = String::from_utf8_lossy(&enable.stderr).trim().to_string();
+        return Err(format!(
+            "`launchctl enable {service_target}` failed: {}",
+            if stderr.is_empty() {
+                enable.status.to_string()
+            } else {
+                stderr
+            }
+        ));
+    }
+
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn launchctl_unload_idempotent(label: &str) {
+    let domain = launchd_domain_target();
+    let service_target = format!("{domain}/{label}");
+    if let Ok(out) = ProcessCommand::new("launchctl")
+        .args(["bootout", &service_target])
+        .output()
+        && out.status.success()
+    {
+        wait_for_launchd_unload(&service_target, Duration::from_secs(5));
+    }
+    let _ = ProcessCommand::new("launchctl")
+        .args(["disable", &service_target])
+        .output();
+}
+
+#[cfg(target_os = "linux")]
+fn systemctl_load_idempotent(unit_name: &str) -> Result<(), String> {
+    for args in [
+        vec!["--user", "daemon-reload"],
+        vec!["--user", "enable", unit_name],
+        vec!["--user", "restart", unit_name],
+    ] {
+        let out = ProcessCommand::new("systemctl")
+            .args(&args)
+            .output()
+            .map_err(|e| format!("failed to run `systemctl {}`: {e}", args.join(" ")))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(format!(
+                "`systemctl {}` failed: {}",
+                args.join(" "),
+                if stderr.is_empty() {
+                    out.status.to_string()
+                } else {
+                    stderr
+                }
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn systemctl_unload_idempotent(unit_name: &str) {
+    let _ = ProcessCommand::new("systemctl")
+        .args(["--user", "disable", "--now", unit_name])
+        .output();
+}
+
+#[cfg(target_os = "linux")]
+fn systemctl_daemon_reload_best_effort() {
+    let _ = ProcessCommand::new("systemctl")
+        .args(["--user", "daemon-reload"])
+        .output();
+}
+
+/// Install and idempotently load/reload a login service for a configured Volume on the current host.
+pub fn install_service(opts: &ServiceInstallOptions) -> Result<ServiceInstallResult, String> {
+    let platform = detect_current_service_platform()?;
+    let explicit_config_dir = opts.config_dir.is_some();
+    let paths = PlatformPaths::resolve(opts.config_dir.clone(), None).map_err(|e| e.to_string())?;
+    let config_path = paths.config_file();
+    let app_cfg = AppConfig::load(&config_path).map_err(|e| e.to_string())?;
+    let vol_cfg = app_cfg.volumes.get(&opts.volume).ok_or_else(|| {
+        format!(
+            "volume '{}' not found in {}",
+            opts.volume,
+            config_path.display()
+        )
+    })?;
+
+    let cwd =
+        std::env::current_dir().map_err(|e| format!("failed to resolve current directory: {e}"))?;
+    let mountpoint = match opts.mountpoint.as_deref() {
+        Some(mp) => absolutize_with_cwd(mp, &cwd),
+        None => {
+            let mp = default_service_mountpoint(&opts.volume)?;
+            if let Some(parent) = mp.parent()
+                && !parent.exists()
+            {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    format!(
+                        "failed to create default mountpoint root '{}': {e}",
+                        parent.display()
+                    )
+                })?;
+            }
+            mp
+        }
+    };
+
+    prepare_mountpoint(&mountpoint)?;
+
+    let embedded_config_dir =
+        resolve_embedded_config_dir_from_env(&paths.config_dir, explicit_config_dir, platform)?;
+
+    let binary = match opts.binary.as_deref() {
+        Some(b) => absolutize_with_cwd(b, &cwd),
+        None => default_service_binary(),
+    };
+    let log_file = match opts.log_file.as_deref() {
+        Some(p) => Some(absolutize_with_cwd(p, &cwd)),
+        None => match platform {
+            ServicePlatform::Macos => Some(vol_cfg.data_dir.join("daemon.log")),
+            ServicePlatform::Linux => None,
+        },
+    };
+
+    let rendered = render_service_template(&ServiceTemplateOptions {
+        platform,
+        volume: opts.volume.clone(),
+        mountpoint: mountpoint.clone(),
+        binary,
+        log_file,
+        config_dir: embedded_config_dir,
+        readonly: opts.readonly,
+        backend: opts.backend,
+    })?;
+
+    let definition_path = service_definition_path_from_env(platform, &opts.volume)?;
+    write_service_definition_atomic(&definition_path, &rendered)?;
+
+    let service_name = service_name_for_platform(platform, &opts.volume);
+    #[cfg(target_os = "macos")]
+    launchctl_load_idempotent(&service_name, &definition_path)?;
+    #[cfg(target_os = "linux")]
+    systemctl_load_idempotent(&service_name)?;
+
+    Ok(ServiceInstallResult {
+        volume: opts.volume.clone(),
+        platform: platform_slug(platform).to_string(),
+        service_name,
+        definition_path,
+        mountpoint,
+    })
+}
+
+/// Idempotently stop/unload/disable and remove a Volume's service definition without touching
+/// `config.toml` or `Local Cache`.
+pub fn uninstall_service(volume: &str) -> Result<ServiceUninstallResult, String> {
+    let platform = detect_current_service_platform()?;
+    let service_name = service_name_for_platform(platform, volume);
+    let definition_path = service_definition_path_from_env(platform, volume)?;
+
+    #[cfg(target_os = "macos")]
+    launchctl_unload_idempotent(&service_name);
+    #[cfg(target_os = "linux")]
+    systemctl_unload_idempotent(&service_name);
+
+    let removed_definition = remove_service_definition_idempotent(&definition_path)?;
+
+    #[cfg(target_os = "linux")]
+    if removed_definition {
+        systemctl_daemon_reload_best_effort();
+    }
+
+    Ok(ServiceUninstallResult {
+        volume: volume.to_owned(),
+        platform: platform_slug(platform).to_string(),
+        service_name,
+        definition_path,
+        removed_definition,
+    })
+}
+
+/// Query service installation, enablement, runtime status, and live IPC socket status for a
+/// specific Volume or all configured Volumes in `config.toml`.
+pub async fn query_service_status(
+    volume: Option<&str>,
+    config_dir: Option<PathBuf>,
+) -> Result<Vec<ServiceStatusReport>, String> {
+    let platform = detect_current_service_platform()?;
+    let volumes: Vec<String> = if let Some(vol) = volume {
+        vec![vol.to_owned()]
+    } else {
+        let paths = PlatformPaths::resolve(config_dir.clone(), None).map_err(|e| e.to_string())?;
+        let config_path = paths.config_file();
+        if !config_path.exists() {
+            return Ok(Vec::new());
+        }
+        let app_cfg = AppConfig::load(&config_path).map_err(|e| e.to_string())?;
+        app_cfg.volumes.keys().cloned().collect()
+    };
+
+    let mut reports = Vec::with_capacity(volumes.len());
+    for vol in volumes {
+        reports.push(query_single_service_status(platform, &vol, config_dir.clone()).await?);
+    }
+    Ok(reports)
+}
+
+async fn query_single_service_status(
+    platform: ServicePlatform,
+    volume: &str,
+    config_dir: Option<PathBuf>,
+) -> Result<ServiceStatusReport, String> {
+    let service_name = service_name_for_platform(platform, volume);
+    let definition_path = service_definition_path_from_env(platform, volume)?;
+    let installed = definition_path.exists();
+
+    let (enabled, active, state, pid, last_exit_code) = match platform {
+        ServicePlatform::Macos => query_macos_service_manager(&service_name, installed),
+        ServicePlatform::Linux => query_linux_service_manager(&service_name, installed),
+    };
+
+    let live_socket = probe_live_ipc_socket(config_dir, volume)
+        .await
+        .ok()
+        .flatten();
+    let (ipc_live, ipc_socket, mountpoint) = match live_socket {
+        Some(live) => {
+            let client = IpcClient::new(&live.path);
+            let mp = client
+                .request(&IpcRequest::Status, |_| {})
+                .await
+                .ok()
+                .and_then(|v| serde_json::from_value::<StatusReport>(v).ok())
+                .and_then(|r| r.mountpoint);
+            (true, Some(live.path), mp)
+        }
+        None => (false, None, None),
+    };
+
+    Ok(ServiceStatusReport {
+        volume: volume.to_owned(),
+        platform: platform_slug(platform).to_string(),
+        service_name,
+        definition_path,
+        installed,
+        enabled,
+        active,
+        state,
+        pid,
+        last_exit_code,
+        ipc_live,
+        ipc_socket,
+        mountpoint,
+    })
+}
+
+fn query_macos_service_manager(
+    label: &str,
+    installed: bool,
+) -> (Option<bool>, bool, String, Option<u32>, Option<i32>) {
+    #[cfg(target_os = "macos")]
+    {
+        let domain = launchd_domain_target();
+        let service_target = format!("{domain}/{label}");
+
+        let disabled_override = ProcessCommand::new("launchctl")
+            .args(["print-disabled", &domain])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| parse_launchctl_disabled(&String::from_utf8_lossy(&o.stdout), label));
+
+        let enabled = disabled_override.or(if installed { Some(true) } else { None });
+
+        let print_out = ProcessCommand::new("launchctl")
+            .args(["print", &service_target])
+            .output()
+            .ok();
+        if let Some(out) = print_out
+            && out.status.success()
+        {
+            let info = parse_launchctl_print(&String::from_utf8_lossy(&out.stdout));
+            let state = info.state.unwrap_or_else(|| {
+                if info.active {
+                    "running".to_string()
+                } else {
+                    "loaded".to_string()
+                }
+            });
+            return (enabled, info.active, state, info.pid, info.last_exit_code);
+        }
+
+        let state = if installed {
+            "not-loaded".to_string()
+        } else {
+            "not-installed".to_string()
+        };
+        (enabled, false, state, None, None)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = label;
+        let state = if installed {
+            "unknown".to_string()
+        } else {
+            "not-installed".to_string()
+        };
+        (None, false, state, None, None)
+    }
+}
+
+fn query_linux_service_manager(
+    unit_name: &str,
+    installed: bool,
+) -> (Option<bool>, bool, String, Option<u32>, Option<i32>) {
+    #[cfg(target_os = "linux")]
+    {
+        let out = ProcessCommand::new("systemctl")
+            .args([
+                "--user",
+                "show",
+                "--property=LoadState,UnitFileState,ActiveState,SubState,MainPID,ExecMainStatus",
+                unit_name,
+            ])
+            .output()
+            .ok();
+        if let Some(out) = out
+            && out.status.success()
+        {
+            let info = parse_systemctl_show(&String::from_utf8_lossy(&out.stdout));
+            let enabled = info.is_enabled();
+            let active = info.is_active();
+            let state = match (&info.active_state, &info.sub_state) {
+                (Some(a), Some(s)) if !s.is_empty() => format!("{a} ({s})"),
+                (Some(a), _) => a.clone(),
+                _ if installed => "inactive".to_string(),
+                _ => "not-installed".to_string(),
+            };
+            return (enabled, active, state, info.main_pid, info.exec_main_status);
+        }
+
+        let state = if installed {
+            "unknown".to_string()
+        } else {
+            "not-installed".to_string()
+        };
+        (None, false, state, None, None)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = unit_name;
+        let state = if installed {
+            "unknown".to_string()
+        } else {
+            "not-installed".to_string()
+        };
+        (None, false, state, None, None)
+    }
 }

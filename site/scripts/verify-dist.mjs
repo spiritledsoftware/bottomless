@@ -12,6 +12,7 @@ const PROD_URL = "https://bottomless.spiritledsoftware.com";
 for (const rel of [
   "index.html",
   "404.html",
+  "privacy/index.html",
   "docs/index.html",
   "docs/installation/index.html",
   "docs/quickstart/index.html",
@@ -208,6 +209,8 @@ assert.ok(!sitemap0.includes("http://bottomless."), "sitemap-0.xml must only emi
 assert.ok(!sitemap0.includes("/404"), "sitemap-0.xml must not include the 404 page");
 const sitemapLocs = new Set([...sitemap0.matchAll(/<loc>([^<]+)<\/loc>/g)].map((m) => m[1]));
 assert.ok(sitemapLocs.has(`${PROD_URL}/`), "sitemap-0.xml must include landing page");
+assert.ok(sitemapLocs.has(`${PROD_URL}/privacy/`), "sitemap-0.xml must include privacy policy");
+assert.ok(indexHtml.includes('href="/privacy/"'), "Landing page must link to /privacy/ for OAuth verification");
 
 const docsRoot = resolve(siteDir, "src/content/docs");
 for (const file of walkFiles(docsRoot, /\.(md|mdx)$/)) {

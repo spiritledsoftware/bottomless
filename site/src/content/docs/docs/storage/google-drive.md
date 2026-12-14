@@ -5,20 +5,28 @@ description: Authenticate Google Drive via OAuth2 PKCE and mount an encrypted Vo
 
 Bottomless ships a direct Google Drive v3 client (`gdrive://`) with persistent file-ID caching, 1-RTT multipart uploads (`<= 5 MiB`), 2-RTT single-PUT resumable uploads (`> 5 MiB`), and a two-lane AIMD rate limiter (`40 req/s` ceiling, halving immediately on HTTP `429` or `rateLimitExceeded` while letting foreground **Hydrate** and `verify_lease()` calls preempt background **Pack** uploads).
 
-## 1. Create a Google OAuth2 Desktop client
+## 1. Authenticate with PKCE (`bottomless auth gdrive`)
 
-Because Bottomless uses the least-privilege `https://www.googleapis.com/auth/drive.file` scope (accessing only objects created by your OAuth client, never your other Google Drive files):
+Official Bottomless release and Homebrew binaries embed Bottomless's verified Google Drive Desktop OAuth2 client (`https://www.googleapis.com/auth/drive.file` scope), so you can authenticate directly without creating a Google Cloud project:
+
+```sh
+bottomless auth gdrive --volume personal
+```
+
+Or run `bottomless setup` (or `bottomless init --remote gdrive://bottomless-personal`) interactively to launch OAuth inline automatically.
+
+On headless or SSH sessions, pass `--no-browser` to print the authorization URL, complete consent on another device, and paste the redirected `http://127.0.0.1:<port>/callback?...` URL (or query string) directly into stdin.
+
+Credentials (including the OAuth refresh token) are saved strictly inside your configured `KeyStore` (OS keychain by default, or `--key-store keyfile`). They are never written to `config.toml`. See the [Bottomless Privacy Policy](/privacy/) for details on `drive.file` scope and local-only token storage.
+
+## 2. Optional: Bring-your-own (BYO) Google Cloud OAuth2 client
+
+Self-hosted users and source builds (`cargo install`) can override the built-in client with their own Google Cloud Desktop OAuth2 credentials:
 
 1. Open [Google Cloud Console](https://console.cloud.google.com/) and create or select a project.
 2. Enable the **Google Drive API**.
-3. Under **Google Auth Platform → Clients**, create an OAuth client ID of type **Desktop app**.
-4. Copy the **Client ID** and **Client Secret**.
-
-:::caution[`drive.file` client ID affinity]
-Under Google's `drive.file` scope, files created by one OAuth `client_id` are only visible to that **same** `client_id`. Keep the OAuth `client_id` and `client_secret` alongside your `bkey1...` recovery key so future `bottomless restore` runs on new machines can see your encrypted objects.
-:::
-
-## 2. Authenticate with PKCE (`bottomless auth gdrive`)
+3. Under **Google Auth Platform → Clients**, create an OAuth client ID of type **Desktop app** (with scope `https://www.googleapis.com/auth/drive.file`).
+4. Pass both `--client-id` and `--client-secret` (or set `BOTTOMLESS_GDRIVE_CLIENT_ID` and `BOTTOMLESS_GDRIVE_CLIENT_SECRET`):
 
 ```sh
 bottomless auth gdrive \
@@ -27,9 +35,12 @@ bottomless auth gdrive \
   --volume personal
 ```
 
-You can also pass `BOTTOMLESS_GDRIVE_CLIENT_ID` and `BOTTOMLESS_GDRIVE_CLIENT_SECRET` via environment variables, or add `--no-browser` on headless machines to print the authorization URL manually.
+:::caution[`drive.file` client ID affinity]
+Under Google's `drive.file` scope, files created by one OAuth `client_id` are only visible to that **same** `client_id`.
 
-Credentials (including the OAuth refresh token) are saved strictly inside your configured `KeyStore` (OS keychain by default, or `--key-store keyfile`). They are never written to `config.toml`.
+- If you use Bottomless's official built-in OAuth client, future `bottomless restore` runs on official release binaries automatically use the same `client_id`.
+- If you use a BYO `--client-id` / `--client-secret`, save them alongside your `bkey1...` recovery key so future `bottomless restore` runs on new machines can see your encrypted objects.
+:::
 
 ## 3. Initialize and mount the Volume
 
@@ -39,10 +50,11 @@ bottomless init \
   --remote gdrive://bottomless-personal \
   --gdrive-account personal
 
-mkdir -p ~/personal
 bottomless mount personal ~/personal --daemon
+# Or install auto-mount at login:
+bottomless service install personal ~/personal
 ```
 
-## Refresh token expiry & testing-mode apps
+## Refresh token expiry & BYO Testing-mode apps
 
-If your Google Cloud OAuth consent screen is left in **Testing** mode, Google expires refresh tokens after 7 days. If `bottomless` reports an `invalid_grant` error, re-run `bottomless auth gdrive --volume personal` (or publish your personal OAuth app / configure Workspace internal access in Google Cloud Console).
+If you use a BYO Google Cloud OAuth app whose consent screen is left in **Testing** mode, Google expires refresh tokens after 7 days. If `bottomless` reports an `invalid_grant` error, re-run `bottomless auth gdrive --volume personal` and publish your OAuth consent screen to **Production** (or configure Workspace internal access) in Google Cloud Console.

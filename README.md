@@ -69,6 +69,8 @@ bottomless doctor
 
 ## Quickstart
 
+Or run the guided interactive wizard (`bottomless setup`) to verify prerequisites, authenticate, initialize, and mount in one flow.
+
 Initialize a **Volume** backed by any S3-compatible prefix (or `b2://`, `gdrive://`, `file://`):
 
 ```sh
@@ -84,22 +86,28 @@ bottomless init \
 
 Save the printed `bkey1...` recovery key in your password manager. It is the only way to recover the **Volume** on a new machine.
 
-Mount it as a background daemon:
+Mount it as a background daemon (creates the leaf mountpoint automatically when its parent exists):
 
 ```sh
-mkdir -p ~/work
 bottomless mount work ~/work --daemon
 ```
 
-Check live cache and replication state, **Pin** active trees, **Evict** cold data, or force a durable flush:
+Check live cache and replication state, **Pin** active trees, **Evict** cold data (accepts `<volume> <path>` or a mounted host path directly), or force a durable flush:
 
 ```sh
 bottomless status work
-bottomless pin work /projects/active
-bottomless evict work /datasets/cold
-bottomless hydrate work /datasets/cold/sample.parquet
+bottomless pin ~/work/projects/active
+bottomless evict ~/work/datasets/cold
+bottomless hydrate ~/work/datasets/cold/sample.parquet
 bottomless flush work
 bottomless unmount work
+```
+
+Install auto-mount at login (`launchd` on macOS or `systemd --user` on Linux):
+
+```sh
+bottomless service install work ~/work
+bottomless service status work
 ```
 
 Restore the same **Volume** onto another workstation (acquiring the next monotonic **Lease** epoch):
@@ -124,7 +132,7 @@ BOTTOMLESS_RECOVERY_KEY="bkey1..." bottomless restore \
 | **Bounded Local Cache** | Dual-guard budget (cache cap + host free-space floor) with 64-shard `128 MiB` RAM `Chunk` cache, content-addressed cross-repo SSD deduplication, FD cache, LRU **Evict**, and inode-anchored **Pin** refcounting. |
 | **Single-writer Lease** | Monotonic fencing epochs (`meta/leases/`) prevent split-brain writes and guard every remote `DELETE` during 6-step **Pack** compaction and orphan sweeps. |
 | **Offline-first** | Local reads/writes and `fsync` stay fast while offline; a transport-only circuit breaker fails uncached remote **Hydrate** misses immediately and resumes `.bwal`/`.bsnap` replication on reconnect. |
-| **Daemon & services** | `bottomless mount --daemon` plus `bottomless service template` generating ready-to-install `launchd` (macOS) and `systemd --user` (Linux) definitions. |
+| **Daemon & services** | `bottomless mount --daemon`, guided `bottomless setup`, and `bottomless service install/uninstall/status/template` for `launchd` (macOS) and `systemd --user` (Linux). |
 
 ---
 
@@ -132,7 +140,7 @@ BOTTOMLESS_RECOVERY_KEY="bkey1..." bottomless restore \
 
 - **S3-compatible (`s3://`):** AWS S3, Cloudflare R2, MinIO, Tigris, Wasabi (`--s3-endpoint`, `--s3-region`)
 - **Backblaze B2 (`b2://`):** S3-compatible endpoint auto-synthesis with `if_not_exists` disabled
-- **Google Drive (`gdrive://`):** Direct Drive v3 client with OAuth2 PKCE (`bottomless auth gdrive`), persistent ID caching, and two-lane AIMD rate limiting
+- **Google Drive (`gdrive://`):** Direct Drive v3 client with OAuth2 PKCE (`bottomless auth gdrive` using the official built-in Desktop client in release binaries or BYO `--client-id`/`--client-secret`), persistent ID caching, and two-lane AIMD rate limiting
 - **Local filesystem (`file://`):** Direct POSIX `pread` + Pack FD caching for local testing, NAS targets, or CI
 
 ---

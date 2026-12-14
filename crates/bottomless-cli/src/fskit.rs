@@ -6,6 +6,8 @@
 //!   Tier 2 one-shot `BootstrapServer` secret handoff, and App Group IPC socket probing
 //! - `bottomless doctor` diagnostics
 
+use std::ffi::OsStr;
+use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, ExitCode};
 use std::sync::Arc;
@@ -13,24 +15,39 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use bottomless_core::config::{
-    KeyStoreConfig, MAX_FSKIT_SOCKET_PATH_BYTES, MountBackend, PlatformPaths, VolumeConfig,
-    fskit_app_group_socket_path, resolve_app_group_id,
+    AppConfig, KeyStoreConfig, MAX_FSKIT_SOCKET_PATH_BYTES, MountBackend, PlatformPaths,
+    VolumeConfig, fskit_app_group_socket_path, resolve_app_group_id,
 };
 use bottomless_core::ipc::{IpcClient, IpcRequest, StatusReport};
-use bottomless_core::keystore::{EnvKeyStore, KeyStore, KeyfileKeyStore};
+use bottomless_core::keystore::{EnvKeyStore, KeyStore, KeyfileKeyStore, RECOVERY_KEY_ENV_VAR};
 use bottomless_core::macos_sandbox::{
     BootstrapError, BootstrapSecretPayload, BootstrapServer, DEFAULT_BOOTSTRAP_TIMEOUT,
     EntitlementPreflight, has_fskit_cli_entitlements,
 };
 use bottomless_core::remote::OpenDalRemoteStore;
 use bottomless_fuse::platform::unmount_path;
+#[cfg(target_os = "macos")]
+use bottomless_fuse::platform::{NOAPPLEDOUBLE_MACFUSE_VERSION, preflight_macos};
+use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
+
+use crate::paths::prepare_mountpoint;
 
 /// Canonical macOS application binary path for the signed FSKit host app (ADR-0011).
 pub const MACOS_APP_CLI_PATH: &str = "/Applications/Bottomless.app/Contents/MacOS/bottomless";
 
 /// Canonical FSKit extension bundle identifier suffix (`BottomlessFS.appex`).
 pub const FSKIT_EXTENSION_BUNDLE_ID_SUFFIX: &str = "BottomlessFS";
+
+/// macFUSE's FSKit filesystem extension bundle identifier.
+pub const MACFUSE_FSKIT_EXTENSION_BUNDLE_ID: &str = "io.macfuse.app.fsmodule.macfuse";
+
+/// Direct macOS System Settings deep-link URL to File System Extensions.
+pub const FSKIT_EXTENSION_SETTINGS_URL: &str = "x-apple.systempreferences:com.apple.ExtensionsPreferences?extensionPointIdentifier=com.apple.fskit.fsmodule";
+
+/// Default Homebrew Caskroom roots scanned for uninstalled macFUSE `.pkg` installers.
+pub const DEFAULT_HOMEBREW_CASKROOM_PATHS: &[&str] =
+    &["/opt/homebrew/Caskroom", "/usr/local/Caskroom"];
 
 /// FSKit `FSShortName` registered by `BottomlessFS.appex`.
 pub const FSKIT_SHORT_NAME: &str = "bottomless";
@@ -47,8 +64,9 @@ pub enum HostPlatform {
     Other,
 }
 
-/// Registration and enablement state of `BottomlessFS.appex`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Registration and enablement state of an FSKit extension (`BottomlessFS.appex` or macFUSE).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
 pub enum ExtensionStatus {
     Enabled { bundle_id: String },
     InstalledDisabled { bundle_id: String },
@@ -261,22 +279,10 @@ pub fn parse_pluginkit_extension_status(output: &str, bundle_id_suffix: &str) ->
     }
 }
 
-/// Query whether `BottomlessFS.appex` is registered and enabled on this host.
-///
-/// Uses weak-linked `dlopen` / `objc_getClass("FSClient")` (never hard-linking `FSKit.framework`
-/// so the binary stays runnable on macOS 26.x) and falls back cleanly to `pluginkit -m -A -D -v`.
+/// Query `pluginkit` directly for an FSKit extension bundle ID or suffix on macOS (works for
+/// both macOS 26.4+ macFUSE FSKit extensions and macOS 27.0+ `BottomlessFS.appex`).
 #[cfg(target_os = "macos")]
-pub fn query_fskit_extension_status(bundle_id_suffix: &str) -> ExtensionStatus {
-    if let Some(major) = detect_macos_major_version()
-        && major < 27
-    {
-        return ExtensionStatus::Unavailable(format!(
-            "macOS {major}.x does not support FSKit V3 (requires macOS 27.0+)"
-        ));
-    }
-
-    let _ = weak_fskit::is_fsclient_available();
-
+pub fn query_pluginkit_extension_status(bundle_id_suffix: &str) -> ExtensionStatus {
     if let Ok(output) = ProcessCommand::new("pluginkit")
         .args(["-m", "-A", "-D", "-v", "-p", "com.apple.fskit.fsmodule"])
         .output()
@@ -304,20 +310,39 @@ pub fn query_fskit_extension_status(bundle_id_suffix: &str) -> ExtensionStatus {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
-pub fn query_fskit_extension_status(_bundle_id_suffix: &str) -> ExtensionStatus {
-    ExtensionStatus::Unavailable("FSKit is only available on macOS 27.0+".to_string())
+/// Query whether `BottomlessFS.appex` is registered and enabled on this host.
+///
+/// Uses weak-linked `dlopen` / `objc_getClass("FSClient")` (never hard-linking `FSKit.framework`
+/// so the binary stays runnable on macOS 26.x) and falls back cleanly to `pluginkit -m -A -D -v`.
+#[cfg(target_os = "macos")]
+pub fn query_fskit_extension_status(bundle_id_suffix: &str) -> ExtensionStatus {
+    if bundle_id_suffix == FSKIT_EXTENSION_BUNDLE_ID_SUFFIX
+        && let Some(major) = detect_macos_major_version()
+        && major < 27
+    {
+        return ExtensionStatus::Unavailable(format!(
+            "macOS {major}.x does not support FSKit V3 (requires macOS 27.0+)"
+        ));
+    }
+
+    let _ = weak_fskit::is_fsclient_available();
+    query_pluginkit_extension_status(bundle_id_suffix)
 }
 
-/// Open macOS System Settings to File System Extensions via weak-linked `FSClient` (falling back
-/// to the `x-apple.systempreferences` URL scheme).
+#[cfg(not(target_os = "macos"))]
+pub fn query_fskit_extension_status(_bundle_id_suffix: &str) -> ExtensionStatus {
+    ExtensionStatus::Unavailable("FSKit is only available on macOS".to_string())
+}
+
+/// Open macOS System Settings directly to File System Extensions via weak-linked `FSClient`
+/// (falling back to the direct `com.apple.fskit.fsmodule` `x-apple.systempreferences` deep-link).
 #[cfg(target_os = "macos")]
 pub fn open_fskit_extension_settings() -> Result<(), String> {
     if weak_fskit::open_extension_settings() {
         return Ok(());
     }
     let status = ProcessCommand::new("open")
-        .arg("x-apple.systempreferences:com.apple.ExtensionsPreferences")
+        .arg(FSKIT_EXTENSION_SETTINGS_URL)
         .status()
         .map_err(|e| format!("failed to open System Settings: {e}"))?;
     if status.success() {
@@ -718,14 +743,7 @@ pub async fn run_mount_fskit(
         .map(PathBuf::from)
         .ok_or_else(|| "unable to determine HOME directory for App Group container".to_string())?;
 
-    if !mountpoint.exists() {
-        std::fs::create_dir_all(mountpoint).map_err(|e| {
-            format!(
-                "failed to create mountpoint '{}': {e}",
-                mountpoint.display()
-            )
-        })?;
-    }
+    prepare_mountpoint(mountpoint)?;
 
     let socket_path =
         fskit_app_group_socket_path(&home, app_group_id, volume_name).map_err(|e| e.to_string())?;
@@ -1173,9 +1191,491 @@ fn migrate_legacy_keychain_if_needed(
     Ok(())
 }
 
-/// Run `bottomless doctor`: print platform, entitlement, FSKit extension, App Group `sun_path`,
-/// and FUSE fallback diagnostics.
-pub fn run_doctor(open_settings: bool) -> Result<(), String> {
+/// Per-Volume non-interactive `KeyStore` check result reported by `bottomless doctor`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VolumeKeyStoreDiagnostic {
+    pub volume: String,
+    pub backend: String,
+    pub ok: bool,
+    pub detail: String,
+}
+
+/// Non-interactive `KeyStore` health summary reported by `bottomless doctor`.
+///
+/// Strictly avoids secret read/write APIs that would trigger OS Keychain or Secret Service GUI
+/// prompts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyStoreHealth {
+    pub ok: bool,
+    pub os_keychain_available: bool,
+    pub os_keychain_detail: String,
+    pub config_path: PathBuf,
+    pub config_present: bool,
+    pub volumes: Vec<VolumeKeyStoreDiagnostic>,
+}
+
+/// Platform-specific FUSE diagnostics reported by `bottomless doctor`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FuseDiagnostic {
+    pub available: bool,
+    pub summary: String,
+    pub macfuse_version: Option<String>,
+    pub noappledouble_ready: Option<bool>,
+    pub macfuse_extension: Option<ExtensionStatus>,
+    pub uninstalled_cask_pkg: Option<PathBuf>,
+    pub install_hint: Option<String>,
+    pub dev_fuse_exists: Option<bool>,
+    pub dev_fuse_rw: Option<bool>,
+    pub dev_fuse_error: Option<String>,
+    pub fusermount3_path: Option<PathBuf>,
+    pub fusermount_path: Option<PathBuf>,
+}
+
+/// Structured report produced by `bottomless doctor` (serialized verbatim under `--json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DoctorReport {
+    pub platform: String,
+    pub cli_binary: String,
+    pub entitlements: String,
+    pub fskit_extension: ExtensionStatus,
+    pub app_group_ipc: String,
+    pub fuse: FuseDiagnostic,
+    pub keystore: KeyStoreHealth,
+    pub auto_backend: String,
+    pub auto_backend_reason: Option<String>,
+    pub settings_deep_link: Option<String>,
+    pub hints: Vec<String>,
+}
+
+/// Scan Homebrew Caskroom directories for an unpacked `macFUSE *.pkg` installer left behind when
+/// `brew install --cask macfuse` downloaded the cask without completing the root `.pkg` install.
+pub fn find_uninstalled_macfuse_cask_pkg(caskroom_roots: &[&Path]) -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    for root in caskroom_roots {
+        let macfuse_dir = root.join("macfuse");
+        let Ok(versions) = std::fs::read_dir(&macfuse_dir) else {
+            continue;
+        };
+        for ver_entry in versions.flatten() {
+            let ver_path = ver_entry.path();
+            if !ver_path.is_dir() {
+                continue;
+            }
+            for search_dir in [ver_path.join("Extras"), ver_path.clone()] {
+                let Ok(files) = std::fs::read_dir(&search_dir) else {
+                    continue;
+                };
+                for file in files.flatten() {
+                    let path = file.path();
+                    if path.is_file()
+                        && let Some(name) = path.file_name().and_then(|n| n.to_str())
+                        && name.to_ascii_lowercase().contains("macfuse")
+                        && name.to_ascii_lowercase().ends_with(".pkg")
+                    {
+                        candidates.push(path);
+                    }
+                }
+            }
+        }
+    }
+    candidates.sort();
+    candidates.pop()
+}
+
+fn find_executable_in_paths(name: &str, search_paths: &[PathBuf]) -> Option<PathBuf> {
+    for dir in search_paths {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if let Ok(meta) = std::fs::metadata(&candidate)
+                    && meta.permissions().mode() & 0o111 != 0
+                {
+                    return Some(candidate);
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+/// Diagnose Linux `/dev/fuse` R/W permissions and `fusermount3`/`fusermount` availability at
+/// injectable paths (purely testable on any OS).
+pub fn diagnose_linux_fuse_at(dev_fuse: &Path, path_env: Option<&OsStr>) -> FuseDiagnostic {
+    let dev_fuse_exists = dev_fuse.exists();
+    let (dev_fuse_rw, dev_fuse_error) = if !dev_fuse_exists {
+        (false, Some(format!("{} not found", dev_fuse.display())))
+    } else {
+        match OpenOptions::new().read(true).write(true).open(dev_fuse) {
+            Ok(_) => (true, None),
+            Err(err) => {
+                let detail = match err.raw_os_error() {
+                    #[cfg(unix)]
+                    Some(libc::EACCES | libc::EPERM) => format!(
+                        "permission denied opening {} R/W ({err}); check device permissions or `fuse` group membership",
+                        dev_fuse.display()
+                    ),
+                    _ => format!("failed to open {} R/W: {err}", dev_fuse.display()),
+                };
+                (false, Some(detail))
+            }
+        }
+    };
+
+    let mut search_dirs: Vec<PathBuf> = path_env
+        .map(|p| std::env::split_paths(p).collect())
+        .unwrap_or_default();
+    for fallback in ["/usr/bin", "/bin", "/usr/local/bin"] {
+        let pb = PathBuf::from(fallback);
+        if !search_dirs.contains(&pb) {
+            search_dirs.push(pb);
+        }
+    }
+
+    let fusermount3_path = find_executable_in_paths("fusermount3", &search_dirs);
+    let fusermount_path = find_executable_in_paths("fusermount", &search_dirs);
+
+    let has_helper = fusermount3_path.is_some() || fusermount_path.is_some();
+    let available = dev_fuse_exists && dev_fuse_rw && has_helper;
+    let helper_summary = if let Some(ref p) = fusermount3_path {
+        format!("fusermount3={}", p.display())
+    } else if let Some(ref p) = fusermount_path {
+        format!("fusermount={}", p.display())
+    } else {
+        "fusermount3/fusermount missing".to_string()
+    };
+
+    let summary = if available {
+        format!("available ({} R/W, {helper_summary})", dev_fuse.display())
+    } else if !dev_fuse_exists {
+        format!(
+            "unavailable ({} missing; {helper_summary})",
+            dev_fuse.display()
+        )
+    } else if !dev_fuse_rw {
+        format!(
+            "unavailable ({}; {helper_summary})",
+            dev_fuse_error.as_deref().unwrap_or("cannot open R/W")
+        )
+    } else {
+        format!(
+            "unavailable ({} R/W, but {helper_summary})",
+            dev_fuse.display()
+        )
+    };
+
+    let install_hint = if !available {
+        Some("Install FUSE3 (`sudo apt-get install fuse3` on Debian/Ubuntu, `sudo dnf install fuse3` on Fedora) and ensure `/dev/fuse` is readable and writable.".to_string())
+    } else {
+        None
+    };
+
+    FuseDiagnostic {
+        available,
+        summary,
+        macfuse_version: None,
+        noappledouble_ready: None,
+        macfuse_extension: None,
+        uninstalled_cask_pkg: None,
+        install_hint,
+        dev_fuse_exists: Some(dev_fuse_exists),
+        dev_fuse_rw: Some(dev_fuse_rw),
+        dev_fuse_error,
+        fusermount3_path,
+        fusermount_path,
+    }
+}
+
+fn diagnose_fuse_host() -> FuseDiagnostic {
+    #[cfg(target_os = "macos")]
+    {
+        let macfuse_ext = query_pluginkit_extension_status(MACFUSE_FSKIT_EXTENSION_BUNDLE_ID);
+        match preflight_macos() {
+            Ok(ver) => {
+                let noappledouble_ready = ver >= NOAPPLEDOUBLE_MACFUSE_VERSION;
+                let ext_ok = matches!(macfuse_ext, ExtensionStatus::Enabled { .. });
+                let ext_label = format_extension(&macfuse_ext);
+                let nad_label = if noappledouble_ready {
+                    "noappledouble ready"
+                } else {
+                    "noappledouble requires >= 5.6.0"
+                };
+                let summary = format!("macFUSE {ver} ({nad_label}; extension {ext_label})");
+                let install_hint = match &macfuse_ext {
+                    ExtensionStatus::InstalledDisabled { .. } => Some(format!(
+                        "Enable macFUSE File System Extension: run `bottomless doctor --open-settings` or `open \"{FSKIT_EXTENSION_SETTINGS_URL}\"`"
+                    )),
+                    ExtensionStatus::NotInstalled => Some(
+                        "Reinstall macFUSE 5.5+ (`brew install --cask macfuse`) and enable its File System Extension.".to_string(),
+                    ),
+                    _ => None,
+                };
+                FuseDiagnostic {
+                    available: ext_ok,
+                    summary,
+                    macfuse_version: Some(ver.to_string()),
+                    noappledouble_ready: Some(noappledouble_ready),
+                    macfuse_extension: Some(macfuse_ext),
+                    uninstalled_cask_pkg: None,
+                    install_hint,
+                    dev_fuse_exists: None,
+                    dev_fuse_rw: None,
+                    dev_fuse_error: None,
+                    fusermount3_path: None,
+                    fusermount_path: None,
+                }
+            }
+            Err(err) => {
+                let cask_roots: Vec<&Path> = DEFAULT_HOMEBREW_CASKROOM_PATHS
+                    .iter()
+                    .map(Path::new)
+                    .collect();
+                let pkg = find_uninstalled_macfuse_cask_pkg(&cask_roots);
+                let (summary, install_hint) = if let Some(ref pkg_path) = pkg {
+                    let cmd = format!("sudo installer -pkg \"{}\" -target /", pkg_path.display());
+                    (
+                        format!(
+                            "not installed (uninstalled Homebrew Caskroom installer found at {})",
+                            pkg_path.display()
+                        ),
+                        Some(format!(
+                            "Complete macFUSE installation by running:\n  {cmd}"
+                        )),
+                    )
+                } else {
+                    (
+                        format!("unavailable ({err})"),
+                        Some("Install macFUSE 5.5+: `brew install --cask macfuse`".to_string()),
+                    )
+                };
+                FuseDiagnostic {
+                    available: false,
+                    summary,
+                    macfuse_version: None,
+                    noappledouble_ready: None,
+                    macfuse_extension: Some(macfuse_ext),
+                    uninstalled_cask_pkg: pkg,
+                    install_hint,
+                    dev_fuse_exists: None,
+                    dev_fuse_rw: None,
+                    dev_fuse_error: None,
+                    fusermount3_path: None,
+                    fusermount_path: None,
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        diagnose_linux_fuse_at(Path::new("/dev/fuse"), std::env::var_os("PATH").as_deref())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        FuseDiagnostic {
+            available: false,
+            summary: "unsupported platform".to_string(),
+            macfuse_version: None,
+            noappledouble_ready: None,
+            macfuse_extension: None,
+            uninstalled_cask_pkg: None,
+            install_hint: None,
+            dev_fuse_exists: None,
+            dev_fuse_rw: None,
+            dev_fuse_error: None,
+            fusermount3_path: None,
+            fusermount_path: None,
+        }
+    }
+}
+
+/// Strictly non-interactive `KeyStore` health check.
+///
+/// Never invokes OS Keychain or Secret Service secret read/write APIs (zero GUI prompts).
+/// Inspects platform backend availability heuristically plus each configured Volume's keyfile
+/// existence/`0600` permissions or `BOTTOMLESS_RECOVERY_KEY` presence.
+pub fn probe_keystore_health_noninteractive(config_dir: Option<PathBuf>) -> KeyStoreHealth {
+    let config_path = PlatformPaths::resolve(config_dir, None)
+        .map(|p| p.config_file())
+        .unwrap_or_else(|_| PathBuf::from("config.toml"));
+    let recovery_key_set = std::env::var_os(RECOVERY_KEY_ENV_VAR).is_some_and(|v| !v.is_empty());
+
+    #[cfg(target_os = "macos")]
+    let (os_ok, os_detail) = {
+        let login_kc = std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(|h| PathBuf::from(h).join("Library/Keychains/login.keychain-db"));
+        if login_kc.as_deref().is_some_and(Path::exists) {
+            (
+                true,
+                "macOS Keychain available (not queried non-interactively)".to_string(),
+            )
+        } else {
+            (
+                Path::new("/usr/bin/security").exists(),
+                "macOS Keychain CLI present (login.keychain-db not detected; not queried non-interactively)"
+                    .to_string(),
+            )
+        }
+    };
+    #[cfg(target_os = "linux")]
+    let (os_ok, os_detail) = {
+        let dbus_env = std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some_and(|v| !v.is_empty());
+        let runtime_bus = std::env::var_os("XDG_RUNTIME_DIR")
+            .filter(|v| !v.is_empty())
+            .map(|d| PathBuf::from(d).join("bus"))
+            .is_some_and(|p| p.exists());
+        if dbus_env || runtime_bus {
+            (
+                true,
+                "Linux D-Bus session bus detected for Secret Service (not queried non-interactively)"
+                    .to_string(),
+            )
+        } else {
+            (
+                false,
+                "no D-Bus session bus detected (headless host: use `--key-store keyfile` or `--key-store env`)"
+                    .to_string(),
+            )
+        }
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let (os_ok, os_detail) = (
+        false,
+        "OS keychain probe unsupported on this platform".to_string(),
+    );
+
+    probe_keystore_health_with(&config_path, recovery_key_set, os_ok, os_detail)
+}
+
+/// Pure testable implementation of [`probe_keystore_health_noninteractive`].
+pub fn probe_keystore_health_with(
+    config_path: &Path,
+    recovery_key_set: bool,
+    os_keychain_available: bool,
+    os_keychain_detail: String,
+) -> KeyStoreHealth {
+    let config_present = config_path.exists();
+    let mut volumes = Vec::new();
+    let mut overall_ok = true;
+
+    if config_present {
+        match AppConfig::load(config_path) {
+            Ok(app_cfg) => {
+                for (name, vol) in &app_cfg.volumes {
+                    let diag = match &vol.key_store {
+                        KeyStoreConfig::Keychain => VolumeKeyStoreDiagnostic {
+                            volume: name.clone(),
+                            backend: "keychain".to_string(),
+                            ok: os_keychain_available,
+                            detail: if os_keychain_available {
+                                "OS keychain configured (secret access skipped non-interactively)"
+                                    .to_string()
+                            } else {
+                                "OS keychain configured, but no active keychain/Secret Service session detected"
+                                    .to_string()
+                            },
+                        },
+                        KeyStoreConfig::Keyfile { path } => diagnose_keyfile(name, path),
+                        KeyStoreConfig::Env => VolumeKeyStoreDiagnostic {
+                            volume: name.clone(),
+                            backend: "env".to_string(),
+                            ok: recovery_key_set,
+                            detail: if recovery_key_set {
+                                format!("{RECOVERY_KEY_ENV_VAR} is set")
+                            } else {
+                                format!("{RECOVERY_KEY_ENV_VAR} is not set")
+                            },
+                        },
+                    };
+                    if !diag.ok {
+                        overall_ok = false;
+                    }
+                    volumes.push(diag);
+                }
+            }
+            Err(err) => {
+                overall_ok = false;
+                volumes.push(VolumeKeyStoreDiagnostic {
+                    volume: "<config>".to_string(),
+                    backend: "config".to_string(),
+                    ok: false,
+                    detail: format!("failed to load {}: {err}", config_path.display()),
+                });
+            }
+        }
+    }
+
+    KeyStoreHealth {
+        ok: overall_ok,
+        os_keychain_available,
+        os_keychain_detail,
+        config_path: config_path.to_path_buf(),
+        config_present,
+        volumes,
+    }
+}
+
+fn diagnose_keyfile(volume: &str, path: &Path) -> VolumeKeyStoreDiagnostic {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return VolumeKeyStoreDiagnostic {
+                    volume: volume.to_owned(),
+                    backend: "keyfile".to_string(),
+                    ok: false,
+                    detail: format!(
+                        "keyfile '{}' must be a regular file (not a symlink)",
+                        path.display()
+                    ),
+                };
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = meta.permissions().mode() & 0o777;
+                if mode != 0o600 {
+                    return VolumeKeyStoreDiagnostic {
+                        volume: volume.to_owned(),
+                        backend: "keyfile".to_string(),
+                        ok: false,
+                        detail: format!(
+                            "keyfile '{}' has overly permissive mode {:04o} (expected 0600; run `chmod 600 \"{}\"`)",
+                            path.display(),
+                            mode,
+                            path.display()
+                        ),
+                    };
+                }
+            }
+            VolumeKeyStoreDiagnostic {
+                volume: volume.to_owned(),
+                backend: "keyfile".to_string(),
+                ok: true,
+                detail: format!("keyfile '{}' present (0600)", path.display()),
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => VolumeKeyStoreDiagnostic {
+            volume: volume.to_owned(),
+            backend: "keyfile".to_string(),
+            ok: false,
+            detail: format!("keyfile '{}' not found", path.display()),
+        },
+        Err(err) => VolumeKeyStoreDiagnostic {
+            volume: volume.to_owned(),
+            backend: "keyfile".to_string(),
+            ok: false,
+            detail: format!("failed to inspect keyfile '{}': {err}", path.display()),
+        },
+    }
+}
+
+/// Collect full host diagnostics for `bottomless doctor` (usable by CLI, `--json`, and `setup`).
+pub fn collect_doctor_report(config_dir: Option<PathBuf>) -> DoctorReport {
     let platform = detect_host_platform();
     let expected_group = resolve_app_group_id(None);
     let entitlements = has_fskit_cli_entitlements(expected_group.as_deref());
@@ -1187,52 +1687,146 @@ pub fn run_doctor(open_settings: bool) -> Result<(), String> {
         .map(|p| p.display().to_string())
         .unwrap_or_else(|_| "<unknown>".to_string());
 
-    println!("Bottomless Doctor");
-    println!("  Platform:          {}", format_platform(platform));
-    println!("  CLI Binary:        {exe_display}");
-    println!(
-        "  Entitlements:      {}",
-        format_entitlements(&entitlements)
-    );
-    println!("  FSKit Extension:   {}", format_extension(&extension));
-
-    match &entitlements {
-        EntitlementPreflight::Ready { app_group_id, .. } => {
-            let sun_path_status = check_app_group_sun_path(app_group_id);
-            println!("  App Group IPC:     {sun_path_status}");
-        }
+    let app_group_ipc = match &entitlements {
+        EntitlementPreflight::Ready { app_group_id, .. } => check_app_group_sun_path(app_group_id),
         _ => {
             if let Some(ref group_id) = expected_group {
-                let sun_path_status = check_app_group_sun_path(group_id);
-                println!("  App Group IPC:     {sun_path_status} (unentitled binary)");
+                format!("{} (unentitled binary)", check_app_group_sun_path(group_id))
             } else {
-                println!("  App Group IPC:     n/a");
+                "n/a".to_string()
             }
+        }
+    };
+
+    let fuse = diagnose_fuse_host();
+    let keystore = probe_keystore_health_noninteractive(config_dir);
+
+    let (auto_backend, auto_backend_reason) = match auto_selection {
+        Ok(sel) => {
+            let name = match sel.backend {
+                SelectedBackend::Fskit => "fskit".to_string(),
+                SelectedBackend::Fuse => "fuse".to_string(),
+            };
+            (name, sel.fallback_reason)
+        }
+        Err(err) => ("unavailable".to_string(), Some(err)),
+    };
+
+    let fskit_disabled = matches!(extension, ExtensionStatus::InstalledDisabled { .. });
+    let macfuse_disabled = matches!(
+        fuse.macfuse_extension,
+        Some(ExtensionStatus::InstalledDisabled { .. })
+    );
+
+    let mut hints = Vec::new();
+    let settings_deep_link = if fskit_disabled || macfuse_disabled {
+        hints.push(format!(
+            "Enable disabled File System Extension(s): run `bottomless doctor --open-settings` or:\n  open \"{FSKIT_EXTENSION_SETTINGS_URL}\""
+        ));
+        Some(FSKIT_EXTENSION_SETTINGS_URL.to_string())
+    } else {
+        None
+    };
+
+    if let Some(ref hint) = fuse.install_hint
+        && !hints.iter().any(|h| {
+            h.contains(FSKIT_EXTENSION_SETTINGS_URL) && hint.contains(FSKIT_EXTENSION_SETTINGS_URL)
+        })
+    {
+        hints.push(hint.clone());
+    }
+
+    for vol in &keystore.volumes {
+        if !vol.ok {
+            hints.push(format!("KeyStore ({}): {}", vol.volume, vol.detail));
         }
     }
 
-    println!("  FUSE Fallback:     {}", detect_fuse_fallback_status());
+    DoctorReport {
+        platform: format_platform(platform),
+        cli_binary: exe_display,
+        entitlements: format_entitlements(&entitlements),
+        fskit_extension: extension,
+        app_group_ipc,
+        fuse,
+        keystore,
+        auto_backend,
+        auto_backend_reason,
+        settings_deep_link,
+        hints,
+    }
+}
 
-    match auto_selection {
-        Ok(sel) => {
-            let name = match sel.backend {
-                SelectedBackend::Fskit => "fskit",
-                SelectedBackend::Fuse => "fuse",
-            };
-            if let Some(reason) = sel.fallback_reason {
-                println!("  Auto Backend:      {name} ({reason})");
-            } else {
-                println!("  Auto Backend:      {name}");
-            }
+/// Format a [`DoctorReport`] for human-readable terminal display.
+pub fn format_doctor_report(report: &DoctorReport) -> String {
+    let mut out = String::new();
+    out.push_str("Bottomless Doctor\n");
+    out.push_str(&format!("  Platform:          {}\n", report.platform));
+    out.push_str(&format!("  CLI Binary:        {}\n", report.cli_binary));
+    out.push_str(&format!("  Entitlements:      {}\n", report.entitlements));
+    out.push_str(&format!(
+        "  FSKit Extension:   {}\n",
+        format_extension(&report.fskit_extension)
+    ));
+    out.push_str(&format!("  App Group IPC:     {}\n", report.app_group_ipc));
+    out.push_str(&format!("  FUSE Fallback:     {}\n", report.fuse.summary));
+    if let Some(ref macfuse_ext) = report.fuse.macfuse_extension {
+        out.push_str(&format!(
+            "  macFUSE FSKit Ext: {}\n",
+            format_extension(macfuse_ext)
+        ));
+    }
+    out.push_str(&format!(
+        "  KeyStore:          {}\n",
+        report.keystore.os_keychain_detail
+    ));
+    for vol in &report.keystore.volumes {
+        let status = if vol.ok { "ok" } else { "WARN" };
+        out.push_str(&format!(
+            "    - {} [{}]: {} ({})\n",
+            vol.volume, vol.backend, status, vol.detail
+        ));
+    }
+    if let Some(ref reason) = report.auto_backend_reason {
+        out.push_str(&format!(
+            "  Auto Backend:      {} ({reason})\n",
+            report.auto_backend
+        ));
+    } else {
+        out.push_str(&format!("  Auto Backend:      {}\n", report.auto_backend));
+    }
+    if !report.hints.is_empty() {
+        out.push('\n');
+        out.push_str("Actionable Hints:\n");
+        for hint in &report.hints {
+            out.push_str(&format!("  - {hint}\n"));
         }
-        Err(err) => {
-            println!("  Auto Backend:      unavailable ({err})");
-        }
+    }
+    out
+}
+
+/// Run `bottomless doctor`: print platform, entitlement, FSKit extension, macFUSE/FUSE3,
+/// non-interactive KeyStore health, and App Group `sun_path` diagnostics.
+pub fn run_doctor(
+    open_settings: bool,
+    config_dir: Option<PathBuf>,
+    json: bool,
+) -> Result<(), String> {
+    let report = collect_doctor_report(config_dir);
+
+    if json {
+        let rendered = serde_json::to_string_pretty(&report)
+            .map_err(|e| format!("failed to serialize doctor report: {e}"))?;
+        println!("{rendered}");
+    } else {
+        print!("{}", format_doctor_report(&report));
     }
 
     if open_settings {
         open_fskit_extension_settings()?;
-        println!("Opened File System Extensions settings.");
+        if !json {
+            println!("Opened File System Extensions settings.");
+        }
     }
 
     Ok(())
@@ -1283,31 +1877,5 @@ fn check_app_group_sun_path(app_group_id: &str) -> String {
             )
         }
         Err(err) => format!("error ({err})"),
-    }
-}
-
-fn detect_fuse_fallback_status() -> String {
-    #[cfg(target_os = "macos")]
-    {
-        let mf_path = Path::new(
-            "/Library/Filesystems/macfuse.fs/Contents/Frameworks/MFMount.framework/MFMount",
-        );
-        if mf_path.exists() {
-            "available (macFUSE MFMount.framework present)".to_string()
-        } else {
-            "not installed (/Library/Filesystems/macfuse.fs missing)".to_string()
-        }
-    }
-    #[cfg(target_os = "linux")]
-    {
-        if Path::new("/dev/fuse").exists() {
-            "available (/dev/fuse present)".to_string()
-        } else {
-            "unavailable (/dev/fuse missing)".to_string()
-        }
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        "unknown".to_string()
     }
 }

@@ -27,6 +27,9 @@ bottomless init --remote <URI> [OPTIONS]
 | `--s3-endpoint <URL>` | none | Non-secret S3-compatible endpoint override (e.g. Cloudflare R2 or MinIO URL). |
 | `--s3-region <REGION>` | none | Non-secret S3-compatible region override (e.g. `auto` for R2). |
 | `--gdrive-account <NAME>` | none | Non-secret `KeyStore` account name for Google Drive OAuth credentials. |
+| `--gdrive-client-id <ID>` | built-in / `BOTTOMLESS_GDRIVE_CLIENT_ID` | Optional BYO Google Drive OAuth2 client ID for inline OAuth during `init`. |
+| `--gdrive-client-secret <SECRET>` | built-in / `BOTTOMLESS_GDRIVE_CLIENT_SECRET` | Optional BYO Google Drive OAuth2 client secret for inline OAuth during `init`. |
+| `--no-browser` | `false` | Do not launch a browser if inline Google Drive OAuth runs. |
 | `--data-dir <PATH>` | platform default | Override per-Volume local state and **Local Cache** directory. |
 | `--case-policy <sensitive\|insensitive>` | `sensitive` | Filename case sensitivity policy for the **Volume**. |
 | `--allow-spotlight` | `false` | Opt out of seeding `.metadata_never_index` at the Volume root. |
@@ -37,23 +40,33 @@ bottomless init --remote <URI> [OPTIONS]
 
 ---
 
-## `bottomless auth gdrive`
+## `bottomless setup`
 
-Authenticate Google Drive via OAuth2 PKCE (`drive.file` scope) and store credentials in `KeyStore`.
+Interactive guided onboarding wizard: runs `bottomless doctor` preflight, configures your Volume and remote storage, runs inline Google Drive OAuth when needed, initializes the Volume with Recovery Key confirmation, safely prepares the mountpoint, and either installs a login service or mounts as `--daemon`.
 
 ```sh
-bottomless auth gdrive --client-id <ID> --client-secret <SECRET> [OPTIONS]
+bottomless setup [--no-browser] [--config-dir <PATH>]
+```
+
+---
+
+## `bottomless auth gdrive`
+
+Authenticate Google Drive via OAuth2 PKCE (`drive.file` scope) and store credentials in `KeyStore`. Official release and Homebrew binaries embed Bottomless's default Desktop OAuth2 client; pass `--client-id` and `--client-secret` together to override with a BYO Google Cloud client. Both browser loopback redirects and pasted callback URLs on stdin are supported.
+
+```sh
+bottomless auth gdrive [OPTIONS]
 ```
 
 | Flag | Default | Description |
 | --- | --- | --- |
-| `--client-id <ID>` | `BOTTOMLESS_GDRIVE_CLIENT_ID` | OAuth2 Desktop client ID (keep for future `restore`). |
-| `--client-secret <SECRET>` | `BOTTOMLESS_GDRIVE_CLIENT_SECRET` | OAuth2 Desktop client secret. |
+| `--client-id <ID>` | built-in / `BOTTOMLESS_GDRIVE_CLIENT_ID` | Optional BYO OAuth2 Desktop client ID (keep for future `restore`). |
+| `--client-secret <SECRET>` | built-in / `BOTTOMLESS_GDRIVE_CLIENT_SECRET` | Optional BYO OAuth2 Desktop client secret. |
 | `--volume <NAME>` | `default` | Volume or profile name under which credentials are saved in `KeyStore`. |
 | `--key-store <keychain\|keyfile\|env>` | `keychain` | `KeyStore` backend for persisting OAuth credentials. |
 | `--keyfile <PATH>` | none | Keyfile path when using `--key-store keyfile`. |
 | `--passphrase-env <VAR>` | `BOTTOMLESS_KEYFILE_PASSPHRASE` | Env var holding keyfile passphrase. |
-| `--no-browser` | `false` | Print the authorization URL instead of launching the browser. |
+| `--no-browser` | `false` | Print the authorization URL instead of launching the browser (accepts pasted callback URL on stdin). |
 | `--config-dir <PATH>` | platform default | Override configuration directory. |
 
 ---
@@ -111,31 +124,35 @@ bottomless flush <VOLUME> [--json] [--passphrase-env <VAR>] [--config-dir <PATH>
 
 ## `bottomless pin` / `bottomless unpin`
 
-Add or remove an inode-anchored **Pin** on a file or directory subtree inside a mounted **Volume**.
+Add or remove an inode-anchored **Pin** on a file or directory subtree inside a mounted **Volume**. Accepts either `<VOLUME> <PATH>` (Volume-relative or mounted host path) or a single `<HOST_PATH>` inside a mounted Volume (inferring `<VOLUME>` automatically).
 
 ```sh
 bottomless pin <VOLUME> <PATH> [--json] [--config-dir <PATH>]
+bottomless pin <HOST_PATH> [--json] [--config-dir <PATH>]
 bottomless unpin <VOLUME> <PATH> [--json] [--config-dir <PATH>]
+bottomless unpin <HOST_PATH> [--json] [--config-dir <PATH>]
 ```
 
 ---
 
 ## `bottomless hydrate`
 
-Pre-materialize remote **Chunks** for a file or directory subtree into the **Local Cache**.
+Pre-materialize remote **Chunks** for a file or directory subtree into the **Local Cache**. Accepts `<VOLUME> <PATH>` or a single `<HOST_PATH>` inside a mounted Volume.
 
 ```sh
 bottomless hydrate <VOLUME> <PATH> [--json] [--config-dir <PATH>]
+bottomless hydrate <HOST_PATH> [--json] [--config-dir <PATH>]
 ```
 
 ---
 
 ## `bottomless evict`
 
-**Evict** clean, unpinned **Chunks** from the **Local Cache**, either for a specific Volume-relative path or down to a target cache byte budget.
+**Evict** clean, unpinned **Chunks** from the **Local Cache**, either for a specific path (`<VOLUME> <PATH>` or `<HOST_PATH>`) or down to a target cache byte budget (`<VOLUME> --target-bytes <BYTES>`).
 
 ```sh
 bottomless evict <VOLUME> <PATH> [--json] [--config-dir <PATH>]
+bottomless evict <HOST_PATH> [--json] [--config-dir <PATH>]
 bottomless evict <VOLUME> --target-bytes <BYTES> [--json] [--config-dir <PATH>]
 ```
 
@@ -185,34 +202,37 @@ bottomless verify <VOLUME> [--full] [--json] [--passphrase-env <VAR>] [--config-
 
 ---
 
-## `bottomless service template`
+## `bottomless service`
 
-Render a ready-to-install `launchd` (macOS) or `systemd --user` (Linux) service definition.
+Manage `launchd` (macOS) and `systemd --user` (Linux) auto-mount services:
 
 ```sh
+bottomless service install <VOLUME> [MOUNTPOINT|--mountpoint <PATH>] [--binary <PATH>] [--log-file <PATH>] [--config-dir <PATH>] [--readonly] [--backend <auto|fskit|fuse>]
+bottomless service uninstall <VOLUME> [--config-dir <PATH>]
+bottomless service status [VOLUME] [--config-dir <PATH>] [--json]
 bottomless service template --platform <macos|linux> --volume <VOLUME> [OPTIONS]
 ```
 
-| Flag | Default | Description |
+| Flag (`template` / `install`) | Default | Description |
 | --- | --- | --- |
-| `--platform <macos\|linux>` | *(required)* | Target platform (`macos` for `launchd` plist, `linux` for `systemd --user` unit). |
-| `--volume <NAME>` | *(required)* | Configured **Volume** name. |
-| `--mountpoint <PATH>` | `~/bottomless/<volume>` | Mountpoint directory. |
+| `--platform <macos\|linux>` | *(required for `template`)* | Target platform (`macos` for `launchd` plist, `linux` for `systemd --user` unit). `install`/`uninstall`/`status` auto-detect the host platform. |
+| `--volume <NAME>` | positional (`install`) / required (`template`) | Configured **Volume** name. |
+| `--mountpoint <PATH>` | `~/bottomless/<volume>` | Mountpoint directory (safely prepared leaf-only on `install`). |
 | `--binary <PATH>` | current executable | Path to `bottomless` binary. |
 | `--log-file <PATH>` | `<volume_data_dir>/daemon.log` | Daemon log file path (macOS `launchd`). |
 | `--config-dir <PATH>` | resolved config dir (env: `BOTTOMLESS_CONFIG_DIR`) | Embed `--config-dir` (absolutized) in service arguments. Automatically emitted when `BOTTOMLESS_CONFIG_DIR`, `XDG_CONFIG_HOME`, or a non-default config directory is active. |
 | `--readonly` | `false` | Mount read-only. |
 | `--backend <auto\|fskit\|fuse>` | none | Embed `--backend` override. |
-| `--output <PATH>` | stdout | Write rendered template to file instead of stdout. |
+| `--output <PATH>` | stdout (`template` only) | Write rendered template to file instead of stdout. |
 
 ---
 
 ## `bottomless doctor`
 
-Diagnose OS support, macOS signing entitlements, FSKit extension registration, and FUSE fallback behavior.
+Diagnose OS support, macOS signing entitlements, FSKit / macFUSE extension registration, macFUSE version (`noappledouble` `>= 5.6.0` readiness) & uninstalled Homebrew Caskroom `.pkg` detection, Linux `/dev/fuse` R/W + `fusermount3`, and strictly non-interactive `KeyStore` health.
 
 ```sh
-bottomless doctor [--open-settings]
+bottomless doctor [--open-settings] [--config-dir <PATH>] [--json]
 ```
 
-Pass `--open-settings` on macOS to open **System Settings → File System Extensions** directly.
+Pass `--open-settings` on macOS to open **System Settings → File System Extensions** (`x-apple.systempreferences:com.apple.ExtensionsPreferences?extensionPointIdentifier=com.apple.fskit.fsmodule`) directly. Pass `--json` for machine-readable diagnostics.
