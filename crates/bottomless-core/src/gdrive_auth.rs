@@ -645,6 +645,9 @@ where
                 if stop_for_thread.load(Ordering::Acquire) || tx.is_closed() {
                     break;
                 }
+                if pfd.revents & libc::POLLNVAL != 0 {
+                    break;
+                }
                 if pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) == 0 {
                     continue;
                 }
@@ -656,7 +659,14 @@ where
                         chunk.len(),
                     )
                 };
-                if n <= 0 {
+                if n < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    break;
+                }
+                if n == 0 {
                     if !pending.is_empty() && !stop_for_thread.load(Ordering::Acquire) {
                         let mut line = String::from_utf8_lossy(&pending).into_owned();
                         pending.zeroize();

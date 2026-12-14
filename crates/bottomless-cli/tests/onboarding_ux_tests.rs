@@ -301,6 +301,22 @@ fn doctor_macfuse_cask_pkg_pluginkit_linux_fuse_and_keystore_health() {
         serde_json::from_slice(&out.stdout).expect("doctor --json must emit valid DoctorReport");
     assert!(!report.platform.is_empty());
     assert_eq!(report.keystore.volumes.len(), 3);
+
+    // Ensure every ExtensionStatus variant (including Linux's Unavailable(String)) round-trips cleanly.
+    for variant in [
+        ExtensionStatus::Enabled {
+            bundle_id: "io.macfuse.app.fsmodule.macfuse".into(),
+        },
+        ExtensionStatus::InstalledDisabled {
+            bundle_id: "io.macfuse.app.fsmodule.macfuse".into(),
+        },
+        ExtensionStatus::NotInstalled,
+        ExtensionStatus::Unavailable("FSKit is only available on macOS".into()),
+    ] {
+        let encoded = serde_json::to_string(&variant).unwrap();
+        let decoded: ExtensionStatus = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, variant);
+    }
 }
 
 #[test]

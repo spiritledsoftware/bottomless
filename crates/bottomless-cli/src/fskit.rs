@@ -66,7 +66,7 @@ pub enum HostPlatform {
 
 /// Registration and enablement state of an FSKit extension (`BottomlessFS.appex` or macFUSE).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "snake_case")]
+#[serde(tag = "status", content = "detail", rename_all = "snake_case")]
 pub enum ExtensionStatus {
     Enabled { bundle_id: String },
     InstalledDisabled { bundle_id: String },
