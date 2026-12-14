@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.4.0](https://github.com/spiritledsoftware/bottomless/compare/v0.3.0...v0.4.0) (2026-12-14)
+
+
+### Features
+
+* **cli:** streamline onboarding UX, service lifecycle, and official Google Drive OAuth client ([#70](https://github.com/spiritledsoftware/bottomless/issues/70)) ([6d5c636](https://github.com/spiritledsoftware/bottomless/commit/6d5c6366fb22fc588018dc3ca07529d1d9f8b83c))
+* enforce post-quantum TLS 1.3 and opt-in strict-pq mode ([#72](https://github.com/spiritledsoftware/bottomless/issues/72)) ([3e933c7](https://github.com/spiritledsoftware/bottomless/commit/3e933c777a679fc28696b0eaad524eb0c4eb4f16))
+
+
+### Documentation
+
+* add testing discipline rule to AGENTS.md ([#68](https://github.com/spiritledsoftware/bottomless/issues/68)) ([8391ab6](https://github.com/spiritledsoftware/bottomless/commit/8391ab6f9d5c3645d81b51f52d84dc99281c5834))
+
 ## [0.3.0](https://github.com/spiritledsoftware/bottomless/compare/v0.2.0...v0.3.0) (2026-12-13)
 
 
