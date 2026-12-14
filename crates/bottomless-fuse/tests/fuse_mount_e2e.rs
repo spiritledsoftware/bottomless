@@ -126,6 +126,7 @@ fn live_fuse_mount_posix_xattrs_locks_and_git_workflow() {
                 s3_endpoint: None,
                 s3_region: None,
                 gdrive_account: None,
+                tls_policy: None,
             },
             &remote,
             None,

@@ -28,6 +28,7 @@ use std::time::Duration;
 
 use bottomless_core::config::{AppConfig, PlatformPaths};
 use bottomless_core::ipc::{IpcClient, IpcRequest, StatusReport};
+use bottomless_core::tls::{TlsPolicy, reqwest_client_builder};
 use flate2::read::GzDecoder;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -895,6 +896,7 @@ pub struct UpgradeOptions {
     pub from_release: bool,
     pub json: bool,
     pub config_dir: Option<PathBuf>,
+    pub tls_policy: Option<TlsPolicy>,
     pub exe_path_override: Option<PathBuf>,
     pub current_version_override: Option<String>,
     pub latest_url: String,
@@ -913,6 +915,7 @@ impl Default for UpgradeOptions {
             from_release: false,
             json: false,
             config_dir: None,
+            tls_policy: None,
             exe_path_override: None,
             current_version_override: None,
             latest_url: DEFAULT_LATEST_URL.to_owned(),
@@ -937,7 +940,7 @@ pub struct UpgradeReport {
     pub live_mounts: Vec<LiveMountNotice>,
 }
 
-fn build_http_client() -> Result<reqwest::Client, String> {
+fn build_http_client(tls_policy: TlsPolicy) -> Result<reqwest::Client, String> {
     let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
         if attempt.previous().len() >= 10 {
             return attempt.error("too many HTTP redirects");
@@ -948,7 +951,8 @@ fn build_http_client() -> Result<reqwest::Client, String> {
         }
         attempt.follow()
     });
-    reqwest::Client::builder()
+    reqwest_client_builder(tls_policy)
+        .map_err(|e| format!("failed to initialize TLS configuration: {e}"))?
         .connect_timeout(HTTP_CONNECT_TIMEOUT)
         .timeout(HTTP_REQUEST_TIMEOUT)
         .redirect(redirect_policy)
@@ -1311,7 +1315,9 @@ pub async fn run_upgrade(opts: &UpgradeOptions) -> Result<UpgradeReport, String>
         });
     }
 
-    let client = build_http_client()?;
+    let tls_policy =
+        crate::resolve_cli_tls_policy(opts.config_dir.as_deref(), None, opts.tls_policy)?;
+    let client = build_http_client(tls_policy)?;
     let target = match &opts.target_version {
         Some(v) => SemVer::parse(v)?,
         None => resolve_latest_version(&client, &opts.latest_url).await?,

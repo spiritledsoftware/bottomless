@@ -211,6 +211,7 @@ fn doctor_macfuse_cask_pkg_pluginkit_linux_fuse_and_keystore_health() {
             s3_region: None,
             gdrive_account: None,
             default_backend: None,
+            tls_policy: None,
         },
     );
     cfg.volumes.insert(
@@ -225,6 +226,7 @@ fn doctor_macfuse_cask_pkg_pluginkit_linux_fuse_and_keystore_health() {
             s3_region: None,
             gdrive_account: None,
             default_backend: None,
+            tls_policy: None,
         },
     );
     cfg.volumes.insert(
@@ -239,6 +241,7 @@ fn doctor_macfuse_cask_pkg_pluginkit_linux_fuse_and_keystore_health() {
             s3_region: None,
             gdrive_account: None,
             default_backend: None,
+            tls_policy: None,
         },
     );
     let cfg_path = tmp.path().join("config.toml");
@@ -560,6 +563,7 @@ async fn inline_gdrive_oauth_flow_persists_creds_and_non_interactive_init_fails_
             auth_endpoint: "https://accounts.google.com/o/oauth2/v2/auth".into(),
             token_endpoint,
             interactive: false,
+            tls_policy: bottomless_core::tls::TlsPolicy::default(),
         },
         Cursor::new(Vec::<u8>::new()),
         |auth_url, redirect_uri| {
@@ -610,6 +614,7 @@ async fn inline_gdrive_oauth_flow_persists_creds_and_non_interactive_init_fails_
             s3_endpoint: None,
             s3_region: None,
             gdrive_account: Some("inline-vol".into()),
+            tls_policy: None,
         },
         remote.as_ref(),
         Some(&keystore),

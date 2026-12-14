@@ -34,6 +34,7 @@ fn setup_bottomless_fs(name: &str, clock: Arc<dyn Clock>) -> (TempDir, Arc<dyn V
                 s3_endpoint: None,
                 s3_region: None,
                 gdrive_account: None,
+                tls_policy: None,
             },
             &remote,
             None,
