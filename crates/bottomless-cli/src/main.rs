@@ -12,9 +12,15 @@ use bottomless_cli::fskit::{
     query_fskit_extension_status, resolve_requested_backend, run_doctor, run_mount_fskit,
     select_mount_backend, unmount_fskit_volume,
 };
+use bottomless_cli::paths::{absolutize_with_cwd, prepare_mountpoint, resolve_cli_volume_and_path};
 use bottomless_cli::service::{
-    ServicePlatform, ServiceTemplateOptions, render_service_template,
-    resolve_embedded_config_dir_from_env,
+    ServiceInstallOptions, ServicePlatform, ServiceStatusReport, ServiceTemplateOptions,
+    install_service, query_service_status, render_service_template,
+    resolve_embedded_config_dir_from_env, uninstall_service,
+};
+use bottomless_cli::setup::{
+    AuthGdriveFlowOptions, InlineOAuthParams, SetupOptions, ensure_gdrive_credentials_for_init,
+    gdrive_client_from_env, run_auth_gdrive_flow, run_setup, stdin_is_tty,
 };
 use bottomless_cli::upgrade::{
     DEFAULT_DOWNLOAD_BASE, DEFAULT_LATEST_URL, UpgradeOptions, format_upgrade_report, run_upgrade,
@@ -26,10 +32,7 @@ use bottomless_core::config::{
 use bottomless_core::crypto::VolumeKeys;
 use bottomless_core::gc::{GcConfig, GcReport, PackGc};
 use bottomless_core::gdrive_auth::{
-    DRIVE_FILE_AFFINITY_GUIDANCE, GDRIVE_AUTH_ENDPOINT, GDRIVE_TOKEN_ENDPOINT, GdriveCredentials,
-    LoopbackRedirectListener, PkceChallenge, build_authorization_url,
-    exchange_authorization_code_default, gdrive_keystore_account, generate_oauth_state,
-    store_gdrive_credentials,
+    DEFAULT_OAUTH_CALLBACK_TIMEOUT, GDRIVE_AUTH_ENDPOINT, GDRIVE_TOKEN_ENDPOINT,
 };
 use bottomless_core::init::{InitOptions, init_volume};
 use bottomless_core::ipc::{
@@ -75,6 +78,8 @@ struct Cli {
 enum Commands {
     /// Initialize a new encrypted Bottomless Volume
     Init(InitArgs),
+    /// Interactive guided onboarding wizard (preflight, auth, init, mount/service)
+    Setup(SetupArgs),
     /// Authenticate a remote storage provider (credentials stored in KeyStore, never config.toml)
     Auth(AuthArgs),
     /// Mount a Bottomless Volume in the foreground or as a detached daemon (`--daemon`)
@@ -99,9 +104,9 @@ enum Commands {
     Gc(GcArgs),
     /// Audit remote manifest MAC, Lease state, Pack existence, and optional full Chunk integrity
     Verify(VerifyArgs),
-    /// Generate ready-to-install launchd (macOS) and systemd --user (Linux) service definitions
+    /// Manage launchd (macOS) and systemd --user (Linux) auto-mount services
     Service(ServiceArgs),
-    /// Diagnose OS support, signing entitlements, FSKit extension status, and FUSE fallback
+    /// Diagnose OS support, signing entitlements, FSKit/macFUSE/FUSE3, and KeyStore health
     Doctor(DoctorArgs),
     /// Upgrade bottomless to the latest release (or a specific version)
     Upgrade(UpgradeArgs),
@@ -112,6 +117,33 @@ struct DoctorArgs {
     /// Open macOS System Settings -> File System Extensions
     #[arg(long, default_value_t = false)]
     open_settings: bool,
+
+    /// Override configuration directory when checking configured Volume KeyStores
+    #[arg(long, env = "BOTTOMLESS_CONFIG_DIR")]
+    config_dir: Option<PathBuf>,
+
+    /// Emit machine-readable JSON output
+    #[arg(long, default_value_t = false)]
+    json: bool,
+}
+
+#[derive(Debug, Parser)]
+struct SetupArgs {
+    /// Override configuration directory (defaults to platform config dir)
+    #[arg(long, env = "BOTTOMLESS_CONFIG_DIR")]
+    config_dir: Option<PathBuf>,
+
+    /// Do not attempt to open the system browser automatically during Google Drive OAuth
+    #[arg(long, default_value_t = false)]
+    no_browser: bool,
+
+    /// Override OAuth2 authorization endpoint (for testing)
+    #[arg(long, hide = true, default_value = GDRIVE_AUTH_ENDPOINT)]
+    auth_endpoint: String,
+
+    /// Override OAuth2 token endpoint (for testing)
+    #[arg(long, hide = true, default_value = GDRIVE_TOKEN_ENDPOINT)]
+    token_endpoint: String,
 }
 
 #[derive(Debug, Parser)]
@@ -163,13 +195,13 @@ enum AuthCommands {
 
 #[derive(Parser)]
 struct AuthGdriveArgs {
-    /// OAuth2 client ID (must be reused on future `bottomless restore` for `drive.file` affinity)
+    /// Optional BYO OAuth2 client ID (defaults to Bottomless's built-in Desktop client when available)
     #[arg(long, env = "BOTTOMLESS_GDRIVE_CLIENT_ID")]
-    client_id: String,
+    client_id: Option<String>,
 
-    /// OAuth2 client secret
+    /// Optional BYO OAuth2 client secret (required when --client-id is specified)
     #[arg(long, env = "BOTTOMLESS_GDRIVE_CLIENT_SECRET")]
-    client_secret: String,
+    client_secret: Option<String>,
 
     /// Volume or profile name under which to store credentials in KeyStore
     #[arg(long, default_value = "default")]
@@ -206,7 +238,9 @@ struct AuthGdriveArgs {
 
 impl Drop for AuthGdriveArgs {
     fn drop(&mut self) {
-        self.client_secret.zeroize();
+        if let Some(ref mut sec) = self.client_secret {
+            sec.zeroize();
+        }
     }
 }
 
@@ -214,7 +248,10 @@ impl fmt::Debug for AuthGdriveArgs {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AuthGdriveArgs")
             .field("client_id", &self.client_id)
-            .field("client_secret", &"<redacted>")
+            .field(
+                "client_secret",
+                &self.client_secret.as_ref().map(|_| "<redacted>"),
+            )
             .field("volume", &self.volume)
             .field("key_store", &self.key_store)
             .field("keyfile", &self.keyfile)
@@ -285,6 +322,18 @@ struct InitArgs {
     /// Optional KeyStore account name for Google Drive OAuth credentials (non-secret)
     #[arg(long)]
     gdrive_account: Option<String>,
+
+    /// Do not open the system browser automatically if inline Google Drive OAuth runs
+    #[arg(long, default_value_t = false)]
+    no_browser: bool,
+
+    /// Override OAuth2 authorization endpoint (for testing)
+    #[arg(long, hide = true, default_value = GDRIVE_AUTH_ENDPOINT)]
+    auth_endpoint: String,
+
+    /// Override OAuth2 token endpoint (for testing)
+    #[arg(long, hide = true, default_value = GDRIVE_TOKEN_ENDPOINT)]
+    token_endpoint: String,
 
     /// Override per-Volume local data directory
     #[arg(long)]
@@ -413,11 +462,11 @@ struct StatusArgs {
 
 #[derive(Debug, Parser)]
 struct PinArgs {
-    /// Local Volume name from config.toml
-    volume: String,
+    /// Volume name (2-arg form) or full host path inside a mounted Volume (1-arg form)
+    volume_or_path: String,
 
-    /// Volume-relative path to pin (e.g. /src or project/file.bin)
-    path: String,
+    /// Volume-relative path (or host path inside the mountpoint) when <volume> is provided
+    path: Option<String>,
 
     /// Override configuration directory (defaults to platform config dir)
     #[arg(long, env = "BOTTOMLESS_CONFIG_DIR")]
@@ -430,11 +479,11 @@ struct PinArgs {
 
 #[derive(Debug, Parser)]
 struct UnpinArgs {
-    /// Local Volume name from config.toml
-    volume: String,
+    /// Volume name (2-arg form) or full host path inside a mounted Volume (1-arg form)
+    volume_or_path: String,
 
-    /// Volume-relative path to unpin
-    path: String,
+    /// Volume-relative path (or host path inside the mountpoint) when <volume> is provided
+    path: Option<String>,
 
     /// Override configuration directory (defaults to platform config dir)
     #[arg(long, env = "BOTTOMLESS_CONFIG_DIR")]
@@ -447,11 +496,11 @@ struct UnpinArgs {
 
 #[derive(Debug, Parser)]
 struct HydrateArgs {
-    /// Local Volume name from config.toml
-    volume: String,
+    /// Volume name (2-arg form) or full host path inside a mounted Volume (1-arg form)
+    volume_or_path: String,
 
-    /// Volume-relative path to hydrate
-    path: String,
+    /// Volume-relative path (or host path inside the mountpoint) when <volume> is provided
+    path: Option<String>,
 
     /// Override configuration directory (defaults to platform config dir)
     #[arg(long, env = "BOTTOMLESS_CONFIG_DIR")]
@@ -464,14 +513,14 @@ struct HydrateArgs {
 
 #[derive(Debug, Parser)]
 struct EvictArgs {
-    /// Local Volume name from config.toml
-    volume: String,
+    /// Volume name (2-arg or --target-bytes form) or full host path inside a mounted Volume (1-arg form)
+    volume_or_path: String,
 
-    /// Optional Volume-relative path to evict (mutually exclusive with --target-bytes)
+    /// Optional Volume-relative or host path to evict (mutually exclusive with --target-bytes)
     #[arg(conflicts_with = "target_bytes")]
     path: Option<String>,
 
-    /// Optional target Local Cache size in bytes (LRU eviction down to target)
+    /// Optional target Local Cache size in bytes (LRU eviction down to target; requires <volume>)
     #[arg(long, conflicts_with = "path")]
     target_bytes: Option<u64>,
 
@@ -585,6 +634,70 @@ struct ServiceArgs {
 enum ServiceCommands {
     /// Render a ready-to-install launchd (macOS) or systemd --user (Linux) service definition
     Template(ServiceTemplateArgs),
+    /// Install and idempotently load/reload a login service for a configured Volume
+    Install(ServiceInstallArgs),
+    /// Idempotently unload, disable, and remove a Volume's login service
+    Uninstall(ServiceUninstallArgs),
+    /// Inspect installed/enabled/active service state and live IPC socket status
+    Status(ServiceStatusArgs),
+}
+
+#[derive(Debug, Parser)]
+struct ServiceInstallArgs {
+    /// Local Volume name from config.toml
+    volume: String,
+
+    /// Directory where the Volume will be mounted (defaults to ~/bottomless/<volume>)
+    #[arg(conflicts_with = "mountpoint_flag")]
+    mountpoint: Option<PathBuf>,
+
+    /// Directory where the Volume will be mounted (flag form)
+    #[arg(long = "mountpoint", value_name = "PATH")]
+    mountpoint_flag: Option<PathBuf>,
+
+    /// Path to the bottomless binary (defaults to current executable)
+    #[arg(long, value_name = "PATH")]
+    binary: Option<PathBuf>,
+
+    /// Path to the daemon log file (defaults to <volume_data_dir>/daemon.log on macOS; journald on Linux)
+    #[arg(long, value_name = "PATH")]
+    log_file: Option<PathBuf>,
+
+    /// Override configuration directory (embedded as --config-dir when set or non-default)
+    #[arg(long, env = "BOTTOMLESS_CONFIG_DIR", value_name = "PATH")]
+    config_dir: Option<PathBuf>,
+
+    /// Mount the Volume read-only
+    #[arg(long, default_value_t = false)]
+    readonly: bool,
+
+    /// Filesystem adapter backend (`auto`, `fskit`, or `fuse`)
+    #[arg(long, value_enum)]
+    backend: Option<MountBackendArg>,
+}
+
+#[derive(Debug, Parser)]
+struct ServiceUninstallArgs {
+    /// Local Volume name whose service should be uninstalled
+    volume: String,
+
+    /// Override configuration directory (accepted for CLI consistency)
+    #[arg(long, env = "BOTTOMLESS_CONFIG_DIR", value_name = "PATH")]
+    config_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Parser)]
+struct ServiceStatusArgs {
+    /// Optional Volume name (omit to inspect all configured Volumes)
+    volume: Option<String>,
+
+    /// Override configuration directory (defaults to platform config dir)
+    #[arg(long, env = "BOTTOMLESS_CONFIG_DIR", value_name = "PATH")]
+    config_dir: Option<PathBuf>,
+
+    /// Emit machine-readable JSON output
+    #[arg(long, default_value_t = false)]
+    json: bool,
 }
 
 #[derive(Debug, Parser)]
@@ -655,6 +768,18 @@ fn main() -> ExitCode {
 async fn run(cli: Cli) -> Result<(), String> {
     match cli.command {
         Commands::Init(args) => run_init(args).await,
+        Commands::Setup(args) => {
+            let (gdrive_client_id, gdrive_client_secret) = gdrive_client_from_env();
+            run_setup(SetupOptions {
+                config_dir: args.config_dir,
+                no_browser: args.no_browser,
+                gdrive_client_id,
+                gdrive_client_secret,
+                auth_endpoint: args.auth_endpoint,
+                token_endpoint: args.token_endpoint,
+            })
+            .await
+        }
         Commands::Auth(args) => match args.provider {
             AuthCommands::Gdrive(g) => run_auth_gdrive(g).await,
         },
@@ -671,8 +796,11 @@ async fn run(cli: Cli) -> Result<(), String> {
         Commands::Verify(args) => run_verify(args).await,
         Commands::Service(args) => match args.action {
             ServiceCommands::Template(t) => run_service_template(t),
+            ServiceCommands::Install(i) => run_service_install(i),
+            ServiceCommands::Uninstall(u) => run_service_uninstall(u),
+            ServiceCommands::Status(s) => run_service_status(s).await,
         },
-        Commands::Doctor(args) => run_doctor(args.open_settings),
+        Commands::Doctor(args) => run_doctor(args.open_settings, args.config_dir, args.json),
         Commands::Upgrade(args) => run_upgrade_cmd(args).await,
     }
 }
@@ -850,79 +978,21 @@ async fn run_auth_gdrive(args: AuthGdriveArgs) -> Result<(), String> {
         }
     };
 
-    let listener = LoopbackRedirectListener::bind()
-        .await
-        .map_err(|e| format!("failed to bind OAuth2 loopback listener: {e}"))?;
-    let redirect_uri = listener.redirect_uri().to_string();
-    let pkce = PkceChallenge::generate();
-    let state = generate_oauth_state();
-    let auth_url = build_authorization_url(
-        &args.auth_endpoint,
-        &args.client_id,
-        &redirect_uri,
-        &pkce,
-        &state,
+    run_auth_gdrive_flow(
+        AuthGdriveFlowOptions {
+            client_id: args.client_id.clone(),
+            client_secret: args.client_secret.clone(),
+            account: args.volume.clone(),
+            sync_macos_data_protection_keychain: matches!(args.key_store, KeyStoreArg::Keychain),
+            no_browser: args.no_browser,
+            auth_endpoint: args.auth_endpoint.clone(),
+            token_endpoint: args.token_endpoint.clone(),
+            timeout: DEFAULT_OAUTH_CALLBACK_TIMEOUT,
+        },
+        keystore.as_ref(),
     )
-    .map_err(|e| e.to_string())?;
-
-    println!("Authorize Bottomless for Google Drive by opening this URL in your browser:");
-    println!("  {auth_url}");
-    if !args.no_browser {
-        try_open_browser(&auth_url);
-    }
-    println!("Waiting for OAuth2 callback on {redirect_uri} ...");
-
-    let code = listener
-        .wait_for_code(&state)
-        .await
-        .map_err(|e| e.to_string())?;
-    let tokens = exchange_authorization_code_default(
-        &args.token_endpoint,
-        &args.client_id,
-        &args.client_secret,
-        &code,
-        &redirect_uri,
-        pkce.verifier(),
-    )
-    .await
-    .map_err(|e| e.to_string())?;
-
-    let account = gdrive_keystore_account(&args.volume);
-    let creds = GdriveCredentials {
-        client_id: args.client_id.clone(),
-        client_secret: args.client_secret.clone(),
-        refresh_token: tokens.refresh_token.clone(),
-    };
-    store_gdrive_credentials(keystore.as_ref(), &account, &creds).map_err(|e| e.to_string())?;
-    #[cfg(target_os = "macos")]
-    if matches!(args.key_store, KeyStoreArg::Keychain)
-        && let bottomless_core::macos_sandbox::EntitlementPreflight::Ready {
-            keychain_group, ..
-        } = has_fskit_cli_entitlements(None)
-    {
-        let dp_store = bottomless_core::macos_sandbox::DataProtectionKeyStore::new(&keychain_group);
-        store_gdrive_credentials(&dp_store, &account, &creds).map_err(|e| {
-            format!(
-                "failed to update Google Drive OAuth credentials in Data Protection Keychain: {e}"
-            )
-        })?;
-    }
-    drop(creds);
-    drop(tokens);
-
-    println!("Stored Google Drive OAuth2 credentials in KeyStore under account '{account}'.");
-    println!();
-    println!("{DRIVE_FILE_AFFINITY_GUIDANCE}");
+    .await?;
     Ok(())
-}
-
-fn try_open_browser(url: &str) {
-    #[cfg(target_os = "macos")]
-    let _ = std::process::Command::new("open").arg(url).spawn();
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let _ = std::process::Command::new("xdg-open").arg(url).spawn();
-    #[cfg(not(unix))]
-    let _ = url;
 }
 
 async fn run_init(args: InitArgs) -> Result<(), String> {
@@ -939,6 +1009,7 @@ async fn run_init(args: InitArgs) -> Result<(), String> {
                     .map_err(|e| e.to_string())?;
                 let keyfile_path = args
                     .keyfile
+                    .clone()
                     .unwrap_or_else(|| paths.config_dir.join(format!("{}.key.json", args.name)));
                 let passphrase = std::env::var(&args.passphrase_env).map_err(|_| {
                     format!(
@@ -963,6 +1034,24 @@ async fn run_init(args: InitArgs) -> Result<(), String> {
             KeyStoreArg::Env => (None, KeyStoreConfig::Env),
         };
 
+    let (gdrive_client_id, gdrive_client_secret) = gdrive_client_from_env();
+    ensure_gdrive_credentials_for_init(
+        &args.remote,
+        &args.name,
+        args.gdrive_account.as_deref(),
+        keystore.as_deref(),
+        InlineOAuthParams {
+            client_id: gdrive_client_id,
+            client_secret: gdrive_client_secret,
+            sync_macos_data_protection_keychain: matches!(args.key_store, KeyStoreArg::Keychain),
+            no_browser: args.no_browser,
+            auth_endpoint: args.auth_endpoint.clone(),
+            token_endpoint: args.token_endpoint.clone(),
+            interactive: stdin_is_tty(),
+        },
+    )
+    .await?;
+
     let env_keystore_fallback = EnvKeyStore::from_env();
     let remote_keystore: Option<&dyn KeyStore> = match keystore.as_deref() {
         Some(ks) => Some(ks),
@@ -981,16 +1070,16 @@ async fn run_init(args: InitArgs) -> Result<(), String> {
     let persist_key = keystore.is_some();
     let result = init_volume(
         InitOptions {
-            name: args.name,
-            remote_uri: args.remote,
-            config_dir: args.config_dir,
-            data_dir: args.data_dir,
+            name: args.name.clone(),
+            remote_uri: args.remote.clone(),
+            config_dir: args.config_dir.clone(),
+            data_dir: args.data_dir.clone(),
             case_policy: args.case_policy.into(),
             allow_spotlight: args.allow_spotlight,
             key_store_config,
-            s3_endpoint: args.s3_endpoint,
-            s3_region: args.s3_region,
-            gdrive_account: args.gdrive_account,
+            s3_endpoint: args.s3_endpoint.clone(),
+            s3_region: args.s3_region.clone(),
+            gdrive_account: args.gdrive_account.clone(),
         },
         &remote,
         keystore.as_deref(),
@@ -1080,18 +1169,12 @@ async fn run_mount(args: MountArgs) -> Result<(), String> {
         }
 
         if args.daemon {
+            prepare_mountpoint(&mountpoint)?;
             return run_mount_daemon(args, mountpoint).await;
         }
     }
 
-    if !mountpoint.exists() {
-        std::fs::create_dir_all(&mountpoint).map_err(|e| {
-            format!(
-                "failed to create mountpoint '{}': {e}",
-                mountpoint.display()
-            )
-        })?;
-    }
+    prepare_mountpoint(&mountpoint)?;
 
     let _volume_lock = VolumeLock::acquire(&vol_cfg.data_dir, &args.volume)?;
     let keystore = build_volume_keystore(vol_cfg, &args.passphrase_env)?;
@@ -1555,12 +1638,28 @@ async fn run_status(args: StatusArgs) -> Result<(), String> {
     Ok(())
 }
 
+async fn resolve_volume_path_and_socket(
+    volume_or_path: &str,
+    optional_path: Option<&str>,
+    config_dir: Option<PathBuf>,
+) -> Result<(LiveIpcSocket, String), String> {
+    let resolved =
+        resolve_cli_volume_and_path(volume_or_path, optional_path, config_dir.clone()).await?;
+    let live = match resolved.live_socket {
+        Some(sock) => sock,
+        None => resolve_live_ipc_socket_or_fallback(config_dir, &resolved.volume).await?,
+    };
+    Ok((live, resolved.volume_path))
+}
+
 async fn run_pin(args: PinArgs) -> Result<(), String> {
-    let live = resolve_live_ipc_socket_or_fallback(args.config_dir, &args.volume).await?;
+    let (live, volume_path) =
+        resolve_volume_path_and_socket(&args.volume_or_path, args.path.as_deref(), args.config_dir)
+            .await?;
     let client = IpcClient::new(&live.path);
     let suppress_progress = args.json;
     let data = client
-        .request(&IpcRequest::Pin { path: args.path }, |p| {
+        .request(&IpcRequest::Pin { path: volume_path }, |p| {
             emit_progress_stderr(p, suppress_progress);
         })
         .await
@@ -1595,11 +1694,13 @@ async fn run_pin(args: PinArgs) -> Result<(), String> {
 }
 
 async fn run_unpin(args: UnpinArgs) -> Result<(), String> {
-    let live = resolve_live_ipc_socket_or_fallback(args.config_dir, &args.volume).await?;
+    let (live, volume_path) =
+        resolve_volume_path_and_socket(&args.volume_or_path, args.path.as_deref(), args.config_dir)
+            .await?;
     let client = IpcClient::new(&live.path);
     let suppress_progress = args.json;
     let data = client
-        .request(&IpcRequest::Unpin { path: args.path }, |p| {
+        .request(&IpcRequest::Unpin { path: volume_path }, |p| {
             emit_progress_stderr(p, suppress_progress);
         })
         .await
@@ -1634,11 +1735,13 @@ async fn run_unpin(args: UnpinArgs) -> Result<(), String> {
 }
 
 async fn run_hydrate(args: HydrateArgs) -> Result<(), String> {
-    let live = resolve_live_ipc_socket_or_fallback(args.config_dir, &args.volume).await?;
+    let (live, volume_path) =
+        resolve_volume_path_and_socket(&args.volume_or_path, args.path.as_deref(), args.config_dir)
+            .await?;
     let client = IpcClient::new(&live.path);
     let suppress_progress = args.json;
     let data = client
-        .request(&IpcRequest::Hydrate { path: args.path }, |p| {
+        .request(&IpcRequest::Hydrate { path: volume_path }, |p| {
             emit_progress_stderr(p, suppress_progress);
         })
         .await
@@ -1666,16 +1769,26 @@ async fn run_hydrate(args: HydrateArgs) -> Result<(), String> {
 }
 
 async fn run_evict(args: EvictArgs) -> Result<(), String> {
-    if args.path.is_none() && args.target_bytes.is_none() {
-        return Err("evict requires either a <path> or --target-bytes <bytes>".into());
-    }
-    let live = resolve_live_ipc_socket_or_fallback(args.config_dir, &args.volume).await?;
+    let (live, evict_path) = if args.target_bytes.is_some() {
+        let live =
+            resolve_live_ipc_socket_or_fallback(args.config_dir, &args.volume_or_path).await?;
+        (live, None)
+    } else {
+        let (live, volume_path) = resolve_volume_path_and_socket(
+            &args.volume_or_path,
+            args.path.as_deref(),
+            args.config_dir,
+        )
+        .await?;
+        (live, Some(volume_path))
+    };
+
     let client = IpcClient::new(&live.path);
     let suppress_progress = args.json;
     let data = client
         .request(
             &IpcRequest::Evict {
-                path: args.path,
+                path: evict_path,
                 target_bytes: args.target_bytes,
             },
             |p| emit_progress_stderr(p, suppress_progress),
@@ -2129,13 +2242,9 @@ async fn run_verify(args: VerifyArgs) -> Result<(), String> {
 }
 
 fn absolutize_path(path: &Path) -> Result<PathBuf, String> {
-    if path.is_absolute() {
-        Ok(path.to_path_buf())
-    } else {
-        let cwd = std::env::current_dir()
-            .map_err(|e| format!("failed to resolve current directory: {e}"))?;
-        Ok(cwd.join(path))
-    }
+    let cwd =
+        std::env::current_dir().map_err(|e| format!("failed to resolve current directory: {e}"))?;
+    Ok(absolutize_with_cwd(path, &cwd))
 }
 
 async fn run_mount_daemon(args: MountArgs, abs_mountpoint: PathBuf) -> Result<(), String> {
@@ -2574,4 +2683,119 @@ fn run_service_template(args: ServiceTemplateArgs) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+fn run_service_install(args: ServiceInstallArgs) -> Result<(), String> {
+    let mountpoint = args.mountpoint.or(args.mountpoint_flag);
+    let result = install_service(&ServiceInstallOptions {
+        volume: args.volume,
+        mountpoint,
+        binary: args.binary,
+        log_file: args.log_file,
+        config_dir: args.config_dir,
+        readonly: args.readonly,
+        backend: args.backend.map(Into::into),
+    })?;
+    println!(
+        "Installed and loaded {} service '{}' for Volume '{}'",
+        result.platform, result.service_name, result.volume
+    );
+    println!("  Definition: {}", result.definition_path.display());
+    println!("  Mountpoint: {}", result.mountpoint.display());
+    Ok(())
+}
+
+fn run_service_uninstall(args: ServiceUninstallArgs) -> Result<(), String> {
+    let _ = args.config_dir;
+    let result = uninstall_service(&args.volume)?;
+    if result.removed_definition {
+        println!(
+            "Uninstalled {} service '{}' for Volume '{}' (removed {})",
+            result.platform,
+            result.service_name,
+            result.volume,
+            result.definition_path.display()
+        );
+    } else {
+        println!(
+            "Service '{}' for Volume '{}' was already absent (unloaded if running)",
+            result.service_name, result.volume
+        );
+    }
+    Ok(())
+}
+
+async fn run_service_status(args: ServiceStatusArgs) -> Result<(), String> {
+    let reports = query_service_status(args.volume.as_deref(), args.config_dir).await?;
+    if args.json {
+        if args.volume.is_some()
+            && let Some(single) = reports.first()
+        {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(single).map_err(|e| e.to_string())?
+            );
+        } else {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&reports).map_err(|e| e.to_string())?
+            );
+        }
+        return Ok(());
+    }
+
+    if reports.is_empty() {
+        println!("No configured Bottomless Volumes found.");
+        return Ok(());
+    }
+
+    for (idx, report) in reports.iter().enumerate() {
+        if idx > 0 {
+            println!();
+        }
+        print_service_status_report(report);
+    }
+    Ok(())
+}
+
+fn print_service_status_report(report: &ServiceStatusReport) {
+    println!(
+        "Bottomless Service '{}' ({})",
+        report.volume, report.service_name
+    );
+    println!("  Platform:        {}", report.platform);
+    println!("  Definition:      {}", report.definition_path.display());
+    println!("  Installed:       {}", report.installed);
+    println!(
+        "  Enabled:         {}",
+        match report.enabled {
+            Some(true) => "yes",
+            Some(false) => "no",
+            None => "unknown",
+        }
+    );
+    println!(
+        "  State:           {} (active={})",
+        report.state, report.active
+    );
+    if let Some(pid) = report.pid {
+        println!("  PID:             {pid}");
+    }
+    if let Some(code) = report.last_exit_code {
+        println!("  Last Exit Code:  {code}");
+    }
+    if report.ipc_live {
+        let sock = report
+            .ipc_socket
+            .as_deref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "<live>".to_string());
+        if let Some(ref mp) = report.mountpoint {
+            println!("  IPC Socket:      live ({sock}, mountpoint={mp})");
+        } else {
+            println!("  IPC Socket:      live ({sock})");
+        }
+    } else {
+        println!("  IPC Socket:      not running");
+    }
 }

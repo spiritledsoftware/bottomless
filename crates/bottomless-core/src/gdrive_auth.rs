@@ -4,6 +4,9 @@
 //! through [`KeyStore`] and are never written to `config.toml`.
 
 use std::fmt;
+use std::io::BufRead;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -31,7 +34,14 @@ pub const GDRIVE_AUTH_ENDPOINT: &str = "https://accounts.google.com/o/oauth2/v2/
 /// Google OAuth2 token endpoint.
 pub const GDRIVE_TOKEN_ENDPOINT: &str = "https://oauth2.googleapis.com/token";
 
-/// User-facing guidance on `drive.file` `client_id` affinity for future `bottomless restore`.
+/// Build-time environment variable injecting Bottomless's official Desktop OAuth2 client ID.
+pub const DEFAULT_GDRIVE_CLIENT_ID_ENV: &str = "BOTTOMLESS_DEFAULT_GDRIVE_CLIENT_ID";
+
+/// Build-time environment variable injecting Bottomless's official Desktop OAuth2 client secret.
+pub const DEFAULT_GDRIVE_CLIENT_SECRET_ENV: &str = "BOTTOMLESS_DEFAULT_GDRIVE_CLIENT_SECRET";
+
+/// User-facing guidance on `drive.file` `client_id` affinity for future `bottomless restore`
+/// when using a bring-your-own (BYO) Google Cloud OAuth2 client.
 pub const DRIVE_FILE_AFFINITY_GUIDANCE: &str = "\
 Important (drive.file client_id affinity):
   Google Drive's `drive.file` scope only grants access to files created by the
@@ -39,8 +49,109 @@ Important (drive.file client_id affinity):
   used here so a future `bottomless restore` on a new machine can authenticate
   with the same OAuth client and read this Volume's remote objects.";
 
+/// User-facing guidance when authenticating with Bottomless's official embedded OAuth2 client.
+pub const DRIVE_FILE_DEFAULT_CLIENT_GUIDANCE: &str = "\
+Note (official Bottomless Google Drive OAuth client):
+  Authenticated with Bottomless's built-in `drive.file` Desktop OAuth2 client.
+  Future `bottomless restore` runs on official Bottomless releases automatically
+  reuse this same `client_id`. If you ever switch to a custom `--client-id`,
+  Google Drive's `drive.file` scope will not allow the new client to see objects
+  created by a different `client_id`.";
+
+/// Warning surfaced for bring-your-own Google Cloud OAuth2 apps regarding 7-day Testing-mode expiry.
+pub const BYO_GDRIVE_TESTING_MODE_WARNING: &str = "\
+Note (BYO Google Cloud OAuth app):
+  If your Google Cloud OAuth consent screen is still in Testing mode, Google
+  expires refresh tokens after 7 days (causing `invalid_grant`). Publish your
+  app to Production (or use Google Workspace Internal) to avoid 7-day expiry.";
+
 /// Default timeout waiting for the browser OAuth2 loopback callback (`5 minutes`).
 pub const DEFAULT_OAUTH_CALLBACK_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Returns Bottomless's compiled-in official Desktop OAuth2 `(client_id, client_secret)` pair
+/// when injected at build time (e.g., official release and Homebrew binaries), or `None` in
+/// bare source builds.
+pub fn default_gdrive_oauth_client() -> Option<(&'static str, &'static str)> {
+    let id = option_env!("BOTTOMLESS_DEFAULT_GDRIVE_CLIENT_ID")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let secret = option_env!("BOTTOMLESS_DEFAULT_GDRIVE_CLIENT_SECRET")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    Some((id, secret))
+}
+
+/// Resolved Google Drive OAuth2 Desktop client credentials (either BYO or compiled-in default).
+#[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
+pub struct ResolvedGdriveOAuthClient {
+    pub client_id: String,
+    pub client_secret: String,
+    pub is_default_client: bool,
+}
+
+impl fmt::Debug for ResolvedGdriveOAuthClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResolvedGdriveOAuthClient")
+            .field("client_id", &self.client_id)
+            .field("client_secret", &"<redacted>")
+            .field("is_default_client", &self.is_default_client)
+            .finish()
+    }
+}
+
+/// Resolve the effective Google Drive OAuth2 client from optional explicit CLI/env overrides
+/// and the build-time compiled default client.
+pub fn resolve_gdrive_oauth_client(
+    client_id: Option<String>,
+    client_secret: Option<String>,
+) -> Result<ResolvedGdriveOAuthClient, GdriveAuthError> {
+    resolve_gdrive_oauth_client_with_default(
+        client_id,
+        client_secret,
+        default_gdrive_oauth_client(),
+    )
+}
+
+/// Pure testable helper resolving explicit BYO overrides vs. an injectable compiled default.
+pub fn resolve_gdrive_oauth_client_with_default(
+    client_id: Option<String>,
+    mut client_secret: Option<String>,
+    compiled_default: Option<(&str, &str)>,
+) -> Result<ResolvedGdriveOAuthClient, GdriveAuthError> {
+    let id = client_id
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let secret = client_secret.take().and_then(|mut s| {
+        let trimmed = s.trim().to_owned();
+        s.zeroize();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed)
+        }
+    });
+
+    match (id, secret) {
+        (Some(client_id), Some(client_secret)) => Ok(ResolvedGdriveOAuthClient {
+            client_id,
+            client_secret,
+            is_default_client: false,
+        }),
+        (Some(_), None) | (None, Some(_)) => Err(GdriveAuthError::IncompleteClientCredentials),
+        (None, None) => match compiled_default {
+            Some((default_id, default_secret))
+                if !default_id.trim().is_empty() && !default_secret.trim().is_empty() =>
+            {
+                Ok(ResolvedGdriveOAuthClient {
+                    client_id: default_id.trim().to_owned(),
+                    client_secret: default_secret.trim().to_owned(),
+                    is_default_client: true,
+                })
+            }
+            _ => Err(GdriveAuthError::MissingClientCredentials),
+        },
+    }
+}
 
 /// Errors returned by Google Drive OAuth2 authentication and credential storage.
 #[derive(Debug, Error)]
@@ -51,6 +162,16 @@ pub enum GdriveAuthError {
     InvalidGrant(String),
     #[error("OAuth2 authorization denied or failed ({error}): {description}")]
     OAuthError { error: String, description: String },
+    #[error(
+        "both --client-id and --client-secret must be provided together when overriding the Google Drive OAuth2 client"
+    )]
+    IncompleteClientCredentials,
+    #[error(
+        "this build does not include a built-in Google Drive OAuth2 client; pass --client-id and --client-secret (or set BOTTOMLESS_GDRIVE_CLIENT_ID and BOTTOMLESS_GDRIVE_CLIENT_SECRET), or install an official release binary"
+    )]
+    MissingClientCredentials,
+    #[error("invalid OAuth2 callback input: {0}")]
+    InvalidCallbackInput(String),
     #[error("OAuth2 state mismatch (possible CSRF or stale browser tab)")]
     StateMismatch,
     #[error("OAuth2 callback missing authorization code")]
@@ -292,38 +413,8 @@ impl LoopbackRedirectListener {
                 continue;
             }
 
-            let mut code = None;
-            let mut state = None;
-            let mut oauth_error = None;
-            let mut oauth_error_desc = None;
-
-            for (k, v) in parsed.query_pairs() {
-                match k.as_ref() {
-                    "code" => code = Some(v.into_owned()),
-                    "state" => state = Some(v.into_owned()),
-                    "error" => oauth_error = Some(v.into_owned()),
-                    "error_description" => oauth_error_desc = Some(v.into_owned()),
-                    _ => {}
-                }
-            }
-
-            let result = if let Some(err) = oauth_error {
-                let desc = oauth_error_desc.unwrap_or_default();
-                if err.eq_ignore_ascii_case("invalid_grant") {
-                    Err(GdriveAuthError::InvalidGrant(desc))
-                } else {
-                    Err(GdriveAuthError::OAuthError {
-                        error: err,
-                        description: desc,
-                    })
-                }
-            } else if state.as_deref() != Some(expected_state) {
-                Err(GdriveAuthError::StateMismatch)
-            } else if let Some(c) = code.filter(|c| !c.is_empty()) {
-                Ok(c)
-            } else {
-                Err(GdriveAuthError::MissingAuthorizationCode)
-            };
+            let result =
+                evaluate_callback_query(&parsed, expected_state).map(|code| (*code).clone());
 
             let (status, body) = match &result {
                 Ok(_) => (
@@ -345,6 +436,413 @@ impl LoopbackRedirectListener {
             return result;
         }
     }
+}
+
+fn evaluate_callback_query(
+    parsed: &Url,
+    expected_state: &str,
+) -> Result<Zeroizing<String>, GdriveAuthError> {
+    let mut code: Option<Zeroizing<String>> = None;
+    let mut state: Option<String> = None;
+    let mut oauth_error: Option<String> = None;
+    let mut oauth_error_desc: Option<String> = None;
+
+    for (k, v) in parsed.query_pairs() {
+        match k.as_ref() {
+            "code" => code = Some(Zeroizing::new(v.into_owned())),
+            "state" => state = Some(v.into_owned()),
+            "error" => oauth_error = Some(v.into_owned()),
+            "error_description" => oauth_error_desc = Some(v.into_owned()),
+            _ => {}
+        }
+    }
+
+    if let Some(err) = oauth_error {
+        let desc = oauth_error_desc.unwrap_or_default();
+        if err.eq_ignore_ascii_case("invalid_grant") {
+            return Err(GdriveAuthError::InvalidGrant(desc));
+        }
+        return Err(GdriveAuthError::OAuthError {
+            error: err,
+            description: desc,
+        });
+    }
+    if state.as_deref() != Some(expected_state) {
+        return Err(GdriveAuthError::StateMismatch);
+    }
+    match code {
+        Some(c) if !c.is_empty() => Ok(c),
+        _ => Err(GdriveAuthError::MissingAuthorizationCode),
+    }
+}
+
+/// Parse a pasted OAuth2 redirect callback into its verified authorization `code`.
+///
+/// Accepts:
+/// - Full redirect URL (`http://127.0.0.1:<port>/callback?code=...&state=...`)
+/// - Path + query (`/callback?code=...&state=...`)
+/// - Bare query string (`?code=...&state=...` or `code=...&state=...`)
+///
+/// Enforces `state == expected_state`, maps `invalid_grant` / `OAuthError`, and wraps the
+/// returned authorization code in [`Zeroizing`].
+pub fn parse_oauth_callback_input(
+    raw_input: &str,
+    expected_state: &str,
+) -> Result<Zeroizing<String>, GdriveAuthError> {
+    let mut trimmed = raw_input.trim();
+    if trimmed.is_empty() {
+        return Err(GdriveAuthError::InvalidCallbackInput(
+            "empty input".to_string(),
+        ));
+    }
+
+    // Strip optional matching quotes or angle brackets copied from terminals/browsers.
+    for (open, close) in [('"', '"'), ('\'', '\''), ('<', '>')] {
+        if let Some(inner) = trimmed
+            .strip_prefix(open)
+            .and_then(|s| s.strip_suffix(close))
+        {
+            trimmed = inner.trim();
+            break;
+        }
+    }
+    if trimmed.is_empty() {
+        return Err(GdriveAuthError::InvalidCallbackInput(
+            "empty input".to_string(),
+        ));
+    }
+
+    let parsed = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        let url = Url::parse(trimmed)
+            .map_err(|e| GdriveAuthError::InvalidCallbackInput(format!("malformed URL: {e}")))?;
+        if url.path() != "/callback" && url.path() != "/callback/" {
+            return Err(GdriveAuthError::InvalidCallbackInput(format!(
+                "expected redirected `/callback` URL, got path '{}'",
+                url.path()
+            )));
+        }
+        url
+    } else if trimmed.starts_with('/') {
+        let candidate = Zeroizing::new(format!("http://127.0.0.1{trimmed}"));
+        let url = Url::parse(&candidate)
+            .map_err(|e| GdriveAuthError::InvalidCallbackInput(format!("malformed path: {e}")))?;
+        if url.path() != "/callback" && url.path() != "/callback/" {
+            return Err(GdriveAuthError::InvalidCallbackInput(format!(
+                "expected `/callback?...`, got path '{}'",
+                url.path()
+            )));
+        }
+        url
+    } else if trimmed.starts_with("callback?") || trimmed.starts_with("callback/?") {
+        let candidate = Zeroizing::new(format!("http://127.0.0.1/{trimmed}"));
+        Url::parse(&candidate).map_err(|e| {
+            GdriveAuthError::InvalidCallbackInput(format!("malformed callback: {e}"))
+        })?
+    } else if trimmed.contains('=') {
+        let query = trimmed.trim_start_matches('?');
+        let candidate = Zeroizing::new(format!("http://127.0.0.1/callback?{query}"));
+        Url::parse(&candidate)
+            .map_err(|e| GdriveAuthError::InvalidCallbackInput(format!("malformed query: {e}")))?
+    } else {
+        return Err(GdriveAuthError::InvalidCallbackInput(
+            "expected a redirected callback URL, `/callback?...`, or query string (`code=...&state=...`)"
+                .to_string(),
+        ));
+    };
+
+    let has_oauth_param = parsed
+        .query_pairs()
+        .any(|(k, _)| matches!(k.as_ref(), "code" | "state" | "error"));
+    if !has_oauth_param {
+        return Err(GdriveAuthError::InvalidCallbackInput(
+            "input does not contain `code`, `state`, or `error` query parameters".to_string(),
+        ));
+    }
+
+    evaluate_callback_query(&parsed, expected_state)
+}
+
+/// Race a local [`LoopbackRedirectListener`] against pasted callback URLs read from a detached
+/// OS thread reading `stdin`.
+///
+/// On Unix, the OS thread polls `STDIN_FILENO` with a 50ms timeout and checks a cancellation flag
+/// before reading so that once the loopback callback wins (or times out), the thread exits cleanly
+/// without leaking or stealing subsequent prompts (e.g., in `bottomless setup`) and without ever
+/// hanging Tokio runtime shutdown. Immediate stdin EOF stays pending so automated loopback flows
+/// continue uninterrupted; malformed paste lines invoke `on_invalid_input` and re-prompt without
+/// aborting the listener.
+pub async fn wait_for_oauth_code_loopback_or_stdin<F>(
+    listener: LoopbackRedirectListener,
+    expected_state: &str,
+    timeout: Duration,
+    on_invalid_input: F,
+) -> Result<Zeroizing<String>, GdriveAuthError>
+where
+    F: Fn(&str) + Send + 'static,
+{
+    #[cfg(unix)]
+    {
+        wait_for_oauth_code_loopback_or_unix_stdin(
+            listener,
+            expected_state,
+            timeout,
+            on_invalid_input,
+        )
+        .await
+    }
+    #[cfg(not(unix))]
+    {
+        let reader = std::io::BufReader::new(std::io::stdin());
+        wait_for_oauth_code_loopback_or_reader(
+            listener,
+            expected_state,
+            timeout,
+            reader,
+            on_invalid_input,
+        )
+        .await
+    }
+}
+
+#[cfg(unix)]
+async fn wait_for_oauth_code_loopback_or_unix_stdin<F>(
+    listener: LoopbackRedirectListener,
+    expected_state: &str,
+    timeout: Duration,
+    on_invalid_input: F,
+) -> Result<Zeroizing<String>, GdriveAuthError>
+where
+    F: Fn(&str) + Send + 'static,
+{
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Zeroizing<String>, GdriveAuthError>>(1);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_for_thread = Arc::clone(&stop);
+    let expected_for_thread = expected_state.to_owned();
+
+    let handle = std::thread::Builder::new()
+        .name("bottomless-oauth-stdin".to_string())
+        .spawn(move || {
+            let mut pending = Zeroizing::new(Vec::<u8>::new());
+            let mut chunk = Zeroizing::new([0u8; 512]);
+            while !stop_for_thread.load(Ordering::Acquire) && !tx.is_closed() {
+                let mut pfd = libc::pollfd {
+                    fd: libc::STDIN_FILENO,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: `pfd` points to a single valid `pollfd` struct.
+                let rc = unsafe { libc::poll(&mut pfd, 1, 50) };
+                if rc < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    break;
+                }
+                if rc == 0 {
+                    continue;
+                }
+                if stop_for_thread.load(Ordering::Acquire) || tx.is_closed() {
+                    break;
+                }
+                if pfd.revents & libc::POLLNVAL != 0 {
+                    break;
+                }
+                if pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) == 0 {
+                    continue;
+                }
+                // SAFETY: Reading up to `chunk.len()` bytes from `STDIN_FILENO` into `chunk`.
+                let n = unsafe {
+                    libc::read(
+                        libc::STDIN_FILENO,
+                        chunk.as_mut_ptr().cast::<libc::c_void>(),
+                        chunk.len(),
+                    )
+                };
+                if n < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    break;
+                }
+                if n == 0 {
+                    if !pending.is_empty() && !stop_for_thread.load(Ordering::Acquire) {
+                        let mut line = String::from_utf8_lossy(&pending).into_owned();
+                        pending.zeroize();
+                        pending.clear();
+                        if !line.trim().is_empty() {
+                            let parsed = parse_oauth_callback_input(&line, &expected_for_thread);
+                            line.zeroize();
+                            match parsed {
+                                Ok(code) => {
+                                    let _ = tx.blocking_send(Ok(code));
+                                }
+                                Err(GdriveAuthError::InvalidCallbackInput(msg)) => {
+                                    if !stop_for_thread.load(Ordering::Acquire) && !tx.is_closed() {
+                                        on_invalid_input(&msg);
+                                    }
+                                }
+                                Err(err) => {
+                                    let _ = tx.blocking_send(Err(err));
+                                }
+                            }
+                        } else {
+                            line.zeroize();
+                        }
+                    }
+                    break;
+                }
+
+                pending.extend_from_slice(&chunk[..n as usize]);
+                chunk.zeroize();
+
+                while let Some(nl_pos) = pending.iter().position(|&b| b == b'\n') {
+                    let mut raw_line: Vec<u8> = pending.drain(..=nl_pos).collect();
+                    let mut line = String::from_utf8_lossy(&raw_line).into_owned();
+                    raw_line.zeroize();
+                    if stop_for_thread.load(Ordering::Acquire) || tx.is_closed() {
+                        line.zeroize();
+                        return;
+                    }
+                    if line.trim().is_empty() {
+                        line.zeroize();
+                        continue;
+                    }
+                    let parsed = parse_oauth_callback_input(&line, &expected_for_thread);
+                    line.zeroize();
+                    match parsed {
+                        Ok(code) => {
+                            let _ = tx.blocking_send(Ok(code));
+                            return;
+                        }
+                        Err(GdriveAuthError::InvalidCallbackInput(msg)) => {
+                            if !stop_for_thread.load(Ordering::Acquire) && !tx.is_closed() {
+                                on_invalid_input(&msg);
+                            }
+                        }
+                        Err(err) => {
+                            let _ = tx.blocking_send(Err(err));
+                            return;
+                        }
+                    }
+                }
+            }
+            pending.zeroize();
+        })
+        .ok();
+
+    let loopback_fut = listener.wait_for_code_with_timeout(expected_state, timeout);
+    tokio::pin!(loopback_fut);
+    let mut stdin_closed = false;
+
+    let result = loop {
+        tokio::select! {
+            res = &mut loopback_fut => break res.map(Zeroizing::new),
+            maybe_stdin = rx.recv(), if !stdin_closed => {
+                match maybe_stdin {
+                    Some(res) => break res,
+                    None => stdin_closed = true,
+                }
+            }
+        }
+    };
+
+    stop.store(true, Ordering::Release);
+    drop(rx);
+    if let Some(h) = handle {
+        // The OS thread wakes from `poll(..., 50ms)` promptly so joining guarantees it has
+        // stopped touching `STDIN_FILENO` before subsequent interactive prompts (e.g. `setup`).
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = h.join();
+        })
+        .await;
+    }
+    result
+}
+
+/// Testable implementation of [`wait_for_oauth_code_loopback_or_stdin`] accepting any `BufRead`.
+pub async fn wait_for_oauth_code_loopback_or_reader<R, F>(
+    listener: LoopbackRedirectListener,
+    expected_state: &str,
+    timeout: Duration,
+    mut reader: R,
+    on_invalid_input: F,
+) -> Result<Zeroizing<String>, GdriveAuthError>
+where
+    R: BufRead + Send + 'static,
+    F: Fn(&str) + Send + 'static,
+{
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Zeroizing<String>, GdriveAuthError>>(1);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_for_thread = Arc::clone(&stop);
+    let expected_for_thread = expected_state.to_owned();
+
+    let _ = std::thread::Builder::new()
+        .name("bottomless-oauth-stdin".to_string())
+        .spawn(move || {
+            let mut line = String::new();
+            while !stop_for_thread.load(Ordering::Acquire) && !tx.is_closed() {
+                line.zeroize();
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) => {
+                        line.zeroize();
+                        break;
+                    }
+                    Ok(_) => {
+                        if stop_for_thread.load(Ordering::Acquire) || tx.is_closed() {
+                            line.zeroize();
+                            break;
+                        }
+                        if line.trim().is_empty() {
+                            line.zeroize();
+                            continue;
+                        }
+                        let parsed = parse_oauth_callback_input(&line, &expected_for_thread);
+                        line.zeroize();
+                        match parsed {
+                            Ok(code) => {
+                                let _ = tx.blocking_send(Ok(code));
+                                break;
+                            }
+                            Err(GdriveAuthError::InvalidCallbackInput(msg)) => {
+                                if !stop_for_thread.load(Ordering::Acquire) && !tx.is_closed() {
+                                    on_invalid_input(&msg);
+                                }
+                            }
+                            Err(err) => {
+                                let _ = tx.blocking_send(Err(err));
+                                break;
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        line.zeroize();
+                        break;
+                    }
+                }
+            }
+        });
+
+    let loopback_fut = listener.wait_for_code_with_timeout(expected_state, timeout);
+    tokio::pin!(loopback_fut);
+    let mut stdin_closed = false;
+
+    let result = loop {
+        tokio::select! {
+            res = &mut loopback_fut => break res.map(Zeroizing::new),
+            maybe_stdin = rx.recv(), if !stdin_closed => {
+                match maybe_stdin {
+                    Some(res) => break res,
+                    None => stdin_closed = true,
+                }
+            }
+        }
+    };
+
+    stop.store(true, Ordering::Release);
+    result
 }
 
 /// Token response returned by [`exchange_authorization_code`].

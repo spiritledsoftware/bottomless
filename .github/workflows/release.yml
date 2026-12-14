@@ -24,6 +24,10 @@ on:
         required: true
       RELEASE_APP_PRIVATE_KEY:
         required: true
+      BOTTOMLESS_DEFAULT_GDRIVE_CLIENT_ID:
+        required: false
+      BOTTOMLESS_DEFAULT_GDRIVE_CLIENT_SECRET:
+        required: false
   workflow_dispatch:
     inputs:
       tag:
@@ -184,6 +188,12 @@ jobs:
       - name: Build static release bottomless binary
         run: |
           set -euo pipefail
+          if [ "${SHOULD_PUBLISH}" = "true" ] && [ "${GITHUB_REPOSITORY_OWNER}" = "spiritledsoftware" ]; then
+            if [ -z "${BOTTOMLESS_DEFAULT_GDRIVE_CLIENT_ID:-}" ] || [ -z "${BOTTOMLESS_DEFAULT_GDRIVE_CLIENT_SECRET:-}" ]; then
+              echo "::error::Missing BOTTOMLESS_DEFAULT_GDRIVE_CLIENT_ID or BOTTOMLESS_DEFAULT_GDRIVE_CLIENT_SECRET for official release build"
+              exit 1
+            fi
+          fi
           CARGO_HOME_DIR="${CARGO_HOME:-${HOME}/.cargo}"
           export CARGO_ENCODED_RUSTFLAGS="$(printf '%s\x1f%s\x1f%s' \
             "--remap-path-prefix=${HOME}=/home" \
@@ -192,6 +202,9 @@ jobs:
           cargo build --locked --release -p bottomless-cli --target "${TARGET}"
         env:
           TARGET: ${{ matrix.target }}
+          SHOULD_PUBLISH: ${{ needs.prepare.outputs.should_publish }}
+          BOTTOMLESS_DEFAULT_GDRIVE_CLIENT_ID: ${{ secrets.BOTTOMLESS_DEFAULT_GDRIVE_CLIENT_ID }}
+          BOTTOMLESS_DEFAULT_GDRIVE_CLIENT_SECRET: ${{ secrets.BOTTOMLESS_DEFAULT_GDRIVE_CLIENT_SECRET }}
       - name: Verify static linkage, stage tarball, and smoke-test via install.sh
         run: |
           set -euo pipefail
@@ -297,6 +310,13 @@ jobs:
               run_for_target "${target}" "$@"
           }
 
+          if [ "${SHOULD_PUBLISH}" = "true" ] && [ "${GITHUB_REPOSITORY_OWNER}" = "spiritledsoftware" ]; then
+            if [ -z "${BOTTOMLESS_DEFAULT_GDRIVE_CLIENT_ID:-}" ] || [ -z "${BOTTOMLESS_DEFAULT_GDRIVE_CLIENT_SECRET:-}" ]; then
+              echo "::error::Missing BOTTOMLESS_DEFAULT_GDRIVE_CLIENT_ID or BOTTOMLESS_DEFAULT_GDRIVE_CLIENT_SECRET for official release build"
+              exit 1
+            fi
+          fi
+
           CARGO_HOME_DIR="${CARGO_HOME:-${HOME}/.cargo}"
           export CARGO_ENCODED_RUSTFLAGS="$(printf '%s\x1f%s\x1f%s' \
             "--remap-path-prefix=${HOME}=/home" \
@@ -352,6 +372,9 @@ jobs:
           MACOSX_DEPLOYMENT_TARGET: "11.0"
           VERSION: ${{ needs.prepare.outputs.version }}
           TAG: ${{ needs.prepare.outputs.tag }}
+          SHOULD_PUBLISH: ${{ needs.prepare.outputs.should_publish }}
+          BOTTOMLESS_DEFAULT_GDRIVE_CLIENT_ID: ${{ secrets.BOTTOMLESS_DEFAULT_GDRIVE_CLIENT_ID }}
+          BOTTOMLESS_DEFAULT_GDRIVE_CLIENT_SECRET: ${{ secrets.BOTTOMLESS_DEFAULT_GDRIVE_CLIENT_SECRET }}
       - uses: actions/upload-artifact@v7
         with:
           name: tarball-macos

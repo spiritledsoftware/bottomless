@@ -25,9 +25,27 @@ bottomless unmount work
 
 ---
 
-## Auto-mount at login (`bottomless service template`)
+## Auto-mount at login (`bottomless service install`)
 
-Generate a ready-to-install service definition for **launchd** (macOS) or **systemd --user** (Linux):
+Install, inspect, or remove a login service directly on macOS (**launchd**) or Linux (**systemd --user**):
+
+```sh
+# Install and load/reload the service (auto-prepares the leaf mountpoint and embeds --config-dir when needed)
+bottomless service install work ~/work
+
+# Inspect installed/enabled/active status, PID, exit code, and live IPC socket
+bottomless service status
+bottomless service status work --json
+
+# Idempotently stop, disable, and remove the service (never touches config.toml or Local Cache)
+bottomless service uninstall work
+```
+
+`bottomless service install` writes the service definition atomically (`0644`) to `~/Library/LaunchAgents/com.bottomless.mount.<volume>.plist` on macOS or `${XDG_CONFIG_HOME:-~/.config}/systemd/user/bottomless-<volume>.service` on Linux and reloads it cleanly.
+
+### Manual template rendering (`bottomless service template`)
+
+If you prefer to inspect or manage the unit/plist yourself, render it with `bottomless service template`:
 
 ### macOS (`launchd`)
 

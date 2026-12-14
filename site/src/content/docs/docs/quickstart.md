@@ -3,7 +3,7 @@ title: Quickstart
 description: Initialize an encrypted Volume, mount it as a daemon, manage Pins and Local Cache, and restore onto a second machine.
 ---
 
-This guide initializes an encrypted **Volume**, mounts it as a background daemon, and exercises the core lifecycle commands.
+This guide initializes an encrypted **Volume**, mounts it as a background daemon, and exercises the core lifecycle commands. For a guided interactive flow that handles preflight, OAuth, initialization, and auto-mount in one step, run `bottomless setup`.
 
 ## 1. Export remote credentials
 
@@ -34,10 +34,9 @@ Store the printed `bkey1...` recovery key in a password manager immediately. Bot
 
 ## 3. Mount the Volume
 
-Create an empty mountpoint directory and mount as a background daemon:
+Mount as a background daemon (Bottomless automatically creates the leaf mountpoint directory if its parent exists):
 
 ```sh
-mkdir -p ~/work
 bottomless mount work ~/work --daemon
 ```
 
@@ -53,20 +52,20 @@ bottomless status work
 
 Use `~/work` like any local directory (`git`, `cargo`, editors, scripts). Small files (`<= 4 KiB`) store inline inside `meta.db`; larger writes stage locally, seal after a short debounce, and pack asynchronously into encrypted `.bpack` **Packs**.
 
-Control what stays on local NVMe without remounting:
+Control what stays on local NVMe without remounting (pass either `<volume> <path>` or a direct host path inside the mounted Volume):
 
 ```sh
 # Keep an active project subtree permanently in Local Cache
-bottomless pin work /projects/api
+bottomless pin ~/work/projects/api
 
 # Evict clean, unpinned Chunks for a cold dataset (metadata stays intact)
-bottomless evict work /datasets/archive-2024
+bottomless evict ~/work/datasets/archive-2024
 
 # Pre-materialize remote Chunks back into Local Cache
-bottomless hydrate work /datasets/archive-2024/sample.parquet
+bottomless hydrate ~/work/datasets/archive-2024/sample.parquet
 
 # Remove a Pin so the subtree becomes LRU-evictable again
-bottomless unpin work /projects/api
+bottomless unpin ~/work/projects/api
 ```
 
 ## 5. Flush and unmount cleanly
