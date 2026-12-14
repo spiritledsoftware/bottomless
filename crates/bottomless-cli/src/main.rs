@@ -13,6 +13,7 @@ use bottomless_cli::fskit::{
     select_mount_backend, unmount_fskit_volume,
 };
 use bottomless_cli::paths::{absolutize_with_cwd, prepare_mountpoint, resolve_cli_volume_and_path};
+use bottomless_cli::resolve_cli_tls_policy;
 use bottomless_cli::service::{
     ServiceInstallOptions, ServicePlatform, ServiceStatusReport, ServiceTemplateOptions,
     install_service, query_service_status, render_service_template,
@@ -51,7 +52,7 @@ use bottomless_core::remote::{OpenDalRemoteStore, RemoteStore};
 use bottomless_core::replicator::{Replicator, ReplicatorConfig};
 use bottomless_core::restore::{RestoreOptions, restore_volume};
 use bottomless_core::space_manager::SpaceManagerConfig;
-use bottomless_core::tls::{TLS_POLICY_ENV_VAR, TlsPolicy};
+use bottomless_core::tls::TlsPolicy;
 use bottomless_core::verify::verify_volume;
 use bottomless_core::vfs::{CasePolicy, Vfs};
 use bottomless_fuse::platform::unmount_path;
@@ -138,8 +139,8 @@ struct SetupArgs {
     #[arg(long, default_value_t = false)]
     no_browser: bool,
 
-    /// Outbound HTTPS TLS policy (`prefer-pq` or `strict-pq`)
-    #[arg(long, value_enum, env = TLS_POLICY_ENV_VAR)]
+    /// Outbound HTTPS TLS policy (`prefer-pq` or `strict-pq`; honors BOTTOMLESS_TLS_POLICY env)
+    #[arg(long, value_enum)]
     tls_policy: Option<TlsPolicyArg>,
 
     /// Override OAuth2 authorization endpoint (for testing)
@@ -173,8 +174,8 @@ struct UpgradeArgs {
     #[arg(long, env = "BOTTOMLESS_CONFIG_DIR")]
     config_dir: Option<PathBuf>,
 
-    /// Outbound HTTPS TLS policy (`prefer-pq` or `strict-pq`)
-    #[arg(long, value_enum, env = TLS_POLICY_ENV_VAR)]
+    /// Outbound HTTPS TLS policy (`prefer-pq` or `strict-pq`; honors BOTTOMLESS_TLS_POLICY env)
+    #[arg(long, value_enum)]
     tls_policy: Option<TlsPolicyArg>,
 
     /// Emit machine-readable JSON output
@@ -236,8 +237,8 @@ struct AuthGdriveArgs {
     #[arg(long, default_value_t = false)]
     no_browser: bool,
 
-    /// Outbound HTTPS TLS policy (`prefer-pq` or `strict-pq`)
-    #[arg(long, value_enum, env = TLS_POLICY_ENV_VAR)]
+    /// Outbound HTTPS TLS policy (`prefer-pq` or `strict-pq`; honors BOTTOMLESS_TLS_POLICY env)
+    #[arg(long, value_enum)]
     tls_policy: Option<TlsPolicyArg>,
 
     /// Override OAuth2 authorization endpoint (for testing)
@@ -393,8 +394,8 @@ struct InitArgs {
     #[arg(long, default_value = DEFAULT_PASSPHRASE_ENV)]
     passphrase_env: String,
 
-    /// Outbound HTTPS TLS policy (`prefer-pq` or `strict-pq`, persisted per Volume in config.toml)
-    #[arg(long, value_enum, env = TLS_POLICY_ENV_VAR)]
+    /// Outbound HTTPS TLS policy (`prefer-pq` or `strict-pq`, persisted per Volume in config.toml; honors BOTTOMLESS_TLS_POLICY env)
+    #[arg(long, value_enum)]
     tls_policy: Option<TlsPolicyArg>,
 }
 
@@ -426,8 +427,8 @@ struct MountArgs {
     #[arg(long, value_enum)]
     backend: Option<MountBackendArg>,
 
-    /// Outbound HTTPS TLS policy override (`prefer-pq` or `strict-pq`)
-    #[arg(long, value_enum, env = TLS_POLICY_ENV_VAR)]
+    /// Outbound HTTPS TLS policy override (`prefer-pq` or `strict-pq`; honors BOTTOMLESS_TLS_POLICY env)
+    #[arg(long, value_enum)]
     tls_policy: Option<TlsPolicyArg>,
 
     /// Environment variable holding the keyfile passphrase (used with keyfile KeyStore)
@@ -479,8 +480,8 @@ struct FlushArgs {
     #[arg(long, default_value = DEFAULT_PASSPHRASE_ENV)]
     passphrase_env: String,
 
-    /// Outbound HTTPS TLS policy override (`prefer-pq` or `strict-pq`)
-    #[arg(long, value_enum, env = TLS_POLICY_ENV_VAR)]
+    /// Outbound HTTPS TLS policy override (`prefer-pq` or `strict-pq`; honors BOTTOMLESS_TLS_POLICY env)
+    #[arg(long, value_enum)]
     tls_policy: Option<TlsPolicyArg>,
 
     /// Emit machine-readable JSON output
@@ -621,8 +622,8 @@ struct RestoreArgs {
     #[arg(long, default_value_t = false)]
     allow_partial_wal: bool,
 
-    /// Outbound HTTPS TLS policy (`prefer-pq` or `strict-pq`, persisted per Volume in config.toml)
-    #[arg(long, value_enum, env = TLS_POLICY_ENV_VAR)]
+    /// Outbound HTTPS TLS policy (`prefer-pq` or `strict-pq`, persisted per Volume in config.toml; honors BOTTOMLESS_TLS_POLICY env)
+    #[arg(long, value_enum)]
     tls_policy: Option<TlsPolicyArg>,
 }
 
@@ -643,8 +644,8 @@ struct GcArgs {
     #[arg(long, default_value = DEFAULT_PASSPHRASE_ENV)]
     passphrase_env: String,
 
-    /// Outbound HTTPS TLS policy override (`prefer-pq` or `strict-pq`)
-    #[arg(long, value_enum, env = TLS_POLICY_ENV_VAR)]
+    /// Outbound HTTPS TLS policy override (`prefer-pq` or `strict-pq`; honors BOTTOMLESS_TLS_POLICY env)
+    #[arg(long, value_enum)]
     tls_policy: Option<TlsPolicyArg>,
 
     /// Emit machine-readable JSON output
@@ -669,8 +670,8 @@ struct VerifyArgs {
     #[arg(long, default_value = DEFAULT_PASSPHRASE_ENV)]
     passphrase_env: String,
 
-    /// Outbound HTTPS TLS policy override (`prefer-pq` or `strict-pq`)
-    #[arg(long, value_enum, env = TLS_POLICY_ENV_VAR)]
+    /// Outbound HTTPS TLS policy override (`prefer-pq` or `strict-pq`; honors BOTTOMLESS_TLS_POLICY env)
+    #[arg(long, value_enum)]
     tls_policy: Option<TlsPolicyArg>,
 
     /// Emit machine-readable JSON output
@@ -728,10 +729,6 @@ struct ServiceInstallArgs {
     /// Filesystem adapter backend (`auto`, `fskit`, or `fuse`)
     #[arg(long, value_enum)]
     backend: Option<MountBackendArg>,
-
-    /// Outbound HTTPS TLS policy override (`prefer-pq` or `strict-pq`)
-    #[arg(long, value_enum, env = TLS_POLICY_ENV_VAR)]
-    tls_policy: Option<TlsPolicyArg>,
 }
 
 #[derive(Debug, Parser)]
@@ -791,10 +788,6 @@ struct ServiceTemplateArgs {
     /// Filesystem adapter backend (`auto`, `fskit`, or `fuse`)
     #[arg(long, value_enum)]
     backend: Option<MountBackendArg>,
-
-    /// Outbound HTTPS TLS policy override (`prefer-pq` or `strict-pq`)
-    #[arg(long, value_enum, env = TLS_POLICY_ENV_VAR)]
-    tls_policy: Option<TlsPolicyArg>,
 
     /// Write rendered template to this path instead of stdout
     #[arg(long, value_name = "PATH")]
@@ -911,6 +904,28 @@ fn build_volume_keystore(
         }
         KeyStoreConfig::Env => Ok(Box::new(EnvKeyStore::from_env())),
     }
+}
+
+fn open_configured_remote(
+    vol_cfg: &VolumeConfig,
+    app_cfg: &AppConfig,
+    volume_name: &str,
+    keystore: &dyn KeyStore,
+    explicit_tls_policy: Option<TlsPolicyArg>,
+) -> Result<OpenDalRemoteStore, String> {
+    let tls_policy = TlsPolicy::resolve(
+        explicit_tls_policy.map(Into::into),
+        vol_cfg.tls_policy,
+        app_cfg.tls_policy,
+    )
+    .map_err(|e| e.to_string())?;
+    OpenDalRemoteStore::from_config_with_tls_policy(
+        vol_cfg,
+        volume_name,
+        Some(keystore),
+        tls_policy,
+    )
+    .map_err(|e| e.to_string())
 }
 
 fn load_volume_keys(vol_cfg: &VolumeConfig, keystore: &dyn KeyStore) -> Result<VolumeKeys, String> {
@@ -1042,12 +1057,11 @@ async fn run_auth_gdrive(args: AuthGdriveArgs) -> Result<(), String> {
         }
     };
 
-    let app_tls_policy = PlatformPaths::resolve(args.config_dir.clone(), None)
-        .ok()
-        .and_then(|paths| AppConfig::load(&paths.config_file()).ok())
-        .and_then(|cfg| cfg.tls_policy);
-    let tls_policy = TlsPolicy::resolve(args.tls_policy.map(Into::into), None, app_tls_policy)
-        .map_err(|e| e.to_string())?;
+    let tls_policy = resolve_cli_tls_policy(
+        args.config_dir.as_deref(),
+        Some(&args.volume),
+        args.tls_policy.map(Into::into),
+    )?;
 
     run_auth_gdrive_flow(
         AuthGdriveFlowOptions {
@@ -1106,13 +1120,11 @@ async fn run_init(args: InitArgs) -> Result<(), String> {
             KeyStoreArg::Env => (None, KeyStoreConfig::Env),
         };
 
-    let app_tls_policy = PlatformPaths::resolve(args.config_dir.clone(), None)
-        .ok()
-        .and_then(|paths| AppConfig::load(&paths.config_file()).ok())
-        .and_then(|cfg| cfg.tls_policy);
-    let effective_tls_policy =
-        TlsPolicy::resolve(args.tls_policy.map(Into::into), None, app_tls_policy)
-            .map_err(|e| e.to_string())?;
+    let effective_tls_policy = resolve_cli_tls_policy(
+        args.config_dir.as_deref(),
+        None,
+        args.tls_policy.map(Into::into),
+    )?;
 
     let (gdrive_client_id, gdrive_client_secret) = gdrive_client_from_env();
     ensure_gdrive_credentials_for_init(
@@ -1958,21 +1970,13 @@ async fn run_flush(args: FlushArgs) -> Result<(), String> {
     let _volume_lock = VolumeLock::acquire(&vol_cfg.data_dir, &args.volume)?;
     let keystore = build_volume_keystore(vol_cfg, &args.passphrase_env)?;
     let keys = load_volume_keys(vol_cfg, keystore.as_ref())?;
-    let tls_policy = TlsPolicy::resolve(
-        args.tls_policy.map(Into::into),
-        vol_cfg.tls_policy,
-        app_cfg.tls_policy,
-    )
-    .map_err(|e| e.to_string())?;
-    let remote = Arc::new(
-        OpenDalRemoteStore::from_config_with_tls_policy(
-            vol_cfg,
-            &args.volume,
-            Some(keystore.as_ref()),
-            tls_policy,
-        )
-        .map_err(|e| e.to_string())?,
-    );
+    let remote = Arc::new(open_configured_remote(
+        vol_cfg,
+        &app_cfg,
+        &args.volume,
+        keystore.as_ref(),
+        args.tls_policy,
+    )?);
     verify_remote_manifest(remote.as_ref(), &keys, false).await?;
 
     let clock = Arc::new(SystemClock::new());
@@ -2084,13 +2088,11 @@ async fn run_restore(args: RestoreArgs) -> Result<(), String> {
             KeyStoreArg::Env => (None, KeyStoreConfig::Env),
         };
 
-    let app_tls_policy = PlatformPaths::resolve(args.config_dir.clone(), None)
-        .ok()
-        .and_then(|paths| AppConfig::load(&paths.config_file()).ok())
-        .and_then(|cfg| cfg.tls_policy);
-    let effective_tls_policy =
-        TlsPolicy::resolve(args.tls_policy.map(Into::into), None, app_tls_policy)
-            .map_err(|e| e.to_string())?;
+    let effective_tls_policy = resolve_cli_tls_policy(
+        args.config_dir.as_deref(),
+        None,
+        args.tls_policy.map(Into::into),
+    )?;
 
     let env_keystore_fallback = EnvKeyStore::from_env();
     let remote_keystore: Option<&dyn KeyStore> = match keystore.as_deref() {
@@ -2204,21 +2206,13 @@ async fn run_gc(args: GcArgs) -> Result<(), String> {
     let _volume_lock = VolumeLock::acquire(&vol_cfg.data_dir, &args.volume)?;
     let keystore = build_volume_keystore(vol_cfg, &args.passphrase_env)?;
     let keys = load_volume_keys(vol_cfg, keystore.as_ref())?;
-    let tls_policy = TlsPolicy::resolve(
-        args.tls_policy.map(Into::into),
-        vol_cfg.tls_policy,
-        app_cfg.tls_policy,
-    )
-    .map_err(|e| e.to_string())?;
-    let remote = Arc::new(
-        OpenDalRemoteStore::from_config_with_tls_policy(
-            vol_cfg,
-            &args.volume,
-            Some(keystore.as_ref()),
-            tls_policy,
-        )
-        .map_err(|e| e.to_string())?,
-    );
+    let remote = Arc::new(open_configured_remote(
+        vol_cfg,
+        &app_cfg,
+        &args.volume,
+        keystore.as_ref(),
+        args.tls_policy,
+    )?);
     verify_remote_manifest(remote.as_ref(), &keys, false).await?;
 
     let clock = Arc::new(SystemClock::new());
@@ -2305,19 +2299,13 @@ async fn run_verify(args: VerifyArgs) -> Result<(), String> {
 
     let keystore = build_volume_keystore(vol_cfg, &args.passphrase_env)?;
     let keys = load_volume_keys(vol_cfg, keystore.as_ref())?;
-    let tls_policy = TlsPolicy::resolve(
-        args.tls_policy.map(Into::into),
-        vol_cfg.tls_policy,
-        app_cfg.tls_policy,
-    )
-    .map_err(|e| e.to_string())?;
-    let remote = OpenDalRemoteStore::from_config_with_tls_policy(
+    let remote = open_configured_remote(
         vol_cfg,
+        &app_cfg,
         &args.volume,
-        Some(keystore.as_ref()),
-        tls_policy,
-    )
-    .map_err(|e| e.to_string())?;
+        keystore.as_ref(),
+        args.tls_policy,
+    )?;
 
     let report = verify_volume(
         &vol_cfg.data_dir,

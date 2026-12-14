@@ -75,11 +75,33 @@ impl TlsPolicy {
         let Ok(raw) = std::env::var(TLS_POLICY_ENV_VAR) else {
             return Ok(None);
         };
+        Self::parse_optional_env(&raw)
+    }
+
+    fn parse_optional_env(raw: &str) -> Result<Option<Self>, TlsError> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return Ok(None);
         }
         Self::from_str(trimmed).map(Some)
+    }
+
+    /// Pure deterministic helper for [`Self::resolve`] taking an explicit `env_raw` value.
+    pub fn resolve_with_env(
+        explicit: Option<Self>,
+        env_raw: Option<&str>,
+        volume: Option<Self>,
+        app: Option<Self>,
+    ) -> Result<Self, TlsError> {
+        if let Some(p) = explicit {
+            return Ok(p);
+        }
+        if let Some(raw) = env_raw
+            && let Some(p) = Self::parse_optional_env(raw)?
+        {
+            return Ok(p);
+        }
+        Ok(volume.or(app).unwrap_or_default())
     }
 
     /// Resolve effective [`TlsPolicy`] with strict precedence:
@@ -89,13 +111,8 @@ impl TlsPolicy {
         volume: Option<Self>,
         app: Option<Self>,
     ) -> Result<Self, TlsError> {
-        if let Some(p) = explicit {
-            return Ok(p);
-        }
-        if let Some(p) = Self::from_env()? {
-            return Ok(p);
-        }
-        Ok(volume.or(app).unwrap_or_default())
+        let env_raw = std::env::var(TLS_POLICY_ENV_VAR).ok();
+        Self::resolve_with_env(explicit, env_raw.as_deref(), volume, app)
     }
 }
 

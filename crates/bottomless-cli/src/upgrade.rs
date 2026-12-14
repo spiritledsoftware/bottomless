@@ -1315,12 +1315,8 @@ pub async fn run_upgrade(opts: &UpgradeOptions) -> Result<UpgradeReport, String>
         });
     }
 
-    let app_tls_policy = PlatformPaths::resolve(opts.config_dir.clone(), None)
-        .ok()
-        .and_then(|paths| AppConfig::load(&paths.config_file()).ok())
-        .and_then(|cfg| cfg.tls_policy);
     let tls_policy =
-        TlsPolicy::resolve(opts.tls_policy, None, app_tls_policy).map_err(|e| e.to_string())?;
+        crate::resolve_cli_tls_policy(opts.config_dir.as_deref(), None, opts.tls_policy)?;
     let client = build_http_client(tls_policy)?;
     let target = match &opts.target_version {
         Some(v) => SemVer::parse(v)?,

@@ -8,7 +8,7 @@ use std::process::Command as ProcessCommand;
 use std::time::Duration;
 
 use bottomless_core::clock::SystemClock;
-use bottomless_core::config::{AppConfig, KeyStoreConfig, PlatformPaths};
+use bottomless_core::config::{KeyStoreConfig, PlatformPaths};
 use bottomless_core::gdrive_auth::{
     BYO_GDRIVE_TESTING_MODE_WARNING, DEFAULT_OAUTH_CALLBACK_TIMEOUT, DRIVE_FILE_AFFINITY_GUIDANCE,
     DRIVE_FILE_DEFAULT_CLIENT_GUIDANCE, GDRIVE_AUTH_ENDPOINT, GDRIVE_TOKEN_ENDPOINT,
@@ -408,12 +408,8 @@ pub async fn run_setup(opts: SetupOptions) -> Result<(), String> {
         );
     }
 
-    let app_tls_policy = PlatformPaths::resolve(opts.config_dir.clone(), None)
-        .ok()
-        .and_then(|paths| AppConfig::load(&paths.config_file()).ok())
-        .and_then(|cfg| cfg.tls_policy);
     let effective_tls_policy =
-        TlsPolicy::resolve(opts.tls_policy, None, app_tls_policy).map_err(|e| e.to_string())?;
+        crate::resolve_cli_tls_policy(opts.config_dir.as_deref(), None, opts.tls_policy)?;
 
     println!("Bottomless Guided Setup");
     println!("=======================");

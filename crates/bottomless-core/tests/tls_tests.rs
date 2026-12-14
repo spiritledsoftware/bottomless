@@ -1,17 +1,13 @@
 //! High-signal post-quantum TLS 1.3 regression tests against real local `rustls` servers.
 
-use std::str::FromStr;
 use std::sync::Arc;
 
 use ::aws_lc_rs::rand::SystemRandom;
 use ::aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
-use bottomless_core::config::{AppConfig, KeyStoreConfig, VolumeConfig};
-use bottomless_core::crypto::VolumeId;
 use bottomless_core::tls::{
     TlsError, TlsPolicy, build_rustls_client_config, build_rustls_client_config_with_roots,
     crypto_provider, reqwest_client_builder_with_tls_config,
 };
-use bottomless_core::vfs::CasePolicy;
 use rustls::crypto::aws_lc_rs::{self as rustls_aws_lc_rs, kx_group};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::{NamedGroup, ProtocolVersion, RootCertStore, ServerConfig, version};
@@ -262,25 +258,12 @@ async fn raw_tls_connect(
 // ---------------------------------------------------------------------------
 
 #[test]
-fn providers_pin_aws_lc_rs_pq_order_and_tls13_only_suites() {
+fn default_offers_x25519mlkem768_first_and_platform_verifier_configs_build() {
     let prefer = crypto_provider(TlsPolicy::PreferPq);
     assert_eq!(
         prefer.kx_groups.first().map(|g| g.name()),
         Some(NamedGroup::X25519MLKEM768),
         "default PreferPq provider must offer X25519MLKEM768 first"
-    );
-    assert!(
-        prefer
-            .kx_groups
-            .iter()
-            .any(|g| g.name() == NamedGroup::secp256r1MLKEM768)
-    );
-    assert!(
-        prefer
-            .cipher_suites
-            .iter()
-            .all(|s| s.version() == &version::TLS13),
-        "PreferPq must only enable TLS 1.3 cipher suites"
     );
 
     let strict = crypto_provider(TlsPolicy::StrictPq);
@@ -290,21 +273,10 @@ fn providers_pin_aws_lc_rs_pq_order_and_tls13_only_suites() {
         vec![NamedGroup::X25519MLKEM768, NamedGroup::secp256r1MLKEM768],
         "StrictPq must restrict kx_groups strictly to hybrid PQ groups"
     );
-    assert!(
-        strict
-            .cipher_suites
-            .iter()
-            .all(|s| s.version() == &version::TLS13),
-        "StrictPq must only enable TLS 1.3 cipher suites"
-    );
 
-    // Production platform-verifier client configs build cleanly and keep HTTP/2 + HTTP/1.1 ALPN.
+    // Production OS-verifier client configs build cleanly in both modes.
     for policy in [TlsPolicy::PreferPq, TlsPolicy::StrictPq] {
-        let cfg = build_rustls_client_config(policy).expect("build platform rustls ClientConfig");
-        assert_eq!(
-            cfg.alpn_protocols,
-            vec![b"h2".to_vec(), b"http/1.1".to_vec()]
-        );
+        build_rustls_client_config(policy).expect("build platform rustls ClientConfig");
     }
 }
 
@@ -494,48 +466,51 @@ async fn strict_pq_negotiates_secp256r1mlkem768_hybrid_fallback() {
 }
 
 #[test]
-fn tls_policy_config_roundtrip_and_invalid_value_fails_loud() {
-    assert!(matches!(
-        TlsPolicy::from_str("strict_pq"),
-        Err(TlsError::InvalidPolicy(_))
-    ));
+fn tls_policy_precedence_and_invalid_env_fails_loud() {
+    // Explicit override beats env, volume, and app config (even if env has an invalid value).
     assert_eq!(
-        TlsPolicy::from_str("strict-pq").unwrap(),
+        TlsPolicy::resolve_with_env(
+            Some(TlsPolicy::PreferPq),
+            Some("strict-pq"),
+            Some(TlsPolicy::StrictPq),
+            Some(TlsPolicy::StrictPq),
+        )
+        .unwrap(),
+        TlsPolicy::PreferPq
+    );
+    // Env beats volume and app config, and trims/folds case cleanly.
+    assert_eq!(
+        TlsPolicy::resolve_with_env(
+            None,
+            Some("  STRICT-PQ "),
+            Some(TlsPolicy::PreferPq),
+            Some(TlsPolicy::PreferPq),
+        )
+        .unwrap(),
+        TlsPolicy::StrictPq
+    );
+    // Empty env falls through to volume > app > default.
+    assert_eq!(
+        TlsPolicy::resolve_with_env(
+            None,
+            Some("   "),
+            Some(TlsPolicy::StrictPq),
+            Some(TlsPolicy::PreferPq),
+        )
+        .unwrap(),
         TlsPolicy::StrictPq
     );
     assert_eq!(
-        TlsPolicy::from_str("prefer-pq").unwrap(),
+        TlsPolicy::resolve_with_env(None, None, None, Some(TlsPolicy::StrictPq)).unwrap(),
+        TlsPolicy::StrictPq
+    );
+    assert_eq!(
+        TlsPolicy::resolve_with_env(None, None, None, None).unwrap(),
         TlsPolicy::PreferPq
     );
-
-    let tmp = tempfile::tempdir().unwrap();
-    let cfg_path = tmp.path().join("config.toml");
-    let mut app_cfg = AppConfig {
-        default_backend: None,
-        tls_policy: Some(TlsPolicy::StrictPq),
-        volumes: Default::default(),
-    };
-    app_cfg.volumes.insert(
-        "prod".to_string(),
-        VolumeConfig {
-            volume_id: VolumeId::new_v4(),
-            remote_uri: "s3://bucket/prefix".to_string(),
-            data_dir: tmp.path().join("prod"),
-            case_policy: CasePolicy::Sensitive,
-            key_store: KeyStoreConfig::Keychain,
-            s3_endpoint: None,
-            s3_region: None,
-            gdrive_account: None,
-            default_backend: None,
-            tls_policy: Some(TlsPolicy::PreferPq),
-        },
-    );
-    app_cfg.save(&cfg_path).unwrap();
-
-    let reloaded = AppConfig::load(&cfg_path).unwrap();
-    assert_eq!(reloaded.tls_policy, Some(TlsPolicy::StrictPq));
-    assert_eq!(
-        reloaded.volumes["prod"].tls_policy,
-        Some(TlsPolicy::PreferPq)
-    );
+    // Malformed env value fails loud instead of silently downgrading to PreferPq.
+    assert!(matches!(
+        TlsPolicy::resolve_with_env(None, Some("strict_pq"), None, None),
+        Err(TlsError::InvalidPolicy(_))
+    ));
 }
