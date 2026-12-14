@@ -1491,6 +1491,7 @@ mod tests {
                     s3_endpoint: None,
                     s3_region: None,
                     gdrive_account: None,
+                    tls_policy: None,
                 },
                 &remote,
                 None,

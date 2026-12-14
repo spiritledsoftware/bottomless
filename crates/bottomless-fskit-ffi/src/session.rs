@@ -351,7 +351,7 @@ impl BottomlessSession {
                 .ok_or(libc::ENOENT)?;
 
             let app_cfg = AppConfig::load(&effective_config_path).map_err(|_| libc::EIO)?;
-            resolve_volume_config(
+            let (name, mut vol_cfg) = resolve_volume_config(
                 &app_cfg,
                 params
                     .volume_name
@@ -359,7 +359,11 @@ impl BottomlessSession {
                     .or_else(|| bootstrap.as_ref().and_then(|b| b.volume_name.as_deref())),
                 &params.data_dir,
             )
-            .ok_or(libc::ENOENT)?
+            .ok_or(libc::ENOENT)?;
+            if vol_cfg.tls_policy.is_none() {
+                vol_cfg.tls_policy = app_cfg.tls_policy;
+            }
+            (name, vol_cfg)
         };
 
         let kc_group = params

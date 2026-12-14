@@ -30,5 +30,6 @@ pub mod replicator;
 pub mod restore;
 pub mod space_manager;
 pub mod staging;
+pub mod tls;
 pub mod verify;
 pub mod vfs;

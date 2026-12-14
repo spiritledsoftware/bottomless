@@ -8,19 +8,20 @@ use std::process::Command as ProcessCommand;
 use std::time::Duration;
 
 use bottomless_core::clock::SystemClock;
-use bottomless_core::config::{KeyStoreConfig, PlatformPaths};
+use bottomless_core::config::{AppConfig, KeyStoreConfig, PlatformPaths};
 use bottomless_core::gdrive_auth::{
     BYO_GDRIVE_TESTING_MODE_WARNING, DEFAULT_OAUTH_CALLBACK_TIMEOUT, DRIVE_FILE_AFFINITY_GUIDANCE,
     DRIVE_FILE_DEFAULT_CLIENT_GUIDANCE, GDRIVE_AUTH_ENDPOINT, GDRIVE_TOKEN_ENDPOINT,
     GdriveCredentials, LoopbackRedirectListener, PkceChallenge, build_authorization_url,
-    default_gdrive_oauth_client, exchange_authorization_code_default, gdrive_keystore_account,
-    generate_oauth_state, load_gdrive_credentials, resolve_gdrive_oauth_client,
-    store_gdrive_credentials, wait_for_oauth_code_loopback_or_reader,
+    default_gdrive_oauth_client, exchange_authorization_code_with_tls_policy,
+    gdrive_keystore_account, generate_oauth_state, load_gdrive_credentials,
+    resolve_gdrive_oauth_client, store_gdrive_credentials, wait_for_oauth_code_loopback_or_reader,
     wait_for_oauth_code_loopback_or_stdin,
 };
 use bottomless_core::init::{InitOptions, init_volume};
 use bottomless_core::keystore::{KeyStore, KeyfileKeyStore, OsKeychainKeyStore};
 use bottomless_core::remote::OpenDalRemoteStore;
+use bottomless_core::tls::TlsPolicy;
 use bottomless_core::vfs::CasePolicy;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -40,6 +41,7 @@ pub struct AuthGdriveFlowOptions {
     pub auth_endpoint: String,
     pub token_endpoint: String,
     pub timeout: Duration,
+    pub tls_policy: TlsPolicy,
 }
 
 impl Drop for AuthGdriveFlowOptions {
@@ -67,6 +69,7 @@ impl fmt::Debug for AuthGdriveFlowOptions {
             .field("auth_endpoint", &self.auth_endpoint)
             .field("token_endpoint", &self.token_endpoint)
             .field("timeout", &self.timeout)
+            .field("tls_policy", &self.tls_policy)
             .finish()
     }
 }
@@ -261,13 +264,14 @@ async fn finish_auth_gdrive_exchange(
     redirect_uri: &str,
     code_verifier: &str,
 ) -> Result<AuthGdriveFlowResult, String> {
-    let tokens = exchange_authorization_code_default(
+    let tokens = exchange_authorization_code_with_tls_policy(
         &opts.token_endpoint,
         client_id,
         client_secret,
         code,
         redirect_uri,
         code_verifier,
+        opts.tls_policy,
     )
     .await
     .map_err(|e| e.to_string())?;
@@ -321,6 +325,7 @@ pub struct SetupOptions {
     pub gdrive_client_secret: Option<String>,
     pub auth_endpoint: String,
     pub token_endpoint: String,
+    pub tls_policy: Option<TlsPolicy>,
 }
 
 impl Default for SetupOptions {
@@ -332,6 +337,7 @@ impl Default for SetupOptions {
             gdrive_client_secret: None,
             auth_endpoint: GDRIVE_AUTH_ENDPOINT.to_string(),
             token_endpoint: GDRIVE_TOKEN_ENDPOINT.to_string(),
+            tls_policy: None,
         }
     }
 }
@@ -401,6 +407,13 @@ pub async fn run_setup(opts: SetupOptions) -> Result<(), String> {
                 .to_string(),
         );
     }
+
+    let app_tls_policy = PlatformPaths::resolve(opts.config_dir.clone(), None)
+        .ok()
+        .and_then(|paths| AppConfig::load(&paths.config_file()).ok())
+        .and_then(|cfg| cfg.tls_policy);
+    let effective_tls_policy =
+        TlsPolicy::resolve(opts.tls_policy, None, app_tls_policy).map_err(|e| e.to_string())?;
 
     println!("Bottomless Guided Setup");
     println!("=======================");
@@ -608,6 +621,7 @@ pub async fn run_setup(opts: SetupOptions) -> Result<(), String> {
                     auth_endpoint: opts.auth_endpoint.clone(),
                     token_endpoint: opts.token_endpoint.clone(),
                     timeout: DEFAULT_OAUTH_CALLBACK_TIMEOUT,
+                    tls_policy: effective_tls_policy,
                 },
                 keystore.as_ref(),
             )
@@ -621,13 +635,14 @@ pub async fn run_setup(opts: SetupOptions) -> Result<(), String> {
 
     // 4. Initialize Volume & confirm Recovery Key
     println!("[4/5] Initializing encrypted Volume '{volume_name}'...");
-    let remote = OpenDalRemoteStore::from_uri_with_keystore(
+    let remote = OpenDalRemoteStore::from_uri_with_keystore_and_tls(
         &remote_uri,
         Some(keystore.as_ref()),
         s3_endpoint.as_deref(),
         s3_region.as_deref(),
         gdrive_account.as_deref(),
         Some(&volume_name),
+        effective_tls_policy,
     )
     .map_err(|e| e.to_string())?;
 
@@ -644,6 +659,7 @@ pub async fn run_setup(opts: SetupOptions) -> Result<(), String> {
             s3_endpoint,
             s3_region,
             gdrive_account,
+            tls_policy: opts.tls_policy,
         },
         &remote,
         Some(keystore.as_ref()),
@@ -838,6 +854,7 @@ pub struct InlineOAuthParams {
     pub auth_endpoint: String,
     pub token_endpoint: String,
     pub interactive: bool,
+    pub tls_policy: TlsPolicy,
 }
 
 impl Drop for InlineOAuthParams {
@@ -949,6 +966,7 @@ fn prepare_inline_init_auth<'a>(
             auth_endpoint: params.auth_endpoint.clone(),
             token_endpoint: params.token_endpoint.clone(),
             timeout: DEFAULT_OAUTH_CALLBACK_TIMEOUT,
+            tls_policy: params.tls_policy,
         },
     )))
 }

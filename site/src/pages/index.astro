@@ -101,9 +101,9 @@ const strata = [
   },
   {
     step: "3",
-    title: "Stream zero-knowledge Packs asynchronously",
-    body: "Files larger than 4 KiB chunk with FastCDC (128 KiB to 2 MiB), compress with Zstd, encrypt client-side with XChaCha20-Poly1305 and keyed BLAKE3 digests, and coalesce into 16 to 24 MiB immutable .bpack Packs.",
-    detail: "FastCDC + Zstd + XChaCha20-Poly1305 + monotonic Lease fencing",
+    title: "Stream zero-knowledge Packs over post-quantum TLS",
+    body: "Files larger than 4 KiB chunk with FastCDC (128 KiB to 2 MiB), compress with Zstd, encrypt client-side with 256-bit symmetric XChaCha20-Poly1305 and keyed BLAKE3 digests, and coalesce into 16 to 24 MiB immutable .bpack Packs. Every outbound HTTPS connection enforces TLS 1.3 with hybrid X25519MLKEM768 key exchange preferred (plus opt-in --tls-policy strict-pq).",
+    detail: "FastCDC + Zstd + 256-bit XChaCha20-Poly1305 + TLS 1.3 X25519MLKEM768",
   },
 ] as const;
 
@@ -170,7 +170,7 @@ const comparisonRows = [
     approach: "bottomless",
     metadata: "Local SQLite + hot cache",
     capacity: "Bounded Local Cache, unlimited Packs",
-    encryption: "Client-side XChaCha20-Poly1305",
+    encryption: "256-bit XChaCha20-Poly1305 + PQ TLS 1.3",
     offline: "Offline writes + fast EIO + Lease",
     buildChurn: "Debounced sealing, 0 temp PUTs",
     highlight: true,
@@ -181,6 +181,10 @@ const faqs = [
   {
     q: "What does my object storage provider see?",
     a: "Only opaque encrypted objects under meta/ and packs/. File bytes, filenames, directory trees, xattrs, and SQLite metadata are encrypted client-side with XChaCha20-Poly1305 and keyed BLAKE3 digests before upload. Your master key stays in your KeyStore.",
+  },
+  {
+    q: "Is bottomless post-quantum resistant?",
+    a: "Yes for both stored data and transport key exchange. On-disk and remote formats use 256-bit symmetric primitives only (XChaCha20-Poly1305, keyed BLAKE3, Argon2id) with zero asymmetric crypto. Outbound HTTPS enforces TLS 1.3 minimum over aws-lc-rs and prefers hybrid X25519MLKEM768 (falling back to classical TLS 1.3 for self-hosted S3/MinIO), or you can pass --tls-policy strict-pq to forbid classical fallback. Public WebPKI server certificates still depend on CA adoption of post-quantum signatures.",
   },
   {
     q: "Does a mounted Volume work without internet access?",

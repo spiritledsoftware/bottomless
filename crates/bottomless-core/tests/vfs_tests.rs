@@ -780,6 +780,7 @@ async fn try_read_inline_into_uninit_initializes_sparse_holes_and_staged_tail_ze
             s3_endpoint: None,
             s3_region: None,
             gdrive_account: None,
+            tls_policy: None,
         },
         remote.as_ref(),
         Some(&ks),

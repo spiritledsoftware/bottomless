@@ -31,6 +31,7 @@ use crate::replicator::{
     decode_bwal, encode_bsnap_from_file, parse_bwal_seq, parse_snapshot_data_gen,
     parse_snapshot_manifest_gen, snapshot_data_path, snapshot_manifest_path, snapshots_prefix,
 };
+use crate::tls::TlsPolicy;
 use crate::vfs::{NodeKind, ROOT_INODE};
 
 const LOCAL_DATA_SUBDIRS: [&str; 4] = ["chunks", "tmp", "work", "wal_stage"];
@@ -98,6 +99,7 @@ pub struct RestoreOptions {
     pub s3_endpoint: Option<String>,
     pub s3_region: Option<String>,
     pub gdrive_account: Option<String>,
+    pub tls_policy: Option<TlsPolicy>,
     /// If `false` (default), any `.bwal` sequence gap fails loud. If `true`, stops WAL replay at the gap.
     pub allow_partial_wal: bool,
     /// Settle window for Lease acquisition on backends without conditional PUTs (default `2s`).
@@ -119,6 +121,7 @@ impl fmt::Debug for RestoreOptions {
             .field("s3_endpoint", &self.s3_endpoint)
             .field("s3_region", &self.s3_region)
             .field("gdrive_account", &self.gdrive_account)
+            .field("tls_policy", &self.tls_policy)
             .field("allow_partial_wal", &self.allow_partial_wal)
             .field("settle_window", &self.settle_window)
             .finish()
@@ -137,6 +140,7 @@ impl RestoreOptions {
             s3_endpoint: None,
             s3_region: None,
             gdrive_account: None,
+            tls_policy: None,
             allow_partial_wal: false,
             settle_window: DEFAULT_LEASE_SETTLE_WINDOW,
         }
@@ -575,6 +579,7 @@ pub async fn restore_volume(
                 s3_region: opts.s3_region.clone(),
                 gdrive_account: opts.gdrive_account.clone(),
                 default_backend: None,
+                tls_policy: opts.tls_policy,
             },
         );
         app_config.save(&config_path)?;

@@ -17,6 +17,7 @@ use crate::manifest::{
     LeaseRecord, MANIFEST_REMOTE_PATH, ManifestError, REMOTE_PREFIXES, VolumeManifest,
 };
 use crate::remote::{RemoteError, RemoteStore};
+use crate::tls::TlsPolicy;
 use crate::vfs::CasePolicy;
 
 /// Local subdirectories created under `<volume_data_dir>` per DESIGN.md §6.
@@ -35,6 +36,7 @@ pub struct InitOptions {
     pub s3_endpoint: Option<String>,
     pub s3_region: Option<String>,
     pub gdrive_account: Option<String>,
+    pub tls_policy: Option<TlsPolicy>,
 }
 
 /// Result returned by [`init_volume`].
@@ -184,6 +186,7 @@ pub async fn init_volume(
             s3_region: opts.s3_region,
             gdrive_account: opts.gdrive_account,
             default_backend: None,
+            tls_policy: opts.tls_policy,
         },
     );
     app_config.save(&config_path)?;

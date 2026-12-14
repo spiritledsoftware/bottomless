@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::crypto::VolumeId;
+use crate::tls::TlsPolicy;
 use crate::vfs::CasePolicy;
 
 /// Configuration file name inside the Bottomless config directory.
@@ -376,6 +377,9 @@ pub struct VolumeConfig {
     /// Optional per-Volume mount backend override (`auto`, `fskit`, or `fuse`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_backend: Option<MountBackend>,
+    /// Optional per-Volume outbound TLS policy (`prefer-pq` or `strict-pq`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_policy: Option<TlsPolicy>,
 }
 
 /// Top-level `config.toml` document.
@@ -384,6 +388,9 @@ pub struct AppConfig {
     /// Optional global default mount backend (`auto`, `fskit`, or `fuse`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_backend: Option<MountBackend>,
+    /// Optional global default outbound TLS policy (`prefer-pq` or `strict-pq`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_policy: Option<TlsPolicy>,
     #[serde(default)]
     pub volumes: BTreeMap<String, VolumeConfig>,
 }

@@ -23,7 +23,6 @@ use opendal::{
     Buffer, ErrorKind, HttpBody, HttpTransport, HttpTransporter, OperationContext, Operator,
     services,
 };
-use opendal_http_transport_reqwest::ReqwestTransport;
 use parking_lot::Mutex;
 use thiserror::Error;
 use tokio::sync::oneshot;
@@ -37,29 +36,15 @@ use crate::gdrive_auth::{
 };
 use crate::gdrive_direct::DirectGdriveClient;
 use crate::keystore::KeyStore;
+use crate::tls::{TlsPolicy, build_fast_http_transporter, ensure_aws_lc_crypto_provider};
 
-/// Ensure OpenDAL's global registry and default `reqwest` (`rustls`) HTTP transport are installed.
+/// Ensure OpenDAL's global registry and `aws-lc-rs` default crypto provider are installed.
 pub fn ensure_opendal_defaults() {
     static INIT: Once = Once::new();
-    INIT.call_once(opendal::install_default);
-}
-
-/// Build a tuned high-throughput `reqwest` HTTP transport with TCP_NODELAY, generous per-host
-/// connection pooling, and large HTTP/2 flow-control windows (4 MiB stream / 32 MiB connection)
-/// so cloud Pack transfers saturate link bandwidth instead of stalling on 64 KiB default windows.
-fn build_fast_http_transporter() -> HttpTransporter {
-    let client = reqwest::Client::builder()
-        .tcp_nodelay(true)
-        .pool_max_idle_per_host(64)
-        .pool_idle_timeout(Duration::from_secs(90))
-        .connect_timeout(Duration::from_secs(10))
-        .http2_initial_stream_window_size(4 * 1024 * 1024)
-        .http2_initial_connection_window_size(32 * 1024 * 1024)
-        .build();
-    match client {
-        Ok(c) => HttpTransporter::new(ReqwestTransport::new(c)),
-        Err(_) => HttpTransporter::default(),
-    }
+    INIT.call_once(|| {
+        ensure_aws_lc_crypto_provider();
+        opendal::install_default();
+    });
 }
 
 /// Per-backend tuning profile per DESIGN.md §7.
@@ -680,6 +665,7 @@ pub struct S3StoreConfig {
     pub profile: BackendProfile,
     pub allow_anonymous: bool,
     pub disable_config_load: bool,
+    pub tls_policy: TlsPolicy,
     pub custom_transport: Option<HttpTransporter>,
 }
 
@@ -713,6 +699,7 @@ impl fmt::Debug for S3StoreConfig {
             .field("profile", &self.profile)
             .field("allow_anonymous", &self.allow_anonymous)
             .field("disable_config_load", &self.disable_config_load)
+            .field("tls_policy", &self.tls_policy)
             .finish_non_exhaustive()
     }
 }
@@ -731,6 +718,7 @@ impl S3StoreConfig {
             profile: BackendProfile::S3,
             allow_anonymous: false,
             disable_config_load: false,
+            tls_policy: TlsPolicy::default(),
             custom_transport: None,
         }
     }
@@ -742,6 +730,7 @@ pub struct GdriveStoreConfig {
     pub root: String,
     pub credentials: GdriveCredentials,
     pub limiter: PriorityLimiterConfig,
+    pub tls_policy: TlsPolicy,
     pub custom_transport: Option<HttpTransporter>,
 }
 
@@ -1270,10 +1259,11 @@ impl OpenDalRemoteStore {
             builder = builder.skip_signature();
         }
 
-        let transport = cfg
-            .custom_transport
-            .clone()
-            .unwrap_or_else(build_fast_http_transporter);
+        let transport = match cfg.custom_transport.clone() {
+            Some(t) => t,
+            None => build_fast_http_transporter(cfg.tls_policy)
+                .map_err(|e| RemoteError::Backend(e.to_string()))?,
+        };
         let op = Operator::new(builder)?
             .with_context(OperationContext::new().with_http_transport(transport));
 
@@ -1294,9 +1284,11 @@ impl OpenDalRemoteStore {
     pub fn from_gdrive_config(cfg: GdriveStoreConfig) -> Result<Self, RemoteError> {
         ensure_opendal_defaults();
         let _ = GDRIVE_SCOPE;
-        let base_transport = cfg
-            .custom_transport
-            .unwrap_or_else(build_fast_http_transporter);
+        let base_transport = match cfg.custom_transport {
+            Some(t) => t,
+            None => build_fast_http_transporter(cfg.tls_policy)
+                .map_err(|e| RemoteError::Backend(e.to_string()))?,
+        };
         let priority_transport =
             HttpTransporter::new(PriorityHttpTransport::new(base_transport, cfg.limiter));
         let client = Arc::new(DirectGdriveClient::new(
@@ -1350,13 +1342,27 @@ impl OpenDalRemoteStore {
         volume_name: &str,
         keystore: Option<&dyn KeyStore>,
     ) -> Result<Self, RemoteError> {
-        Self::from_uri_with_keystore(
+        let tls_policy = TlsPolicy::resolve(None, vol_cfg.tls_policy, None)
+            .map_err(|e| RemoteError::Permanent(e.to_string()))?;
+        Self::from_config_with_tls_policy(vol_cfg, volume_name, keystore, tls_policy)
+    }
+
+    /// Construct an [`OpenDalRemoteStore`] from a [`VolumeConfig`], optional [`KeyStore`], and an
+    /// already-resolved [`TlsPolicy`].
+    pub fn from_config_with_tls_policy(
+        vol_cfg: &VolumeConfig,
+        volume_name: &str,
+        keystore: Option<&dyn KeyStore>,
+        tls_policy: TlsPolicy,
+    ) -> Result<Self, RemoteError> {
+        Self::from_uri_with_keystore_and_tls(
             &vol_cfg.remote_uri,
             keystore,
             vol_cfg.s3_endpoint.as_deref(),
             vol_cfg.s3_region.as_deref(),
             vol_cfg.gdrive_account.as_deref(),
             Some(volume_name),
+            tls_policy,
         )
     }
 
@@ -1398,6 +1404,8 @@ impl OpenDalRemoteStore {
         if let Some(st) = s3_session_token.filter(|s| !s.is_empty()) {
             cfg.session_token = Some(st.to_owned());
         }
+        cfg.tls_policy = TlsPolicy::resolve(None, vol_cfg.tls_policy, None)
+            .map_err(|e| RemoteError::Permanent(e.to_string()))?;
         Ok(cfg)
     }
 
@@ -1433,18 +1441,22 @@ impl OpenDalRemoteStore {
             return Self::from_s3_config(cfg);
         }
 
-        Self::from_uri_with_keystore(
+        let tls_policy = TlsPolicy::resolve(None, vol_cfg.tls_policy, None)
+            .map_err(|e| RemoteError::Permanent(e.to_string()))?;
+        Self::from_uri_with_keystore_and_tls(
             uri,
             keystore,
             vol_cfg.s3_endpoint.as_deref(),
             vol_cfg.s3_region.as_deref(),
             vol_cfg.gdrive_account.as_deref(),
             Some(volume_name),
+            tls_policy,
         )
     }
 
     /// Construct an [`OpenDalRemoteStore`] from a URI plus optional S3 overrides and [`KeyStore`]
-    /// for Google Drive OAuth credentials.
+    /// for Google Drive OAuth credentials, resolving [`TlsPolicy`] from `BOTTOMLESS_TLS_POLICY`
+    /// (defaulting to [`TlsPolicy::PreferPq`]).
     ///
     /// Account precedence for `gdrive://`: explicit `gdrive_account_override` > URI `?account=` >
     /// `gdrive_volume_fallback` > `"default"`.
@@ -1455,6 +1467,30 @@ impl OpenDalRemoteStore {
         s3_region_override: Option<&str>,
         gdrive_account_override: Option<&str>,
         gdrive_volume_fallback: Option<&str>,
+    ) -> Result<Self, RemoteError> {
+        let tls_policy = TlsPolicy::resolve(None, None, None)
+            .map_err(|e| RemoteError::Permanent(e.to_string()))?;
+        Self::from_uri_with_keystore_and_tls(
+            uri,
+            keystore,
+            s3_endpoint_override,
+            s3_region_override,
+            gdrive_account_override,
+            gdrive_volume_fallback,
+            tls_policy,
+        )
+    }
+
+    /// Construct an [`OpenDalRemoteStore`] from a URI plus optional S3 overrides, [`KeyStore`],
+    /// and explicit [`TlsPolicy`].
+    pub fn from_uri_with_keystore_and_tls(
+        uri: &str,
+        keystore: Option<&dyn KeyStore>,
+        s3_endpoint_override: Option<&str>,
+        s3_region_override: Option<&str>,
+        gdrive_account_override: Option<&str>,
+        gdrive_volume_fallback: Option<&str>,
+        tls_policy: TlsPolicy,
     ) -> Result<Self, RemoteError> {
         if uri == "memory://" || uri.starts_with("memory://") {
             return Self::in_memory();
@@ -1468,23 +1504,25 @@ impl OpenDalRemoteStore {
             return Self::from_fs(Path::new(path_str));
         }
         if uri.starts_with("s3://") {
-            let cfg = parse_s3_uri(
+            let mut cfg = parse_s3_uri(
                 uri,
                 BackendProfile::S3,
                 false,
                 s3_endpoint_override,
                 s3_region_override,
             )?;
+            cfg.tls_policy = tls_policy;
             return Self::from_s3_config(cfg);
         }
         if uri.starts_with("b2://") {
-            let cfg = parse_s3_uri(
+            let mut cfg = parse_s3_uri(
                 uri,
                 BackendProfile::B2,
                 true,
                 s3_endpoint_override,
                 s3_region_override,
             )?;
+            cfg.tls_policy = tls_policy;
             return Self::from_s3_config(cfg);
         }
         if uri.starts_with("gdrive://") {
@@ -1510,6 +1548,7 @@ impl OpenDalRemoteStore {
                 root,
                 credentials,
                 limiter: PriorityLimiterConfig::GDRIVE_DEFAULT,
+                tls_policy,
                 custom_transport: None,
             });
         }

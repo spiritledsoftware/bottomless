@@ -24,6 +24,7 @@ use url::Url;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::keystore::{KeyStore, KeyStoreError};
+use crate::tls::{TlsPolicy, build_http_transporter};
 
 /// Least-privilege Google Drive OAuth2 scope used by Bottomless.
 pub const GDRIVE_SCOPE: &str = "https://www.googleapis.com/auth/drive.file";
@@ -965,17 +966,20 @@ pub async fn exchange_authorization_code(
     })
 }
 
-/// Exchange an OAuth2 authorization code using OpenDAL's default `reqwest` (`rustls`) HTTP transport.
-pub async fn exchange_authorization_code_default(
+/// Exchange an OAuth2 authorization code using Bottomless's hardened TLS 1.3 (`aws-lc-rs`) HTTP
+/// transport with an explicit [`TlsPolicy`].
+pub async fn exchange_authorization_code_with_tls_policy(
     token_endpoint: &str,
     client_id: &str,
     client_secret: &str,
     code: &str,
     redirect_uri: &str,
     code_verifier: &str,
+    tls_policy: TlsPolicy,
 ) -> Result<TokenExchangeResult, GdriveAuthError> {
     crate::remote::ensure_opendal_defaults();
-    let transport = HttpTransporter::default();
+    let transport =
+        build_http_transporter(tls_policy).map_err(|e| GdriveAuthError::Http(e.to_string()))?;
     exchange_authorization_code(
         &transport,
         token_endpoint,
@@ -984,6 +988,30 @@ pub async fn exchange_authorization_code_default(
         code,
         redirect_uri,
         code_verifier,
+    )
+    .await
+}
+
+/// Exchange an OAuth2 authorization code using Bottomless's hardened TLS 1.3 (`aws-lc-rs`) HTTP
+/// transport (honoring `BOTTOMLESS_TLS_POLICY`, defaulting to [`TlsPolicy::PreferPq`]).
+pub async fn exchange_authorization_code_default(
+    token_endpoint: &str,
+    client_id: &str,
+    client_secret: &str,
+    code: &str,
+    redirect_uri: &str,
+    code_verifier: &str,
+) -> Result<TokenExchangeResult, GdriveAuthError> {
+    let tls_policy =
+        TlsPolicy::resolve(None, None, None).map_err(|e| GdriveAuthError::Http(e.to_string()))?;
+    exchange_authorization_code_with_tls_policy(
+        token_endpoint,
+        client_id,
+        client_secret,
+        code,
+        redirect_uri,
+        code_verifier,
+        tls_policy,
     )
     .await
 }
