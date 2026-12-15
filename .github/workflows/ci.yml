@@ -5,23 +5,99 @@ on:
   push:
     branches:
       - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  # Skip heavy DWARF debuginfo in dev/test builds: cuts compile/link time and shrinks rust-cache.
+  CARGO_PROFILE_DEV_DEBUG: "0"
 
 jobs:
-  check:
-    name: Check (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, blacksmith-6vcpu-macos-latest]
-    runs-on: ${{ matrix.os }}
+  changes:
+    name: Detect changed surfaces
+    runs-on: ubuntu-24.04
+    outputs:
+      run_linux: ${{ steps.filter.outputs.run_linux }}
+      run_macos: ${{ steps.filter.outputs.run_macos }}
+      run_swift: ${{ steps.filter.outputs.run_swift }}
+      run_site: ${{ steps.filter.outputs.run_site }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 2
+      - name: Determine CI surface matrix
+        id: filter
+        run: |
+          set -euo pipefail
+          emit() {
+            {
+              echo "run_linux=$1"
+              echo "run_macos=$2"
+              echo "run_swift=$3"
+              echo "run_site=$4"
+            } >> "${GITHUB_OUTPUT}"
+          }
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            emit true true true true
+            exit 0
+          fi
+          if [ "${EVENT_NAME}" != "pull_request" ]; then
+            # PRs already ran macOS CI before merge; keep Linux and site verification on push to main.
+            emit true false false true
+            exit 0
+          fi
+          if [ "${IS_RELEASE_PLEASE}" = "true" ]; then
+            emit true false false false
+            exit 0
+          fi
+          if ! git rev-parse --verify HEAD^2 >/dev/null 2>&1; then
+            emit true true true true
+            exit 0
+          fi
+          changed="$(git -c core.quotepath=false diff --no-renames --name-only HEAD^1 HEAD)"
+          echo "Changed files:"
+          printf '%s\n' "${changed}"
+
+          run_linux=false
+          run_macos=false
+          run_swift=false
+          run_site=false
+
+          if grep -Eq '^(Cargo\.toml$|Cargo\.lock$|crates/|\.github/workflows/ci\.yml$)' <<< "${changed}"; then
+            run_linux=true
+            run_macos=true
+          fi
+          if grep -Eq '^(macos/|crates/bottomless-fskit-ffi/|scripts/build-macos-app\.sh$|\.github/workflows/ci\.yml$)' <<< "${changed}"; then
+            run_macos=true
+            run_swift=true
+          fi
+          if grep -Eq '^(site/|\.github/workflows/ci\.yml$)' <<< "${changed}"; then
+            run_site=true
+          fi
+
+          emit "${run_linux}" "${run_macos}" "${run_swift}" "${run_site}"
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          IS_RELEASE_PLEASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'release-please--') && github.event.pull_request.user.type == 'Bot' }}
+
+  check-linux:
+    name: Check (ubuntu-latest)
+    needs: changes
+    if: needs.changes.outputs.run_linux == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
 
       - name: Install FUSE3 (Linux)
-        if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y fuse3
 
       - uses: dtolnay/rust-toolchain@stable
@@ -34,17 +110,46 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
       - name: Test
-        run: cargo test --workspace
+        run: cargo test --locked --workspace
+
+  check-macos:
+    name: Check (macos-latest)
+    needs: changes
+    if: needs.changes.outputs.run_macos == 'true'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test --locked --workspace
+
+      - name: Cache Swift build artifacts (macOS)
+        if: needs.changes.outputs.run_swift == 'true'
+        uses: actions/cache@v6
+        with:
+          path: macos/.build
+          key: swift-build-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('macos/Package.swift', 'macos/Package.resolved', 'macos/Sources/**', 'macos/Tests/**') }}
+          restore-keys: |
+            swift-build-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Swift FSKit core tests (macOS)
-        if: runner.os == 'macOS'
+        if: needs.changes.outputs.run_swift == 'true'
         run: swift test --package-path macos
 
       - name: Unsigned macOS .app/.appex bundle assembly (macOS 27+ SDK)
-        if: runner.os == 'macOS'
+        if: needs.changes.outputs.run_swift == 'true'
         run: |
           SDK_VER="$(xcrun --show-sdk-version)"
           SDK_MAJOR="${SDK_VER%%.*}"
@@ -57,9 +162,11 @@ jobs:
 
   site:
     name: Site build & verify
+    needs: changes
+    if: needs.changes.outputs.run_site == 'true'
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v6

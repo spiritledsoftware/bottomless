@@ -42,12 +42,6 @@ on:
       - ".github/actions/install-musl-tools/action.yml"
       - "scripts/homebrew-formula.sh"
       - "install.sh"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "crates/bottomless-cli/Cargo.toml"
-      - "crates/bottomless-core/Cargo.toml"
-      - "crates/bottomless-fuse/Cargo.toml"
-      - "crates/bottomless-fskit-ffi/Cargo.toml"
       - "release-please-config.json"
 
 permissions:
@@ -59,6 +53,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
 
 jobs:
   prepare:
@@ -68,7 +63,7 @@ jobs:
         github.event_name != 'pull_request'
         || !(
           github.event.pull_request.head.repo.full_name == github.repository
-          && startsWith(github.head_ref, 'release-please--')
+          && (startsWith(github.head_ref, 'release-please--') || startsWith(github.head_ref, 'dependabot/'))
           && github.event.pull_request.user.type == 'Bot'
         )
       }}
@@ -275,7 +270,7 @@ jobs:
   build-and-package-macos:
     name: Build, package & smoke-test macOS (aarch64 + x86_64)
     needs: prepare
-    runs-on: blacksmith-6vcpu-macos-26
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v7
         with:
