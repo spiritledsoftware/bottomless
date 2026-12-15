@@ -116,10 +116,10 @@ jobs:
         run: cargo test --locked --workspace
 
   check-macos:
-    name: Check (macos-latest)
+    name: Check (macos-26)
     needs: changes
     if: needs.changes.outputs.run_macos == 'true'
-    runs-on: macos-latest
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v7
 
