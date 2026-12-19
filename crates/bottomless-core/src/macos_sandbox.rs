@@ -16,13 +16,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use rand::TryRng;
-use rand::rngs::SysRng;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::config::MAX_FSKIT_SOCKET_PATH_BYTES;
+use crate::crypto::fill_os_random;
 
 /// Default timeout for [`BootstrapServer::serve_once_default`].
 pub const DEFAULT_BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -175,15 +174,11 @@ impl BootstrapServer {
         }
 
         let mut id_bytes = [0u8; 4];
-        SysRng
-            .try_fill_bytes(&mut id_bytes)
-            .expect("OS CSPRNG failed");
+        fill_os_random(&mut id_bytes);
         let bootstrap_id = hex::encode(id_bytes);
 
         let mut nonce_bytes = [0u8; 16];
-        SysRng
-            .try_fill_bytes(&mut nonce_bytes)
-            .expect("OS CSPRNG failed");
+        fill_os_random(&mut nonce_bytes);
         let nonce = Zeroizing::new(hex::encode(nonce_bytes));
         nonce_bytes.zeroize();
 

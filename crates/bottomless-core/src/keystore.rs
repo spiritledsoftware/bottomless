@@ -7,14 +7,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use argon2::{Algorithm, Argon2, Params, Version};
-use rand::TryRng;
-use rand::rngs::SysRng;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-use crate::crypto::{CryptoError, MasterKey, VolumeId, decrypt_aead, encrypt_aead};
+use crate::crypto::{CryptoError, MasterKey, VolumeId, decrypt_aead, encrypt_aead, fill_os_random};
 
 /// Environment variable for headless recovery-key loading.
 pub const RECOVERY_KEY_ENV_VAR: &str = "BOTTOMLESS_RECOVERY_KEY";
@@ -89,8 +87,13 @@ impl OsKeychainKeyStore {
     }
 
     fn entry_for_account(&self, account: &str) -> Result<keyring::Entry, KeyStoreError> {
-        keyring::Entry::new(&self.service, account)
-            .map_err(|e| KeyStoreError::Keychain(e.to_string()))
+        keyring::Entry::new(&self.service, account).map_err(|e| match e {
+            keyring::Error::NoDefaultStore => match keyring::Entry::store_status() {
+                Err(init_err) => KeyStoreError::Keychain(init_err.to_string()),
+                Ok(()) => KeyStoreError::Keychain(e.to_string()),
+            },
+            other => KeyStoreError::Keychain(other.to_string()),
+        })
     }
 }
 
@@ -315,7 +318,7 @@ impl KeyfileKeyStore {
         fs::create_dir_all(parent)?;
 
         let mut salt = [0u8; 16];
-        SysRng.try_fill_bytes(&mut salt).expect("OS CSPRNG failed");
+        fill_os_random(&mut salt);
 
         let kek = Zeroizing::new(Self::derive_kek(
             &self.passphrase,
@@ -375,7 +378,7 @@ impl KeyStore for KeyfileKeyStore {
         fs::create_dir_all(parent)?;
 
         let mut salt = [0u8; 16];
-        SysRng.try_fill_bytes(&mut salt).expect("OS CSPRNG failed");
+        fill_os_random(&mut salt);
 
         let mut kek = Self::derive_kek(
             &self.passphrase,

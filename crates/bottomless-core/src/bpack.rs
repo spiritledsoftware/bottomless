@@ -14,15 +14,13 @@ use std::fmt;
 
 use chacha20poly1305::aead::{AeadInOut, KeyInit};
 use chacha20poly1305::{Tag, XChaCha20Poly1305, XNonce};
-use rand::TryRng;
-use rand::rngs::SysRng;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
 
 use crate::chunker::CHUNK_MAX_BYTES;
 use crate::crypto::{
-    AEAD_NONCE_LEN, AEAD_TAG_LEN, ChunkId, VolumeKeys, decrypt_aead, encrypt_aead,
+    AEAD_NONCE_LEN, AEAD_TAG_LEN, ChunkId, VolumeKeys, decrypt_aead, encrypt_aead, fill_os_random,
 };
 
 /// 8-byte `.bpack` header magic (`BPACK\x00\x01\x00`).
@@ -383,9 +381,7 @@ fn encode_chunk_record_into(
     debug_assert_eq!(dst.len(), expected_len);
 
     let mut nonce_bytes = [0u8; AEAD_NONCE_LEN];
-    SysRng
-        .try_fill_bytes(&mut nonce_bytes)
-        .expect("OS CSPRNG failed");
+    fill_os_random(&mut nonce_bytes);
     let nonce = XNonce::from(nonce_bytes);
     let aad = chunk_record_aad(pack_id, chunk_id, pack_offset, raw_len, compression);
 

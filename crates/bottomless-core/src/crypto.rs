@@ -118,6 +118,11 @@ pub enum CryptoError {
     InvalidMac(String),
 }
 
+/// Fill `dst` with cryptographically secure random bytes from the OS CSPRNG.
+pub(crate) fn fill_os_random(dst: &mut [u8]) {
+    SysRng.try_fill_bytes(dst).expect("OS CSPRNG failed");
+}
+
 /// 32-byte Volume master key, zeroized automatically on drop.
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct MasterKey([u8; 32]);
@@ -126,7 +131,7 @@ impl MasterKey {
     /// Generate a fresh 32-byte random master key from OS CSPRNG.
     pub fn generate() -> Self {
         let mut bytes = [0u8; 32];
-        SysRng.try_fill_bytes(&mut bytes).expect("OS CSPRNG failed");
+        fill_os_random(&mut bytes);
         Self(bytes)
     }
 
@@ -269,9 +274,7 @@ impl fmt::Debug for VolumeKeys {
 pub fn encrypt_aead(key: &[u8; 32], aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, CryptoError> {
     let cipher = XChaCha20Poly1305::new(key.into());
     let mut nonce_bytes = [0u8; AEAD_NONCE_LEN];
-    SysRng
-        .try_fill_bytes(&mut nonce_bytes)
-        .expect("OS CSPRNG failed");
+    fill_os_random(&mut nonce_bytes);
     let nonce = XNonce::from(nonce_bytes);
 
     let ciphertext = cipher
