@@ -289,7 +289,7 @@ fn inline_to_chunk_grow_and_shrink_transitions_and_o_trunc_staging() {
         )
         .unwrap();
     assert_eq!(pending_after_shrink, 0);
-    let inline_len: usize = meta_conn
+    let inline_len: i64 = meta_conn
         .query_row(
             "SELECT length(data) FROM inline_payloads WHERE inode = ?1",
             [attr.inode.0 as i64],

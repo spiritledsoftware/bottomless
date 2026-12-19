@@ -20,7 +20,7 @@ use bottomless_core::vfs::{
     SetAttr, Vfs, VfsError,
 };
 use rand::rngs::StdRng;
-use rand::{RngCore, SeedableRng};
+use rand::{Rng, SeedableRng};
 use tempfile::tempdir;
 use uuid::Uuid;
 
