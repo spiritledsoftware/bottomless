@@ -16,8 +16,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use rand::RngCore;
-use rand::rngs::OsRng;
+use rand::TryRng;
+use rand::rngs::SysRng;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
@@ -175,11 +175,15 @@ impl BootstrapServer {
         }
 
         let mut id_bytes = [0u8; 4];
-        OsRng.fill_bytes(&mut id_bytes);
+        SysRng
+            .try_fill_bytes(&mut id_bytes)
+            .expect("OS CSPRNG failed");
         let bootstrap_id = hex::encode(id_bytes);
 
         let mut nonce_bytes = [0u8; 16];
-        OsRng.fill_bytes(&mut nonce_bytes);
+        SysRng
+            .try_fill_bytes(&mut nonce_bytes)
+            .expect("OS CSPRNG failed");
         let nonce = Zeroizing::new(hex::encode(nonce_bytes));
         nonce_bytes.zeroize();
 

@@ -6,8 +6,8 @@ use std::str::FromStr;
 use bech32::{Bech32m, Hrp};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
-use rand::RngCore;
-use rand::rngs::OsRng;
+use rand::TryRng;
+use rand::rngs::SysRng;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
@@ -126,7 +126,7 @@ impl MasterKey {
     /// Generate a fresh 32-byte random master key from OS CSPRNG.
     pub fn generate() -> Self {
         let mut bytes = [0u8; 32];
-        OsRng.fill_bytes(&mut bytes);
+        SysRng.try_fill_bytes(&mut bytes).expect("OS CSPRNG failed");
         Self(bytes)
     }
 
@@ -269,12 +269,14 @@ impl fmt::Debug for VolumeKeys {
 pub fn encrypt_aead(key: &[u8; 32], aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, CryptoError> {
     let cipher = XChaCha20Poly1305::new(key.into());
     let mut nonce_bytes = [0u8; AEAD_NONCE_LEN];
-    OsRng.fill_bytes(&mut nonce_bytes);
-    let nonce = XNonce::from_slice(&nonce_bytes);
+    SysRng
+        .try_fill_bytes(&mut nonce_bytes)
+        .expect("OS CSPRNG failed");
+    let nonce = XNonce::from(nonce_bytes);
 
     let ciphertext = cipher
         .encrypt(
-            nonce,
+            &nonce,
             Payload {
                 msg: plaintext,
                 aad,
@@ -295,11 +297,11 @@ pub fn decrypt_aead(key: &[u8; 32], aad: &[u8], data: &[u8]) -> Result<Vec<u8>, 
     }
     let (nonce_bytes, ciphertext) = data.split_at(AEAD_NONCE_LEN);
     let cipher = XChaCha20Poly1305::new(key.into());
-    let nonce = XNonce::from_slice(nonce_bytes);
+    let nonce = XNonce::try_from(nonce_bytes).expect("nonce slice is AEAD_NONCE_LEN bytes");
 
     cipher
         .decrypt(
-            nonce,
+            &nonce,
             Payload {
                 msg: ciphertext,
                 aad,

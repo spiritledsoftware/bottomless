@@ -12,10 +12,10 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::fmt;
 
-use chacha20poly1305::aead::{AeadInPlace, KeyInit};
+use chacha20poly1305::aead::{AeadInOut, KeyInit};
 use chacha20poly1305::{Tag, XChaCha20Poly1305, XNonce};
-use rand::RngCore;
-use rand::rngs::OsRng;
+use rand::TryRng;
+use rand::rngs::SysRng;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
@@ -383,8 +383,10 @@ fn encode_chunk_record_into(
     debug_assert_eq!(dst.len(), expected_len);
 
     let mut nonce_bytes = [0u8; AEAD_NONCE_LEN];
-    OsRng.fill_bytes(&mut nonce_bytes);
-    let nonce = XNonce::from_slice(&nonce_bytes);
+    SysRng
+        .try_fill_bytes(&mut nonce_bytes)
+        .expect("OS CSPRNG failed");
+    let nonce = XNonce::from(nonce_bytes);
     let aad = chunk_record_aad(pack_id, chunk_id, pack_offset, raw_len, compression);
 
     dst[0..AEAD_NONCE_LEN].copy_from_slice(&nonce_bytes);
@@ -395,10 +397,10 @@ fn encode_chunk_record_into(
     let body_end = BPACK_CHUNK_RECORD_HEADER_LEN + payload.len();
     dst[BPACK_CHUNK_RECORD_HEADER_LEN..body_end].copy_from_slice(payload);
     let tag = cipher
-        .encrypt_in_place_detached(
-            nonce,
+        .encrypt_inout_detached(
+            &nonce,
             &aad,
-            &mut dst[BPACK_CHUNK_RECORD_HEADER_LEN..body_end],
+            (&mut dst[BPACK_CHUNK_RECORD_HEADER_LEN..body_end]).into(),
         )
         .map_err(|_| BpackError::EncryptFailed)?;
     dst[body_end..expected_len].copy_from_slice(tag.as_slice());
@@ -625,13 +627,14 @@ fn decode_chunk_record_with_cipher(
         )));
     }
 
-    let nonce = XNonce::from_slice(&record[0..AEAD_NONCE_LEN]);
+    let nonce =
+        XNonce::try_from(&record[0..AEAD_NONCE_LEN]).expect("nonce slice is AEAD_NONCE_LEN bytes");
     let raw_len = u32::from_le_bytes(record[24..28].try_into().expect("4 bytes"));
     let compression = record[28];
     let reserved = &record[29..32];
     let body_with_tag = &record[BPACK_CHUNK_RECORD_HEADER_LEN..];
     let ct_len = body_with_tag.len() - AEAD_TAG_LEN;
-    let tag = Tag::from_slice(&body_with_tag[ct_len..]);
+    let tag = Tag::try_from(&body_with_tag[ct_len..]).expect("tag slice is AEAD_TAG_LEN bytes");
 
     // Authenticate AEAD (including AAD binding pack_id, chunk_id, pack_offset, raw_len, compression)
     // BEFORE branching on any unauthenticated header fields.
@@ -639,7 +642,7 @@ fn decode_chunk_record_with_cipher(
     let mut decrypted = Vec::with_capacity(ct_len);
     decrypted.extend_from_slice(&body_with_tag[..ct_len]);
     cipher
-        .decrypt_in_place_detached(nonce, &aad, &mut decrypted, tag)
+        .decrypt_inout_detached(&nonce, &aad, (&mut decrypted[..]).into(), &tag)
         .map_err(|_| BpackError::AuthFailed)?;
 
     if reserved != [0u8; 3] {

@@ -13,8 +13,8 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use http::{HeaderValue, Method, Request};
 use opendal::{Buffer, HttpTransporter};
-use rand::RngCore;
-use rand::rngs::OsRng;
+use rand::TryRng;
+use rand::rngs::SysRng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -276,7 +276,7 @@ impl PkceChallenge {
     /// Generate a fresh cryptographically random 32-byte PKCE verifier and its `S256` challenge.
     pub fn generate() -> Self {
         let mut raw = [0u8; 32];
-        OsRng.fill_bytes(&mut raw);
+        SysRng.try_fill_bytes(&mut raw).expect("OS CSPRNG failed");
         let verifier = URL_SAFE_NO_PAD.encode(raw);
         raw.zeroize();
         Self::from_verifier(verifier)
@@ -309,7 +309,7 @@ impl PkceChallenge {
 /// Generate a random URL-safe OAuth2 CSRF `state` token.
 pub fn generate_oauth_state() -> String {
     let mut raw = [0u8; 24];
-    OsRng.fill_bytes(&mut raw);
+    SysRng.try_fill_bytes(&mut raw).expect("OS CSPRNG failed");
     URL_SAFE_NO_PAD.encode(raw)
 }
 

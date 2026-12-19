@@ -22,7 +22,7 @@ use bottomless_core::vfs::{CasePolicy, InodeId, OpenFlags, PrincipalId, ROOT_INO
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use rand::rngs::StdRng;
-use rand::{RngCore, SeedableRng};
+use rand::{Rng, SeedableRng};
 use tempfile::tempdir;
 use uuid::Uuid;
 
@@ -105,9 +105,10 @@ fn craft_chunk_record(
     let nonce_bytes = [0x42u8; AEAD_NONCE_LEN];
     let aad = chunk_record_aad(pack_id, chunk_id, pack_offset, raw_len, compression);
     let cipher = XChaCha20Poly1305::new(keys.pack_enc_key().into());
+    let nonce = XNonce::from(nonce_bytes);
     let ciphertext = cipher
         .encrypt(
-            XNonce::from_slice(&nonce_bytes),
+            &nonce,
             Payload {
                 msg: payload,
                 aad: &aad,

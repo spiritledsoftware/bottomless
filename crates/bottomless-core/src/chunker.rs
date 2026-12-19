@@ -31,9 +31,9 @@ pub struct ChunkCut {
 pub fn chunk_stream<R: Read>(reader: R) -> StreamCDC<R> {
     StreamCDC::with_level_and_seed(
         reader,
-        CHUNK_MIN_BYTES,
-        CHUNK_AVG_BYTES,
-        CHUNK_MAX_BYTES,
+        CHUNK_MIN_BYTES as usize,
+        CHUNK_AVG_BYTES as usize,
+        CHUNK_MAX_BYTES as usize,
         CHUNK_NORMALIZATION,
         CHUNK_SEED,
     )

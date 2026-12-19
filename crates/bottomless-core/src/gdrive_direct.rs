@@ -647,7 +647,8 @@ impl DirectGdriveClient {
         data: Bytes,
     ) -> Result<String, RemoteError> {
         let mut rng_bytes = [0u8; 16];
-        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut rng_bytes);
+        rand::TryRng::try_fill_bytes(&mut rand::rngs::SysRng, &mut rng_bytes)
+            .expect("OS CSPRNG failed");
         let boundary = format!("bl_mp_{}", hex::encode(rng_bytes));
         let metadata = json!({
             "name": name,

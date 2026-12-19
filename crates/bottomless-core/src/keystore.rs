@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use argon2::{Algorithm, Argon2, Params, Version};
-use rand::RngCore;
-use rand::rngs::OsRng;
+use rand::TryRng;
+use rand::rngs::SysRng;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
@@ -315,7 +315,7 @@ impl KeyfileKeyStore {
         fs::create_dir_all(parent)?;
 
         let mut salt = [0u8; 16];
-        OsRng.fill_bytes(&mut salt);
+        SysRng.try_fill_bytes(&mut salt).expect("OS CSPRNG failed");
 
         let kek = Zeroizing::new(Self::derive_kek(
             &self.passphrase,
@@ -375,7 +375,7 @@ impl KeyStore for KeyfileKeyStore {
         fs::create_dir_all(parent)?;
 
         let mut salt = [0u8; 16];
-        OsRng.fill_bytes(&mut salt);
+        SysRng.try_fill_bytes(&mut salt).expect("OS CSPRNG failed");
 
         let mut kek = Self::derive_kek(
             &self.passphrase,
