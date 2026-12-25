@@ -407,12 +407,17 @@ impl Packer {
 
     /// Spawn a background Tokio task that periodically runs [`Packer::tick`] until shutdown,
     /// applying exponential backoff (`500ms..30s`) on consecutive failures.
+    ///
+    /// Executes one mandatory mount-recovery [`Packer::tick`] on startup, then skips idle
+    /// iterations while `SpaceManager::dirty_bytes() == 0` and `MetaStore::commit_batches()`
+    /// matches the pre-tick baseline of the last completed pass.
     pub fn spawn_background(self: Arc<Self>) -> PackerHandle {
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let poll_interval = self.config.poll_interval;
         let join_handle = tokio::spawn(async move {
             let mut next_delay = poll_interval;
             let mut consecutive_errors: u32 = 0;
+            let mut last_observed_commits: Option<u64> = None;
 
             loop {
                 tokio::select! {
@@ -422,10 +427,30 @@ impl Packer {
                         }
                     }
                     _ = tokio::time::sleep(next_delay) => {
+                        if self.lease_manager.as_ref().is_some_and(|lm| lm.is_fenced()) {
+                            break;
+                        }
+
+                        // Capture `dirty_bytes` then `pre_tick_commits` BEFORE calling `tick()`
+                        // and persist `pre_tick_commits` as the baseline only after `tick()`
+                        // succeeds, so any commit arriving during `tick()` mismatches on the
+                        // next iteration and triggers an immediate follow-up pass.
+                        let dirty_bytes = self.vfs.space_manager().map(|sm| sm.dirty_bytes());
+                        let pre_tick_commits = self.vfs.meta_store().commit_batches();
+
+                        if let Some(baseline) = last_observed_commits
+                            && consecutive_errors == 0
+                            && dirty_bytes == Some(0)
+                            && pre_tick_commits == baseline
+                        {
+                            continue;
+                        }
+
                         match self.tick().await {
                             Ok(_) => {
                                 consecutive_errors = 0;
                                 next_delay = poll_interval;
+                                last_observed_commits = Some(pre_tick_commits);
                             }
                             Err(PackerError::LeaseFenced) => {
                                 // Lease is durably fenced; halt background uploads permanently.
