@@ -182,10 +182,10 @@ jobs:
         run: cargo test --doc --locked --workspace
 
   check-macos:
-    name: Check (macos-26)
+    name: Check (macos-latest)
     needs: changes
     if: needs.changes.outputs.run_macos == 'true'
-    runs-on: macos-26
+    runs-on: macos-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
