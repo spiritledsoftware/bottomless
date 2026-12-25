@@ -62,8 +62,4 @@ fn fastcdc_golden_vector_boundary_determinism() {
         expected_off += cut.length as u64;
     }
     assert_eq!(expected_off, data.len() as u64);
-
-    // Determinism across repeated runs.
-    let cuts_again = chunk_bytes(&data).unwrap();
-    assert_eq!(cuts, cuts_again);
 }

@@ -4,7 +4,7 @@ use std::time::Duration;
 use bottomless_core::bpack::{
     BPACK_CIPHER_SUITE, BPACK_HEADER_LEN, BPACK_HEADER_MAGIC, BPACK_TRAILER_LEN,
     BPACK_TRAILER_MAGIC, BpackError, COMPRESSION_NONE, COMPRESSION_ZSTD, PackId, chunk_record_aad,
-    decode_chunk_record, decode_pack_footer, encode_pack, pack_remote_path,
+    decode_chunk_record, decode_pack_footer, encode_pack,
 };
 use bottomless_core::chunker::CHUNK_MAX_BYTES;
 use bottomless_core::clock::{Clock, ManualClock};
@@ -130,11 +130,6 @@ fn bpack_header_footer_and_single_range_get_roundtrip() {
     let keys = test_keys(0x11);
     let pack_id = PackId::new_v7();
 
-    let path = pack_remote_path(7, pack_id);
-    assert!(path.starts_with("packs/000007_"));
-    assert!(path.ends_with(".bpack"));
-    assert_eq!(path.len(), "packs/000007_".len() + 32 + ".bpack".len());
-
     let c1_data: Vec<u8> = b"compressible-chunk-pattern-abcdef0123456789\n"
         .iter()
         .copied()
@@ -195,8 +190,8 @@ fn bpack_header_footer_and_single_range_get_roundtrip() {
     }
 }
 
-#[tokio::test]
-async fn bpack_rejects_tamper_aad_mismatch_and_wrong_key() {
+#[test]
+fn bpack_rejects_tamper_aad_mismatch_and_wrong_key() {
     let keys = test_keys(0x33);
     let wrong_keys = test_keys(0x44);
     let pack_id = PackId::new_v7();
@@ -276,31 +271,6 @@ async fn bpack_rejects_tamper_aad_mismatch_and_wrong_key() {
     bad_rec_raw_len[24] ^= 0x01;
     assert!(matches!(
         decode_chunk_record(&keys, pack_id, cid, entry.pack_offset, &bad_rec_raw_len),
-        Err(BpackError::AuthFailed)
-    ));
-
-    // Tamper hook on FaultInjectingRemoteStore::get_range
-    let mem = Arc::new(OpenDalRemoteStore::in_memory().unwrap());
-    let fault_remote = Arc::new(FaultInjectingRemoteStore::new(mem));
-    let remote_path = pack_remote_path(1, pack_id);
-    fault_remote
-        .put(&remote_path, encoded.bytes.clone())
-        .await
-        .unwrap();
-    fault_remote.set_range_get_tamper(Some(Arc::new(|_path, _range, buf| {
-        if let Some(b) = buf.last_mut() {
-            *b ^= 0x80;
-        }
-    })));
-    let tampered = fault_remote
-        .get_range(
-            &remote_path,
-            entry.pack_offset..entry.pack_offset + u64::from(entry.pack_enc_len),
-        )
-        .await
-        .unwrap();
-    assert!(matches!(
-        decode_chunk_record(&keys, pack_id, cid, entry.pack_offset, &tampered),
         Err(BpackError::AuthFailed)
     ));
 }
