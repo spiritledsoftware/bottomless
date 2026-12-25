@@ -1,3 +1,9 @@
+[profile.default]
+# Run tests in parallel across all available CPU cores with process isolation.
+test-threads = "num-cpus"
+# Fail fast if a FUSE/IPC/integration test hangs (warn at 30s, terminate at 120s).
+slow-timeout = { period = "30s", terminate-after = 4 }
+
 [profile.ci]
 # Run every test even after a failure so one run shows every breakage.
 fail-fast = false
