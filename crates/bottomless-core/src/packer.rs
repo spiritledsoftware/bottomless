@@ -1,6 +1,6 @@
 //! Coalescing background Packer and encrypted `.bpack` uploader (DESIGN.md §5).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
@@ -963,19 +963,17 @@ fn collect_dirty_candidates_sync(vfs: &LocalVfs) -> Result<Vec<DirtyCandidate>, 
     if meta_dirty.is_empty() {
         return Ok(Vec::new());
     }
-    let local_dirty = vfs.local_cache().list_dirty_chunks()?;
-    let dirty_since_map: HashMap<ChunkId, i64> = local_dirty
-        .into_iter()
-        .map(|row| (row.chunk_id, row.dirty_since_ns))
-        .collect();
+    let chunk_ids: Vec<ChunkId> = meta_dirty.iter().map(|(chunk_id, _)| *chunk_id).collect();
+    let dirty_since = vfs.local_cache().dirty_since_for_chunks(&chunk_ids)?;
 
     // Never default a missing `dirty_since_ns` to `now_ns` (use `0` so it cannot starve).
     let mut candidates: Vec<DirtyCandidate> = meta_dirty
         .into_iter()
-        .map(|(chunk_id, raw_len)| DirtyCandidate {
+        .zip(dirty_since)
+        .map(|((chunk_id, raw_len), dirty_since_ns)| DirtyCandidate {
             chunk_id,
             raw_len,
-            dirty_since_ns: dirty_since_map.get(&chunk_id).copied().unwrap_or(0),
+            dirty_since_ns,
         })
         .collect();
     candidates.sort_by_key(|c| c.dirty_since_ns);

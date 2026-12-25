@@ -34,6 +34,9 @@ pub const LOCAL_CHUNK_STATE_CLEAN: i64 = 0;
 /// `local_chunks.state` value for uncommitted `Dirty Chunks`.
 pub const LOCAL_CHUNK_STATE_DIRTY: i64 = 1;
 
+const _: () = assert!(LOCAL_CHUNK_STATE_CLEAN == 0);
+const _: () = assert!(LOCAL_CHUNK_STATE_DIRTY == 1);
+
 /// Coalesced `last_access_ns` flush interval (`5s`, DESIGN.md §3.3).
 pub const ACCESS_FLUSH_INTERVAL_NS: i64 = 5_000_000_000;
 
@@ -2033,6 +2036,42 @@ impl LocalCache {
         Ok(out)
     }
 
+    /// Look up `COALESCE(dirty_since_ns, 0)` for `chunk_ids` via primary-key lookups
+    /// (`WHERE chunk_id = ?1 AND state = 1`) in a single deferred read transaction.
+    ///
+    /// Returns a `Vec<i64>` aligned 1:1 with `chunk_ids`. Chunks that are missing from
+    /// `local_chunks`, have `state != 1`, or have `dirty_since_ns IS NULL` map to `0`.
+    pub fn dirty_since_for_chunks(&self, chunk_ids: &[ChunkId]) -> Result<Vec<i64>, VfsError> {
+        if chunk_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut conn = self.local_db.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .map_err(|e| VfsError::Io(format!("begin dirty_since_for_chunks tx failed: {e}")))?;
+        let mut out = Vec::with_capacity(chunk_ids.len());
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "SELECT COALESCE(dirty_since_ns, 0)
+                     FROM local_chunks
+                     WHERE chunk_id = ?1 AND state = 1",
+                )
+                .map_err(|e| VfsError::Io(format!("prepare dirty_since_for_chunks failed: {e}")))?;
+            for cid in chunk_ids {
+                let ts = stmt
+                    .query_row([cid.as_bytes().as_slice()], |r| r.get::<_, i64>(0))
+                    .optional()
+                    .map_err(|e| VfsError::Io(format!("query dirty_since_for_chunks failed: {e}")))?
+                    .unwrap_or(0);
+                out.push(ts);
+            }
+        }
+        tx.commit()
+            .map_err(|e| VfsError::Io(format!("commit dirty_since_for_chunks tx failed: {e}")))?;
+        Ok(out)
+    }
+
     /// Mark packed Chunks as Clean (`state = 0, dirty_since_ns = NULL`) in `local.db` after
     /// `meta.db`'s `CommitPack` transaction succeeds.
     pub fn mark_chunks_clean(&self, chunk_ids: &[ChunkId]) -> Result<(), VfsError> {
@@ -2921,5 +2960,242 @@ mod pread_tests {
         let mut small_rb = ReadBuf::uninit(&mut small);
         let err = pread_exact_into_read_buf(&file, 0, &mut small_rb, 16).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+}
+
+#[cfg(test)]
+mod dirty_since_tests {
+    use std::time::Instant;
+
+    use super::*;
+
+    fn test_chunk_id(seed: u64) -> ChunkId {
+        let mut bytes = [0u8; 32];
+        bytes[..8].copy_from_slice(&seed.to_le_bytes());
+        ChunkId::from_bytes(bytes)
+    }
+
+    fn explain_plan(conn: &Connection, sql: &str) -> Vec<String> {
+        let mut stmt = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .expect("prepare EQP");
+        stmt.query_map([], |r| r.get::<_, String>(3))
+            .expect("query EQP")
+            .map(|r| r.expect("EQP row"))
+            .collect()
+    }
+
+    #[test]
+    fn dirty_since_for_chunks_uses_pk_lookup_and_matches_list_dirty_chunks() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let cache = LocalCache::open(dir.path(), 1_000).unwrap();
+
+        // Empty input short-circuits cleanly.
+        assert_eq!(
+            cache.dirty_since_for_chunks(&[]).unwrap(),
+            Vec::<i64>::new()
+        );
+
+        const CLEAN_COUNT: u64 = 10_000;
+        let dirty_specs: &[(u64, Option<i64>)] = &[
+            (100_000, Some(-50)),
+            (100_001, Some(0)),
+            (100_002, Some(1_000_000)),
+            (100_003, Some(2_000_000)),
+            (100_004, Some(3_000_000)),
+            (100_005, Some(4_000_000)),
+            (100_006, Some(5_000_000)),
+            (100_007, Some(6_000_000)),
+            (100_008, None),
+            (100_009, None),
+        ];
+
+        {
+            let mut conn = cache.local_db.lock();
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+            {
+                let mut ins = tx
+                    .prepare(
+                        "INSERT INTO local_chunks
+                         (chunk_id, disk_bytes, state, is_pinned, last_access_ns, dirty_since_ns)
+                         VALUES (?1, 4096, ?2, 0, 1000, ?3)",
+                    )
+                    .unwrap();
+                for i in 0..CLEAN_COUNT {
+                    let cid = test_chunk_id(i);
+                    ins.execute(params![
+                        cid.as_bytes().as_slice(),
+                        LOCAL_CHUNK_STATE_CLEAN,
+                        Option::<i64>::None
+                    ])
+                    .unwrap();
+                }
+                for &(seed, dirty_since) in dirty_specs {
+                    let cid = test_chunk_id(seed);
+                    ins.execute(params![
+                        cid.as_bytes().as_slice(),
+                        LOCAL_CHUNK_STATE_DIRTY,
+                        dirty_since
+                    ])
+                    .unwrap();
+                }
+            }
+            tx.commit().unwrap();
+
+            let before_plan = explain_plan(
+                &conn,
+                "SELECT chunk_id, disk_bytes, COALESCE(dirty_since_ns, 0)
+                 FROM local_chunks
+                 WHERE state = 1
+                 ORDER BY COALESCE(dirty_since_ns, 0) ASC",
+            );
+            let after_plan = explain_plan(
+                &conn,
+                "SELECT COALESCE(dirty_since_ns, 0)
+                 FROM local_chunks
+                 WHERE chunk_id = X'00' AND state = 1",
+            );
+
+            eprintln!("BEFORE EQP: {before_plan:?}");
+            eprintln!("AFTER  EQP: {after_plan:?}");
+
+            assert!(
+                before_plan.iter().any(|l| l.contains("SCAN local_chunks")),
+                "expected full scan in BEFORE plan, got: {before_plan:?}"
+            );
+            assert!(
+                before_plan
+                    .iter()
+                    .any(|l| l.contains("USE TEMP B-TREE FOR ORDER BY")),
+                "expected temp B-tree sort in BEFORE plan, got: {before_plan:?}"
+            );
+            assert!(
+                after_plan
+                    .iter()
+                    .any(|l| l.contains("SEARCH local_chunks USING PRIMARY KEY")),
+                "expected PRIMARY KEY search in AFTER plan, got: {after_plan:?}"
+            );
+            assert!(
+                !after_plan.iter().any(|l| l.contains("SCAN")),
+                "unexpected SCAN in AFTER plan: {after_plan:?}"
+            );
+            assert!(
+                !after_plan.iter().any(|l| l.contains("TEMP B-TREE")),
+                "unexpected TEMP B-TREE in AFTER plan: {after_plan:?}"
+            );
+        }
+
+        // Query all 10 dirty chunks + 1 clean chunk (desynced state=0) + 1 missing chunk.
+        let mut query_ids: Vec<ChunkId> = dirty_specs
+            .iter()
+            .map(|&(seed, _)| test_chunk_id(seed))
+            .collect();
+        query_ids.push(test_chunk_id(42)); // clean row (state = 0)
+        query_ids.push(test_chunk_id(999_999)); // missing row
+
+        let before_rows = cache.list_dirty_chunks().unwrap();
+        let before_map: HashMap<ChunkId, i64> = before_rows
+            .into_iter()
+            .map(|r| (r.chunk_id, r.dirty_since_ns))
+            .collect();
+        let expected: Vec<i64> = query_ids
+            .iter()
+            .map(|cid| before_map.get(cid).copied().unwrap_or(0))
+            .collect();
+
+        let actual = cache.dirty_since_for_chunks(&query_ids).unwrap();
+        assert_eq!(actual, expected);
+        assert_eq!(actual[0], -50);
+        assert_eq!(actual[8], 0); // dirty with NULL dirty_since_ns
+        assert_eq!(actual[10], 0); // clean row (state = 0)
+        assert_eq!(actual[11], 0); // missing row
+
+        // Microbenchmark measurement over 50 iterations (printed with --nocapture).
+        let iters = 50u32;
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            let _ = cache.list_dirty_chunks().unwrap();
+        }
+        let before_us = t0.elapsed().as_micros();
+
+        let t1 = Instant::now();
+        for _ in 0..iters {
+            let _ = cache.dirty_since_for_chunks(&query_ids).unwrap();
+        }
+        let after_us = t1.elapsed().as_micros();
+        eprintln!(
+            "10k clean + 10 dirty ({iters} iters): BEFORE list_dirty_chunks={before_us}us ({:.1}us/call), AFTER dirty_since_for_chunks={after_us}us ({:.1}us/call)",
+            before_us as f64 / f64::from(iters),
+            after_us as f64 / f64::from(iters),
+        );
+    }
+
+    #[test]
+    fn dirty_since_for_chunks_handles_over_900_chunk_ids() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let cache = LocalCache::open(dir.path(), 1_000).unwrap();
+
+        const DIRTY_COUNT: u64 = 1_200;
+        const CLEAN_COUNT: u64 = 100;
+        {
+            let mut conn = cache.local_db.lock();
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+            {
+                let mut ins = tx
+                    .prepare(
+                        "INSERT INTO local_chunks
+                         (chunk_id, disk_bytes, state, is_pinned, last_access_ns, dirty_since_ns)
+                         VALUES (?1, 4096, ?2, 0, 1000, ?3)",
+                    )
+                    .unwrap();
+                for i in 0..DIRTY_COUNT {
+                    let cid = test_chunk_id(i);
+                    let ts = if i % 10 == 0 {
+                        None
+                    } else {
+                        Some((i as i64) * 100)
+                    };
+                    ins.execute(params![
+                        cid.as_bytes().as_slice(),
+                        LOCAL_CHUNK_STATE_DIRTY,
+                        ts
+                    ])
+                    .unwrap();
+                }
+                for i in 0..CLEAN_COUNT {
+                    let cid = test_chunk_id(10_000 + i);
+                    ins.execute(params![
+                        cid.as_bytes().as_slice(),
+                        LOCAL_CHUNK_STATE_CLEAN,
+                        Some(999_999i64)
+                    ])
+                    .unwrap();
+                }
+            }
+            tx.commit().unwrap();
+        }
+
+        let mut query_ids = Vec::with_capacity((DIRTY_COUNT + 100) as usize);
+        let mut expected = Vec::with_capacity((DIRTY_COUNT + 100) as usize);
+        for i in 0..DIRTY_COUNT {
+            query_ids.push(test_chunk_id(i));
+            expected.push(if i % 10 == 0 { 0 } else { (i as i64) * 100 });
+        }
+        for i in 0..50 {
+            query_ids.push(test_chunk_id(10_000 + i)); // clean -> 0
+            expected.push(0);
+        }
+        for i in 0..50 {
+            query_ids.push(test_chunk_id(50_000 + i)); // missing -> 0
+            expected.push(0);
+        }
+
+        let actual = cache.dirty_since_for_chunks(&query_ids).unwrap();
+        assert_eq!(actual.len(), 1_300);
+        assert_eq!(actual, expected);
     }
 }
