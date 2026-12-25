@@ -4,15 +4,69 @@ inputs:
   target:
     description: Rust musl target triple (e.g. x86_64-unknown-linux-musl)
     required: true
+  mode:
+    description: "Execution mode: sync (default), start (background), or wait (join background install)"
+    required: false
+    default: sync
 runs:
   using: composite
   steps:
-    - name: Install musl-tools
+    - name: Install musl-tools (sync)
+      if: inputs.mode == 'sync'
       shell: bash
       run: |
         set -euo pipefail
-        sudo apt-get update -o Acquire::Languages=none
+        sudo apt-get update \
+          -o Acquire::Languages=none \
+          -o Acquire::IndexTargets::deb::DEP-11::DefaultEnabled=false \
+          -o Acquire::IndexTargets::deb::CNF::DefaultEnabled=false
         sudo apt-get install -y --no-install-recommends musl-tools
+        echo "CC_${TARGET//-/_}=musl-gcc" >> "${GITHUB_ENV}"
+      env:
+        TARGET: ${{ inputs.target }}
+
+    - name: Start musl-tools install (background)
+      if: inputs.mode == 'start'
+      shell: bash
+      run: |
+        set -euo pipefail
+        rm -f /tmp/musl-tools-install.rc /tmp/musl-tools-install.log /tmp/musl-tools-install.pid
+        nohup bash -c '
+          set -euo pipefail
+          rc=0
+          {
+            sudo apt-get update \
+              -o Acquire::Languages=none \
+              -o Acquire::IndexTargets::deb::DEP-11::DefaultEnabled=false \
+              -o Acquire::IndexTargets::deb::CNF::DefaultEnabled=false
+            sudo apt-get install -y --no-install-recommends musl-tools
+          } || rc=$?
+          printf "%s\n" "${rc}" > /tmp/musl-tools-install.rc.tmp
+          mv /tmp/musl-tools-install.rc.tmp /tmp/musl-tools-install.rc
+        ' </dev/null >/tmp/musl-tools-install.log 2>&1 &
+        echo "$!" > /tmp/musl-tools-install.pid
+
+    - name: Wait for musl-tools install
+      if: inputs.mode == 'wait'
+      shell: bash
+      run: |
+        set -euo pipefail
+        pid="$(cat /tmp/musl-tools-install.pid)"
+        while [ ! -f /tmp/musl-tools-install.rc ] && kill -0 "${pid}" 2>/dev/null; do
+          sleep 0.2
+        done
+        rc=1
+        if [ -f /tmp/musl-tools-install.rc ]; then
+          rc="$(cat /tmp/musl-tools-install.rc)"
+        fi
+        if [ "${rc}" -ne 0 ]; then
+          echo "::error::Background musl-tools install failed (exit ${rc})"
+          cat /tmp/musl-tools-install.log
+          exit "${rc}"
+        fi
+        echo "::group::musl-tools install log"
+        cat /tmp/musl-tools-install.log
+        echo "::endgroup::"
         echo "CC_${TARGET//-/_}=musl-gcc" >> "${GITHUB_ENV}"
       env:
         TARGET: ${{ inputs.target }}

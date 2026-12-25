@@ -171,6 +171,10 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.tag }}
+      - uses: ./.github/actions/install-musl-tools
+        with:
+          target: ${{ matrix.target }}
+          mode: start
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -180,6 +184,7 @@ jobs:
       - uses: ./.github/actions/install-musl-tools
         with:
           target: ${{ matrix.target }}
+          mode: wait
       - name: Build static release bottomless binary
         run: |
           set -euo pipefail
@@ -265,6 +270,7 @@ jobs:
         with:
           name: tarball-${{ matrix.artifact_id }}
           path: dist/
+          compression-level: 0
           if-no-files-found: error
 
   build-and-package-macos:
@@ -374,6 +380,7 @@ jobs:
         with:
           name: tarball-macos
           path: dist/
+          compression-level: 0
           if-no-files-found: error
 
   publish:
