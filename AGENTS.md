@@ -39,6 +39,7 @@ Every test must earn its keep — **when in doubt, throw it out.**
 - **Write tests only for high-risk invariants:** security/crypto/AEAD/checksum boundaries, silent data loss or corruption, crash recovery, Lease fencing, concurrency races, unsafe/FFI/binary-wire ABI layouts, and real end-to-end flows.
 - **Test through real seams:** exercise real SQLite/VFS/wire/OS boundaries rather than hand-rolled mock HTTP servers, stub transports, or white-box assertions on internal helpers and data structures.
 - **Skip low-value coverage:** leave out tests for constants, getters, defaults, error-mapping match tables, flag/option/CLI/template string formatting, third-party crate guarantees, tunable heuristics, and narrow cases already subsumed by an integration or E2E test.
+- **Fast local test runs:** crypto, hashing, compression, and CDC dependencies are compiled at `opt-level = 3` in `[profile.dev.package.*]`. Prefer `cargo nextest run -p <crate> --test <target>` (configured in `.config/nextest.toml` with parallel execution and hang timeouts) when running targeted test suites locally.
 
 ## Agent skills
 
