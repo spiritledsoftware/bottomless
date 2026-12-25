@@ -854,64 +854,66 @@ impl MetaStore {
     }
 
     pub fn readdirplus(&self, parent: InodeId, offset: u64) -> Result<Vec<DirEntryPlus>, VfsError> {
-        if offset >= i64::MAX as u64 {
+        self.readdirplus_limited(parent, offset, None)
+    }
+
+    pub fn readdirplus_limited(
+        &self,
+        parent: InodeId,
+        offset: u64,
+        limit: Option<usize>,
+    ) -> Result<Vec<DirEntryPlus>, VfsError> {
+        if offset >= i64::MAX as u64 || limit == Some(0) {
             return Ok(Vec::new());
         }
+        let sql = if limit.is_some() {
+            "SELECT d.cookie, d.child_inode, d.child_kind, d.name,
+                    i.kind, i.mode, i.uid, i.gid, i.nlink, i.size,
+                    i.atime_ns, i.mtime_ns, i.ctime_ns, i.crtime_ns, i.flags, i.generation
+             FROM dentries d
+             JOIN inodes i ON i.inode = d.child_inode
+             WHERE d.parent_inode = ?1 AND d.cookie > ?2
+             ORDER BY d.cookie ASC
+             LIMIT ?3"
+        } else {
+            "SELECT d.cookie, d.child_inode, d.child_kind, d.name,
+                    i.kind, i.mode, i.uid, i.gid, i.nlink, i.size,
+                    i.atime_ns, i.mtime_ns, i.ctime_ns, i.crtime_ns, i.flags, i.generation
+             FROM dentries d
+             JOIN inodes i ON i.inode = d.child_inode
+             WHERE d.parent_inode = ?1 AND d.cookie > ?2
+             ORDER BY d.cookie ASC"
+        };
         let conn = self.read_pool.checkout();
-        let mut stmt = conn
-            .prepare_cached(
-                "SELECT d.cookie, d.child_inode, d.child_kind, d.name,
-                        i.kind, i.mode, i.uid, i.gid, i.nlink, i.size,
-                        i.atime_ns, i.mtime_ns, i.ctime_ns, i.crtime_ns, i.flags, i.generation
-                 FROM dentries d
-                 JOIN inodes i ON i.inode = d.child_inode
-                 WHERE d.parent_inode = ?1 AND d.cookie > ?2
-                 ORDER BY d.cookie ASC",
-            )
-            .map_err(sqlite_err)?;
-        let rows = stmt
-            .query_map(params![parent.0 as i64, offset as i64], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, i64>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, i64>(4)?,
-                    r.get::<_, i64>(5)?,
-                    r.get::<_, i64>(6)?,
-                    r.get::<_, i64>(7)?,
-                    r.get::<_, i64>(8)?,
-                    r.get::<_, i64>(9)?,
-                    r.get::<_, i64>(10)?,
-                    r.get::<_, i64>(11)?,
-                    r.get::<_, i64>(12)?,
-                    r.get::<_, i64>(13)?,
-                    r.get::<_, i64>(14)?,
-                    r.get::<_, i64>(15)?,
-                ))
-            })
-            .map_err(sqlite_err)?;
+        let mut stmt = conn.prepare_cached(sql).map_err(sqlite_err)?;
+        let mut rows = if let Some(lim) = limit {
+            let lim_i64 = i64::try_from(lim).unwrap_or(i64::MAX);
+            stmt.query(params![parent.0 as i64, offset as i64, lim_i64])
+                .map_err(sqlite_err)?
+        } else {
+            stmt.query(params![parent.0 as i64, offset as i64])
+                .map_err(sqlite_err)?
+        };
 
-        let mut out = Vec::new();
-        for row in rows {
-            let (
-                cookie,
-                child_inode,
-                child_kind,
-                name,
-                kind,
-                mode,
-                uid,
-                gid,
-                nlink,
-                size,
-                atime_ns,
-                mtime_ns,
-                ctime_ns,
-                crtime_ns,
-                flags,
-                generation,
-            ) = row.map_err(sqlite_err)?;
+        let mut out = Vec::with_capacity(limit.map_or(0, |n| n.min(1024)));
+        while let Some(r) = rows.next().map_err(sqlite_err)? {
+            let cookie = r.get::<_, i64>(0).map_err(sqlite_err)?;
+            let child_inode = r.get::<_, i64>(1).map_err(sqlite_err)?;
+            let child_kind = r.get::<_, i64>(2).map_err(sqlite_err)?;
+            let name = r.get::<_, String>(3).map_err(sqlite_err)?;
+            let kind = r.get::<_, i64>(4).map_err(sqlite_err)?;
+            let mode = r.get::<_, i64>(5).map_err(sqlite_err)?;
+            let uid = r.get::<_, i64>(6).map_err(sqlite_err)?;
+            let gid = r.get::<_, i64>(7).map_err(sqlite_err)?;
+            let nlink = r.get::<_, i64>(8).map_err(sqlite_err)?;
+            let size = r.get::<_, i64>(9).map_err(sqlite_err)?;
+            let atime_ns = r.get::<_, i64>(10).map_err(sqlite_err)?;
+            let mtime_ns = r.get::<_, i64>(11).map_err(sqlite_err)?;
+            let ctime_ns = r.get::<_, i64>(12).map_err(sqlite_err)?;
+            let crtime_ns = r.get::<_, i64>(13).map_err(sqlite_err)?;
+            let flags = r.get::<_, i64>(14).map_err(sqlite_err)?;
+            let generation = r.get::<_, i64>(15).map_err(sqlite_err)?;
+
             let inode = InodeId(child_inode as u64);
             let entry = DirEntry {
                 cookie: cookie as u64,

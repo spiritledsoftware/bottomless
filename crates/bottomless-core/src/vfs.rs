@@ -501,6 +501,22 @@ pub trait Vfs: Send + Sync {
     fn setattr(&self, inode: InodeId, attr: SetAttr) -> Result<FileAttr, VfsError>;
     fn readdir(&self, inode: InodeId, offset: u64) -> Result<Vec<DirEntry>, VfsError>;
     fn readdirplus(&self, inode: InodeId, offset: u64) -> Result<Vec<DirEntryPlus>, VfsError>;
+    /// Read up to `limit` directory entries with attributes after `offset` (`None` = unbounded).
+    fn readdirplus_limited(
+        &self,
+        inode: InodeId,
+        offset: u64,
+        limit: Option<usize>,
+    ) -> Result<Vec<DirEntryPlus>, VfsError> {
+        if limit == Some(0) {
+            return Ok(Vec::new());
+        }
+        let mut entries = self.readdirplus(inode, offset)?;
+        if let Some(max) = limit {
+            entries.truncate(max);
+        }
+        Ok(entries)
+    }
     fn open(&self, inode: InodeId, flags: OpenFlags) -> Result<OpenResult, VfsError>;
     fn read(&self, fh: FileHandle, offset: u64, size: u32) -> Result<Vec<u8>, VfsError>;
 

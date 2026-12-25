@@ -740,7 +740,11 @@ impl FuseHandler for BottomlessFs {
         }
 
         let vfs_offset = offset.saturating_sub(2);
-        match self.vfs.readdirplus(dir_inode, vfs_offset) {
+        let max_entries = (reply.remaining_bytes() / reply.min_entry_bytes()).max(1);
+        match self
+            .vfs
+            .readdirplus_limited(dir_inode, vfs_offset, Some(max_entries))
+        {
             Ok(entries) => {
                 for item in entries {
                     self.record_parent(item.entry.inode, dir_inode);
@@ -1899,5 +1903,313 @@ mod tests {
 
         fs.vfs.release(open2.fh).unwrap();
         fs.vfs.release(open1.fh).unwrap();
+    }
+
+    #[test]
+    fn readdirplus_multi_page_matches_unbounded_and_respects_buffer_limit() {
+        use std::sync::Mutex;
+
+        struct SpyVfs {
+            inner: Arc<dyn Vfs>,
+            recorded_limits: Mutex<Vec<Option<usize>>>,
+        }
+
+        impl Vfs for SpyVfs {
+            fn statfs(&self) -> Result<StatFs, VfsError> {
+                self.inner.statfs()
+            }
+            fn lookup(&self, p: InodeId, n: &[u8]) -> Result<VfsFileAttr, VfsError> {
+                self.inner.lookup(p, n)
+            }
+            fn getattr(&self, i: InodeId) -> Result<VfsFileAttr, VfsError> {
+                self.inner.getattr(i)
+            }
+            fn setattr(&self, i: InodeId, a: SetAttr) -> Result<VfsFileAttr, VfsError> {
+                self.inner.setattr(i, a)
+            }
+            fn readdir(
+                &self,
+                i: InodeId,
+                o: u64,
+            ) -> Result<Vec<bottomless_core::vfs::DirEntry>, VfsError> {
+                self.inner.readdir(i, o)
+            }
+            fn readdirplus(
+                &self,
+                i: InodeId,
+                o: u64,
+            ) -> Result<Vec<bottomless_core::vfs::DirEntryPlus>, VfsError> {
+                self.inner.readdirplus(i, o)
+            }
+            fn readdirplus_limited(
+                &self,
+                i: InodeId,
+                o: u64,
+                limit: Option<usize>,
+            ) -> Result<Vec<bottomless_core::vfs::DirEntryPlus>, VfsError> {
+                self.recorded_limits.lock().unwrap().push(limit);
+                self.inner.readdirplus_limited(i, o, limit)
+            }
+            fn open(
+                &self,
+                i: InodeId,
+                f: VfsOpenFlags,
+            ) -> Result<bottomless_core::vfs::OpenResult, VfsError> {
+                self.inner.open(i, f)
+            }
+            fn read(&self, fh: VfsFileHandle, o: u64, s: u32) -> Result<Vec<u8>, VfsError> {
+                self.inner.read(fh, o, s)
+            }
+            fn write(&self, fh: VfsFileHandle, o: u64, d: &[u8]) -> Result<u32, VfsError> {
+                self.inner.write(fh, o, d)
+            }
+            fn fsync(&self, fh: VfsFileHandle, ds: bool) -> Result<(), VfsError> {
+                self.inner.fsync(fh, ds)
+            }
+            fn release(&self, fh: VfsFileHandle) -> Result<(), VfsError> {
+                self.inner.release(fh)
+            }
+            fn create(
+                &self,
+                p: InodeId,
+                n: &[u8],
+                m: u32,
+                f: VfsOpenFlags,
+                o: PrincipalId,
+            ) -> Result<(VfsFileAttr, bottomless_core::vfs::OpenResult), VfsError> {
+                self.inner.create(p, n, m, f, o)
+            }
+            fn mkdir(
+                &self,
+                p: InodeId,
+                n: &[u8],
+                m: u32,
+                o: PrincipalId,
+            ) -> Result<VfsFileAttr, VfsError> {
+                self.inner.mkdir(p, n, m, o)
+            }
+            fn unlink(&self, p: InodeId, n: &[u8]) -> Result<(), VfsError> {
+                self.inner.unlink(p, n)
+            }
+            fn rmdir(&self, p: InodeId, n: &[u8]) -> Result<(), VfsError> {
+                self.inner.rmdir(p, n)
+            }
+            fn rename(
+                &self,
+                op: InodeId,
+                on: &[u8],
+                np: InodeId,
+                nn: &[u8],
+            ) -> Result<(), VfsError> {
+                self.inner.rename(op, on, np, nn)
+            }
+            fn link(&self, i: InodeId, np: InodeId, nn: &[u8]) -> Result<VfsFileAttr, VfsError> {
+                self.inner.link(i, np, nn)
+            }
+            fn symlink(
+                &self,
+                p: InodeId,
+                n: &[u8],
+                t: &[u8],
+                o: PrincipalId,
+            ) -> Result<VfsFileAttr, VfsError> {
+                self.inner.symlink(p, n, t, o)
+            }
+            fn readlink(&self, i: InodeId) -> Result<Vec<u8>, VfsError> {
+                self.inner.readlink(i)
+            }
+            fn setxattr(
+                &self,
+                i: InodeId,
+                n: &[u8],
+                v: &[u8],
+                f: bottomless_core::vfs::XattrFlags,
+            ) -> Result<(), VfsError> {
+                self.inner.setxattr(i, n, v, f)
+            }
+            fn getxattr(&self, i: InodeId, n: &[u8]) -> Result<Vec<u8>, VfsError> {
+                self.inner.getxattr(i, n)
+            }
+            fn listxattr(&self, i: InodeId) -> Result<Vec<String>, VfsError> {
+                self.inner.listxattr(i)
+            }
+            fn removexattr(&self, i: InodeId, n: &[u8]) -> Result<(), VfsError> {
+                self.inner.removexattr(i, n)
+            }
+            fn flock(&self, fh: VfsFileHandle, op: FlockOp) -> Result<(), VfsError> {
+                self.inner.flock(fh, op)
+            }
+            fn getlk(
+                &self,
+                i: InodeId,
+                o: VfsLockOwner,
+                l: ByteRangeLock,
+            ) -> Result<Option<ByteRangeLock>, VfsError> {
+                self.inner.getlk(i, o, l)
+            }
+            fn setlk(
+                &self,
+                i: InodeId,
+                o: VfsLockOwner,
+                l: ByteRangeLock,
+                b: bool,
+            ) -> Result<(), VfsError> {
+                self.inner.setlk(i, o, l, b)
+            }
+            fn release_posix_locks(&self, i: InodeId, o: VfsLockOwner) -> Result<(), VfsError> {
+                self.inner.release_posix_locks(i, o)
+            }
+            fn fsyncdir(&self, i: InodeId, ds: bool) -> Result<(), VfsError> {
+                self.inner.fsyncdir(i, ds)
+            }
+        }
+
+        let (_tmp, base_fs) = make_test_fs();
+        let owner = PrincipalId { uid: 501, gid: 20 };
+        for i in 0..25usize {
+            let name = if i % 3 == 0 {
+                format!("long_file_name_for_alignment_test_{i:02}.dat")
+            } else {
+                format!("f{i:02}")
+            };
+            let (_, open) = base_fs
+                .vfs
+                .create(
+                    ROOT_INODE,
+                    name.as_bytes(),
+                    0o644,
+                    VfsOpenFlags::WRITE,
+                    owner,
+                )
+                .unwrap();
+            base_fs.vfs.release(open.fh).unwrap();
+        }
+        let expected = base_fs.vfs.readdirplus(ROOT_INODE, 0).unwrap();
+        let spy = Arc::new(SpyVfs {
+            inner: base_fs.vfs.clone(),
+            recorded_limits: Mutex::new(Vec::new()),
+        });
+        let fs = BottomlessFs::new(spy.clone(), base_fs.clock.clone(), MountConfig::new("disp"))
+            .unwrap();
+
+        let state = SessionState::new(Dialect::Linux, SessionAcl::All, 501, 4 * 1024 * 1024);
+        let sink = MockSink::new();
+        let mut scratch = Vec::new();
+        let entry_out_size = 128usize; // Linux fuse_entry_out
+
+        let make_readdirplus_body = |offset: u64, size: u32| {
+            let mut b = Vec::with_capacity(40);
+            b.extend_from_slice(&1u64.to_ne_bytes()); // fh
+            b.extend_from_slice(&offset.to_ne_bytes());
+            b.extend_from_slice(&size.to_ne_bytes());
+            b.extend_from_slice(&0u32.to_ne_bytes()); // read_flags
+            b.extend_from_slice(&0u64.to_ne_bytes()); // lock_owner
+            b.extend_from_slice(&0u32.to_ne_bytes()); // flags
+            b.extend_from_slice(&0u32.to_ne_bytes()); // padding
+            b
+        };
+
+        let decode_entries = |payload: &[u8]| -> Vec<(u64, u64, String)> {
+            let mut out = Vec::new();
+            let mut pos = 0usize;
+            while pos < payload.len() {
+                let dirent_off = pos + entry_out_size;
+                let ino =
+                    u64::from_ne_bytes(payload[dirent_off..dirent_off + 8].try_into().unwrap());
+                let off = u64::from_ne_bytes(
+                    payload[dirent_off + 8..dirent_off + 16].try_into().unwrap(),
+                );
+                let namelen = u32::from_ne_bytes(
+                    payload[dirent_off + 16..dirent_off + 20]
+                        .try_into()
+                        .unwrap(),
+                ) as usize;
+                let name_start = dirent_off + 24;
+                let name =
+                    String::from_utf8(payload[name_start..name_start + namelen].to_vec()).unwrap();
+                out.push((ino, off, name));
+                let entry_size = (entry_out_size + 24 + namelen + 7) & !7;
+                pos += entry_size;
+            }
+            out
+        };
+
+        for buf_size in [200u32, 512, 1024, 4096, 65536] {
+            spy.recorded_limits.lock().unwrap().clear();
+            let mut offset = 0u64;
+            let mut walked = Vec::new();
+            let mut unique = 100u64;
+            loop {
+                let msg = build_msg(
+                    Opcode::Readdirplus,
+                    unique,
+                    ROOT_INODE.0,
+                    &make_readdirplus_body(offset, buf_size),
+                );
+                unique += 1;
+                dispatch_message(
+                    &state,
+                    &fs,
+                    ReplySink::Mock(sink.clone()),
+                    &msg,
+                    None,
+                    None,
+                    &mut scratch,
+                );
+                let reply = sink.take_all().pop().unwrap();
+                assert_eq!(reply.error, 0);
+                if reply.payload.is_empty() {
+                    break;
+                }
+                let page = decode_entries(&reply.payload);
+                assert!(!page.is_empty());
+                offset = page.last().unwrap().1;
+                walked.extend(page);
+            }
+
+            assert_eq!(walked[0], (ROOT_INODE.0, 1, ".".to_string()));
+            assert_eq!(walked[1], (ROOT_INODE.0, 2, "..".to_string()));
+            let children: Vec<(u64, u64, String)> = walked[2..].to_vec();
+            let expected_tuples: Vec<(u64, u64, String)> = expected
+                .iter()
+                .map(|e| (e.entry.inode.0, e.entry.cookie + 2, e.entry.name.clone()))
+                .collect();
+            assert_eq!(
+                children, expected_tuples,
+                "mismatch for buf_size={buf_size}"
+            );
+
+            let max_possible = ((buf_size as usize) / (entry_out_size + 24)).max(1);
+            let limits = spy.recorded_limits.lock().unwrap();
+            assert!(!limits.is_empty());
+            for lim in limits.iter() {
+                let lim = lim.expect("FUSE readdirplus must pass a bounded Some(limit)");
+                assert!(
+                    (1..=max_possible).contains(&lim),
+                    "buf_size={buf_size}: expected limit in 1..={max_possible}, got {lim}"
+                );
+            }
+        }
+
+        // Tiny buffer (< min_entry_bytes) on missing inode still propagates -ENOENT.
+        let missing_msg = build_msg(
+            Opcode::Readdirplus,
+            999,
+            999_999,
+            &make_readdirplus_body(2, 64),
+        );
+        dispatch_message(
+            &state,
+            &fs,
+            ReplySink::Mock(sink.clone()),
+            &missing_msg,
+            None,
+            None,
+            &mut scratch,
+        );
+        assert_eq!(
+            sink.take_all()[0].error,
+            -FuseErrno::ENOENT.to_wire(Dialect::Linux)
+        );
     }
 }
