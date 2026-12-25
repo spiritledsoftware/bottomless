@@ -631,7 +631,7 @@ impl MetaStore {
     }
 
     pub fn commit_batches(&self) -> u64 {
-        self.commit_batches.load(Ordering::Relaxed)
+        self.commit_batches.load(Ordering::Acquire)
     }
 
     /// Submit a write op to the dedicated writer thread and wait for its durable commit result.
@@ -2086,7 +2086,7 @@ fn execute_group_commit_batch(
                     return;
                 }
 
-                commit_batches.fetch_add(1, Ordering::Relaxed);
+                commit_batches.fetch_add(1, Ordering::Release);
                 let batch_deletes: Vec<InodeId> = op_deletes.lock().drain(..).collect();
                 let mut delta: i64 = 0;
                 if is_mkdir_or_symlink
@@ -2316,7 +2316,7 @@ fn execute_group_commit_batch(
         return;
     }
 
-    commit_batches.fetch_add(1, Ordering::Relaxed);
+    commit_batches.fetch_add(1, Ordering::Release);
     apply_inode_count_delta(inode_count, batch_inode_delta);
 
     let wal_sync_err = if needs_wal_sync {
