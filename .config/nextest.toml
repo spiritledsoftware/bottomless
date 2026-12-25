@@ -1,0 +1,11 @@
+[profile.ci]
+# Run every test even after a failure so one run shows every breakage.
+fail-fast = false
+# Warn on tests running past 30s and terminate hung tests after 120s (4
+# periods) rather than letting a deadlocked FUSE mount or daemon stall the job.
+slow-timeout = { period = "30s", terminate-after = 4 }
+# Give child processes (daemons, FUSE mounts) a moment to close inherited
+# handles cleanly after Drop before flagging a leak.
+leak-timeout = "2s"
+status-level = "pass"
+final-status-level = "slow"

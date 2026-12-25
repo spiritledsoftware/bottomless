@@ -24,6 +24,7 @@ jobs:
   changes:
     name: Detect changed surfaces
     runs-on: ubuntu-24.04
+    timeout-minutes: 5
     outputs:
       run_linux: ${{ steps.filter.outputs.run_linux }}
       run_macos: ${{ steps.filter.outputs.run_macos }}
@@ -31,7 +32,7 @@ jobs:
       run_site: ${{ steps.filter.outputs.run_site }}
     steps:
       - uses: actions/checkout@v7
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || github.event_name == 'push'
         with:
           fetch-depth: 2
       - name: Determine CI surface matrix
@@ -50,8 +51,28 @@ jobs:
             emit true true true true
             exit 0
           fi
+          if [ "${EVENT_NAME}" = "push" ]; then
+            # PRs already ran macOS CI before merge; only verify touched Linux/site surfaces on push to main.
+            if ! git rev-parse --verify HEAD^ >/dev/null 2>&1; then
+              emit true false false true
+              exit 0
+            fi
+            changed="$(git -c core.quotepath=false diff --no-renames --name-only HEAD^ HEAD)"
+            echo "Changed files:"
+            printf '%s\n' "${changed}"
+
+            run_linux=false
+            run_site=false
+            if grep -Eq '^(Cargo\.toml$|Cargo\.lock$|crates/|\.config/nextest\.toml$|\.github/workflows/ci\.yml$)' <<< "${changed}"; then
+              run_linux=true
+            fi
+            if grep -Eq '^(site/|install\.sh$|skills/install-bottomless/SKILL\.md$|\.github/workflows/ci\.yml$)' <<< "${changed}"; then
+              run_site=true
+            fi
+            emit "${run_linux}" false false "${run_site}"
+            exit 0
+          fi
           if [ "${EVENT_NAME}" != "pull_request" ]; then
-            # PRs already ran macOS CI before merge; keep Linux and site verification on push to main.
             emit true false false true
             exit 0
           fi
@@ -72,7 +93,7 @@ jobs:
           run_swift=false
           run_site=false
 
-          if grep -Eq '^(Cargo\.toml$|Cargo\.lock$|crates/|\.github/workflows/ci\.yml$)' <<< "${changed}"; then
+          if grep -Eq '^(Cargo\.toml$|Cargo\.lock$|crates/|\.config/nextest\.toml$|\.github/workflows/ci\.yml$)' <<< "${changed}"; then
             run_linux=true
             run_macos=true
           fi
@@ -80,7 +101,7 @@ jobs:
             run_macos=true
             run_swift=true
           fi
-          if grep -Eq '^(site/|\.github/workflows/ci\.yml$)' <<< "${changed}"; then
+          if grep -Eq '^(site/|install\.sh$|skills/install-bottomless/SKILL\.md$|\.github/workflows/ci\.yml$)' <<< "${changed}"; then
             run_site=true
           fi
 
@@ -94,15 +115,37 @@ jobs:
     needs: changes
     if: needs.changes.outputs.run_linux == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
 
-      - name: Install FUSE3 (Linux)
-        run: sudo apt-get update && sudo apt-get install -y fuse3
+      - name: Start FUSE3 install (background)
+        run: |
+          set -euo pipefail
+          rm -f /tmp/fuse3-install.rc /tmp/fuse3-install.log /tmp/fuse3-install.pid
+          nohup bash -c '
+            set -euo pipefail
+            rc=0
+            {
+              sudo apt-get update \
+                -o Acquire::Languages=none \
+                -o Acquire::IndexTargets::deb::DEP-11::DefaultEnabled=false \
+                -o Acquire::IndexTargets::deb::CNF::DefaultEnabled=false
+              sudo apt-get install -y --no-install-recommends fuse3
+            } || rc=$?
+            printf "%s\n" "${rc}" > /tmp/fuse3-install.rc.tmp
+            mv /tmp/fuse3-install.rc.tmp /tmp/fuse3-install.rc
+          ' </dev/null >/tmp/fuse3-install.log 2>&1 &
+          echo "$!" > /tmp/fuse3-install.pid
 
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
 
       - uses: Swatinem/rust-cache@v2
 
@@ -112,14 +155,38 @@ jobs:
       - name: Clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
-      - name: Test
-        run: cargo test --locked --workspace
+      - name: Wait for FUSE3 install
+        run: |
+          set -euo pipefail
+          pid="$(cat /tmp/fuse3-install.pid)"
+          while [ ! -f /tmp/fuse3-install.rc ] && kill -0 "${pid}" 2>/dev/null; do
+            sleep 0.2
+          done
+          rc=1
+          if [ -f /tmp/fuse3-install.rc ]; then
+            rc="$(cat /tmp/fuse3-install.rc)"
+          fi
+          if [ "${rc}" -ne 0 ]; then
+            echo "::error::Background FUSE3 install failed (exit ${rc})"
+            cat /tmp/fuse3-install.log
+            exit "${rc}"
+          fi
+          echo "::group::FUSE3 install log"
+          cat /tmp/fuse3-install.log
+          echo "::endgroup::"
+
+      - name: Test (nextest)
+        run: cargo nextest run --profile ci --locked --workspace
+
+      - name: Doctests
+        run: cargo test --doc --locked --workspace
 
   check-macos:
     name: Check (macos-26)
     needs: changes
     if: needs.changes.outputs.run_macos == 'true'
     runs-on: macos-26
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
 
@@ -127,13 +194,21 @@ jobs:
         with:
           components: clippy
 
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+
       - uses: Swatinem/rust-cache@v2
 
       - name: Clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
-      - name: Test
-        run: cargo test --locked --workspace
+      - name: Test (nextest)
+        run: cargo nextest run --profile ci --locked --workspace
+
+      - name: Doctests
+        run: cargo test --doc --locked --workspace
 
       - name: Cache Swift build artifacts (macOS)
         if: needs.changes.outputs.run_swift == 'true'
@@ -165,6 +240,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.run_site == 'true'
     runs-on: ubuntu-24.04
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
 
@@ -184,14 +260,33 @@ jobs:
         working-directory: site
         run: pnpm install --frozen-lockfile
 
-      - name: Build site
+      - name: Sync, check, typecheck, build & verify
         working-directory: site
-        run: pnpm build
+        run: |
+          set -euo pipefail
+          pnpm exec astro sync
 
-      - name: Astro check & typecheck
-        working-directory: site
-        run: pnpm check && pnpm typecheck
+          pnpm check > /tmp/site-check.log 2>&1 &
+          pid_check=$!
+          pnpm typecheck > /tmp/site-typecheck.log 2>&1 &
+          pid_typecheck=$!
+          (pnpm build && pnpm test) > /tmp/site-build.log 2>&1 &
+          pid_build=$!
 
-      - name: Verify dist artifacts
-        working-directory: site
-        run: pnpm test
+          rc=0
+          wait "${pid_check}" || rc=$?
+          echo "::group::Astro check"
+          cat /tmp/site-check.log
+          echo "::endgroup::"
+
+          wait "${pid_typecheck}" || rc=$?
+          echo "::group::Typecheck"
+          cat /tmp/site-typecheck.log
+          echo "::endgroup::"
+
+          wait "${pid_build}" || rc=$?
+          echo "::group::Build & verify dist"
+          cat /tmp/site-build.log
+          echo "::endgroup::"
+
+          exit "${rc}"
