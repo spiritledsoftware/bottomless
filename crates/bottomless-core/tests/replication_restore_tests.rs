@@ -1405,3 +1405,338 @@ async fn unsealed_fsync_crash_ocreat_otrunc_unlink_and_committed_zero_byte_rollb
             .await;
     assert_eq!(got_notes, b"committed-v1");
 }
+
+#[tokio::test]
+async fn idle_periodic_ticks_skip_wal_fsync_and_full_parse_and_wake_immediately_on_commit() {
+    let env = setup_volume("idle-wal-skip").await;
+    let cfg = ReplicatorConfig {
+        retry_base_backoff: Duration::ZERO,
+        online_checkpoint_wal_bytes: 64 * 1024 * 1024,
+        ..Default::default()
+    };
+    let (vfs, lm, _packer, replicator) = open_vfs_and_services(&env, cfg.clone());
+
+    // Initial baseline snapshot gen 1.
+    assert_eq!(replicator.flush().await.unwrap().snapshot_uploaded, Some(1));
+
+    // Grow `meta.db-wal` to >= 1 MiB with real metadata commits, then ship `.bwal` seq 1.
+    let wal_path = vfs.meta_store().wal_path();
+    let mut i = 0u32;
+    while fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0) < 1024 * 1024 {
+        let name = format!("idle-seed-{i:04}.txt");
+        create_and_write_file(&vfs, ROOT_INODE, &name, &[b'a'; 3072]);
+        i += 1;
+    }
+    let wal_len = fs::metadata(&wal_path).unwrap().len();
+    assert!(
+        wal_len >= 1024 * 1024,
+        "expected >= 1 MiB WAL, got {wal_len}"
+    );
+    assert_eq!(replicator.flush().await.unwrap().bwal_uploaded, Some(1));
+
+    let before = replicator.stats();
+
+    // Simulate 60 s idle at the default 500 ms poll cadence (120 periodic ticks).
+    for _ in 0..120 {
+        env.clock.advance_ns(500_000_000);
+        let summary = replicator.tick().await.unwrap();
+        assert_eq!(summary.bwal_uploaded, None);
+        assert_eq!(summary.snapshot_uploaded, None);
+        assert!(!summary.wal_divergence_detected);
+    }
+
+    let after_idle = replicator.stats();
+    assert_eq!(
+        after_idle.wal_fsyncs - before.wal_fsyncs,
+        0,
+        "idle periodic ticks must perform 0 WAL fsyncs (down from 12/min)"
+    );
+    assert_eq!(
+        after_idle.wal_full_parses - before.wal_full_parses,
+        0,
+        "idle periodic ticks must perform 0 full WAL parses (down from 12/min)"
+    );
+    assert_eq!(
+        after_idle.wal_idle_header_checks - before.wal_idle_header_checks,
+        12,
+        "expected one 32-byte WAL header check every 5 s across 60 s"
+    );
+    assert_eq!(
+        after_idle.wal_bytes_read - before.wal_bytes_read,
+        12 * 32,
+        "expected strictly 384 bytes of WAL header reads across 60 s idle"
+    );
+
+    // Inject a metadata commit and advance by only 500 ms (one poll tick): because `last_ship_ns`
+    // was NOT updated during idle skips, the very next pass must fsync/parse/ship immediately.
+    create_and_write_file(&vfs, ROOT_INODE, "wake-from-idle.txt", b"immediate-ship");
+    env.clock.advance_ns(500_000_000);
+    let wake_summary = replicator.tick().await.unwrap();
+    assert_eq!(wake_summary.bwal_uploaded, Some(2));
+    let after_wake = replicator.stats();
+    assert_eq!(after_wake.wal_fsyncs - after_idle.wal_fsyncs, 1);
+    assert_eq!(after_wake.wal_full_parses - after_idle.wal_full_parses, 1);
+
+    // `on_pack_commit` and `flush` (`force_ship = true`) must NEVER skip the full path.
+    let _ = replicator.on_pack_commit().await.unwrap();
+    let after_pack = replicator.stats();
+    assert_eq!(after_pack.wal_fsyncs - after_wake.wal_fsyncs, 1);
+    assert_eq!(after_pack.wal_full_parses - after_wake.wal_full_parses, 1);
+
+    let _ = replicator.flush().await.unwrap();
+    let after_flush = replicator.stats();
+    assert_eq!(after_flush.wal_fsyncs - after_pack.wal_fsyncs, 1);
+    assert_eq!(after_flush.wal_full_parses - after_pack.wal_full_parses, 1);
+
+    // Fresh mount (`Replicator::new`) must ALWAYS execute a full fsync/parse on its first tick.
+    let remounted = Replicator::new(vfs.clone(), env.remote.clone(), lm.clone(), cfg);
+    let _ = remounted.tick().await.unwrap();
+    let remount_stats = remounted.stats();
+    assert_eq!(remount_stats.wal_fsyncs, 1);
+    assert_eq!(remount_stats.wal_full_parses, 1);
+}
+
+#[tokio::test]
+async fn idle_wal_truncation_and_header_salt_change_still_trigger_divergence_snapshot() {
+    let env = setup_volume("idle-wal-faults").await;
+    let cfg = ReplicatorConfig {
+        retry_base_backoff: Duration::ZERO,
+        ..Default::default()
+    };
+    let (vfs, _lm, _packer, replicator) = open_vfs_and_services(&env, cfg);
+
+    // Baseline snapshot gen 1 + `.bwal` seq 1.
+    assert_eq!(replicator.flush().await.unwrap().snapshot_uploaded, Some(1));
+    create_and_write_file(&vfs, ROOT_INODE, "base.txt", b"baseline-data");
+    assert_eq!(replicator.flush().await.unwrap().bwal_uploaded, Some(1));
+
+    // Confirm idle skip is active on a clean 5 s tick.
+    let stats_0 = replicator.stats();
+    env.clock.advance_ns(5_000_000_000);
+    let idle_summary = replicator.tick().await.unwrap();
+    assert!(!idle_summary.wal_divergence_detected);
+    assert_eq!(replicator.stats().wal_fsyncs, stats_0.wal_fsyncs);
+    assert_eq!(
+        replicator.stats().wal_idle_header_checks,
+        stats_0.wal_idle_header_checks + 1
+    );
+
+    // Fault A: Unexpected WAL truncation to 0 bytes while idle (without touching `commit_batches()`
+    // or `local.db`) -> length mismatch must fail closed into full divergence recovery + snapshot gen 2.
+    let wal_path = vfs.meta_store().wal_path();
+    let commits_before_trunc = vfs.meta_store().commit_batches();
+    vfs.meta_store().checkpoint_truncate_quiesced().unwrap();
+    assert_eq!(vfs.meta_store().commit_batches(), commits_before_trunc);
+    assert_eq!(fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0), 0);
+
+    env.clock.advance_ns(500_000_000);
+    let trunc_summary = replicator.tick().await.unwrap();
+    assert!(
+        trunc_summary.wal_divergence_detected,
+        "WAL truncation while idle must trigger divergence detection"
+    );
+    assert_eq!(trunc_summary.snapshot_uploaded, Some(2));
+
+    // Populate a multi-frame WAL on gen 2 and ship `.bwal` seq 1, then verify clean idle skip.
+    for i in 0..8 {
+        let name = format!("gen2-{i}.txt");
+        create_and_write_file(&vfs, ROOT_INODE, &name, &[b'g'; 2048]);
+    }
+    assert_eq!(replicator.flush().await.unwrap().bwal_uploaded, Some(1));
+    let stats_1 = replicator.stats();
+    env.clock.advance_ns(5_000_000_000);
+    assert!(!replicator.tick().await.unwrap().wal_divergence_detected);
+    assert_eq!(replicator.stats().wal_fsyncs, stats_1.wal_fsyncs);
+
+    // Fault B: Reset WAL header `(salt1, salt2)` in place at the EXACT SAME WAL file length
+    // without incrementing `MetaStore::commit_batches()` or mutating `local.db` (via an external
+    // SQLite `PRAGMA wal_checkpoint(RESTART)` + single-frame write reusing the existing WAL file).
+    // The 5 s idle 32-byte header check must detect the salt change and fail closed into full
+    // divergence recovery + snapshot gen 3.
+    let len_before = fs::metadata(&wal_path).unwrap().len();
+    let hdr_before = fs::read(&wal_path).unwrap()[..32].to_vec();
+    let commits_before_salt = vfs.meta_store().commit_batches();
+    {
+        let ext_conn = open_meta_db(&env.data_dir.join("meta.db")).unwrap();
+        let (busy, log, checkpointed): (i64, i64, i64) = ext_conn
+            .query_row("PRAGMA wal_checkpoint(RESTART)", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap();
+        assert_eq!(busy, 0);
+        assert_eq!(log, checkpointed);
+        let updated = ext_conn
+            .execute(
+                "UPDATE inodes SET atime_ns = atime_ns + 1 WHERE inode = 1",
+                [],
+            )
+            .unwrap();
+        assert_eq!(updated, 1);
+    }
+    let hdr_after = fs::read(&wal_path).unwrap()[..32].to_vec();
+    assert_ne!(
+        &hdr_after[16..24],
+        &hdr_before[16..24],
+        "RESTART + write must rotate WAL header (salt1, salt2)"
+    );
+    assert_eq!(
+        vfs.meta_store().commit_batches(),
+        commits_before_salt,
+        "external WAL salt reset must leave MetaStore commit_batches unchanged"
+    );
+    assert_eq!(
+        fs::metadata(&wal_path).unwrap().len(),
+        len_before,
+        "RESTART + single-frame write must keep WAL byte length identical"
+    );
+
+    let stats_before_salt_tick = replicator.stats();
+    env.clock.advance_ns(5_000_000_000);
+    let salt_summary = replicator.tick().await.unwrap();
+    assert!(
+        salt_summary.wal_divergence_detected,
+        "in-place WAL-header salt change while idle must trigger divergence detection"
+    );
+    assert_eq!(salt_summary.snapshot_uploaded, Some(3));
+    assert_eq!(
+        replicator.stats().wal_idle_header_checks,
+        stats_before_salt_tick.wal_idle_header_checks + 1,
+        "salt change must be caught by the 32-byte idle header check before falling through"
+    );
+}
+
+struct HookedBwalPutRemote {
+    inner: Arc<dyn RemoteStore>,
+    on_first_bwal_put: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl std::fmt::Debug for HookedBwalPutRemote {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HookedBwalPutRemote")
+            .finish_non_exhaustive()
+    }
+}
+
+#[async_trait::async_trait]
+impl RemoteStore for HookedBwalPutRemote {
+    fn profile(&self) -> bottomless_core::remote::BackendProfile {
+        self.inner.profile()
+    }
+    async fn create_dir(&self, path: &str) -> Result<(), bottomless_core::remote::RemoteError> {
+        self.inner.create_dir(path).await
+    }
+    async fn put(
+        &self,
+        path: &str,
+        data: Vec<u8>,
+    ) -> Result<(), bottomless_core::remote::RemoteError> {
+        if path.ends_with(".bwal")
+            && let Some(hook) = self.on_first_bwal_put.lock().take()
+        {
+            hook();
+        }
+        self.inner.put(path, data).await
+    }
+    async fn put_if_not_exists(
+        &self,
+        path: &str,
+        data: Vec<u8>,
+    ) -> Result<bool, bottomless_core::remote::RemoteError> {
+        self.inner.put_if_not_exists(path, data).await
+    }
+    async fn get(&self, path: &str) -> Result<Vec<u8>, bottomless_core::remote::RemoteError> {
+        self.inner.get(path).await
+    }
+    async fn get_range(
+        &self,
+        path: &str,
+        range: std::ops::Range<u64>,
+    ) -> Result<Vec<u8>, bottomless_core::remote::RemoteError> {
+        self.inner.get_range(path, range).await
+    }
+    async fn exists(&self, path: &str) -> Result<bool, bottomless_core::remote::RemoteError> {
+        self.inner.exists(path).await
+    }
+    async fn list(
+        &self,
+        prefix: &str,
+    ) -> Result<Vec<String>, bottomless_core::remote::RemoteError> {
+        self.inner.list(prefix).await
+    }
+    async fn delete(&self, path: &str) -> Result<(), bottomless_core::remote::RemoteError> {
+        self.inner.delete(path).await
+    }
+}
+
+#[tokio::test]
+async fn commit_arriving_during_wal_parse_or_upload_forces_next_pass() {
+    let env = setup_volume("pre-parse-race").await;
+    let vfs = Arc::new(
+        LocalVfs::open_with_config(&env.data_dir, env.keys.clone(), env.clock.clone(), 0).unwrap(),
+    );
+    let vfs_for_hook = vfs.clone();
+    let hooked_remote = Arc::new(HookedBwalPutRemote {
+        inner: env.remote.clone(),
+        on_first_bwal_put: parking_lot::Mutex::new(Some(Box::new(move || {
+            // Runs strictly AFTER `pre_parse_commits` + `fsync_wal()` + full WAL parse,
+            // and BEFORE `run_pass` finishes and records `idle_baseline`.
+            create_and_write_file(&vfs_for_hook, ROOT_INODE, "mid-flight.txt", b"raced-commit");
+        }))),
+    });
+    let lm = Arc::new(
+        LeaseManager::open(
+            &env.data_dir,
+            hooked_remote.clone(),
+            env.volume_id,
+            env.keys.clone(),
+            env.clock.clone(),
+        )
+        .unwrap()
+        .with_settle_window(Duration::ZERO),
+    );
+    let replicator = Arc::new(Replicator::new(
+        vfs.clone(),
+        hooked_remote.clone(),
+        lm,
+        ReplicatorConfig {
+            retry_base_backoff: Duration::ZERO,
+            ..Default::default()
+        },
+    ));
+
+    // Baseline snapshot gen 1.
+    assert_eq!(replicator.flush().await.unwrap().snapshot_uploaded, Some(1));
+
+    // First commit triggers `.bwal` seq 1; during its upload, `mid-flight.txt` commits.
+    create_and_write_file(&vfs, ROOT_INODE, "initial.txt", b"before-upload");
+    env.clock.advance_ns(5_000_000_000);
+    let first_summary = replicator.tick().await.unwrap();
+    assert_eq!(first_summary.bwal_uploaded, Some(1));
+
+    // Next periodic tick (5 s later): `pre_parse_commits` baseline MUST mismatch the newer
+    // `commit_batches()` and ship `mid-flight.txt` as `.bwal` seq 2 (must NOT skip!).
+    env.clock.advance_ns(5_000_000_000);
+    let second_summary = replicator.tick().await.unwrap();
+    assert_eq!(
+        second_summary.bwal_uploaded,
+        Some(2),
+        "commit arriving during parse/upload must force next pass to ship .bwal seq 2"
+    );
+
+    // Verify both files survive full restore from remote!
+    drop(vfs);
+    let restore_tmp = tempdir().unwrap();
+    let mut r_opts = RestoreOptions::new("race-restored", "memory://")
+        .with_recovery_key(env.recovery_key.clone());
+    r_opts.config_dir = Some(restore_tmp.path().join("cfg"));
+    r_opts.data_dir = Some(restore_tmp.path().join("data"));
+    r_opts.settle_window = Duration::ZERO;
+    let report = restore_volume(r_opts, env.remote.as_ref(), None, env.clock.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(report.replayed_bwals, 2);
+    let restored_vfs =
+        LocalVfs::open_with_keys(&report.data_dir, env.keys.clone(), env.clock.clone()).unwrap();
+    assert!(restored_vfs.lookup(ROOT_INODE, b"initial.txt").is_ok());
+    assert!(restored_vfs.lookup(ROOT_INODE, b"mid-flight.txt").is_ok());
+}
