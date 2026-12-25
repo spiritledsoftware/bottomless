@@ -631,7 +631,7 @@ impl MetaStore {
     }
 
     pub fn commit_batches(&self) -> u64 {
-        self.commit_batches.load(Ordering::Relaxed)
+        self.commit_batches.load(Ordering::Acquire)
     }
 
     /// Submit a write op to the dedicated writer thread and wait for its durable commit result.
@@ -1551,6 +1551,19 @@ impl MetaStore {
     /// Promote any `has_pending = 1` inodes whose highest ready `pending_generation` has no
     /// unpacked chunks (e.g. pure-sparse-hole files or already-packed deduplicated chunks).
     pub fn promote_ready_pending(&self) -> Result<Vec<InodeId>, VfsError> {
+        {
+            let conn = self.read_pool.checkout();
+            let has_pending: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pending_file_extents)",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(sqlite_err)?;
+            if !has_pending {
+                return Ok(Vec::new());
+            }
+        }
         match self.submit(WriteOp::PromoteReadyPending)? {
             WriteOutcome::PromotedInodes(inodes) => Ok(inodes),
             _ => Err(VfsError::Io(
@@ -2070,6 +2083,18 @@ fn execute_group_commit_batch(
             task.op,
         ) {
             Ok(mut op_ok) => {
+                if matches!(op_ok.outcome, WriteOutcome::PromotedInodes(ref promoted) if promoted.is_empty())
+                    && op_ok.mutations.is_empty()
+                    && op_ok.dead_chunks.is_empty()
+                    && op_ok.state_sync.is_none()
+                    && !op_ok.pending_pin_touched
+                {
+                    if !conn.is_autocommit() {
+                        let _ = conn.execute_batch("ROLLBACK");
+                    }
+                    let _ = task.reply.send(Ok(op_ok.outcome));
+                    return;
+                }
                 if let Err(e) = conn.execute_batch("COMMIT") {
                     if !conn.is_autocommit() {
                         let _ = conn.execute_batch("ROLLBACK");
@@ -2088,7 +2113,7 @@ fn execute_group_commit_batch(
                     return;
                 }
 
-                commit_batches.fetch_add(1, Ordering::Relaxed);
+                commit_batches.fetch_add(1, Ordering::Release);
                 let batch_deletes: Vec<InodeId> = op_deletes.lock().drain(..).collect();
                 let mut delta: i64 = 0;
                 if is_mkdir_or_symlink
@@ -2318,7 +2343,7 @@ fn execute_group_commit_batch(
         return;
     }
 
-    commit_batches.fetch_add(1, Ordering::Relaxed);
+    commit_batches.fetch_add(1, Ordering::Release);
     apply_inode_count_delta(inode_count, batch_inode_delta);
 
     let wal_sync_err = if needs_wal_sync {

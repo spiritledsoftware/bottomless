@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use bottomless_core::bpack::{
@@ -12,13 +13,14 @@ use bottomless_core::crypto::{AEAD_NONCE_LEN, MasterKey, VolumeId, VolumeKeys};
 use bottomless_core::db::{
     STORAGE_KIND_CHUNKS, init_local_db, init_meta_db, open_local_db, open_meta_db,
 };
-use bottomless_core::local_vfs::LocalVfs;
+use bottomless_core::local_vfs::{DEFAULT_SEAL_DEBOUNCE_NS, LocalVfs};
 use bottomless_core::meta_store::CommitPackRequest;
 use bottomless_core::packer::{Packer, PackerConfig};
 use bottomless_core::remote::{
     BackendProfile, FaultInjectingRemoteStore, OpenDalRemoteStore, RemoteStore,
 };
-use bottomless_core::vfs::{CasePolicy, InodeId, OpenFlags, PrincipalId, ROOT_INODE, Vfs};
+use bottomless_core::space_manager::SpaceManagerConfig;
+use bottomless_core::vfs::{CasePolicy, InodeId, OpenFlags, PrincipalId, ROOT_INODE, SetAttr, Vfs};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use rand::rngs::StdRng;
@@ -716,4 +718,250 @@ async fn packer_concurrent_unlink_during_in_flight_upload_reconciles_dead_bytes(
         .unwrap();
     assert_eq!(payload_raw as usize, d1.len() + d2.len());
     assert_eq!(live_raw as usize, d2.len());
+}
+
+fn setup_runtime_volume(
+    initial_ns: i64,
+    remote: Arc<dyn RemoteStore>,
+) -> (
+    tempfile::TempDir,
+    Arc<ManualClock>,
+    VolumeKeys,
+    Arc<LocalVfs>,
+) {
+    let tmp = tempdir().unwrap();
+    let vol_id = VolumeId::new_v4();
+    let master = MasterKey::generate();
+    let keys = VolumeKeys::derive(&master, &vol_id);
+    let clock = Arc::new(ManualClock::new(initial_ns));
+
+    init_meta_db(
+        &tmp.path().join("meta.db"),
+        vol_id,
+        CasePolicy::Sensitive,
+        initial_ns,
+        true,
+    )
+    .unwrap();
+    init_local_db(&tmp.path().join("local.db"), Uuid::new_v4(), initial_ns).unwrap();
+
+    let vfs = Arc::new(
+        LocalVfs::open_with_runtime(
+            tmp.path(),
+            keys.clone(),
+            clock.clone(),
+            DEFAULT_SEAL_DEBOUNCE_NS,
+            remote,
+            SpaceManagerConfig {
+                host_free_bytes_override: Some(Arc::new(|| PLENTY_HOST_FREE_BYTES)),
+                ..SpaceManagerConfig::default()
+            },
+        )
+        .unwrap(),
+    );
+    (tmp, clock, keys, vfs)
+}
+
+async fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) {
+    let deadline = tokio::time::Instant::now() + timeout;
+    while !pred() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "condition not met within {timeout:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+#[tokio::test]
+async fn packer_background_skips_idle_ticks_and_wakes_on_sparse_dirty_and_max_age() {
+    let remote: Arc<dyn RemoteStore> = Arc::new(OpenDalRemoteStore::in_memory().unwrap());
+    let (tmp, clock, _keys, vfs) = setup_runtime_volume(12_000 * SEC_NS, remote.clone());
+    let sm = vfs.space_manager().unwrap();
+
+    let tick_probes = Arc::new(AtomicU64::new(0));
+    let probes_cb = tick_probes.clone();
+    let packer = Arc::new(Packer::new(
+        vfs.clone(),
+        remote.clone(),
+        PackerConfig {
+            poll_interval: Duration::from_millis(15),
+            host_free_bytes_override: Some(Arc::new(move || {
+                probes_cb.fetch_add(1, Ordering::AcqRel);
+                PLENTY_HOST_FREE_BYTES
+            })),
+            ..PackerConfig::default()
+        },
+    ));
+
+    let handle = packer.clone().spawn_background();
+
+    // 1. Initial mount-recovery pass runs once; subsequent idle iterations run 0 ticks.
+    wait_until(Duration::from_secs(2), || {
+        tick_probes.load(Ordering::Acquire) >= 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(220)).await;
+    assert_eq!(
+        tick_probes.load(Ordering::Acquire),
+        1,
+        "idle mount must execute 1 recovery pass and 0 subsequent idle ticks"
+    );
+    assert_eq!(vfs.commit_batches(), 0);
+
+    // 2. (a) Pure-sparse pending inode commit (`dirty_bytes == 0`) wakes background loop
+    //    via `commit_batches()` and promotes `has_pending` to committed `file_extents`.
+    let sparse_len: u64 = 64 * 1024;
+    let (sparse_attr, open) = vfs
+        .create(
+            ROOT_INODE,
+            b"pure_sparse.bin",
+            0o644,
+            OpenFlags(OpenFlags::READ.0 | OpenFlags::WRITE.0),
+            PrincipalId { uid: 0, gid: 0 },
+        )
+        .unwrap();
+    vfs.setattr(
+        sparse_attr.inode,
+        SetAttr {
+            size: Some(sparse_len),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    vfs.release(open.fh).unwrap();
+    vfs.seal_all_now().unwrap();
+    assert_eq!(
+        sm.dirty_bytes(),
+        0,
+        "pure-sparse file must have 0 dirty_bytes"
+    );
+
+    let meta_db_path = tmp.path().join("meta.db");
+    wait_until(Duration::from_secs(2), || {
+        let conn = open_meta_db(&meta_db_path).unwrap();
+        let (ever_committed, committed_size, has_pending): (i64, i64, i64) = conn
+            .query_row(
+                "SELECT ever_committed, committed_size, has_pending FROM inodes WHERE inode = ?1",
+                [sparse_attr.inode.0 as i64],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        ever_committed == 1 && committed_size as u64 == sparse_len && has_pending == 0
+    })
+    .await;
+
+    // Allow the confirming post-promotion pass to complete, then verify ticks return to 0.
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let probes_after_sparse = tick_probes.load(Ordering::Acquire);
+    tokio::time::sleep(Duration::from_millis(180)).await;
+    assert_eq!(
+        tick_probes.load(Ordering::Acquire),
+        probes_after_sparse,
+        "packer must return to 0 idle ticks after pure-sparse promotion settles"
+    );
+
+    // 3. (b) Write below pack target (`dirty_bytes > 0`) keeps evaluating ticks without
+    //    packing early, and (c) max dirty age expiry triggers upload and returns to idle.
+    let small_data = deterministic_random_bytes(1201, 128 * 1024);
+    assert!((small_data.len() as u64) < remote.profile().pack_target_bytes);
+    let small_inode = write_and_seal_file(&vfs, b"small.bin", &small_data);
+    assert!(
+        sm.dirty_bytes() > 0,
+        "sealed below-target write must keep dirty_bytes > 0"
+    );
+
+    wait_until(Duration::from_secs(2), || {
+        tick_probes.load(Ordering::Acquire) >= probes_after_sparse + 2
+    })
+    .await;
+    assert!(
+        remote.list("packs/").await.unwrap().is_empty(),
+        "below-target write must not upload before quiet/max-age threshold"
+    );
+
+    // Advance past `DEFAULT_MAX_DIRTY_AGE_NS` (60s) -> next pass packs and commits.
+    clock.advance_ns(61 * SEC_NS);
+    wait_until(Duration::from_secs(2), || {
+        vfs.meta_store().list_dirty_chunks().unwrap().is_empty() && sm.dirty_bytes() == 0
+    })
+    .await;
+    assert_eq!(remote.list("packs/").await.unwrap().len(), 1);
+    {
+        let conn = open_meta_db(&meta_db_path).unwrap();
+        let (committed_size, has_pending): (i64, i64) = conn
+            .query_row(
+                "SELECT committed_size, has_pending FROM inodes WHERE inode = ?1",
+                [small_inode.0 as i64],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(committed_size as usize, small_data.len());
+        assert_eq!(has_pending, 0);
+    }
+
+    // Confirming pass settles, then ticks drop back to 0.
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let probes_after_pack = tick_probes.load(Ordering::Acquire);
+    tokio::time::sleep(Duration::from_millis(180)).await;
+    assert_eq!(
+        tick_probes.load(Ordering::Acquire),
+        probes_after_pack,
+        "packer must return to 0 idle ticks after max-age pack settles"
+    );
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn packer_background_commit_during_tick_triggers_followup_pass() {
+    let remote: Arc<dyn RemoteStore> = Arc::new(OpenDalRemoteStore::in_memory().unwrap());
+    let (_tmp, _clock, _keys, vfs) = setup_runtime_volume(13_000 * SEC_NS, remote.clone());
+    let sm = vfs.space_manager().unwrap();
+
+    let tick_probes = Arc::new(AtomicU64::new(0));
+    let probes_cb = tick_probes.clone();
+    let vfs_cb = vfs.clone();
+    let packer = Arc::new(Packer::new(
+        vfs.clone(),
+        remote,
+        PackerConfig {
+            poll_interval: Duration::from_millis(15),
+            host_free_bytes_override: Some(Arc::new(move || {
+                let prev = probes_cb.fetch_add(1, Ordering::AcqRel);
+                if prev == 0 {
+                    // Simulate a metadata commit arriving *during* tick #1 while dirty_bytes == 0.
+                    vfs_cb
+                        .mkdir(
+                            ROOT_INODE,
+                            b"during-tick",
+                            0o755,
+                            PrincipalId { uid: 0, gid: 0 },
+                        )
+                        .unwrap();
+                }
+                PLENTY_HOST_FREE_BYTES
+            })),
+            ..PackerConfig::default()
+        },
+    ));
+
+    let handle = packer.clone().spawn_background();
+
+    // Pre-tick baseline (0) stored after tick #1 must mismatch commit_batches (1) on the next
+    // iteration and immediately trigger tick #2, then settle at 0 subsequent idle ticks.
+    wait_until(Duration::from_secs(2), || {
+        tick_probes.load(Ordering::Acquire) >= 2
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        tick_probes.load(Ordering::Acquire),
+        2,
+        "commit arriving during tick #1 must trigger exactly one follow-up pass, then idle"
+    );
+    assert_eq!(sm.dirty_bytes(), 0);
+    assert_eq!(vfs.commit_batches(), 1);
+
+    handle.shutdown().await;
 }
