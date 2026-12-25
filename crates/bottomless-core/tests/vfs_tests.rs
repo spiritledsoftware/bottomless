@@ -932,3 +932,223 @@ async fn try_read_inline_into_uninit_initializes_sparse_holes_and_staged_tail_ze
     assert!(inl_eof_rb.filled().is_empty());
     vfs.release(inl_open.fh).unwrap();
 }
+
+#[test]
+fn readdirplus_limited_pagination_query_plan_and_semantics() {
+    use bottomless_core::vfs::{DirEntryPlus, InodeId};
+    use std::time::Instant;
+
+    let dir = tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(1_000_000_000));
+    let meta_path = dir.path().join("meta.db");
+    let now = clock.now_ns();
+    let mut conn = init_meta_db(
+        &meta_path,
+        VolumeId::new_v4(),
+        CasePolicy::Sensitive,
+        now,
+        true,
+    )
+    .unwrap();
+
+    // 1. Verify EXPLAIN QUERY PLAN uses idx_dentries_parent_cookie with zero temp B-tree sort.
+    let plan: Vec<String> = {
+        let mut stmt = conn
+            .prepare(
+                "EXPLAIN QUERY PLAN
+                 SELECT d.cookie, d.child_inode, d.child_kind, d.name,
+                        i.kind, i.mode, i.uid, i.gid, i.nlink, i.size,
+                        i.atime_ns, i.mtime_ns, i.ctime_ns, i.crtime_ns, i.flags, i.generation
+                 FROM dentries d
+                 JOIN inodes i ON i.inode = d.child_inode
+                 WHERE d.parent_inode = ?1 AND d.cookie > ?2
+                 ORDER BY d.cookie ASC
+                 LIMIT ?3",
+            )
+            .unwrap();
+        stmt.query_map([ROOT_INODE.0 as i64, 0i64, 100i64], |r| {
+            r.get::<_, String>(3)
+        })
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect()
+    };
+    assert!(
+        plan.iter()
+            .any(|line| line.contains("idx_dentries_parent_cookie")),
+        "expected idx_dentries_parent_cookie in query plan, got: {plan:?}"
+    );
+    assert!(
+        plan.iter().all(|line| !line.contains("TEMP B-TREE")),
+        "unexpected TEMP B-TREE in query plan: {plan:?}"
+    );
+
+    // 2. Bulk-seed 5,000 entries under ROOT_INODE in a single transaction.
+    const TOTAL_ENTRIES: usize = 5_000;
+    const PAGE_SIZE: usize = 100;
+    {
+        let tx = conn.transaction().unwrap();
+        let mut ins_inode = tx
+            .prepare(
+                "INSERT INTO inodes (
+                    inode, kind, mode, uid, gid, nlink, size,
+                    committed_size, committed_mtime_ns, committed_storage_kind,
+                    ever_committed, has_pending, pending_size, pending_mtime_ns,
+                    pending_generation, write_generation,
+                    atime_ns, mtime_ns, ctime_ns, crtime_ns, flags, pin_count, generation
+                 ) VALUES (
+                    ?1, 1, 420, 1000, 1000, 1, ?2,
+                    ?2, ?3, 0,
+                    1, 0, 0, 0,
+                    0, 0,
+                    ?3, ?3, ?3, ?3, 0, 0, 1
+                 )",
+            )
+            .unwrap();
+        let mut ins_dentry = tx
+            .prepare(
+                "INSERT INTO dentries (cookie, parent_inode, name, name_folded, child_inode, child_kind)
+                 VALUES (?1, ?2, ?3, ?3, ?4, 1)",
+            )
+            .unwrap();
+        for idx in 0..TOTAL_ENTRIES {
+            let inode_id = (idx as i64) + 100;
+            let cookie = (idx as i64) + 1;
+            let name = format!("entry_{idx:05}.bin");
+            ins_inode
+                .execute(rusqlite::params![inode_id, idx as i64, now])
+                .unwrap();
+            ins_dentry
+                .execute(rusqlite::params![
+                    cookie,
+                    ROOT_INODE.0 as i64,
+                    name,
+                    inode_id
+                ])
+                .unwrap();
+        }
+        tx.execute(
+            "UPDATE volume_meta SET next_inode = ?1, next_dentry_cookie = ?2 WHERE id = 1",
+            rusqlite::params![(TOTAL_ENTRIES as i64) + 100, (TOTAL_ENTRIES as i64) + 1],
+        )
+        .unwrap();
+        drop(ins_inode);
+        drop(ins_dentry);
+        tx.commit().unwrap();
+    }
+    drop(conn);
+
+    let vfs = Arc::new(LocalVfs::open(dir.path(), clock.clone()).unwrap());
+
+    // 3. Measure BEFORE (unbounded readdirplus taking PAGE_SIZE per page) vs AFTER (readdirplus_limited).
+    let t_before = Instant::now();
+    let mut before_rows = 0usize;
+    let mut before_collected: Vec<DirEntryPlus> = Vec::with_capacity(TOTAL_ENTRIES);
+    let mut cookie = 0u64;
+    loop {
+        let page = vfs.readdirplus(ROOT_INODE, cookie).unwrap();
+        before_rows += page.len();
+        if page.is_empty() {
+            break;
+        }
+        let take = page.len().min(PAGE_SIZE);
+        before_collected.extend_from_slice(&page[..take]);
+        cookie = page[take - 1].entry.cookie;
+    }
+    let before_elapsed = t_before.elapsed();
+
+    let t_after = Instant::now();
+    let mut after_rows = 0usize;
+    let mut after_collected: Vec<DirEntryPlus> = Vec::with_capacity(TOTAL_ENTRIES);
+    let mut cookie = 0u64;
+    loop {
+        let page = vfs
+            .readdirplus_limited(ROOT_INODE, cookie, Some(PAGE_SIZE))
+            .unwrap();
+        after_rows += page.len();
+        if page.is_empty() {
+            break;
+        }
+        cookie = page.last().unwrap().entry.cookie;
+        after_collected.extend(page);
+    }
+    let after_elapsed = t_after.elapsed();
+
+    eprintln!(
+        "readdirplus 5k walk (page={PAGE_SIZE}): plan={plan:?} | before_rows={before_rows} ({before_elapsed:?}) -> after_rows={after_rows} ({after_elapsed:?})"
+    );
+
+    assert_eq!(before_collected.len(), TOTAL_ENTRIES);
+    assert_eq!(after_collected, before_collected);
+    assert_eq!(before_rows, 127_500); // 5000 + 4900 + ... + 100
+    assert_eq!(after_rows, TOTAL_ENTRIES);
+
+    // 4. Edge cases: limit = Some(0), offset >= i64::MAX, NotDirectory / NotFound propagation.
+    assert!(
+        vfs.readdirplus_limited(ROOT_INODE, 0, Some(0))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        vfs.readdirplus_limited(ROOT_INODE, i64::MAX as u64, Some(10))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(matches!(
+        vfs.readdirplus_limited(InodeId(100), 0, Some(0)),
+        Err(VfsError::NotDirectory)
+    ));
+    assert!(matches!(
+        vfs.readdirplus_limited(InodeId(999_999), 0, Some(0)),
+        Err(VfsError::NotFound)
+    ));
+
+    // 5. Mid-scan unlink/create monotonicity and staged-attr overlay on readdirplus_limited.
+    let owner = PrincipalId {
+        uid: 1000,
+        gid: 1000,
+    };
+    let sub = vfs.mkdir(ROOT_INODE, b"sub_limited", 0o755, owner).unwrap();
+    for name in [b"a", b"b", b"c", b"d"] {
+        let (_, h) = vfs
+            .create(sub.inode, name, 0o644, OpenFlags::WRITE, owner)
+            .unwrap();
+        vfs.release(h.fh).unwrap();
+    }
+    let p1 = vfs.readdirplus_limited(sub.inode, 0, Some(2)).unwrap();
+    assert_eq!(
+        p1.iter().map(|e| e.entry.name.as_str()).collect::<Vec<_>>(),
+        vec!["a", "b"]
+    );
+    let resume_cookie = p1[1].entry.cookie;
+
+    // Delete "c" and create staged file "e" (> INLINE_MAX_BYTES while still open).
+    vfs.unlink(sub.inode, b"c").unwrap();
+    clock.advance_ns(50_000);
+    let (_, he) = vfs
+        .create(
+            sub.inode,
+            b"e",
+            0o644,
+            OpenFlags::READ.union(OpenFlags::WRITE),
+            owner,
+        )
+        .unwrap();
+    let staged_payload = vec![0x5Au8; INLINE_MAX_BYTES + 256];
+    vfs.write(he.fh, 0, &staged_payload).unwrap();
+
+    let p2 = vfs
+        .readdirplus_limited(sub.inode, resume_cookie, Some(2))
+        .unwrap();
+    assert_eq!(
+        p2.iter().map(|e| e.entry.name.as_str()).collect::<Vec<_>>(),
+        vec!["d", "e"]
+    );
+    assert_eq!(p2[1].attr.size, staged_payload.len() as u64);
+    assert!(
+        vfs.readdirplus_limited(sub.inode, p2[1].entry.cookie, Some(2))
+            .unwrap()
+            .is_empty()
+    );
+    vfs.release(he.fh).unwrap();
+}
