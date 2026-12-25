@@ -8,3 +8,4 @@
 *.db
 *.db-wal
 *.db-shm
+offrig.local.toml
