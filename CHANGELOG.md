@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.4.1](https://github.com/spiritledsoftware/bottomless/compare/v0.4.0...v0.4.1) (2026-12-25)
+
+
+### Performance
+
+* **ci:** adopt cargo-nextest, overlap apt installs, and parallelize site checks ([#75](https://github.com/spiritledsoftware/bottomless/issues/75)) ([27e1aee](https://github.com/spiritledsoftware/bottomless/commit/27e1aeeca4643013208b1be6e57ddf5d1e7069d7))
+* **core,fuse:** paginate readdirplus with SQLite LIMIT and FUSE buffer bound ([#83](https://github.com/spiritledsoftware/bottomless/issues/83)) ([d07e7d6](https://github.com/spiritledsoftware/bottomless/commit/d07e7d62d0064b7e7f650b71defc699849658039))
+* **core:** replace packer list_dirty_chunks scan with PK lookup ([#82](https://github.com/spiritledsoftware/bottomless/issues/82)) ([20db379](https://github.com/spiritledsoftware/bottomless/commit/20db379afd3afd45a1171e56e1424a52ec596aaa))
+* **dev:** optimize crypto/compression deps in dev profile and add nextest config ([#76](https://github.com/spiritledsoftware/bottomless/issues/76)) ([ac96926](https://github.com/spiritledsoftware/bottomless/commit/ac96926f1e0c8cc4af9a418b7fc726e272c0618a))
+* **packer:** skip idle background ticks using atomic dirty and commit counters ([#79](https://github.com/spiritledsoftware/bottomless/issues/79)) ([09ac50e](https://github.com/spiritledsoftware/bottomless/commit/09ac50e14deaba8047c65b6b26a3e96cd4085841))
+* **replicator:** skip idle WAL fsync and full parse with 32-byte header check ([#80](https://github.com/spiritledsoftware/bottomless/issues/80)) ([28e13e5](https://github.com/spiritledsoftware/bottomless/commit/28e13e5c5317c8e1939bbcef5c3e712c9a04ee46))
+
 ## [0.4.0](https://github.com/spiritledsoftware/bottomless/compare/v0.3.0...v0.4.0) (2026-12-14)
 
 
