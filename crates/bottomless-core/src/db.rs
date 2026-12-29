@@ -3,7 +3,7 @@
 use std::ffi::{c_int, c_void};
 use std::path::Path;
 
-use rusqlite::{Connection, TransactionBehavior, ffi, params};
+use rusqlite::{Connection, OpenFlags, TransactionBehavior, ffi, params};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -205,6 +205,31 @@ CREATE TABLE IF NOT EXISTS active_write_files (
 );
 "#;
 
+const GDRIVE_CACHE_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS gdrive_path_cache (
+    scope TEXT NOT NULL,
+    rel_path TEXT NOT NULL,
+    file_id TEXT NOT NULL,
+    is_folder INTEGER NOT NULL,
+    updated_at_ns INTEGER NOT NULL,
+    PRIMARY KEY (scope, rel_path, file_id)
+) WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS idx_gdrive_path_cache_file_id
+    ON gdrive_path_cache (scope, file_id);
+
+CREATE INDEX IF NOT EXISTS idx_gdrive_path_cache_lru
+    ON gdrive_path_cache (scope, is_folder, updated_at_ns DESC);
+
+CREATE TABLE IF NOT EXISTS gdrive_change_state (
+    scope TEXT NOT NULL PRIMARY KEY,
+    page_token TEXT NOT NULL,
+    mydrive_root_id TEXT NOT NULL DEFAULT '',
+    root_ancestors_json TEXT NOT NULL DEFAULT '[]',
+    updated_at_ns INTEGER NOT NULL
+) WITHOUT ROWID;
+"#;
+
 /// Enable `SQLITE_FCNTL_PERSIST_WAL = 1` on `main` so closing SQLite never
 /// silently checkpoints and unlinks `meta.db-wal` on offline unmount.
 pub fn enable_persist_wal(conn: &Connection) -> Result<(), DbError> {
@@ -310,6 +335,59 @@ pub fn open_local_db(path: &Path) -> Result<Connection, DbError> {
     Ok(conn)
 }
 
+fn ensure_gdrive_cache_schema(conn: &Connection) -> Result<(), DbError> {
+    conn.execute_batch(GDRIVE_CACHE_SCHEMA)?;
+    let cols: Vec<String> = conn
+        .prepare("PRAGMA table_info(gdrive_change_state)")?
+        .query_map([], |r| r.get::<_, String>(1))?
+        .filter_map(Result::ok)
+        .collect();
+    if !cols.iter().any(|c| c == "mydrive_root_id") {
+        conn.execute(
+            "ALTER TABLE gdrive_change_state ADD COLUMN mydrive_root_id TEXT NOT NULL DEFAULT ''",
+            [],
+        )?;
+    }
+    if !cols.iter().any(|c| c == "root_ancestors_json") {
+        conn.execute(
+            "ALTER TABLE gdrive_change_state ADD COLUMN root_ancestors_json TEXT NOT NULL DEFAULT '[]'",
+            [],
+        )?;
+    }
+    Ok(())
+}
+
+/// Open an existing initialized `local.db` with WAL mode and `PRAGMA synchronous = NORMAL` for
+/// rebuildable caches (such as the Google Drive path-to-ID cache), ensuring the cache tables exist
+/// without creating a partial `local.db` and without contending with crash-durable `local_state`
+/// (`PRAGMA synchronous = FULL`) transactions.
+pub(crate) fn open_local_db_normal(path: &Path) -> Result<Connection, DbError> {
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.execute_batch(
+        "PRAGMA busy_timeout = 5000;
+         PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;
+         PRAGMA cache_size = -4096;
+         PRAGMA temp_store = MEMORY;",
+    )?;
+    let has_local_state: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'local_state')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_local_state {
+        return Err(DbError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "local.db is not initialized (missing local_state table)",
+        )));
+    }
+    ensure_gdrive_cache_schema(&conn)?;
+    Ok(conn)
+}
+
 /// Apply additive schema migrations to an existing `local.db` if needed.
 fn migrate_local_db(conn: &Connection) -> Result<(), DbError> {
     let table_exists: bool = conn.query_row(
@@ -329,6 +407,7 @@ fn migrate_local_db(conn: &Connection) -> Result<(), DbError> {
                 [],
             )?;
         }
+        ensure_gdrive_cache_schema(conn)?;
     }
 
     let local_chunks_exists: bool = conn.query_row(
@@ -462,6 +541,7 @@ pub fn init_meta_db(
 pub fn init_local_db(path: &Path, holder_id: Uuid, now_ns: i64) -> Result<Connection, DbError> {
     let mut conn = open_local_db(path)?;
     conn.execute_batch(LOCAL_DB_SCHEMA)?;
+    ensure_gdrive_cache_schema(&conn)?;
 
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute(
@@ -481,6 +561,7 @@ pub fn init_local_db(path: &Path, holder_id: Uuid, now_ns: i64) -> Result<Connec
 pub fn ensure_local_db(path: &Path, now_ns: i64) -> Result<Connection, DbError> {
     let mut conn = open_local_db(path)?;
     conn.execute_batch(LOCAL_DB_SCHEMA)?;
+    ensure_gdrive_cache_schema(&conn)?;
     // Migrate pre-existing local.db tables that predate `active_write_files.stage_meta`.
     let has_stage_meta: bool = conn
         .prepare("PRAGMA table_info(active_write_files)")?
