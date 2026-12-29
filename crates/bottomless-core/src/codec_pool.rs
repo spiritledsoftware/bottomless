@@ -32,14 +32,12 @@ thread_local! {
     static IN_CODEC_POOL: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Returns `true` if the current thread is a worker thread owned by a [`CodecPool`].
 #[inline]
-pub fn is_codec_pool_worker() -> bool {
+fn is_codec_pool_worker() -> bool {
     IN_CODEC_POOL.with(Cell::get)
 }
 
-/// Compute the default bounded codec worker count (`1..=8`, capped by host `available_parallelism`).
-pub fn default_codec_worker_count() -> usize {
+fn default_codec_worker_count() -> usize {
     thread::available_parallelism()
         .map(std::num::NonZeroUsize::get)
         .unwrap_or(1)
@@ -69,14 +67,19 @@ struct BatchSync {
 
 struct WorkToken {
     sync: Arc<BatchSync>,
-    /// Pointer to a stack-allocated `Sync` runner valid strictly while `sync.state.closed == false`
-    /// and `sync.state.in_flight_workers > 0`.
+    /// Pointer to a stack-allocated `F: Sync` closure on the caller's stack frame.
+    ///
+    /// Workers may dereference `ctx` strictly while holding an `in_flight_workers > 0` count
+    /// incremented under `sync.state` before `closed == true`; the caller's `BatchDropGuard`
+    /// sets `closed = true` and waits for `in_flight_workers == 0` before returning or unwinding.
     ctx: *const (),
     run: unsafe fn(*const (), usize),
 }
 
-// SAFETY: `WorkToken` only crosses threads while `ctx` points to a `Sync` closure whose stack
-// frame cannot return or unwind until `sync.state.closed == true && sync.state.in_flight_workers == 0`.
+// SAFETY: `WorkToken` transfers `ctx` (a shared pointer to a `Sync` closure) to worker threads.
+// Workers only dereference `ctx` after observing `closed == false` and incrementing
+// `in_flight_workers > 0`, and `BatchDropGuard` prevents the caller's stack frame from exiting or
+// unwinding until `closed == true && in_flight_workers == 0`.
 unsafe impl Send for WorkToken {}
 
 struct QueueInner {
@@ -109,7 +112,7 @@ impl CodecPool {
     ///
     /// When `worker_count == 1`, tasks execute inline on the calling thread with zero extra
     /// worker threads spawned.
-    pub fn with_workers(worker_count: usize) -> Self {
+    fn with_workers(worker_count: usize) -> Self {
         let worker_count = worker_count.clamp(1, MAX_CODEC_POOL_WORKERS);
         let shared = Arc::new(PoolShared {
             queue: Mutex::new(QueueInner {
@@ -153,17 +156,6 @@ impl CodecPool {
         self.worker_count
     }
 
-    /// Execute `f(idx)` for every `idx` in `0..len` in parallel across the persistent workers.
-    ///
-    /// Executes inline when `len <= 1`, `worker_count <= 1`, or invoked recursively from inside a
-    /// codec pool worker thread.
-    pub fn par_for_each_index<F>(&self, len: usize, f: F)
-    where
-        F: Fn(usize) + Sync,
-    {
-        self.dispatch_indices(len, &f);
-    }
-
     /// Execute `f(item)` for every element of `items` in parallel.
     pub fn par_for_each<T, F>(&self, items: &[T], f: F)
     where
@@ -175,75 +167,21 @@ impl CodecPool {
 
     /// Fallibly execute `f(item)` for every element of `items` in parallel.
     ///
-    /// Short-circuits unclaimed items once any item returns `Err`, returning the lowest-index
-    /// error deterministically.
+    /// Short-circuits unclaimed higher-index items once any item returns `Err`, returning the
+    /// lowest-index error deterministically.
     pub fn par_try_for_each<T, E, F>(&self, items: &[T], f: F) -> Result<(), E>
     where
         T: Sync,
         E: Send,
         F: Fn(&T) -> Result<(), E> + Sync,
     {
-        if items.is_empty() {
-            return Ok(());
-        }
-        if items.len() == 1 || self.worker_count <= 1 || is_codec_pool_worker() {
-            for item in items {
-                f(item)?;
-            }
-            return Ok(());
-        }
-
-        let failed = AtomicBool::new(false);
-        let first_err: Mutex<Option<(usize, E)>> = Mutex::new(None);
-        self.dispatch_indices(items.len(), &|idx| {
-            if failed.load(Ordering::Acquire) {
-                return;
-            }
-            if let Err(err) = f(&items[idx]) {
-                failed.store(true, Ordering::Release);
-                record_first_error(&first_err, idx, err);
-            }
-        });
-
-        match first_err.into_inner() {
-            Some((_, err)) => Err(err),
-            None => Ok(()),
-        }
-    }
-
-    /// Map `f(item)` over `items` in parallel, preserving input order.
-    pub fn par_map<T, U, F>(&self, items: &[T], f: F) -> Vec<U>
-    where
-        T: Sync,
-        U: Send,
-        F: Fn(&T) -> U + Sync,
-    {
-        if items.is_empty() {
-            return Vec::new();
-        }
-        if items.len() == 1 || self.worker_count <= 1 || is_codec_pool_worker() {
-            return items.iter().map(f).collect();
-        }
-
-        let slots: Vec<Mutex<Option<U>>> = (0..items.len()).map(|_| Mutex::new(None)).collect();
-        self.dispatch_indices(items.len(), &|idx| {
-            let value = f(&items[idx]);
-            *slots[idx].lock() = Some(value);
-        });
-
-        slots
-            .into_iter()
-            .map(|slot| {
-                slot.into_inner()
-                    .expect("every par_map slot populated before return")
-            })
-            .collect()
+        self.dispatch_try_indices(items.len(), |idx| f(&items[idx]))
     }
 
     /// Fallibly map `f(item)` over `items` in parallel, preserving input order.
     ///
-    /// Short-circuits unclaimed items once any item returns `Err`, returning the lowest-index
-    /// error deterministically.
+    /// Short-circuits unclaimed higher-index items once any item returns `Err`, returning the
+    /// lowest-index error deterministically.
     pub fn par_try_map<T, U, E, F>(&self, items: &[T], f: F) -> Result<Vec<U>, E>
     where
         T: Sync,
@@ -263,26 +201,12 @@ impl CodecPool {
         }
 
         let slots: Vec<Mutex<Option<U>>> = (0..items.len()).map(|_| Mutex::new(None)).collect();
-        let failed = AtomicBool::new(false);
-        let first_err: Mutex<Option<(usize, E)>> = Mutex::new(None);
-        self.dispatch_indices(items.len(), &|idx| {
-            if failed.load(Ordering::Acquire) {
-                return;
-            }
-            match f(&items[idx]) {
-                Ok(value) => {
-                    *slots[idx].lock() = Some(value);
-                }
-                Err(err) => {
-                    failed.store(true, Ordering::Release);
-                    record_first_error(&first_err, idx, err);
-                }
-            }
-        });
+        self.dispatch_try_indices(items.len(), |idx| {
+            let value = f(&items[idx])?;
+            *slots[idx].lock() = Some(value);
+            Ok(())
+        })?;
 
-        if let Some((_, err)) = first_err.into_inner() {
-            return Err(err);
-        }
         Ok(slots
             .into_iter()
             .map(|slot| {
@@ -312,18 +236,38 @@ impl CodecPool {
 
         let len = items.len();
         let slots: Vec<Mutex<Option<T>>> = items.into_iter().map(|v| Mutex::new(Some(v))).collect();
-        let failed = AtomicBool::new(false);
-        let first_err: Mutex<Option<(usize, E)>> = Mutex::new(None);
-        self.dispatch_indices(len, &|idx| {
-            if failed.load(Ordering::Acquire) {
-                return;
-            }
+        self.dispatch_try_indices(len, |idx| {
             let item = slots[idx]
                 .lock()
                 .take()
                 .expect("each index claimed by at most one worker");
-            if let Err(err) = f(item) {
-                failed.store(true, Ordering::Release);
+            f(item)
+        })
+    }
+
+    fn dispatch_try_indices<E, F>(&self, len: usize, f: F) -> Result<(), E>
+    where
+        E: Send,
+        F: Fn(usize) -> Result<(), E> + Sync,
+    {
+        if len == 0 {
+            return Ok(());
+        }
+        if len == 1 || self.worker_count <= 1 || is_codec_pool_worker() {
+            for idx in 0..len {
+                f(idx)?;
+            }
+            return Ok(());
+        }
+
+        let first_err_idx = AtomicUsize::new(usize::MAX);
+        let first_err: Mutex<Option<(usize, E)>> = Mutex::new(None);
+        self.dispatch_indices(len, &|idx| {
+            if idx >= first_err_idx.load(Ordering::Acquire) {
+                return;
+            }
+            if let Err(err) = f(idx) {
+                first_err_idx.fetch_min(idx, Ordering::AcqRel);
                 record_first_error(&first_err, idx, err);
             }
         });
@@ -332,63 +276,6 @@ impl CodecPool {
             Some((_, err)) => Err(err),
             None => Ok(()),
         }
-    }
-
-    /// Fallibly map owned `T` items in parallel, preserving input order (useful for owned buffer
-    /// transforms such as parallel `.bsnap` frame encoding).
-    pub fn par_try_map_owned<T, U, E, F>(&self, items: Vec<T>, f: F) -> Result<Vec<U>, E>
-    where
-        T: Send,
-        U: Send,
-        E: Send,
-        F: Fn(T) -> Result<U, E> + Sync,
-    {
-        if items.is_empty() {
-            return Ok(Vec::new());
-        }
-        if items.len() == 1 || self.worker_count <= 1 || is_codec_pool_worker() {
-            let mut out = Vec::with_capacity(items.len());
-            for item in items {
-                out.push(f(item)?);
-            }
-            return Ok(out);
-        }
-
-        let len = items.len();
-        let inputs: Vec<Mutex<Option<T>>> =
-            items.into_iter().map(|v| Mutex::new(Some(v))).collect();
-        let outputs: Vec<Mutex<Option<U>>> = (0..len).map(|_| Mutex::new(None)).collect();
-        let failed = AtomicBool::new(false);
-        let first_err: Mutex<Option<(usize, E)>> = Mutex::new(None);
-        self.dispatch_indices(len, &|idx| {
-            if failed.load(Ordering::Acquire) {
-                return;
-            }
-            let item = inputs[idx]
-                .lock()
-                .take()
-                .expect("each index claimed by at most one worker");
-            match f(item) {
-                Ok(value) => {
-                    *outputs[idx].lock() = Some(value);
-                }
-                Err(err) => {
-                    failed.store(true, Ordering::Release);
-                    record_first_error(&first_err, idx, err);
-                }
-            }
-        });
-
-        if let Some((_, err)) = first_err.into_inner() {
-            return Err(err);
-        }
-        Ok(outputs
-            .into_iter()
-            .map(|slot| {
-                slot.into_inner()
-                    .expect("every par_try_map_owned slot populated on Ok")
-            })
-            .collect())
     }
 
     fn dispatch_indices<F>(&self, len: usize, f: &F)
@@ -455,11 +342,7 @@ impl CodecPool {
                 });
             }
         }
-        if token_count == 1 {
-            self.shared.queue_cv.notify_one();
-        } else {
-            self.shared.queue_cv.notify_all();
-        }
+        self.shared.queue_cv.notify_all();
 
         let panic_payload = {
             let mut st = sync.state.lock();
@@ -500,8 +383,8 @@ fn record_first_error<E>(slot: &Mutex<Option<(usize, E)>>, idx: usize, err: E) {
 }
 
 unsafe fn trampoline<F: Fn(usize) + Sync>(ctx: *const (), idx: usize) {
-    // SAFETY: `ctx` points to a live `F: Sync` on the caller's stack frame, guaranteed valid while
-    // `sync.state.in_flight_workers > 0` and `sync.state.closed == false`.
+    // SAFETY: Caller verified `closed == false` and incremented `in_flight_workers > 0` before
+    // invoking `trampoline`; `BatchDropGuard` keeps `ctx` valid until `in_flight_workers == 0`.
     let f = unsafe { &*ctx.cast::<F>() };
     f(idx);
 }
@@ -543,14 +426,27 @@ fn execute_token(token: WorkToken) {
 
     impl Drop for WorkerFinishGuard<'_> {
         fn drop(&mut self) {
-            let mut st = self.sync.state.lock();
-            st.completed_items += self.done_count;
-            st.in_flight_workers -= 1;
-            if self.panic_payload.is_some() && st.panic.is_none() {
-                st.panic = self.panic_payload.take();
-            }
-            if st.in_flight_workers == 0 && (st.completed_items >= self.sync.len || st.closed) {
-                self.sync.cv.notify_one();
+            let discarded_panic = {
+                let mut st = self.sync.state.lock();
+                st.completed_items += self.done_count;
+                st.in_flight_workers -= 1;
+                let discarded = if self.panic_payload.is_some() {
+                    if st.panic.is_none() {
+                        st.panic = self.panic_payload.take();
+                        None
+                    } else {
+                        self.panic_payload.take()
+                    }
+                } else {
+                    None
+                };
+                if st.in_flight_workers == 0 && (st.completed_items >= self.sync.len || st.closed) {
+                    self.sync.cv.notify_one();
+                }
+                discarded
+            };
+            if let Some(payload) = discarded_panic {
+                let _ = catch_unwind(AssertUnwindSafe(move || drop(payload)));
             }
         }
     }
@@ -567,7 +463,7 @@ fn execute_token(token: WorkToken) {
             break;
         }
         if !sync.panicked.load(Ordering::Acquire) {
-            // SAFETY: `in_flight_workers` was incremented while `st.closed == false`, so the
+            // SAFETY: `in_flight_workers > 0` was incremented while `st.closed == false`, so the
             // caller's stack frame and `token.ctx` remain alive until `guard` drops.
             let res = catch_unwind(AssertUnwindSafe(|| unsafe { (token.run)(token.ctx, idx) }));
             if let Err(payload) = res {
@@ -578,5 +474,69 @@ fn execute_token(token: WorkToken) {
             }
         }
         guard.done_count += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Barrier;
+    use std::time::Duration;
+
+    use super::*;
+
+    #[test]
+    fn isolated_pool_returns_lowest_index_error_even_when_higher_index_fails_first() {
+        let pool = CodecPool::with_workers(4);
+        let higher_failed = AtomicBool::new(false);
+
+        // Index 3 fails immediately, while index 1 waits until index 3 has already failed before
+        // returning its own error; `par_try_map` must still return `Err(1)` deterministically.
+        let res = pool.par_try_map(&[0usize, 1, 2, 3, 4, 5, 6, 7], |&v| {
+            if v == 3 {
+                higher_failed.store(true, Ordering::Release);
+                Err(3usize)
+            } else if v == 1 {
+                let deadline = std::time::Instant::now() + Duration::from_millis(200);
+                while !higher_failed.load(Ordering::Acquire) && std::time::Instant::now() < deadline
+                {
+                    std::thread::yield_now();
+                }
+                Err(1usize)
+            } else {
+                Ok(v * 3)
+            }
+        });
+        assert_eq!(res, Err(1));
+    }
+
+    #[test]
+    fn isolated_pool_propagates_panics_and_remains_healthy() {
+        struct PanicOnDrop;
+        impl Drop for PanicOnDrop {
+            fn drop(&mut self) {
+                if !std::thread::panicking() {
+                    panic!("secondary panic payload drop");
+                }
+            }
+        }
+
+        let pool = CodecPool::with_workers(4);
+        let barrier = Barrier::new(2);
+
+        // Two workers panic simultaneously (exercising discarded secondary panic cleanup).
+        let panic_res = catch_unwind(AssertUnwindSafe(|| {
+            pool.par_for_each(&[0usize, 1], |_| {
+                barrier.wait();
+                std::panic::panic_any(PanicOnDrop);
+            });
+        }));
+        assert!(panic_res.is_err());
+        let _ = catch_unwind(AssertUnwindSafe(move || drop(panic_res)));
+
+        // Pool stays fully operational immediately after worker panics.
+        let recovered = pool
+            .par_try_map(&[10usize, 20, 30, 40], |&v| Ok::<_, ()>(v + 1))
+            .unwrap();
+        assert_eq!(recovered, vec![11, 21, 31, 41]);
     }
 }

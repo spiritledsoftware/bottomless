@@ -189,15 +189,10 @@ fn bottomless_fs_reuses_external_tokio_handle_without_spawning_runtime() {
     );
     let vfs: Arc<dyn Vfs> = local_vfs.clone();
 
-    // 1. Explicit `with_runtime_handle` reuses the caller's Tokio runtime handle directly.
-    let fs = BottomlessFs::with_runtime_handle(
-        vfs.clone(),
-        clock.clone(),
-        MountConfig::new("shared-rt"),
-        caller_rt.handle().clone(),
-    )
-    .unwrap();
-    assert!(fs.uses_shared_runtime());
+    // 1. Explicit `MountConfig::runtime_handle` reuses the caller's multi-thread Tokio runtime.
+    let mut cfg = MountConfig::new("shared-rt");
+    cfg.runtime_handle = Some(caller_rt.handle().clone());
+    let fs = BottomlessFs::new(vfs.clone(), clock.clone(), cfg).unwrap();
     assert_eq!(fs.remote_handle().id(), caller_rt.handle().id());
     assert_eq!(
         local_vfs.hydrator().unwrap().runtime_handle().unwrap().id(),
@@ -273,7 +268,6 @@ fn bottomless_fs_reuses_external_tokio_handle_without_spawning_runtime() {
         drop(fs);
         let ambient_fs =
             BottomlessFs::new(vfs.clone(), clock.clone(), MountConfig::new("ambient-rt")).unwrap();
-        assert!(ambient_fs.uses_shared_runtime());
         assert_eq!(
             ambient_fs.remote_handle().id(),
             tokio::runtime::Handle::current().id()
@@ -281,8 +275,33 @@ fn bottomless_fs_reuses_external_tokio_handle_without_spawning_runtime() {
         drop(ambient_fs);
     });
 
-    // 4. Standalone construction outside any Tokio runtime falls back to an owned runtime.
-    let fallback_fs = BottomlessFs::new(vfs, clock, MountConfig::new("fallback-rt")).unwrap();
-    assert!(!fallback_fs.uses_shared_runtime());
+    // 4. Standalone construction outside any Tokio runtime falls back to a dedicated owned runtime.
+    let fallback_fs =
+        BottomlessFs::new(vfs.clone(), clock.clone(), MountConfig::new("fallback-rt")).unwrap();
     assert_ne!(fallback_fs.remote_handle().id(), caller_rt.handle().id());
+    let fallback_thread = fallback_fs
+        .remote_handle()
+        .block_on(fallback_fs.spawn_remote(async {
+            std::thread::current()
+                .name()
+                .unwrap_or_default()
+                .to_string()
+        }))
+        .unwrap();
+    assert_eq!(fallback_thread, "bottomless-remote");
+
+    // 5. Explicit `CurrentThread` Tokio handle is rejected with `InvalidInput` to prevent deadlocks.
+    let current_rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut bad_cfg = MountConfig::new("bad-current-rt");
+    bad_cfg.runtime_handle = Some(current_rt.handle().clone());
+    let err = BottomlessFs::new(vfs, clock, bad_cfg).unwrap_err();
+    match err {
+        bottomless_fuse::error::MountError::Runtime(io_err) => {
+            assert_eq!(io_err.kind(), std::io::ErrorKind::InvalidInput);
+        }
+        other => panic!("expected MountError::Runtime(InvalidInput), got {other:?}"),
+    }
 }

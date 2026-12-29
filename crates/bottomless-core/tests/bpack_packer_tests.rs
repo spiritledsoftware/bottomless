@@ -10,7 +10,7 @@ use bottomless_core::bpack::{
 };
 use bottomless_core::chunker::CHUNK_MAX_BYTES;
 use bottomless_core::clock::{Clock, ManualClock};
-use bottomless_core::codec_pool::{CodecPool, MAX_CODEC_POOL_WORKERS, codec_pool};
+use bottomless_core::codec_pool::{MAX_CODEC_POOL_WORKERS, codec_pool};
 use bottomless_core::crypto::{AEAD_NONCE_LEN, MasterKey, VolumeId, VolumeKeys};
 use bottomless_core::db::{
     STORAGE_KIND_CHUNKS, init_local_db, init_meta_db, open_local_db, open_meta_db,
@@ -985,7 +985,7 @@ fn persistent_codec_pool_bounded_workers_recursive_and_concurrent_pack_encode_de
     let nested = pool
         .par_try_map(&outer, |&x| -> Result<usize, &'static str> {
             let inner: Vec<usize> = (0..4).map(|j| x * 10 + j).collect();
-            let mapped = pool.par_map(&inner, |&v| v * 2);
+            let mapped = pool.par_try_map(&inner, |&v| Ok::<_, &'static str>(v * 2))?;
             Ok(mapped.into_iter().sum())
         })
         .unwrap();
@@ -1090,24 +1090,6 @@ fn persistent_codec_pool_bounded_workers_recursive_and_concurrent_pack_encode_de
     for handle in callers {
         handle.join().unwrap();
     }
-
-    // 4. Isolated pool propagates panics and deterministic lowest-index errors without wedging.
-    let isolated = CodecPool::with_workers(4);
-    let err_res = isolated.par_try_map(&[0usize, 1, 2, 3, 4, 5, 6, 7], |&v| {
-        if v == 2 || v == 5 { Err(v) } else { Ok(v * 3) }
-    });
-    assert_eq!(err_res, Err(2));
-
-    let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        isolated.par_for_each(&[0usize, 1, 2, 3], |&v| {
-            assert_ne!(v, 1, "intentional worker panic");
-        });
-    }));
-    assert!(panic_res.is_err());
-
-    // Pool remains usable immediately after a worker panic.
-    let recovered = isolated.par_map(&[10usize, 20, 30, 40], |&v| v + 1);
-    assert_eq!(recovered, vec![11, 21, 31, 41]);
 }
 
 #[tokio::test]

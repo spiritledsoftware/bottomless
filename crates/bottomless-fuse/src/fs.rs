@@ -277,10 +277,6 @@ impl RemoteRuntime {
                 .handle(),
         }
     }
-
-    fn is_shared(&self) -> bool {
-        matches!(self, Self::Shared(_))
-    }
 }
 
 impl Drop for RemoteRuntime {
@@ -340,15 +336,22 @@ impl std::fmt::Debug for BottomlessFs {
 }
 
 impl BottomlessFs {
-    /// Create a new [`BottomlessFs`], reusing `config.runtime_handle` (or an ambient multi-thread
-    /// Tokio runtime via `Handle::try_current()`) and only building a fallback dedicated Tokio
-    /// runtime when no outer multi-thread runtime is available.
+    /// Create a new [`BottomlessFs`], reusing `config.runtime_handle` (must be a multi-threaded
+    /// Tokio runtime) or an ambient multi-thread Tokio runtime via `Handle::try_current()`, and
+    /// only building a fallback dedicated Tokio runtime when no outer multi-thread runtime is
+    /// available.
     pub fn new(
         vfs: Arc<dyn Vfs>,
         clock: Arc<dyn Clock>,
         config: MountConfig,
     ) -> Result<Self, MountError> {
         let remote_rt = if let Some(handle) = config.runtime_handle.clone() {
+            if handle.runtime_flavor() != tokio::runtime::RuntimeFlavor::MultiThread {
+                return Err(MountError::Runtime(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "MountConfig::runtime_handle requires a multi-threaded Tokio runtime",
+                )));
+            }
             RemoteRuntime::shared(handle)
         } else if let Ok(handle) = tokio::runtime::Handle::try_current()
             && handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
@@ -403,26 +406,9 @@ impl BottomlessFs {
         })
     }
 
-    /// Create a new [`BottomlessFs`] explicitly reusing the caller's Tokio runtime [`Handle`].
-    pub fn with_runtime_handle(
-        vfs: Arc<dyn Vfs>,
-        clock: Arc<dyn Clock>,
-        mut config: MountConfig,
-        runtime_handle: tokio::runtime::Handle,
-    ) -> Result<Self, MountError> {
-        config.runtime_handle = Some(runtime_handle);
-        Self::new(vfs, clock, config)
-    }
-
     /// Handle to the shared (or fallback dedicated) Tokio runtime used for remote operations.
     pub fn remote_handle(&self) -> &tokio::runtime::Handle {
         self.remote_rt.handle()
-    }
-
-    /// Returns `true` if this [`BottomlessFs`] is reusing a caller-owned Tokio runtime handle
-    /// rather than owning a dedicated fallback runtime.
-    pub fn uses_shared_runtime(&self) -> bool {
-        self.remote_rt.is_shared()
     }
 
     /// Spawn a non-blocking remote operation onto the Tokio runtime handle.
