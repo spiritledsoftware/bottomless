@@ -361,9 +361,7 @@ pub fn compress_chunk_payload(plaintext: &[u8]) -> Result<(Vec<u8>, u8), BpackEr
 }
 
 type CompressedItem<'a> = (Cow<'a, [u8]>, u8);
-type CompressGroupResult<'a> = Result<Vec<CompressedItem<'a>>, BpackError>;
 type EncodeWorkGroup<'a> = (&'a [PackChunkEntry], &'a [CompressedItem<'a>], &'a mut [u8]);
-type DecodeGroupResult = Result<Vec<(ChunkId, Vec<u8>)>, BpackError>;
 
 #[inline]
 #[allow(clippy::too_many_arguments)]
@@ -426,39 +424,14 @@ pub fn encode_pack(
         payload_raw_bytes = payload_raw_bytes.saturating_add(data.len() as u64);
     }
 
-    let worker_count = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-        .min(chunks.len())
-        .min(8);
+    let pool = crate::codec_pool::codec_pool();
+    let worker_count = pool.worker_count().min(chunks.len());
     let use_parallel = worker_count >= 2 && payload_raw_bytes >= 256 * 1024;
 
-    // Stage 1: Compress all chunks (reusing thread-local Zstd contexts, zero-copy when incompressible).
+    // Stage 1: Compress all chunks on the persistent codec pool (reusing worker thread-local Zstd
+    // contexts, zero-copy when incompressible).
     let compressed_items: Vec<CompressedItem<'_>> = if use_parallel {
-        let chunk_group_size = chunks.len().div_ceil(worker_count);
-        let results: Vec<CompressGroupResult<'_>> = std::thread::scope(|s| {
-            let handles: Vec<_> = chunks
-                .chunks(chunk_group_size)
-                .map(|slice| {
-                    s.spawn(move || {
-                        let mut local = Vec::with_capacity(slice.len());
-                        for &(_, plaintext) in slice {
-                            local.push(compress_chunk_cow(plaintext)?);
-                        }
-                        Ok(local)
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|h| h.join().expect("bpack compress worker panicked"))
-                .collect()
-        });
-        let mut flat = Vec::with_capacity(chunks.len());
-        for group in results {
-            flat.extend(group?);
-        }
-        flat
+        pool.par_try_map(chunks, |&(_, plaintext)| compress_chunk_cow(plaintext))?
     } else {
         let mut flat = Vec::with_capacity(chunks.len());
         for &(_, plaintext) in chunks {
@@ -521,39 +494,25 @@ pub fn encode_pack(
         }
         debug_assert!(rem_slice.is_empty());
 
-        let results: Vec<Result<(), BpackError>> = std::thread::scope(|s| {
-            let cipher_ref = &cipher;
-            let handles: Vec<_> = work_groups
-                .into_iter()
-                .map(|(g_entries, g_payloads, g_buf)| {
-                    s.spawn(move || {
-                        let mut pos = 0usize;
-                        for (entry, (payload, _)) in g_entries.iter().zip(g_payloads) {
-                            let len = entry.pack_enc_len as usize;
-                            encode_chunk_record_into(
-                                cipher_ref,
-                                pack_id,
-                                entry.chunk_id,
-                                entry.pack_offset,
-                                entry.raw_len,
-                                entry.compression,
-                                payload.as_ref(),
-                                &mut g_buf[pos..pos + len],
-                            )?;
-                            pos += len;
-                        }
-                        Ok(())
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|h| h.join().expect("bpack encrypt worker panicked"))
-                .collect()
-        });
-        for r in results {
-            r?;
-        }
+        let cipher_ref = &cipher;
+        pool.par_try_for_each_owned(work_groups, |(g_entries, g_payloads, g_buf)| {
+            let mut pos = 0usize;
+            for (entry, (payload, _)) in g_entries.iter().zip(g_payloads) {
+                let len = entry.pack_enc_len as usize;
+                encode_chunk_record_into(
+                    cipher_ref,
+                    pack_id,
+                    entry.chunk_id,
+                    entry.pack_offset,
+                    entry.raw_len,
+                    entry.compression,
+                    payload.as_ref(),
+                    &mut g_buf[pos..pos + len],
+                )?;
+                pos += len;
+            }
+            Ok(())
+        })?;
     } else {
         let mut pos = 0usize;
         for (entry, (payload, _)) in entries.iter().zip(&compressed_items) {
@@ -733,11 +692,8 @@ pub fn decode_chunk_records_parallel(
         return Ok(Vec::new());
     }
     let cipher = XChaCha20Poly1305::new(keys.pack_enc_key().into());
-    let worker_count = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-        .min(records.len())
-        .min(8);
+    let pool = crate::codec_pool::codec_pool();
+    let worker_count = pool.worker_count().min(records.len());
     let total_bytes: usize = records.iter().map(|(_, _, r)| r.len()).sum();
 
     if worker_count < 2 || total_bytes < 128 * 1024 {
@@ -750,40 +706,12 @@ pub fn decode_chunk_records_parallel(
         return Ok(out);
     }
 
-    let group_size = records.len().div_ceil(worker_count);
-    let results: Vec<DecodeGroupResult> = std::thread::scope(|s| {
-        let cipher_ref = &cipher;
-        let handles: Vec<_> = records
-            .chunks(group_size)
-            .map(|slice| {
-                s.spawn(move || {
-                    let mut local = Vec::with_capacity(slice.len());
-                    for &(cid, pack_offset, rec) in slice {
-                        let plain = decode_chunk_record_with_cipher(
-                            keys,
-                            cipher_ref,
-                            pack_id,
-                            cid,
-                            pack_offset,
-                            rec,
-                        )?;
-                        local.push((cid, plain));
-                    }
-                    Ok(local)
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|h| h.join().expect("bpack decode worker panicked"))
-            .collect()
-    });
-
-    let mut out = Vec::with_capacity(records.len());
-    for group in results {
-        out.extend(group?);
-    }
-    Ok(out)
+    let cipher_ref = &cipher;
+    pool.par_try_map(records, |&(cid, pack_offset, rec)| {
+        let plain =
+            decode_chunk_record_with_cipher(keys, cipher_ref, pack_id, cid, pack_offset, rec)?;
+        Ok((cid, plain))
+    })
 }
 
 /// Verify and decode a `.bpack` header, trailer, and encrypted footer index.

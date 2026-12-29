@@ -134,3 +134,174 @@ fn clear_killpriv_strips_suid_sgid_and_security_capability() {
     fs.clear_killpriv(attr.inode).unwrap();
     vfs.release(opened.fh).unwrap();
 }
+
+#[test]
+fn bottomless_fs_reuses_external_tokio_handle_without_spawning_runtime() {
+    use bottomless_core::clock::ManualClock;
+    use bottomless_core::crypto::{MasterKey, VolumeId, VolumeKeys};
+    use bottomless_core::db::{init_local_db, init_meta_db};
+    use bottomless_core::local_vfs::DEFAULT_SEAL_DEBOUNCE_NS;
+    use bottomless_core::packer::{Packer, PackerConfig};
+    use bottomless_core::remote::RemoteStore;
+    use bottomless_core::space_manager::SpaceManagerConfig;
+    use bottomless_core::vfs::ReadOutcome;
+
+    let caller_rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_name("caller-shared-rt")
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let tmp = tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(10_000_000_000));
+    let remote: Arc<dyn RemoteStore> = Arc::new(OpenDalRemoteStore::in_memory().unwrap());
+    let vol_id = VolumeId::new_v4();
+    let keys = VolumeKeys::derive(&MasterKey::generate(), &vol_id);
+    init_meta_db(
+        &tmp.path().join("meta.db"),
+        vol_id,
+        CasePolicy::Sensitive,
+        10_000_000_000,
+        true,
+    )
+    .unwrap();
+    init_local_db(
+        &tmp.path().join("local.db"),
+        *VolumeId::new_v4().as_uuid(),
+        10_000_000_000,
+    )
+    .unwrap();
+
+    let local_vfs = Arc::new(
+        LocalVfs::open_with_runtime(
+            tmp.path(),
+            keys,
+            clock.clone(),
+            DEFAULT_SEAL_DEBOUNCE_NS,
+            remote.clone(),
+            SpaceManagerConfig {
+                host_free_bytes_override: Some(Arc::new(|| 100 * 1024 * 1024 * 1024)),
+                ..SpaceManagerConfig::default()
+            },
+        )
+        .unwrap(),
+    );
+    let vfs: Arc<dyn Vfs> = local_vfs.clone();
+
+    // 1. Explicit `MountConfig::runtime_handle` reuses the caller's multi-thread Tokio runtime.
+    let mut cfg = MountConfig::new("shared-rt");
+    cfg.runtime_handle = Some(caller_rt.handle().clone());
+    let fs = BottomlessFs::new(vfs.clone(), clock.clone(), cfg).unwrap();
+    assert_eq!(fs.remote_handle().id(), caller_rt.handle().id());
+    assert_eq!(
+        local_vfs.hydrator().unwrap().runtime_handle().unwrap().id(),
+        caller_rt.handle().id()
+    );
+
+    // Verify `spawn_remote` executes on the caller's runtime worker threads.
+    let (ran_rt_id, thread_name) = caller_rt
+        .block_on(fs.spawn_remote(async {
+            (
+                tokio::runtime::Handle::current().id(),
+                std::thread::current()
+                    .name()
+                    .unwrap_or_default()
+                    .to_string(),
+            )
+        }))
+        .unwrap();
+    assert_eq!(ran_rt_id, caller_rt.handle().id());
+    assert_eq!(thread_name, "caller-shared-rt");
+
+    // 2. End-to-end cold Hydrate read dispatched via `BottomlessFs::spawn_remote` on the shared
+    //    runtime returns bit-exact plaintext after Local Cache eviction.
+    let payload = vec![0x5Au8; 96 * 1024];
+    let (attr, open) = local_vfs
+        .create(
+            ROOT_INODE,
+            b"hydrated.bin",
+            0o644,
+            OpenFlags::READ.union(OpenFlags::WRITE),
+            PrincipalId { uid: 0, gid: 0 },
+        )
+        .unwrap();
+    local_vfs.write(open.fh, 0, &payload).unwrap();
+    local_vfs.release(open.fh).unwrap();
+    local_vfs.seal_all_now().unwrap();
+
+    caller_rt.block_on(async {
+        let packer = Packer::new(
+            local_vfs.clone(),
+            remote.clone(),
+            PackerConfig {
+                host_free_bytes_override: Some(Arc::new(|| 100 * 1024 * 1024 * 1024)),
+                ..PackerConfig::default()
+            },
+        );
+        let summary = packer.flush().await.unwrap();
+        assert_eq!(summary.packs_uploaded, 1);
+    });
+    local_vfs.evictor().unwrap().evict_to_target(0).unwrap();
+
+    let read_open = vfs.open(attr.inode, OpenFlags::READ).unwrap();
+    let payload_len = payload.len() as u32;
+    let missing = match vfs.try_read_inline(read_open.fh, 0, payload_len).unwrap() {
+        ReadOutcome::NeedsHydrate(chunks) => chunks,
+        ReadOutcome::Ready(_) => panic!("expected cold read after eviction"),
+    };
+    let vfs_for_cold = vfs.clone();
+    let hydrated = caller_rt
+        .block_on(fs.spawn_remote(async move {
+            vfs_for_cold
+                .read_cold_async(read_open.fh, 0, payload_len, missing)
+                .await
+        }))
+        .unwrap()
+        .unwrap();
+    assert_eq!(hydrated, payload);
+    vfs.release(read_open.fh).unwrap();
+
+    // 3. Dropping a shared-handle `BottomlessFs` inside the caller runtime must neither panic nor
+    //    shut down the caller runtime; ambient multi-thread runtime is also auto-reused.
+    caller_rt.block_on(async {
+        drop(fs);
+        let ambient_fs =
+            BottomlessFs::new(vfs.clone(), clock.clone(), MountConfig::new("ambient-rt")).unwrap();
+        assert_eq!(
+            ambient_fs.remote_handle().id(),
+            tokio::runtime::Handle::current().id()
+        );
+        drop(ambient_fs);
+    });
+
+    // 4. Standalone construction outside any Tokio runtime falls back to a dedicated owned runtime.
+    let fallback_fs =
+        BottomlessFs::new(vfs.clone(), clock.clone(), MountConfig::new("fallback-rt")).unwrap();
+    assert_ne!(fallback_fs.remote_handle().id(), caller_rt.handle().id());
+    let fallback_thread = fallback_fs
+        .remote_handle()
+        .block_on(fallback_fs.spawn_remote(async {
+            std::thread::current()
+                .name()
+                .unwrap_or_default()
+                .to_string()
+        }))
+        .unwrap();
+    assert_eq!(fallback_thread, "bottomless-remote");
+
+    // 5. Explicit `CurrentThread` Tokio handle is rejected with `InvalidInput` to prevent deadlocks.
+    let current_rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut bad_cfg = MountConfig::new("bad-current-rt");
+    bad_cfg.runtime_handle = Some(current_rt.handle().clone());
+    let err = BottomlessFs::new(vfs, clock, bad_cfg).unwrap_err();
+    match err {
+        bottomless_fuse::error::MountError::Runtime(io_err) => {
+            assert_eq!(io_err.kind(), std::io::ErrorKind::InvalidInput);
+        }
+        other => panic!("expected MountError::Runtime(InvalidInput), got {other:?}"),
+    }
+}

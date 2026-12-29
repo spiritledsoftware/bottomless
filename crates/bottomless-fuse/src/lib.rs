@@ -50,7 +50,13 @@ pub struct MountConfig {
     pub fenced_flag: Option<Arc<AtomicBool>>,
     /// Optional explicit FUSE worker thread count (defaults to `available_parallelism().clamp(4, 16)`).
     pub worker_threads: Option<usize>,
-    /// Worker thread count for the dedicated Tokio `remote_rt` (clamped to `2..=8`).
+    /// Optional caller-owned Tokio runtime handle reused for async cold `Hydrate` reads and
+    /// contended blocking lock operations (`CS-08`). When `None`, `BottomlessFs` reuses an
+    /// ambient multi-thread Tokio runtime if present, falling back to a dedicated Tokio runtime
+    /// sized by `remote_worker_threads`.
+    pub runtime_handle: Option<tokio::runtime::Handle>,
+    /// Worker thread count for the fallback dedicated Tokio `remote_rt` (clamped to `2..=8`),
+    /// used only when no caller or ambient multi-thread runtime handle is available.
     pub remote_worker_threads: usize,
     /// Entry cache TTL (defaults to `60s`).
     pub entry_ttl: Duration,
@@ -72,6 +78,7 @@ impl MountConfig {
             read_only: false,
             fenced_flag: None,
             worker_threads: None,
+            runtime_handle: None,
             remote_worker_threads: default_remote_threads,
             entry_ttl: DEFAULT_TTL,
             attr_ttl: DEFAULT_TTL,

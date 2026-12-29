@@ -248,25 +248,42 @@ impl SpaceBudget {
     }
 }
 
-/// Owned Tokio runtime wrapper that avoids panicking if dropped inside an async context
-/// (for example when `mount_volume` fails inside an `async fn` and drops `BottomlessFs`).
-struct RemoteRuntime(Option<tokio::runtime::Runtime>);
+/// Tokio runtime backing async cold `Hydrate` reads and contended blocking locks.
+///
+/// Reuses an externally owned [`tokio::runtime::Handle`] when provided (or when constructed inside
+/// a multi-thread Tokio runtime) to avoid spawning a duplicate runtime (`CS-08`). Falls back to a
+/// dedicated owned [`tokio::runtime::Runtime`] for standalone/test callers without an outer
+/// runtime, shutting down safely if dropped inside an async context.
+enum RemoteRuntime {
+    Shared(tokio::runtime::Handle),
+    Owned(Option<tokio::runtime::Runtime>),
+}
 
 impl RemoteRuntime {
-    fn new(rt: tokio::runtime::Runtime) -> Self {
-        Self(Some(rt))
+    fn shared(handle: tokio::runtime::Handle) -> Self {
+        Self::Shared(handle)
     }
 
-    fn as_runtime(&self) -> &tokio::runtime::Runtime {
-        self.0
-            .as_ref()
-            .expect("RemoteRuntime is always populated until Drop")
+    fn owned(rt: tokio::runtime::Runtime) -> Self {
+        Self::Owned(Some(rt))
+    }
+
+    fn handle(&self) -> &tokio::runtime::Handle {
+        match self {
+            Self::Shared(handle) => handle,
+            Self::Owned(rt) => rt
+                .as_ref()
+                .expect("RemoteRuntime::Owned is always populated until Drop")
+                .handle(),
+        }
     }
 }
 
 impl Drop for RemoteRuntime {
     fn drop(&mut self) {
-        if let Some(rt) = self.0.take() {
+        if let Self::Owned(slot) = self
+            && let Some(rt) = slot.take()
+        {
             if tokio::runtime::Handle::try_current().is_ok() {
                 rt.shutdown_background();
             } else {
@@ -279,9 +296,9 @@ impl Drop for RemoteRuntime {
 /// FUSE filesystem adapter mapping decoded FUSE requests onto [`Vfs`].
 ///
 /// Inline local operations run directly on our OS worker pool (`SessionConfig::n_threads`),
-/// while [`BottomlessFs::spawn_remote`] provides a dedicated Tokio `remote_rt` (`2..=8` threads)
-/// accepting moved `Send + 'static` `Reply*` handles for non-blocking remote `Hydrate` reads and
-/// contended blocking lock acquisitions.
+/// while [`BottomlessFs::spawn_remote`] dispatches non-blocking remote `Hydrate` reads and
+/// contended blocking lock acquisitions onto the shared (or fallback dedicated) Tokio runtime
+/// handle with moved `Send + 'static` `Reply*` handles.
 pub struct BottomlessFs {
     vfs: Arc<dyn Vfs>,
     clock: Arc<dyn Clock>,
@@ -319,19 +336,37 @@ impl std::fmt::Debug for BottomlessFs {
 }
 
 impl BottomlessFs {
-    /// Create a new [`BottomlessFs`] with a dedicated Tokio `remote_rt`.
+    /// Create a new [`BottomlessFs`], reusing `config.runtime_handle` (must be a multi-threaded
+    /// Tokio runtime) or an ambient multi-thread Tokio runtime via `Handle::try_current()`, and
+    /// only building a fallback dedicated Tokio runtime when no outer multi-thread runtime is
+    /// available.
     pub fn new(
         vfs: Arc<dyn Vfs>,
         clock: Arc<dyn Clock>,
         config: MountConfig,
     ) -> Result<Self, MountError> {
-        let remote_threads = config.remote_worker_threads.clamp(2, 8);
-        let remote_rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(remote_threads)
-            .thread_name("bottomless-remote")
-            .enable_all()
-            .build()
-            .map_err(MountError::Runtime)?;
+        let remote_rt = if let Some(handle) = config.runtime_handle.clone() {
+            if handle.runtime_flavor() != tokio::runtime::RuntimeFlavor::MultiThread {
+                return Err(MountError::Runtime(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "MountConfig::runtime_handle requires a multi-threaded Tokio runtime",
+                )));
+            }
+            RemoteRuntime::shared(handle)
+        } else if let Ok(handle) = tokio::runtime::Handle::try_current()
+            && handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+        {
+            RemoteRuntime::shared(handle)
+        } else {
+            let remote_threads = config.remote_worker_threads.clamp(2, 8);
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(remote_threads)
+                .thread_name("bottomless-remote")
+                .enable_all()
+                .build()
+                .map_err(MountError::Runtime)?;
+            RemoteRuntime::owned(rt)
+        };
 
         let space_budget = match config.space_budget {
             Some(budget) => budget,
@@ -348,14 +383,15 @@ impl BottomlessFs {
             .write()
             .insert(ROOT_INODE, ROOT_INODE);
 
-        // Wire `remote_rt`'s persistent handle into `Vfs` so inline cached/hydrated reads on
-        // FUSE worker threads can still spawn background sequential prefetch onto `remote_rt`.
+        // Wire the persistent Tokio handle into `Vfs` so inline cached/hydrated reads on FUSE
+        // worker threads can still spawn background sequential prefetch without spawning another
+        // runtime.
         vfs.attach_remote_runtime(remote_rt.handle().clone());
 
         Ok(Self {
             vfs,
             clock,
-            remote_rt: RemoteRuntime::new(remote_rt),
+            remote_rt,
             write_gen_tracker: WriteGenTracker::new(),
             mtime_locks: std::array::from_fn(|_| Mutex::new(())),
             parent_map,
@@ -370,18 +406,18 @@ impl BottomlessFs {
         })
     }
 
-    /// Reference to the dedicated Tokio `remote_rt`.
-    pub fn remote_runtime(&self) -> &tokio::runtime::Runtime {
-        self.remote_rt.as_runtime()
+    /// Handle to the shared (or fallback dedicated) Tokio runtime used for remote operations.
+    pub fn remote_handle(&self) -> &tokio::runtime::Handle {
+        self.remote_rt.handle()
     }
 
-    /// Spawn a non-blocking remote operation onto the dedicated Tokio `remote_rt`.
+    /// Spawn a non-blocking remote operation onto the Tokio runtime handle.
     pub fn spawn_remote<F>(&self, fut: F) -> tokio::task::JoinHandle<F::Output>
     where
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
-        self.remote_rt.as_runtime().spawn(fut)
+        self.remote_rt.handle().spawn(fut)
     }
 
     /// Toggle writeback-cache mode (set automatically during `FUSE_INIT` on Linux;
@@ -1230,7 +1266,7 @@ impl FuseHandler for BottomlessFs {
                         kind,
                         non_blocking: false,
                     };
-                    self.remote_rt.as_runtime().spawn_blocking(move || {
+                    self.remote_rt.handle().spawn_blocking(move || {
                         match vfs.flock(fh, blocking_op) {
                             Ok(()) => reply.ok(),
                             Err(err) => reply.error(vfs_error_to_errno(&err)),
@@ -1262,7 +1298,7 @@ impl FuseHandler for BottomlessFs {
             Ok(()) => reply.ok(),
             Err(VfsError::WouldBlock) if sleep => {
                 let vfs = self.vfs.clone();
-                self.remote_rt.as_runtime().spawn_blocking(move || {
+                self.remote_rt.handle().spawn_blocking(move || {
                     match vfs.setlk(inode, owner, range, true) {
                         Ok(()) => reply.ok(),
                         Err(err) => reply.error(vfs_error_to_errno(&err)),
