@@ -43,7 +43,7 @@ opendal-http-transport-reqwest = "0.60.0"
 parking_lot = "0.13"
 rand = "0.10"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "charset"] }
-rusqlite = { version = "0.44", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled", "hooks"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "logging"] }
 rustls-platform-verifier = "0.7"
 serde = { version = "1.0", features = ["derive"] }

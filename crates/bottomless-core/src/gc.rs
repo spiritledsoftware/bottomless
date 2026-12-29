@@ -35,16 +35,17 @@ use crate::circuit_breaker::{BreakerState, CircuitBreaker};
 use crate::crypto::{ChunkId, VolumeId, VolumeKeys};
 use crate::hydrate::plan_coalesced_runs;
 use crate::lease::{LeaseError, LeaseManager, list_verified_leases};
+use crate::local_cache::{CachedSnapshotPackEntry, LocalCache};
 use crate::local_vfs::LocalVfs;
 use crate::meta_store::{
     ChunkLocation, GcCutoverRequest, GcNewPackMeta, PACK_STATE_ACTIVE, PACK_STATE_DRAINING_GRACE,
-    PackRow,
+    PackRow, collect_referenced_pack_ids_from_conn,
 };
 use crate::remote::{RemoteError, RemoteLane, RemoteStore, with_remote_lane};
 use crate::replicator::{
     Replicator, ReplicatorError, SnapshotManifest, bwal_dir_prefix, bwal_remote_path, decode_bsnap,
-    decode_bwal, parse_bwal_seq, parse_snapshot_data_gen, parse_snapshot_manifest_gen,
-    snapshot_data_path, snapshot_manifest_path, snapshots_prefix,
+    decode_bwal, decode_bwal_header, parse_bwal_seq, parse_snapshot_data_gen,
+    parse_snapshot_manifest_gen, snapshot_data_path, snapshot_manifest_path, snapshots_prefix,
 };
 use crate::vfs::VfsError;
 
@@ -1148,16 +1149,18 @@ impl PackGc {
         let volume_id = self.vfs.meta_store().volume_id();
         let keys = self.vfs.keys().clone();
 
-        let scratch_root = self.vfs.local_cache().data_dir().join("tmp");
+        let local_cache = self.vfs.local_cache().clone();
+        let scratch_root = local_cache.data_dir().join("tmp");
         let retained =
             list_retained_snapshots(self.remote.as_ref(), volume_id, &keys, local_epoch).await?;
+        prune_obsolete_snapshot_pack_cache(&local_cache, &retained).await;
 
         let current_epoch_snaps: Vec<&RetainedSnapshot> = retained
             .iter()
             .filter(|s| s.epoch == local_epoch && s.holder_id == local_holder)
             .collect();
 
-        // Cache of hydrated referenced `PackId`s for every older-epoch / other-holder retained
+        // Cache of resolved referenced `PackId`s for every older-epoch / other-holder retained
         // snapshot so each is inspected at most once (without trusting cross-host wall clocks).
         let mut older_snap_packs_cache: HashMap<(u64, Uuid, u64), HashSet<PackId>> = HashMap::new();
 
@@ -1191,6 +1194,7 @@ impl PackGc {
                 {
                     let pack_ids = collect_snapshot_referenced_packs(
                         self.remote.as_ref(),
+                        &local_cache,
                         volume_id,
                         &keys,
                         snap,
@@ -1315,13 +1319,16 @@ impl PackGc {
             return Ok(());
         }
 
-        let scratch_root = self.vfs.local_cache().data_dir().join("tmp");
+        let local_cache = self.vfs.local_cache().clone();
+        let scratch_root = local_cache.data_dir().join("tmp");
         let mut snap_referenced: HashSet<PackId> = HashSet::new();
         let retained =
             list_retained_snapshots(self.remote.as_ref(), volume_id, &keys, local_epoch).await?;
+        prune_obsolete_snapshot_pack_cache(&local_cache, &retained).await;
         for snap in &retained {
             let snap_packs = collect_snapshot_referenced_packs(
                 self.remote.as_ref(),
+                &local_cache,
                 volume_id,
                 &keys,
                 snap,
@@ -1422,38 +1429,260 @@ async fn list_retained_snapshots(
     .await
 }
 
-/// Hydrate a retained `.bsnap` into a `0700` scratch directory under `<data_dir>/tmp/`,
-/// collect all `pack_id`s from its `packs` and `chunks` tables, replay all contiguous `.bwal`s
-/// for that generation (strictly verifying sequence, frame, and WAL salt continuity), and collect
-/// any newly added `pack_id`s as well. Any corruption, decryption, or continuity error aborts
-/// conservatively. All scratch filesystem I/O runs inside `tokio::task::spawn_blocking`.
+async fn prune_obsolete_snapshot_pack_cache(
+    local_cache: &Arc<LocalCache>,
+    retained: &[RetainedSnapshot],
+) {
+    let live_keys: Vec<(u64, Uuid, u64, String)> = retained
+        .iter()
+        .map(|s| {
+            (
+                s.epoch,
+                s.holder_id,
+                s.snap_gen,
+                s.manifest.bsnap_blake3_hex.clone(),
+            )
+        })
+        .collect();
+    let lc = Arc::clone(local_cache);
+    let _ = tokio::task::spawn_blocking(move || lc.prune_retained_snapshot_packs(&live_keys)).await;
+}
+
+/// Collect all `PackId`s referenced by a retained snapshot and its contiguous `.bwal` chain.
+///
+/// Fast path (`OPT-17`): consults immutable cached entries in `local.db` keyed by
+/// `(epoch, holder_id, snap_gen, bwal_seq)` (bound to the authenticated `bsnap_blake3_hex`),
+/// reads AEAD-authenticated `SnapshotManifest::referenced_pack_ids` without downloading `.bsnap`,
+/// and decodes only uncached `.bwal` v2 objects via `decode_bwal_header` (verifying AEAD +
+/// sequence/frame/salt continuity) before persisting immutable results into `local.db`.
+///
+/// Legacy fallback: if the manifest lacks `referenced_pack_ids` (and `bwal_seq == 0` is uncached)
+/// OR any uncached `.bwal` is legacy v1 (`referenced_pack_ids == None`), conservatively downloads
+/// and replays `.bsnap` + contiguous `.bwal`s in a `0700` scratch directory under `<data_dir>/tmp/`
+/// and caches the resulting immutable per-object `PackId`s in `local.db`. Any corruption,
+/// authentication failure, sequence gap, or continuity mismatch aborts conservatively.
 async fn collect_snapshot_referenced_packs(
     remote: &dyn RemoteStore,
+    local_cache: &Arc<LocalCache>,
     volume_id: VolumeId,
     keys: &VolumeKeys,
     snap: &RetainedSnapshot,
     scratch_root: &Path,
 ) -> Result<HashSet<PackId>, GcError> {
-    let scratch_dir = scratch_root.join(format!("gc-snap-{}", Uuid::new_v4()));
-    let result =
-        collect_snapshot_referenced_packs_inner(remote, volume_id, keys, snap, &scratch_dir).await;
+    // 1. List and verify strict `.bwal` sequence contiguity (`1..=N`) up front.
+    let wal_prefix = bwal_dir_prefix(snap.epoch, snap.holder_id, snap.snap_gen);
+    let wal_paths = match with_remote_lane(RemoteLane::Background, remote.list(&wal_prefix)).await {
+        Ok(p) => p,
+        Err(RemoteError::NotFound(_)) => Vec::new(),
+        Err(e) => return Err(GcError::Remote(e)),
+    };
 
-    let cleanup_dir = scratch_dir;
-    let _ = tokio::task::spawn_blocking(move || {
-        let _ = fs::remove_dir_all(&cleanup_dir);
+    let mut seq_to_path: BTreeMap<u64, String> = BTreeMap::new();
+    for p in wal_paths {
+        if let Some(seq) = parse_bwal_seq(snap.epoch, snap.holder_id, snap.snap_gen, &p) {
+            seq_to_path.insert(
+                seq,
+                bwal_remote_path(snap.epoch, snap.holder_id, snap.snap_gen, seq),
+            );
+        }
+    }
+
+    let mut contiguous_bwals: Vec<(u64, String)> = Vec::with_capacity(seq_to_path.len());
+    for (expected_seq, (seq, path)) in (1u64..).zip(seq_to_path) {
+        if seq != expected_seq {
+            return Err(GcError::RetainedSnapshotError(format!(
+                "retained .bwal sequence gap for snapshot gen {}: expected seq {expected_seq}, found {seq}",
+                snap.snap_gen
+            )));
+        }
+        contiguous_bwals.push((seq, path));
+    }
+
+    // 2. Load any previously verified immutable entries from `local.db`.
+    let lc = Arc::clone(local_cache);
+    let epoch = snap.epoch;
+    let holder_id = snap.holder_id;
+    let snap_gen = snap.snap_gen;
+    let bsnap_digest = snap.manifest.bsnap_blake3_hex.clone();
+    let cached = tokio::task::spawn_blocking(move || {
+        lc.load_retained_snapshot_packs(epoch, holder_id, snap_gen, &bsnap_digest)
     })
-    .await;
+    .await
+    .map_err(|e| {
+        GcError::Vfs(VfsError::Io(format!(
+            "load_retained_snapshot_packs join error: {e}"
+        )))
+    })??;
 
-    result
+    // 3. Try the zero-replay authenticated fast path before touching `.bsnap`.
+    let mut newly_cached: Vec<CachedSnapshotPackEntry> = Vec::new();
+    let mut fast_pack_ids: HashSet<PackId> = HashSet::new();
+    let mut needs_full_replay = false;
+    let mut initial_page_size: Option<u32> = None;
+
+    if let Some(base_entry) = cached.get(&0)
+        && is_valid_sqlite_page_size(base_entry.page_size)
+    {
+        initial_page_size = Some(base_entry.page_size);
+    }
+
+    if let Some(ref manifest_pack_ids) = snap.manifest.referenced_pack_ids {
+        fast_pack_ids.extend(manifest_pack_ids.iter().copied());
+        if !cached.contains_key(&0) {
+            newly_cached.push(CachedSnapshotPackEntry {
+                bwal_seq: 0,
+                page_size: 0,
+                first_frame: 0,
+                last_frame: 0,
+                wal_salt1: 0,
+                wal_salt2: 0,
+                pack_ids: manifest_pack_ids.clone(),
+            });
+        }
+    } else if let Some(base_entry) = cached.get(&0) {
+        fast_pack_ids.extend(base_entry.pack_ids.iter().copied());
+    } else {
+        needs_full_replay = true;
+    }
+
+    if !needs_full_replay {
+        let mut continuity = BwalContinuityValidator::new(initial_page_size);
+        let mut cache_hit_prefix = true;
+
+        for (seq, path) in &contiguous_bwals {
+            if cache_hit_prefix && let Some(hit) = cached.get(seq) {
+                if continuity
+                    .validate_and_advance(
+                        *seq,
+                        hit.page_size,
+                        None,
+                        hit.first_frame,
+                        hit.last_frame,
+                        hit.wal_salt1,
+                        hit.wal_salt2,
+                    )
+                    .is_err()
+                {
+                    needs_full_replay = true;
+                    break;
+                }
+                fast_pack_ids.extend(hit.pack_ids.iter().copied());
+                continue;
+            }
+            // Once any sequence misses `local.db`, stop trusting higher cached sequences so the
+            // remaining suffix is freshly authenticated and continuity-checked.
+            cache_hit_prefix = false;
+
+            let ciphertext = with_remote_lane(RemoteLane::Background, remote.get(path))
+                .await
+                .map_err(|e| {
+                    GcError::RetainedSnapshotError(format!(
+                        "failed to download retained .bwal '{path}': {e}"
+                    ))
+                })?;
+
+            let k_wal = keys.clone();
+            let seq_val = *seq;
+            let hdr = tokio::task::spawn_blocking(move || {
+                decode_bwal_header(
+                    &k_wal,
+                    &volume_id,
+                    epoch,
+                    &holder_id,
+                    snap_gen,
+                    seq_val,
+                    &ciphertext,
+                )
+                .map_err(|e| {
+                    GcError::RetainedSnapshotError(format!(
+                        "failed to decode retained .bwal {seq_val}: {e}"
+                    ))
+                })
+            })
+            .await
+            .map_err(|e| GcError::Vfs(VfsError::Io(format!("bwal decode join error: {e}"))))??;
+
+            continuity.validate_and_advance(
+                *seq,
+                hdr.page_size,
+                Some(hdr.db_size_after_commit),
+                hdr.first_frame,
+                hdr.last_frame,
+                hdr.wal_salt1,
+                hdr.wal_salt2,
+            )?;
+
+            match hdr.referenced_pack_ids {
+                Some(bwal_pack_ids) => {
+                    fast_pack_ids.extend(bwal_pack_ids.iter().copied());
+                    newly_cached.push(CachedSnapshotPackEntry {
+                        bwal_seq: *seq,
+                        page_size: hdr.page_size,
+                        first_frame: hdr.first_frame,
+                        last_frame: hdr.last_frame,
+                        wal_salt1: hdr.wal_salt1,
+                        wal_salt2: hdr.wal_salt2,
+                        pack_ids: bwal_pack_ids,
+                    });
+                }
+                None => {
+                    // Legacy `.bwal` v1 lacking authenticated `referenced_pack_ids`: fall back
+                    // conservatively to full `.bsnap` + `.bwal` replay.
+                    needs_full_replay = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    let (result_pack_ids, entries_to_store) = if !needs_full_replay {
+        (fast_pack_ids, newly_cached)
+    } else {
+        let scratch_dir = scratch_root.join(format!("gc-snap-{}", Uuid::new_v4()));
+        let replay_res = collect_snapshot_referenced_packs_full_replay(
+            remote,
+            volume_id,
+            keys,
+            snap,
+            &contiguous_bwals,
+            &scratch_dir,
+        )
+        .await;
+
+        let cleanup_dir = scratch_dir;
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = fs::remove_dir_all(&cleanup_dir);
+        })
+        .await;
+
+        replay_res?
+    };
+
+    if !entries_to_store.is_empty() {
+        let lc = Arc::clone(local_cache);
+        let digest = snap.manifest.bsnap_blake3_hex.clone();
+        tokio::task::spawn_blocking(move || {
+            lc.store_retained_snapshot_packs(epoch, holder_id, snap_gen, &digest, &entries_to_store)
+        })
+        .await
+        .map_err(|e| {
+            GcError::Vfs(VfsError::Io(format!(
+                "store_retained_snapshot_packs join error: {e}"
+            )))
+        })??;
+    }
+
+    Ok(result_pack_ids)
 }
 
-async fn collect_snapshot_referenced_packs_inner(
+async fn collect_snapshot_referenced_packs_full_replay(
     remote: &dyn RemoteStore,
     volume_id: VolumeId,
     keys: &VolumeKeys,
     snap: &RetainedSnapshot,
+    contiguous_bwals: &[(u64, String)],
     scratch_dir: &Path,
-) -> Result<HashSet<PackId>, GcError> {
+) -> Result<(HashSet<PackId>, Vec<CachedSnapshotPackEntry>), GcError> {
     let data_path = snapshot_data_path(snap.epoch, snap.holder_id, snap.snap_gen);
     let bsnap_bytes = with_remote_lane(RemoteLane::Background, remote.get(&data_path))
         .await
@@ -1469,7 +1698,7 @@ async fn collect_snapshot_referenced_packs_inner(
     let manifest_clone = snap.manifest.clone();
     let scratch_dir_clone = scratch_dir.to_path_buf();
     let db_path_clone = db_path.clone();
-    let (mut pack_ids, page_size) =
+    let (base_pack_ids, page_size) =
         tokio::task::spawn_blocking(move || -> Result<(HashSet<PackId>, u32), GcError> {
             create_private_scratch_dir(&scratch_dir_clone)?;
             let db_bytes = decode_bsnap(&bsnap_bytes, &manifest_clone, &k_dec).map_err(|e| {
@@ -1483,36 +1712,21 @@ async fn collect_snapshot_referenced_packs_inner(
         .await
         .map_err(|e| GcError::Vfs(VfsError::Io(format!("snapshot decode join error: {e}"))))??;
 
-    // Also replay all `.bwal`s under this snapshot generation and union their referenced `Pack`s,
-    // strictly aborting on any sequence gap or frame/salt continuity mismatch.
-    let wal_prefix = bwal_dir_prefix(snap.epoch, snap.holder_id, snap.snap_gen);
-    let wal_paths = match with_remote_lane(RemoteLane::Background, remote.list(&wal_prefix)).await {
-        Ok(p) => p,
-        Err(RemoteError::NotFound(_)) => return Ok(pack_ids),
-        Err(e) => return Err(GcError::Remote(e)),
-    };
+    let mut pack_ids = base_pack_ids.clone();
+    let mut entries_to_store = vec![CachedSnapshotPackEntry {
+        bwal_seq: 0,
+        page_size,
+        first_frame: 0,
+        last_frame: 0,
+        wal_salt1: 0,
+        wal_salt2: 0,
+        pack_ids: base_pack_ids.into_iter().collect(),
+    }];
 
-    let mut seq_to_path: BTreeMap<u64, String> = BTreeMap::new();
-    for p in wal_paths {
-        if let Some(seq) = parse_bwal_seq(snap.epoch, snap.holder_id, snap.snap_gen, &p) {
-            seq_to_path.insert(
-                seq,
-                bwal_remote_path(snap.epoch, snap.holder_id, snap.snap_gen, seq),
-            );
-        }
-    }
+    let mut continuity = BwalContinuityValidator::new(Some(page_size));
 
-    let mut prev_last_frame: u32 = 0;
-    let mut expected_salts: Option<(u32, u32)> = None;
-
-    for (expected_seq, (seq, path)) in (1u64..).zip(seq_to_path) {
-        if seq != expected_seq {
-            return Err(GcError::RetainedSnapshotError(format!(
-                "retained .bwal sequence gap for snapshot gen {}: expected seq {expected_seq}, found {seq}",
-                snap.snap_gen
-            )));
-        }
-        let ciphertext = with_remote_lane(RemoteLane::Background, remote.get(&path))
+    for (seq, path) in contiguous_bwals {
+        let ciphertext = with_remote_lane(RemoteLane::Background, remote.get(path))
             .await
             .map_err(|e| {
                 GcError::RetainedSnapshotError(format!(
@@ -1524,74 +1738,162 @@ async fn collect_snapshot_referenced_packs_inner(
         let snap_epoch = snap.epoch;
         let snap_holder = snap.holder_id;
         let snap_gen = snap.snap_gen;
-        let (last_frame, salts) =
-            tokio::task::spawn_blocking(move || -> Result<(u32, (u32, u32)), GcError> {
-                let decoded = decode_bwal(
-                    &k_wal,
-                    &volume_id,
-                    snap_epoch,
-                    &snap_holder,
-                    snap_gen,
-                    seq,
-                    &ciphertext,
-                )
-                .map_err(|e| {
-                    GcError::RetainedSnapshotError(format!(
-                        "failed to decode retained .bwal {seq}: {e}"
-                    ))
-                })?;
-                if decoded.page_size != page_size || decoded.db_size_after_commit == 0 {
-                    return Err(GcError::RetainedSnapshotError(format!(
-                        "retained .bwal {seq} has invalid page_size/db_size"
-                    )));
-                }
-                if decoded.last_frame < decoded.first_frame {
-                    return Err(GcError::RetainedSnapshotError(format!(
-                        "retained .bwal seq {seq} has last_frame {} < first_frame {}",
-                        decoded.last_frame, decoded.first_frame
-                    )));
-                }
-                let expected_first = if seq == 1 {
-                    1
-                } else {
-                    prev_last_frame.saturating_add(1)
-                };
-                if decoded.first_frame != expected_first {
-                    return Err(GcError::RetainedSnapshotError(format!(
-                        "retained .bwal seq {seq} expected first_frame {expected_first}, got {}",
-                        decoded.first_frame
-                    )));
-                }
-                let salts = (decoded.wal_salt1, decoded.wal_salt2);
-                if let Some(prev_salts) = expected_salts
-                    && salts != prev_salts
-                {
-                    return Err(GcError::RetainedSnapshotError(format!(
-                        "retained .bwal seq {seq} WAL salt mismatch: expected {prev_salts:?}, got {salts:?}"
-                    )));
-                }
-                apply_pages_to_sqlite_file(
-                    &db_p,
-                    page_size,
-                    decoded.db_size_after_commit,
-                    &decoded.pages,
-                )?;
-                Ok((decoded.last_frame, salts))
-            })
-            .await
-            .map_err(|e| GcError::Vfs(VfsError::Io(format!("bwal replay join error: {e}"))))??;
+        let seq_val = *seq;
+        let mut step_continuity = continuity;
 
-        prev_last_frame = last_frame;
-        expected_salts = Some(salts);
+        struct ReplayedBwalStep {
+            first_frame: u32,
+            last_frame: u32,
+            salts: (u32, u32),
+            pack_ids: HashSet<PackId>,
+            continuity: BwalContinuityValidator,
+        }
+
+        let step = tokio::task::spawn_blocking(move || -> Result<ReplayedBwalStep, GcError> {
+            let decoded = decode_bwal(
+                &k_wal,
+                &volume_id,
+                snap_epoch,
+                &snap_holder,
+                snap_gen,
+                seq_val,
+                &ciphertext,
+            )
+            .map_err(|e| {
+                GcError::RetainedSnapshotError(format!(
+                    "failed to decode retained .bwal {seq_val}: {e}"
+                ))
+            })?;
+            step_continuity.validate_and_advance(
+                seq_val,
+                decoded.page_size,
+                Some(decoded.db_size_after_commit),
+                decoded.first_frame,
+                decoded.last_frame,
+                decoded.wal_salt1,
+                decoded.wal_salt2,
+            )?;
+            apply_pages_to_sqlite_file(
+                &db_p,
+                page_size,
+                decoded.db_size_after_commit,
+                &decoded.pages,
+            )?;
+            let ids = read_pack_ids_from_sqlite(&db_p)?;
+            Ok(ReplayedBwalStep {
+                first_frame: decoded.first_frame,
+                last_frame: decoded.last_frame,
+                salts: (decoded.wal_salt1, decoded.wal_salt2),
+                pack_ids: ids,
+                continuity: step_continuity,
+            })
+        })
+        .await
+        .map_err(|e| GcError::Vfs(VfsError::Io(format!("bwal replay join error: {e}"))))??;
+
+        pack_ids.extend(step.pack_ids.iter().copied());
+        entries_to_store.push(CachedSnapshotPackEntry {
+            bwal_seq: seq_val,
+            page_size,
+            first_frame: step.first_frame,
+            last_frame: step.last_frame,
+            wal_salt1: step.salts.0,
+            wal_salt2: step.salts.1,
+            pack_ids: step.pack_ids.into_iter().collect(),
+        });
+
+        continuity = step.continuity;
     }
 
-    let db_path_after = db_path;
-    let after_ids = tokio::task::spawn_blocking(move || read_pack_ids_from_sqlite(&db_path_after))
-        .await
-        .map_err(|e| GcError::Vfs(VfsError::Io(format!("read_pack_ids join error: {e}"))))??;
-    pack_ids.extend(after_ids);
+    Ok((pack_ids, entries_to_store))
+}
 
-    Ok(pack_ids)
+#[inline]
+fn is_valid_sqlite_page_size(page_size: u32) -> bool {
+    page_size.is_power_of_two() && (512..=65536).contains(&page_size)
+}
+
+/// Shared `.bwal` chain continuity validator used identically across `local.db` cache hits,
+/// uncached `.bwal` v2 header decoding, and full `.bsnap` + `.bwal` replay.
+#[derive(Debug, Clone, Copy)]
+struct BwalContinuityValidator {
+    prev_last_frame: u32,
+    expected_salts: Option<(u32, u32)>,
+    expected_page_size: Option<u32>,
+}
+
+impl BwalContinuityValidator {
+    fn new(expected_page_size: Option<u32>) -> Self {
+        Self {
+            prev_last_frame: 0,
+            expected_salts: None,
+            expected_page_size,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn validate_and_advance(
+        &mut self,
+        seq: u64,
+        page_size: u32,
+        db_size_after_commit: Option<u32>,
+        first_frame: u32,
+        last_frame: u32,
+        wal_salt1: u32,
+        wal_salt2: u32,
+    ) -> Result<(), GcError> {
+        if !is_valid_sqlite_page_size(page_size) {
+            return Err(GcError::RetainedSnapshotError(format!(
+                "retained .bwal {seq} has invalid page_size {page_size}"
+            )));
+        }
+        if let Some(db_size) = db_size_after_commit
+            && db_size == 0
+        {
+            return Err(GcError::RetainedSnapshotError(format!(
+                "retained .bwal {seq} has db_size_after_commit == 0"
+            )));
+        }
+        if let Some(ps) = self.expected_page_size
+            && page_size != ps
+        {
+            return Err(GcError::RetainedSnapshotError(format!(
+                "retained .bwal {seq} page_size {page_size} != expected {ps}"
+            )));
+        }
+        if last_frame < first_frame {
+            return Err(GcError::RetainedSnapshotError(format!(
+                "retained .bwal seq {seq} has last_frame {last_frame} < first_frame {first_frame}"
+            )));
+        }
+        let expected_first = if seq == 1 {
+            1
+        } else {
+            self.prev_last_frame.checked_add(1).ok_or_else(|| {
+                GcError::RetainedSnapshotError(format!(
+                    "retained .bwal seq {seq} frame counter overflow"
+                ))
+            })?
+        };
+        if first_frame != expected_first {
+            return Err(GcError::RetainedSnapshotError(format!(
+                "retained .bwal seq {seq} expected first_frame {expected_first}, got {first_frame}"
+            )));
+        }
+        let salts = (wal_salt1, wal_salt2);
+        if let Some(prev_salts) = self.expected_salts
+            && salts != prev_salts
+        {
+            return Err(GcError::RetainedSnapshotError(format!(
+                "retained .bwal seq {seq} WAL salt mismatch: expected {prev_salts:?}, got {salts:?}"
+            )));
+        }
+
+        self.prev_last_frame = last_frame;
+        self.expected_salts = Some(salts);
+        self.expected_page_size = Some(page_size);
+        Ok(())
+    }
 }
 
 fn read_pack_ids_from_sqlite(path: &Path) -> Result<HashSet<PackId>, GcError> {
@@ -1599,21 +1901,13 @@ fn read_pack_ids_from_sqlite(path: &Path) -> Result<HashSet<PackId>, GcError> {
         path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
-    let mut stmt = conn.prepare(
-        "SELECT pack_id FROM packs
-         UNION
-         SELECT DISTINCT pack_id FROM chunks WHERE pack_id IS NOT NULL",
-    )?;
-    let mut out = HashSet::new();
-    let rows = stmt.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
-    for row in rows {
-        let blob = row?;
-        let arr: [u8; 16] = blob.try_into().map_err(|_| {
+    let ids = collect_referenced_pack_ids_from_conn(&conn).map_err(|e| match e {
+        rusqlite::Error::FromSqlConversionFailure(_, _, _) => {
             GcError::RetainedSnapshotError("invalid pack_id length in retained snapshot".into())
-        })?;
-        out.insert(PackId::from_bytes(arr));
-    }
-    Ok(out)
+        }
+        other => GcError::Sqlite(other),
+    })?;
+    Ok(ids.into_iter().collect())
 }
 
 fn create_private_scratch_dir(dir: &Path) -> Result<(), io::Error> {

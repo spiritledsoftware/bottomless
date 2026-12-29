@@ -27,11 +27,13 @@ use crate::lease::{
     DEFAULT_LEASE_SETTLE_WINDOW, LeaseError, acquire_next_epoch, list_verified_leases,
 };
 use crate::manifest::{MANIFEST_REMOTE_PATH, ManifestError, VolumeManifest};
+use crate::meta_store::collect_referenced_pack_ids_from_conn;
 use crate::remote::{RemoteError, RemoteLane, RemoteStore, with_remote_lane};
 use crate::replicator::{
     DecodedBwal, ReplicatorError, SnapshotManifest, bwal_dir_prefix, bwal_remote_path,
-    decode_bsnap, decode_bwal, encode_bsnap_from_file, parse_bwal_seq, parse_snapshot_data_gen,
-    parse_snapshot_manifest_gen, snapshot_data_path, snapshot_manifest_path, snapshots_prefix,
+    decode_bsnap, decode_bwal, encode_bsnap_from_file_with_pack_ids, parse_bwal_seq,
+    parse_snapshot_data_gen, parse_snapshot_manifest_gen, snapshot_data_path,
+    snapshot_manifest_path, snapshots_prefix,
 };
 use crate::tls::TlsPolicy;
 use crate::vfs::{NodeKind, ROOT_INODE};
@@ -533,10 +535,11 @@ pub async fn restore_volume(
                     checkpointed,
                 });
             }
+            let baseline_pack_ids = collect_referenced_pack_ids_from_conn(&meta_conn)?;
             drop(meta_conn);
 
             init_restored_local_db(&rec_local_path, new_epoch, new_holder_id, now_ns)?;
-            let baseline = encode_bsnap_from_file(
+            let baseline = encode_bsnap_from_file_with_pack_ids(
                 &rec_meta_path,
                 &rec_keys,
                 rec_volume_id,
@@ -544,6 +547,7 @@ pub async fn restore_volume(
                 new_holder_id,
                 baseline_snap_gen,
                 now_ns,
+                Some(baseline_pack_ids),
             )?;
             Ok((reconcile, baseline))
         })

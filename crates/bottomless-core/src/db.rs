@@ -205,6 +205,23 @@ CREATE TABLE IF NOT EXISTS active_write_files (
 );
 "#;
 
+const RETAINED_SNAPSHOT_PACKS_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS retained_snapshot_packs (
+    epoch INTEGER NOT NULL,
+    holder_id TEXT NOT NULL,
+    snap_gen INTEGER NOT NULL,
+    bwal_seq INTEGER NOT NULL,
+    bsnap_blake3_hex TEXT NOT NULL,
+    page_size INTEGER NOT NULL DEFAULT 0,
+    first_frame INTEGER NOT NULL DEFAULT 0,
+    last_frame INTEGER NOT NULL DEFAULT 0,
+    wal_salt1 INTEGER NOT NULL DEFAULT 0,
+    wal_salt2 INTEGER NOT NULL DEFAULT 0,
+    pack_ids BLOB NOT NULL,
+    PRIMARY KEY (epoch, holder_id, snap_gen, bwal_seq)
+) WITHOUT ROWID;
+"#;
+
 const GDRIVE_CACHE_SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS gdrive_path_cache (
     scope TEXT NOT NULL,
@@ -408,6 +425,18 @@ fn migrate_local_db(conn: &Connection) -> Result<(), DbError> {
             )?;
         }
         ensure_gdrive_cache_schema(conn)?;
+        conn.execute_batch(RETAINED_SNAPSHOT_PACKS_SCHEMA)?;
+        let has_first_frame: bool = conn
+            .prepare("PRAGMA table_info(retained_snapshot_packs)")?
+            .query_map([], |r| r.get::<_, String>(1))?
+            .filter_map(Result::ok)
+            .any(|col| col == "first_frame");
+        if !has_first_frame {
+            conn.execute(
+                "ALTER TABLE retained_snapshot_packs ADD COLUMN first_frame INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
     }
 
     let local_chunks_exists: bool = conn.query_row(
@@ -542,6 +571,7 @@ pub fn init_local_db(path: &Path, holder_id: Uuid, now_ns: i64) -> Result<Connec
     let mut conn = open_local_db(path)?;
     conn.execute_batch(LOCAL_DB_SCHEMA)?;
     ensure_gdrive_cache_schema(&conn)?;
+    conn.execute_batch(RETAINED_SNAPSHOT_PACKS_SCHEMA)?;
 
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute(
@@ -562,6 +592,7 @@ pub fn ensure_local_db(path: &Path, now_ns: i64) -> Result<Connection, DbError> 
     let mut conn = open_local_db(path)?;
     conn.execute_batch(LOCAL_DB_SCHEMA)?;
     ensure_gdrive_cache_schema(&conn)?;
+    conn.execute_batch(RETAINED_SNAPSHOT_PACKS_SCHEMA)?;
     // Migrate pre-existing local.db tables that predate `active_write_files.stage_meta`.
     let has_stage_meta: bool = conn
         .prepare("PRAGMA table_info(active_write_files)")?

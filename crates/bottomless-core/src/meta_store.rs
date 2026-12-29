@@ -4,12 +4,13 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex, RwLock, RwLockReadGuard};
+use rusqlite::hooks::Wal;
 use rusqlite::{Connection, OpenFlags as SqliteOpenFlags, OptionalExtension, params};
 use smallvec::SmallVec;
 
@@ -21,6 +22,7 @@ use crate::hot_cache::{
     CachedDentry, CachedDentryEntry, CachedInode, HotCache, dentry_shard, inode_shard,
 };
 use crate::local_cache::MetaChunkState;
+use crate::replicator::{WAL_FRAME_HEADER_SIZE, WAL_HEADER_SIZE, parse_sqlite_wal};
 use crate::vfs::{
     CasePolicy, DirEntry, DirEntryPlus, FileAttr, FileExtent, INLINE_MAX_BYTES, InodeFlags,
     InodeId, NodeKind, OpenFlags, PrincipalId, ROOT_INODE, SetAttr, VfsError, XattrFlags,
@@ -80,7 +82,7 @@ pub struct HandleHooks {
 }
 
 /// Result of a quiesced `PRAGMA wal_checkpoint(TRUNCATE)` barrier.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckpointResult {
     pub busy: i64,
     pub log: i64,
@@ -90,6 +92,40 @@ pub struct CheckpointResult {
     /// Duration readers were exclusively blocked (`checkpoint_guard.write()` + `TRUNCATE`),
     /// excluding the unlocked `PASSIVE` pre-checkpoint.
     pub exclusive_pause: Duration,
+    /// Canonically sorted, deduplicated `PackId`s referenced in `meta.db` (`packs` UNION `chunks`)
+    /// at the exact checkpointed snapshot boundary.
+    pub referenced_pack_ids: Vec<PackId>,
+}
+
+/// Collect the canonically sorted, deduplicated set of `PackId`s referenced in `meta.db`
+/// (`packs` UNION `chunks WHERE pack_id IS NOT NULL`) directly from an open SQLite connection.
+pub(crate) fn collect_referenced_pack_ids_from_conn(
+    conn: &Connection,
+) -> Result<Vec<PackId>, rusqlite::Error> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT pack_id FROM packs
+         UNION
+         SELECT DISTINCT pack_id FROM chunks WHERE pack_id IS NOT NULL",
+    )?;
+    let mut out = Vec::new();
+    let rows = stmt.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
+    for row in rows {
+        let bytes = row?;
+        let arr: [u8; 16] = bytes.try_into().map_err(|_| {
+            rusqlite::Error::FromSqlConversionFailure(
+                0,
+                rusqlite::types::Type::Blob,
+                Box::new(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "invalid pack_id length in meta.db",
+                )),
+            )
+        })?;
+        out.push(PackId::from_bytes(arr));
+    }
+    out.sort_unstable();
+    out.dedup();
+    Ok(out)
 }
 
 #[cfg(debug_assertions)]
@@ -479,6 +515,7 @@ pub enum WriteOp {
         now_ns: i64,
     },
     FsyncWal,
+    FsyncWalWithPackRefs,
     CheckpointTruncate,
     ShrinkMemory,
 }
@@ -510,6 +547,11 @@ pub enum WriteOutcome {
     PinPropagationBatch(PinPropagationBatchOutcome),
     CheckpointTruncated(CheckpointResult),
     FsyncWalLen(u64),
+    FsyncWalWithPackRefs {
+        wal_file_len: u64,
+        committed_end: Option<u64>,
+        referenced_pack_ids: Vec<PackId>,
+    },
 }
 
 enum CacheMutation {
@@ -534,7 +576,10 @@ impl WriteTask {
     fn is_barrier(&self) -> bool {
         matches!(
             self.op,
-            WriteOp::FsyncWal | WriteOp::CheckpointTruncate | WriteOp::ShrinkMemory
+            WriteOp::FsyncWal
+                | WriteOp::FsyncWalWithPackRefs
+                | WriteOp::CheckpointTruncate
+                | WriteOp::ShrinkMemory
         )
     }
 
@@ -604,9 +649,53 @@ impl MetaStore {
         min_commit_ts_ns: i64,
     ) -> Result<Self, VfsError> {
         let meta_db_path = data_dir.join("meta.db");
+        let wal_path = wal_path_for(&meta_db_path);
         let mut writer_conn =
             open_meta_db(&meta_db_path).map_err(|e| VfsError::Io(e.to_string()))?;
         writer_conn.set_prepared_statement_cache_capacity(WRITER_STMT_CACHE_CAPACITY);
+
+        let db_page_size_i64: i64 = writer_conn
+            .query_row("PRAGMA page_size", [], |r| r.get(0))
+            .map_err(sqlite_err)?;
+        let db_page_size = u32::try_from(db_page_size_i64)
+            .ok()
+            .filter(|ps| ps.is_power_of_two() && (512..=65536).contains(ps))
+            .unwrap_or(4096);
+
+        // Seed exact committed `mxFrame` from any pre-existing `meta.db-wal` BEFORE registering
+        // the `wal_hook` and running startup orphan sweep so uncommitted trailing frames from an
+        // unclean shutdown (under `PERSIST_WAL = 1`) are excluded from `committed_end`.
+        let (init_mx_frame, init_frames_known) = match std::fs::read(&wal_path) {
+            Ok(bytes) => match parse_sqlite_wal(&bytes) {
+                Ok(Some(parsed)) if parsed.header.page_size == db_page_size => {
+                    (parsed.mx_committed_frame, true)
+                }
+                Ok(None) => (0, true),
+                Ok(Some(_)) | Err(_) => (0, false),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (0, true),
+            Err(_) => (0, false),
+        };
+        let committed_wal_frames = Arc::new(AtomicU32::new(init_mx_frame));
+        let wal_frames_known = Arc::new(AtomicBool::new(init_frames_known));
+        {
+            let hook_frames = Arc::clone(&committed_wal_frames);
+            let hook_known = Arc::clone(&wal_frames_known);
+            // Registering `wal_hook` replaces SQLite's autocheckpoint callback; returning `Ok(())`
+            // without checkpointing preserves `wal_autocheckpoint = 0` while tracking `mxFrame`
+            // atomically on every commit with zero syscalls.
+            writer_conn
+                .wal_hook(Some(move |wal: &mut Wal, pages: std::ffi::c_int| {
+                    if wal.name() == rusqlite::MAIN_DB
+                        && let Ok(n) = u32::try_from(pages)
+                    {
+                        hook_frames.store(n, Ordering::Release);
+                        hook_known.store(true, Ordering::Release);
+                    }
+                    Ok(())
+                }))
+                .map_err(sqlite_err)?;
+        }
 
         let (volume_id_str, case_policy_str): (String, String) = writer_conn
             .query_row(
@@ -645,7 +734,6 @@ impl MetaStore {
 
         let checkpoint_guard = Arc::new(RwLock::new(()));
         let read_pool = ReadPool::open(&meta_db_path, checkpoint_guard.clone())?;
-        let wal_path = wal_path_for(&meta_db_path);
         let (tx, rx) = mpsc::channel::<WriterMsg>();
         let commit_batches = Arc::new(AtomicU64::new(0));
 
@@ -658,6 +746,9 @@ impl MetaStore {
                 writer_loop(
                     writer_conn,
                     wal_path,
+                    db_page_size,
+                    committed_wal_frames,
+                    wal_frames_known,
                     case_policy,
                     writer_cache,
                     handle_hooks,
@@ -1516,6 +1607,28 @@ impl MetaStore {
         }
     }
 
+    /// Force `fdatasync(meta.db-wal)` via the dedicated writer thread and atomically capture:
+    /// - `wal_file_len`: the synced WAL file byte length (`st_size`),
+    /// - `committed_end`: `Some(WAL_HEADER_SIZE + mxFrame * frame_stride)` computed from the
+    ///   writer connection's `wal_hook` `mxFrame` (or `None` if the WAL header was unparseable at
+    ///   open so callers still read `0..wal_file_len` for divergence detection),
+    /// - `referenced_pack_ids`: canonically sorted `PackId`s referenced in `meta.db` (`packs`
+    ///   UNION `chunks`) at that exact committed WAL prefix.
+    pub(crate) fn fsync_wal_with_pack_refs(
+        &self,
+    ) -> Result<(u64, Option<u64>, Vec<PackId>), VfsError> {
+        match self.submit(WriteOp::FsyncWalWithPackRefs)? {
+            WriteOutcome::FsyncWalWithPackRefs {
+                wal_file_len,
+                committed_end,
+                referenced_pack_ids,
+            } => Ok((wal_file_len, committed_end, referenced_pack_ids)),
+            _ => Err(VfsError::Io(
+                "unexpected writer outcome for fsync_wal_with_pack_refs".into(),
+            )),
+        }
+    }
+
     /// Release rebuildable SQLite page-cache memory (`PRAGMA shrink_memory` on the writer
     /// connection) and trim [`HotCache`] entries in response to memory pressure.
     pub fn shrink_memory(&self, aggressive: bool) {
@@ -1611,25 +1724,8 @@ impl MetaStore {
     /// Return the set of all `PackId`s currently referenced in `meta.db` (`packs` UNION `chunks`).
     pub fn list_all_referenced_pack_ids(&self) -> Result<HashSet<PackId>, VfsError> {
         let conn = self.read_pool.checkout();
-        let mut stmt = conn
-            .prepare_cached(
-                "SELECT pack_id FROM packs
-                 UNION
-                 SELECT DISTINCT pack_id FROM chunks WHERE pack_id IS NOT NULL",
-            )
-            .map_err(sqlite_err)?;
-        let mut out = HashSet::new();
-        let rows = stmt
-            .query_map([], |r| r.get::<_, Vec<u8>>(0))
-            .map_err(sqlite_err)?;
-        for row in rows {
-            let blob = row.map_err(sqlite_err)?;
-            let arr: [u8; 16] = blob
-                .try_into()
-                .map_err(|_| VfsError::Io("invalid pack_id length in packs table".into()))?;
-            out.insert(PackId::from_bytes(arr));
-        }
-        Ok(out)
+        let ids = collect_referenced_pack_ids_from_conn(&conn).map_err(sqlite_err)?;
+        Ok(ids.into_iter().collect())
     }
 
     /// List all live (`refcount > 0`) packed `Chunk` locations currently pointing into any of
@@ -2108,6 +2204,9 @@ fn next_writer_ts(clock: &dyn Clock, last_commit_ts_ns: &mut i64) -> i64 {
 fn writer_loop(
     conn: Connection,
     wal_path: PathBuf,
+    db_page_size: u32,
+    committed_wal_frames: Arc<AtomicU32>,
+    wal_frames_known: Arc<AtomicBool>,
     case_policy: CasePolicy,
     cache: Arc<HotCache>,
     handle_hooks: HandleHooks,
@@ -2135,6 +2234,9 @@ fn writer_loop(
                 execute_barrier_task(
                     &conn,
                     &wal_path,
+                    db_page_size,
+                    &committed_wal_frames,
+                    &wal_frames_known,
                     &checkpoint_guard,
                     clock.as_ref(),
                     &mut last_commit_ts_ns,
@@ -2154,6 +2256,9 @@ fn writer_loop(
                     run_mixed_batch_with_barriers(
                         &conn,
                         &wal_path,
+                        db_page_size,
+                        &committed_wal_frames,
+                        &wal_frames_known,
                         case_policy,
                         &cache,
                         &handle_hooks,
@@ -2215,6 +2320,9 @@ fn writer_loop(
 fn run_mixed_batch_with_barriers(
     conn: &Connection,
     wal_path: &Path,
+    db_page_size: u32,
+    committed_wal_frames: &AtomicU32,
+    wal_frames_known: &AtomicBool,
     case_policy: CasePolicy,
     cache: &HotCache,
     handle_hooks: &HandleHooks,
@@ -2246,6 +2354,9 @@ fn run_mixed_batch_with_barriers(
             execute_barrier_task(
                 conn,
                 wal_path,
+                db_page_size,
+                committed_wal_frames,
+                wal_frames_known,
                 checkpoint_guard,
                 clock,
                 last_commit_ts_ns,
@@ -2271,9 +2382,13 @@ fn run_mixed_batch_with_barriers(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_barrier_task(
     conn: &Connection,
     wal_path: &Path,
+    db_page_size: u32,
+    committed_wal_frames: &AtomicU32,
+    wal_frames_known: &AtomicBool,
     checkpoint_guard: &RwLock<()>,
     clock: &dyn Clock,
     last_commit_ts_ns: &mut i64,
@@ -2281,6 +2396,25 @@ fn execute_barrier_task(
 ) {
     let res = match task.op {
         WriteOp::FsyncWal => fdatasync_wal(wal_path).map(WriteOutcome::FsyncWalLen),
+        WriteOp::FsyncWalWithPackRefs => fdatasync_wal(wal_path).and_then(|wal_file_len| {
+            let committed_end = if wal_frames_known.load(Ordering::Acquire) {
+                let mx_frame = committed_wal_frames.load(Ordering::Acquire);
+                let frame_stride = WAL_FRAME_HEADER_SIZE as u64 + u64::from(db_page_size);
+                Some(WAL_HEADER_SIZE as u64 + u64::from(mx_frame).saturating_mul(frame_stride))
+            } else {
+                None
+            };
+            let referenced_pack_ids = if wal_file_len > 0 {
+                collect_referenced_pack_ids_from_conn(conn).map_err(sqlite_err)?
+            } else {
+                Vec::new()
+            };
+            Ok(WriteOutcome::FsyncWalWithPackRefs {
+                wal_file_len,
+                committed_end,
+                referenced_pack_ids,
+            })
+        }),
         WriteOp::CheckpointTruncate => {
             // Run an unlocked PASSIVE pre-checkpoint first so concurrent ReadPool readers continue
             // without pausing while bulk WAL pages flush into `meta.db` (`OPT-23`). Callers must
@@ -2297,36 +2431,54 @@ fn execute_barrier_task(
             match passive_res {
                 Err(err) => Err(err),
                 Ok(_) => {
-                    // Measure ONLY the exclusive reader-pause window (`checkpoint_guard.write()` +
-                    // `TRUNCATE`), excluding the unlocked `PASSIVE` pre-checkpoint above.
-                    let pause_start = Instant::now();
-                    let guard = checkpoint_guard.write();
-                    let truncate_res = conn
-                        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
-                            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
-                        })
-                        .map_err(sqlite_err)
-                        .and_then(|(busy, log, checkpointed)| {
-                            if busy != 0 || log != checkpointed {
-                                Err(VfsError::Io(format!(
-                                    "quiesced PRAGMA wal_checkpoint(TRUNCATE) incomplete: busy={busy}, log={log}, checkpointed={checkpointed}"
-                                )))
-                            } else {
-                                let checkpoint_ts_ns = next_writer_ts(clock, last_commit_ts_ns);
-                                Ok((busy, log, checkpointed, checkpoint_ts_ns))
-                            }
-                        });
-                    drop(guard);
-                    let exclusive_pause = pause_start.elapsed();
-                    truncate_res.map(|(busy, log, checkpointed, checkpoint_ts_ns)| {
-                        WriteOutcome::CheckpointTruncated(CheckpointResult {
-                            busy,
-                            log,
-                            checkpointed,
-                            checkpoint_ts_ns,
-                            exclusive_pause,
-                        })
-                    })
+                    // Snapshot exact `PackId` references on the sole writer connection before
+                    // taking `checkpoint_guard.write()` (zero added reader-pause time, and no
+                    // writes can intervene before `TRUNCATE` completes).
+                    let pack_ids_res =
+                        collect_referenced_pack_ids_from_conn(conn).map_err(sqlite_err);
+                    match pack_ids_res {
+                        Err(err) => Err(err),
+                        Ok(referenced_pack_ids) => {
+                            // Measure ONLY the exclusive reader-pause window (`checkpoint_guard.write()` +
+                            // `TRUNCATE`), excluding the unlocked `PASSIVE` pre-checkpoint above.
+                            let pause_start = Instant::now();
+                            let guard = checkpoint_guard.write();
+                            let truncate_res = conn
+                                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                                    Ok((
+                                        r.get::<_, i64>(0)?,
+                                        r.get::<_, i64>(1)?,
+                                        r.get::<_, i64>(2)?,
+                                    ))
+                                })
+                                .map_err(sqlite_err)
+                                .and_then(|(busy, log, checkpointed)| {
+                                    if busy != 0 || log != checkpointed {
+                                        Err(VfsError::Io(format!(
+                                            "quiesced PRAGMA wal_checkpoint(TRUNCATE) incomplete: busy={busy}, log={log}, checkpointed={checkpointed}"
+                                        )))
+                                    } else {
+                                        committed_wal_frames.store(0, Ordering::Release);
+                                        wal_frames_known.store(true, Ordering::Release);
+                                        let checkpoint_ts_ns =
+                                            next_writer_ts(clock, last_commit_ts_ns);
+                                        Ok((busy, log, checkpointed, checkpoint_ts_ns))
+                                    }
+                                });
+                            drop(guard);
+                            let exclusive_pause = pause_start.elapsed();
+                            truncate_res.map(|(busy, log, checkpointed, checkpoint_ts_ns)| {
+                                WriteOutcome::CheckpointTruncated(CheckpointResult {
+                                    busy,
+                                    log,
+                                    checkpointed,
+                                    checkpoint_ts_ns,
+                                    exclusive_pause,
+                                    referenced_pack_ids,
+                                })
+                            })
+                        }
+                    }
                 }
             }
         }
@@ -3142,7 +3294,10 @@ fn execute_write_op(
         WriteOp::ReconcileLocalChunks { chunk_ids, now_ns } => {
             op_reconcile_local_chunks(conn, &chunk_ids, now_ns)
         }
-        WriteOp::FsyncWal | WriteOp::CheckpointTruncate | WriteOp::ShrinkMemory => {
+        WriteOp::FsyncWal
+        | WriteOp::FsyncWalWithPackRefs
+        | WriteOp::CheckpointTruncate
+        | WriteOp::ShrinkMemory => {
             unreachable!("barrier ops are handled outside batch execution")
         }
     }
