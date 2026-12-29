@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex, RwLock, RwLockReadGuard};
 use rusqlite::{Connection, OpenFlags as SqliteOpenFlags, OptionalExtension, params};
@@ -86,22 +87,41 @@ pub struct CheckpointResult {
     pub checkpointed: i64,
     /// Monotonic writer-thread timestamp sampled inside the quiesced checkpoint barrier.
     pub checkpoint_ts_ns: i64,
+    /// Duration readers were exclusively blocked (`checkpoint_guard.write()` + `TRUNCATE`),
+    /// excluding the unlocked `PASSIVE` pre-checkpoint.
+    pub exclusive_pause: Duration,
+}
+
+#[cfg(debug_assertions)]
+thread_local! {
+    /// Debug-only non-reentrancy guard preventing a thread from checking out two `ReadPool`
+    /// connections concurrently (which could deadlock under pool exhaustion once `checkout()`
+    /// pops a connection before acquiring `checkpoint_guard.read()`).
+    static READ_POOL_CHECKED_OUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Read-only connection pool over `meta.db`.
-pub struct ReadPool {
+struct ReadPool {
     conns: Mutex<Vec<Connection>>,
     cvar: Condvar,
     checkpoint_guard: Arc<RwLock<()>>,
 }
 
 impl ReadPool {
-    pub fn open(meta_db_path: &Path, checkpoint_guard: Arc<RwLock<()>>) -> Result<Self, VfsError> {
+    fn open(meta_db_path: &Path, checkpoint_guard: Arc<RwLock<()>>) -> Result<Self, VfsError> {
         let pool_size = thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(2)
             .clamp(1, MAX_READ_POOL_SIZE);
+        Self::open_with_size(meta_db_path, checkpoint_guard, pool_size)
+    }
 
+    fn open_with_size(
+        meta_db_path: &Path,
+        checkpoint_guard: Arc<RwLock<()>>,
+        pool_size: usize,
+    ) -> Result<Self, VfsError> {
+        let pool_size = pool_size.clamp(1, MAX_READ_POOL_SIZE);
         let mut conns = Vec::with_capacity(pool_size);
         for _ in 0..pool_size {
             let conn = Connection::open_with_flags(
@@ -128,27 +148,45 @@ impl ReadPool {
         })
     }
 
-    pub fn checkout(&self) -> ReadConnGuard<'_> {
-        let checkpoint_read = self.checkpoint_guard.read();
-        let mut guard = self.conns.lock();
-        loop {
-            if let Some(conn) = guard.pop() {
-                return ReadConnGuard {
-                    pool: self,
-                    conn: Some(conn),
-                    _checkpoint_read: checkpoint_read,
-                };
+    fn checkout(&self) -> ReadConnGuard<'_> {
+        #[cfg(debug_assertions)]
+        READ_POOL_CHECKED_OUT.with(|active| {
+            debug_assert!(
+                !active.get(),
+                "nested ReadPool::checkout on the same thread can deadlock under pool exhaustion"
+            );
+            active.set(true);
+        });
+
+        // Construct `ReadConnGuard` immediately so any unwind restores both the debug
+        // non-reentrancy flag and any popped `Connection`.
+        let mut guard = ReadConnGuard {
+            pool: self,
+            conn: None,
+            checkpoint_read: None,
+        };
+
+        // Pop a pooled Connection BEFORE acquiring `checkpoint_guard.read()` so threads queued
+        // waiting for a free pool slot never hold `checkpoint_guard.read()` and delay checkpoints.
+        let conn = {
+            let mut pool_guard = self.conns.lock();
+            loop {
+                if let Some(conn) = pool_guard.pop() {
+                    break conn;
+                }
+                self.cvar.wait(&mut pool_guard);
             }
-            self.cvar.wait(&mut guard);
-        }
+        };
+        guard.conn = Some(conn);
+        guard.checkpoint_read = Some(self.checkpoint_guard.read());
+        guard
     }
 }
 
-pub struct ReadConnGuard<'a> {
+struct ReadConnGuard<'a> {
     pool: &'a ReadPool,
     conn: Option<Connection>,
-    // Declared after `conn` so `Drop` returns `conn` to the pool before releasing the read guard.
-    _checkpoint_read: RwLockReadGuard<'a, ()>,
+    checkpoint_read: Option<RwLockReadGuard<'a, ()>>,
 }
 
 impl std::ops::Deref for ReadConnGuard<'_> {
@@ -161,10 +199,24 @@ impl std::ops::Deref for ReadConnGuard<'_> {
 
 impl Drop for ReadConnGuard<'_> {
     fn drop(&mut self) {
+        // If an unexpected panic unwound out of an active read transaction, roll it back
+        // while still holding `checkpoint_guard.read()` so SQLite's `WAL_READ_LOCK` is
+        // released before any waiting `TRUNCATE` checkpoint can proceed.
+        if let Some(ref c) = self.conn
+            && !c.is_autocommit()
+        {
+            let _ = c.execute_batch("ROLLBACK");
+        }
+        // Release `checkpoint_guard.read()` before returning `conn` to the pool so a waiting
+        // checkpoint writer can acquire the exclusive guard immediately without racing woken
+        // waiters.
+        drop(self.checkpoint_read.take());
         if let Some(conn) = self.conn.take() {
             self.pool.conns.lock().push(conn);
             self.pool.cvar.notify_one();
         }
+        #[cfg(debug_assertions)]
+        READ_POOL_CHECKED_OUT.with(|active| active.set(false));
     }
 }
 
@@ -1472,9 +1524,14 @@ impl MetaStore {
     }
 
     /// Execute the DESIGN.md §8 quiesced `PRAGMA wal_checkpoint(TRUNCATE)` barrier:
-    /// acquires the exclusive `checkpoint_guard` across all `ReadPool` connections on the
-    /// dedicated writer thread, runs `PRAGMA wal_checkpoint(TRUNCATE)`, and strictly asserts
-    /// `busy == 0 && log == checkpointed`.
+    /// first runs an unlocked `PRAGMA wal_checkpoint(PASSIVE)` pre-checkpoint on the dedicated
+    /// writer thread so concurrent `ReadPool` readers keep reading while bulk WAL pages flush
+    /// into `meta.db`, then acquires the exclusive `checkpoint_guard` across all `ReadPool`
+    /// connections, runs `PRAGMA wal_checkpoint(TRUNCATE)` over only the remaining tail delta,
+    /// and strictly asserts `busy == 0 && log == checkpointed` (`ADR-0007`).
+    ///
+    /// Callers MUST persist `needs_full_snapshot = 1` in `local.db` (`synchronous = FULL`)
+    /// before invoking this barrier.
     pub fn checkpoint_truncate_quiesced(&self) -> Result<CheckpointResult, VfsError> {
         match self.submit(WriteOp::CheckpointTruncate)? {
             WriteOutcome::CheckpointTruncated(res) => Ok(res),
@@ -2225,26 +2282,53 @@ fn execute_barrier_task(
     let res = match task.op {
         WriteOp::FsyncWal => fdatasync_wal(wal_path).map(WriteOutcome::FsyncWalLen),
         WriteOp::CheckpointTruncate => {
-            let _guard = checkpoint_guard.write();
-            conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
-            })
-            .map_err(sqlite_err)
-            .and_then(|(busy, log, checkpointed)| {
-                if busy != 0 || log != checkpointed {
-                    Err(VfsError::Io(format!(
-                        "quiesced PRAGMA wal_checkpoint(TRUNCATE) incomplete: busy={busy}, log={log}, checkpointed={checkpointed}"
-                    )))
-                } else {
-                    let checkpoint_ts_ns = next_writer_ts(clock, last_commit_ts_ns);
-                    Ok(WriteOutcome::CheckpointTruncated(CheckpointResult {
-                        busy,
-                        log,
-                        checkpointed,
-                        checkpoint_ts_ns,
-                    }))
+            // Run an unlocked PASSIVE pre-checkpoint first so concurrent ReadPool readers continue
+            // without pausing while bulk WAL pages flush into `meta.db` (`OPT-23`). Callers must
+            // persist `needs_full_snapshot = 1` (`synchronous = FULL`) beforehand (`ADR-0007`).
+            let passive_res = conn
+                .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
+                })
+                .map_err(sqlite_err);
+            match passive_res {
+                Err(err) => Err(err),
+                Ok(_) => {
+                    // Measure ONLY the exclusive reader-pause window (`checkpoint_guard.write()` +
+                    // `TRUNCATE`), excluding the unlocked `PASSIVE` pre-checkpoint above.
+                    let pause_start = Instant::now();
+                    let guard = checkpoint_guard.write();
+                    let truncate_res = conn
+                        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+                        })
+                        .map_err(sqlite_err)
+                        .and_then(|(busy, log, checkpointed)| {
+                            if busy != 0 || log != checkpointed {
+                                Err(VfsError::Io(format!(
+                                    "quiesced PRAGMA wal_checkpoint(TRUNCATE) incomplete: busy={busy}, log={log}, checkpointed={checkpointed}"
+                                )))
+                            } else {
+                                let checkpoint_ts_ns = next_writer_ts(clock, last_commit_ts_ns);
+                                Ok((busy, log, checkpointed, checkpoint_ts_ns))
+                            }
+                        });
+                    drop(guard);
+                    let exclusive_pause = pause_start.elapsed();
+                    truncate_res.map(|(busy, log, checkpointed, checkpoint_ts_ns)| {
+                        WriteOutcome::CheckpointTruncated(CheckpointResult {
+                            busy,
+                            log,
+                            checkpointed,
+                            checkpoint_ts_ns,
+                            exclusive_pause,
+                        })
+                    })
                 }
-            })
+            }
         }
         WriteOp::ShrinkMemory => {
             let _ = conn.execute_batch("PRAGMA shrink_memory");
@@ -6448,4 +6532,103 @@ fn promote_ready_pending_inodes(
 
 fn sqlite_err(err: rusqlite::Error) -> VfsError {
     VfsError::Io(format!("sqlite error: {err}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Barrier;
+
+    use super::*;
+    use crate::db::init_meta_db;
+
+    #[test]
+    fn queued_read_pool_waiter_does_not_starve_checkpoint_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let meta_db_path = dir.path().join("meta.db");
+        let conn = init_meta_db(
+            &meta_db_path,
+            VolumeId::new_v4(),
+            CasePolicy::Sensitive,
+            1_000,
+            true,
+        )
+        .unwrap();
+        drop(conn);
+
+        let checkpoint_guard = Arc::new(RwLock::new(()));
+        let pool = Arc::new(
+            ReadPool::open_with_size(&meta_db_path, Arc::clone(&checkpoint_guard), 1).unwrap(),
+        );
+
+        let holder_ready = Arc::new(Barrier::new(2));
+        let release_holder = Arc::new(Barrier::new(2));
+        let p_holder = Arc::clone(&pool);
+        let hr = Arc::clone(&holder_ready);
+        let rh = Arc::clone(&release_holder);
+        let holder_handle = thread::spawn(move || {
+            let _conn = p_holder.checkout();
+            hr.wait();
+            rh.wait();
+        });
+        holder_ready.wait();
+
+        // Spawn a waiter that blocks on the 1-slot pool before requesting `checkpoint_guard`.
+        let waiter_starting = Arc::new(Barrier::new(2));
+        let waiter_acquired = Arc::new(AtomicBool::new(false));
+        let p_waiter = Arc::clone(&pool);
+        let ws = Arc::clone(&waiter_starting);
+        let wa = Arc::clone(&waiter_acquired);
+        let waiter_handle = thread::spawn(move || {
+            ws.wait();
+            let _conn = p_waiter.checkout();
+            wa.store(true, Ordering::Release);
+        });
+        waiter_starting.wait();
+        for _ in 0..64 {
+            thread::yield_now();
+        }
+
+        // Spawn an exclusive checkpoint writer and wait deterministically until it registers on
+        // the write-preferring `RwLock` (`try_read()` returns `None`).
+        let writer_starting = Arc::new(Barrier::new(2));
+        let writer_acquired = Arc::new(AtomicBool::new(false));
+        let release_writer = Arc::new(Barrier::new(2));
+        let cg_writer = Arc::clone(&checkpoint_guard);
+        let wrs = Arc::clone(&writer_starting);
+        let wra = Arc::clone(&writer_acquired);
+        let rw = Arc::clone(&release_writer);
+        let writer_handle = thread::spawn(move || {
+            wrs.wait();
+            let _w = cg_writer.write();
+            wra.store(true, Ordering::Release);
+            rw.wait();
+        });
+        writer_starting.wait();
+        while checkpoint_guard.try_read().is_some() {
+            thread::yield_now();
+        }
+
+        // Releasing the active holder must let the exclusive writer acquire immediately while the
+        // queued pool waiter remains blocked behind `checkpoint_guard`.
+        release_holder.wait();
+        holder_handle.join().unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !writer_acquired.load(Ordering::Acquire) {
+            assert!(
+                Instant::now() < deadline,
+                "checkpoint writer was starved by queued ReadPool waiter"
+            );
+            thread::yield_now();
+        }
+        assert!(
+            !waiter_acquired.load(Ordering::Acquire),
+            "queued ReadPool waiter must wait behind exclusive checkpoint writer"
+        );
+
+        release_writer.wait();
+        writer_handle.join().unwrap();
+        waiter_handle.join().unwrap();
+        assert!(waiter_acquired.load(Ordering::Acquire));
+    }
 }

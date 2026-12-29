@@ -1,13 +1,14 @@
 //! Encrypted SQLite WAL (`.bwal`) shipper, crash-safe online/offline checkpointing,
 //! and 1 MiB AEAD-framed `.bsnap` snapshot replication (DESIGN.md §4, §8).
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -50,6 +51,27 @@ pub const BSNAP_FRAME_RAW_BYTES: usize = 1024 * 1024;
 
 /// Zstd compression level used for `.bwal` and `.bsnap` payloads (`DESIGN.md` §4).
 pub const REPLICATION_ZSTD_LEVEL: i32 = 3;
+
+/// Maximum number of 1 MiB raw `.bsnap` frames buffered per parallel codec window (`<= 16 MiB`),
+/// keeping peak RAM strictly bounded even on large `meta.db` snapshots (`OPT-21`).
+const BSNAP_MAX_WINDOW_FRAMES: usize = 16;
+
+thread_local! {
+    /// Persistent per-thread Zstd level-3 compressor reused across `.bwal` and parallel `.bsnap`
+    /// frames on [`crate::codec_pool::codec_pool`] worker threads.
+    static REPLICATION_ZSTD_COMPRESSOR: RefCell<Option<zstd::bulk::Compressor<'static>>> =
+        const { RefCell::new(None) };
+}
+
+fn compress_replication_zstd(data: &[u8]) -> Result<Vec<u8>, io::Error> {
+    REPLICATION_ZSTD_COMPRESSOR.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        if borrow.is_none() {
+            *borrow = Some(zstd::bulk::Compressor::new(REPLICATION_ZSTD_LEVEL)?);
+        }
+        borrow.as_mut().expect("initialized").compress(data)
+    })
+}
 
 /// Safety cap on a single decompressed `.bwal` batch (`128 MiB`) to prevent decompression bombs.
 pub const MAX_BWAL_DECOMPRESSED_BYTES: usize = 128 * 1024 * 1024;
@@ -639,7 +661,7 @@ pub fn encode_bwal(
         plaintext.extend_from_slice(page_bytes);
     }
 
-    let compressed = zstd::bulk::compress(&plaintext, REPLICATION_ZSTD_LEVEL)
+    let compressed = compress_replication_zstd(&plaintext)
         .map_err(|e| ReplicatorError::InvalidBwal(format!("zstd compress failed: {e}")))?;
     let aad = build_replication_aad(
         &BWAL_AAD_MAGIC,
@@ -799,8 +821,21 @@ pub struct EncodedSnapshot {
     pub manifest_bytes: Vec<u8>,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct BsnapFrameSpec {
+    frame_idx: u32,
+    is_eof: u8,
+    start: usize,
+    end: usize,
+}
+
 /// Stream a frozen `meta.db` file into 1 MiB Zstd-3 compressed, AEAD-framed `.bsnap` bytes
 /// with full contextual AAD binding and a BLAKE3 stream digest manifest.
+///
+/// Reads bounded windows of 1 MiB frames (at most `min(2 * codec_pool_workers, 16)` frames at a
+/// time so raw RAM remains bounded even on multi-hundred-MiB databases), compresses and
+/// AEAD-encrypts frames in parallel on the persistent [`crate::codec_pool::codec_pool`], and feeds
+/// the BLAKE3 hasher and output buffer strictly in ascending `frame_idx` order (`ADR-0002`).
 #[allow(clippy::too_many_arguments)]
 pub fn encode_bsnap_from_file(
     meta_db_path: &Path,
@@ -814,57 +849,97 @@ pub fn encode_bsnap_from_file(
     let mut file = File::open(meta_db_path)?;
     let db_size_bytes = file.metadata()?.len();
 
+    let total_frames_u64 = if db_size_bytes == 0 {
+        1
+    } else {
+        db_size_bytes.div_ceil(BSNAP_FRAME_RAW_BYTES as u64)
+    };
+    let expected_frame_count = u32::try_from(total_frames_u64)
+        .map_err(|_| ReplicatorError::InvalidBsnap("snapshot frame_count overflow".into()))?;
+
+    let pool = crate::codec_pool::codec_pool();
+    let window_frames = (pool.worker_count().saturating_mul(2))
+        .clamp(1, BSNAP_MAX_WINDOW_FRAMES)
+        .min(expected_frame_count as usize);
+    let max_window_bytes = db_size_bytes
+        .min((window_frames as u64).saturating_mul(BSNAP_FRAME_RAW_BYTES as u64))
+        as usize;
+
     let mut bsnap_bytes: Vec<u8> = Vec::new();
     let mut hasher = blake3::Hasher::new();
-    let mut buf = vec![0u8; BSNAP_FRAME_RAW_BYTES];
+    let mut raw_window = vec![0u8; max_window_bytes];
+    let mut frame_specs: Vec<BsnapFrameSpec> = Vec::with_capacity(window_frames);
     let mut remaining = db_size_bytes;
     let mut frame_idx: u32 = 0;
 
     loop {
-        let to_read = (remaining as usize).min(BSNAP_FRAME_RAW_BYTES);
-        let mut filled = 0usize;
-        while filled < to_read {
-            let n = file.read(&mut buf[filled..to_read])?;
-            if n == 0 {
-                return Err(ReplicatorError::InvalidBsnap(format!(
-                    "unexpected EOF reading {} after {} bytes (expected {})",
-                    meta_db_path.display(),
-                    db_size_bytes - remaining + filled as u64,
-                    db_size_bytes
-                )));
+        frame_specs.clear();
+        let mut window_offset = 0usize;
+
+        while frame_specs.len() < window_frames {
+            let to_read = remaining.min(BSNAP_FRAME_RAW_BYTES as u64) as usize;
+            let mut filled = 0usize;
+            while filled < to_read {
+                let n =
+                    file.read(&mut raw_window[window_offset + filled..window_offset + to_read])?;
+                if n == 0 {
+                    return Err(ReplicatorError::InvalidBsnap(format!(
+                        "unexpected EOF reading {} after {} bytes (expected {})",
+                        meta_db_path.display(),
+                        db_size_bytes - remaining + filled as u64,
+                        db_size_bytes
+                    )));
+                }
+                filled += n;
             }
-            filled += n;
+            remaining -= filled as u64;
+            let is_eof: u8 = if remaining == 0 { 1 } else { 0 };
+            frame_specs.push(BsnapFrameSpec {
+                frame_idx,
+                is_eof,
+                start: window_offset,
+                end: window_offset + filled,
+            });
+            window_offset += filled;
+
+            frame_idx = frame_idx.checked_add(1).ok_or_else(|| {
+                ReplicatorError::InvalidBsnap("snapshot frame_count overflow".into())
+            })?;
+
+            if is_eof == 1 {
+                break;
+            }
         }
-        remaining -= filled as u64;
-        let is_eof: u8 = if remaining == 0 { 1 } else { 0 };
 
-        let compressed = zstd::bulk::compress(&buf[..filled], REPLICATION_ZSTD_LEVEL)
-            .map_err(|e| ReplicatorError::InvalidBsnap(format!("zstd compress failed: {e}")))?;
-        let aad = build_replication_aad(
-            &BSNP_AAD_MAGIC,
-            &volume_id,
-            epoch,
-            &holder_id,
-            snap_gen,
-            0,
-            frame_idx,
-            is_eof,
-        );
-        let frame_aead = encrypt_aead(keys.meta_enc_key(), &aad, &compressed)?;
-        let frame_len = u32::try_from(frame_aead.len())
-            .map_err(|_| ReplicatorError::InvalidBsnap("encrypted frame exceeds u32".into()))?;
-        let len_bytes = frame_len.to_le_bytes();
+        let raw_slice = &raw_window[..window_offset];
+        let encoded_frames: Vec<Vec<u8>> = pool.par_try_map(&frame_specs, |spec| {
+            let compressed = compress_replication_zstd(&raw_slice[spec.start..spec.end])
+                .map_err(|e| ReplicatorError::InvalidBsnap(format!("zstd compress failed: {e}")))?;
+            let aad = build_replication_aad(
+                &BSNP_AAD_MAGIC,
+                &volume_id,
+                epoch,
+                &holder_id,
+                snap_gen,
+                0,
+                spec.frame_idx,
+                spec.is_eof,
+            );
+            encrypt_aead(keys.meta_enc_key(), &aad, &compressed).map_err(ReplicatorError::from)
+        })?;
 
-        hasher.update(&len_bytes);
-        hasher.update(&frame_aead);
-        bsnap_bytes.extend_from_slice(&len_bytes);
-        bsnap_bytes.extend_from_slice(&frame_aead);
+        for frame_aead in encoded_frames {
+            let frame_len = u32::try_from(frame_aead.len())
+                .map_err(|_| ReplicatorError::InvalidBsnap("encrypted frame exceeds u32".into()))?;
+            let len_bytes = frame_len.to_le_bytes();
 
-        frame_idx = frame_idx
-            .checked_add(1)
-            .ok_or_else(|| ReplicatorError::InvalidBsnap("snapshot frame_count overflow".into()))?;
+            hasher.update(&len_bytes);
+            hasher.update(&frame_aead);
+            bsnap_bytes.extend_from_slice(&len_bytes);
+            bsnap_bytes.extend_from_slice(&frame_aead);
+        }
 
-        if is_eof == 1 {
+        if remaining == 0 {
             break;
         }
     }
@@ -2507,7 +2582,8 @@ impl Replicator {
     /// 1. Uncached Lease verification.
     /// 2. Allocate strictly monotonic `next_snap_gen = max(active_snap_gen, max_remote_snap_gen) + 1`.
     /// 3. Persist `needs_full_snapshot = 1` in `local.db` (`synchronous = FULL`) BEFORE touching WAL.
-    /// 4. Quiesced `PRAGMA wal_checkpoint(TRUNCATE)` asserting `busy == 0 && log == checkpointed`.
+    /// 4. Unlocked `PRAGMA wal_checkpoint(PASSIVE)` pre-checkpoint followed by quiesced
+    ///    `PRAGMA wal_checkpoint(TRUNCATE)` asserting `busy == 0 && log == checkpointed`.
     /// 5. Reset WAL shipping cursor in `local.db` (keeping `needs_full_snapshot = 1`).
     /// 6. Stream frozen `meta.db` in 1 MiB AEAD frames -> upload `.db.zst.enc`.
     /// 7. Upload AEAD-encrypted `.manifest.json.enc` ONLY AFTER `.db.zst.enc` lands.
@@ -2533,10 +2609,12 @@ impl Replicator {
         let max_remote_gen = self.max_remote_snap_gen(epoch, holder_id).await?;
         let next_snap_gen = state.active_snap_gen.max(max_remote_gen).saturating_add(1);
 
-        // Step 1: Persist `needs_full_snapshot = 1` BEFORE touching `meta.db-wal`.
+        // Step 1: Persist `needs_full_snapshot = 1` (`synchronous = FULL`) BEFORE touching
+        // `meta.db-wal` (even before the unlocked `PASSIVE` pre-checkpoint, ADR-0007).
         self.persist_needs_full_snapshot(true).await?;
 
-        // Step 2: Quiesced `PRAGMA wal_checkpoint(TRUNCATE)` asserting `busy == 0 && log == checkpointed`.
+        // Step 2: Unlocked `PRAGMA wal_checkpoint(PASSIVE)` pre-checkpoint followed by quiesced
+        // `PRAGMA wal_checkpoint(TRUNCATE)` asserting `busy == 0 && log == checkpointed`.
         // Step 3: Reset WAL cursor in `local.db` while keeping `needs_full_snapshot = 1`.
         // Capture `commit_batches()` before checkpointing so any commit landing during the
         // snapshot stream/upload forces a full WAL parse on the next eligible pass.
@@ -2962,9 +3040,8 @@ where
 }
 
 fn checkpoint_truncate_and_reset_wal(vfs: &LocalVfs, mode: &str) -> Result<i64, ReplicatorError> {
-    let pause_start = Instant::now();
     let cp = vfs.meta_store().checkpoint_truncate_quiesced()?;
-    let pause = pause_start.elapsed();
+    let pause = cp.exclusive_pause;
     vfs.metrics().record_wal_checkpoint_pause(pause);
     tracing::debug!(
         mode,

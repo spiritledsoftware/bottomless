@@ -2588,3 +2588,291 @@ async fn unlocked_snapshot_prune_does_not_block_concurrent_wal_shipping_flush_or
         );
     }
 }
+
+#[tokio::test]
+async fn parallel_multi_mib_bsnap_round_trips_via_restore_volume_and_rejects_tamper() {
+    // 1. Direct codec boundary checks: 0-byte (1 frame), exact 4 MiB multiple (4 frames),
+    //    5.5 MiB (6 frames) with AEAD tamper & frame-swap rejection, and 16 MiB + 1 B (17 frames)
+    //    exercising multi-window buffer reuse even on 8+-core hosts.
+    let tmp = tempdir().unwrap();
+    let vol_id = VolumeId::new_v4();
+    let holder_id = Uuid::new_v4();
+    let master = MasterKey::generate();
+    let keys = VolumeKeys::derive(&master, &vol_id);
+
+    for (name, len, expected_frames) in [
+        ("empty.db", 0usize, 1u32),
+        ("exact_4m.db", BSNAP_FRAME_RAW_BYTES * 4, 4u32),
+        (
+            "multi_5_5m.db",
+            BSNAP_FRAME_RAW_BYTES * 5 + 512 * 1024,
+            6u32,
+        ),
+        (
+            "multi_window_16m_plus_1.db",
+            BSNAP_FRAME_RAW_BYTES * 16 + 1,
+            17u32,
+        ),
+    ] {
+        let path = tmp.path().join(name);
+        let mut raw = vec![0u8; len];
+        for (i, b) in raw.iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(251) ^ (i >> 8)) & 0xff) as u8;
+        }
+        fs::write(&path, &raw).unwrap();
+
+        let enc = encode_bsnap_from_file(&path, &keys, vol_id, 1, holder_id, 7, 999).unwrap();
+        assert_eq!(enc.manifest.frame_count, expected_frames);
+        assert_eq!(enc.manifest.db_size_bytes, len as u64);
+        let dec = decode_bsnap(&enc.bsnap_bytes, &enc.manifest, &keys).unwrap();
+        assert_eq!(dec, raw);
+
+        if expected_frames == 6 {
+            // Locate frame offsets in the 6-frame stream.
+            let mut offsets = Vec::new();
+            let mut pos = 0usize;
+            while pos < enc.bsnap_bytes.len() {
+                let flen =
+                    u32::from_le_bytes(enc.bsnap_bytes[pos..pos + 4].try_into().unwrap()) as usize;
+                offsets.push((pos, 4 + flen));
+                pos += 4 + flen;
+            }
+            assert_eq!(offsets.len(), 6);
+
+            // (a) Flip a ciphertext byte in frame 2 with recomputed manifest BLAKE3 -> AEAD must fail.
+            let mut tampered = enc.bsnap_bytes.clone();
+            let (f2_start, f2_total) = offsets[2];
+            tampered[f2_start + f2_total - 1] ^= 0x80;
+            let mut forged_manifest = enc.manifest.clone();
+            forged_manifest.bsnap_blake3_hex = blake3::hash(&tampered).to_hex().to_string();
+            let err = decode_bsnap(&tampered, &forged_manifest, &keys).unwrap_err();
+            assert!(
+                matches!(err, ReplicatorError::Crypto(_)),
+                "middle-frame ciphertext tamper must fail AEAD, got: {err:?}"
+            );
+
+            // (b) Swap frames 1 and 2 with recomputed manifest BLAKE3 -> frame_idx AAD must fail.
+            let mut swapped = Vec::with_capacity(enc.bsnap_bytes.len());
+            for &idx in &[0usize, 2, 1, 3, 4, 5] {
+                let (s, l) = offsets[idx];
+                swapped.extend_from_slice(&enc.bsnap_bytes[s..s + l]);
+            }
+            let mut swapped_manifest = enc.manifest.clone();
+            swapped_manifest.bsnap_blake3_hex = blake3::hash(&swapped).to_hex().to_string();
+            let err = decode_bsnap(&swapped, &swapped_manifest, &keys).unwrap_err();
+            assert!(
+                matches!(err, ReplicatorError::Crypto(_)),
+                "reordered frames must fail frame_idx AAD auth, got: {err:?}"
+            );
+        }
+    }
+
+    // 2. Real Volume end-to-end: grow `meta.db` > 5 MiB (>4 `.bsnap` frames), snapshot in parallel
+    //    via `Replicator`, wipe local dir, restore bit-identically via `restore_volume` (which also
+    //    encodes epoch 2's baseline `.bsnap` in parallel), and reject tampered remote `.bsnap`.
+    let env = setup_volume("parallel-bsnap-e2e").await;
+    let cfg = ReplicatorConfig {
+        retry_base_backoff: Duration::ZERO,
+        ..Default::default()
+    };
+    let (vfs, _lm, _packer, replicator) = open_vfs_and_services(&env, cfg);
+
+    let inode = create_and_write_file(&vfs, ROOT_INODE, "carrier.txt", b"parallel-bsnap-payload");
+    let xattr_count = 90usize;
+    let xattr_len = 64 * 1024;
+    let mut expected_digests = Vec::with_capacity(xattr_count);
+    for idx in 0..xattr_count {
+        let mut val = vec![0u8; xattr_len];
+        for (i, b) in val.iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(37).wrapping_add(idx * 19) ^ (i >> 7)) & 0xff) as u8;
+        }
+        expected_digests.push(blake3::hash(&val));
+        vfs.setxattr(
+            inode,
+            format!("user.blob_{idx:03}").as_bytes(),
+            &val,
+            XattrFlags::Create,
+        )
+        .unwrap();
+    }
+
+    let snap_sum = replicator.force_snapshot().await.unwrap();
+    assert_eq!(snap_sum.snapshot_uploaded, Some(1));
+
+    let m1_path = snapshot_manifest_path(1, env.holder_id, 1);
+    let m1_raw = env.remote.get(&m1_path).await.unwrap();
+    let m1 = SnapshotManifest::decrypt(&m1_path, &m1_raw, &env.keys).unwrap();
+    assert!(
+        m1.frame_count >= 5,
+        "expected >4 frames for multi-MiB meta.db, got {}",
+        m1.frame_count
+    );
+    assert!(m1.db_size_bytes > (4 * BSNAP_FRAME_RAW_BYTES) as u64);
+    drop(vfs);
+
+    fs::remove_dir_all(&env.data_dir).unwrap();
+
+    let restore_tmp = tempdir().unwrap();
+    let restored_data = restore_tmp.path().join("restored");
+    let mut r_opts = RestoreOptions::new("parallel-bsnap-restored", "memory://")
+        .with_recovery_key(env.recovery_key.clone());
+    r_opts.config_dir = Some(restore_tmp.path().join("cfg"));
+    r_opts.data_dir = Some(restored_data.clone());
+    r_opts.settle_window = Duration::ZERO;
+
+    let report = restore_volume(r_opts, env.remote.as_ref(), None, env.clock.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(report.new_epoch, 2);
+    assert_eq!(report.baseline_snap_gen, 1);
+
+    // Epoch-2 baseline `.bsnap` uploaded by `restore_volume` must also be multi-frame & valid.
+    let m2_path = snapshot_manifest_path(2, report.new_holder_id, 1);
+    let d2_path = snapshot_data_path(2, report.new_holder_id, 1);
+    let m2 = SnapshotManifest::decrypt(
+        &m2_path,
+        &env.remote.get(&m2_path).await.unwrap(),
+        &env.keys,
+    )
+    .unwrap();
+    assert!(m2.frame_count >= 5);
+    let d2_decoded =
+        decode_bsnap(&env.remote.get(&d2_path).await.unwrap(), &m2, &env.keys).unwrap();
+    assert_eq!(d2_decoded.len() as u64, m2.db_size_bytes);
+
+    // Verify all 90 xattrs restored byte-for-byte.
+    let restored_vfs =
+        LocalVfs::open_with_keys(&restored_data, env.keys.clone(), env.clock.clone()).unwrap();
+    for (idx, expected) in expected_digests.iter().enumerate() {
+        let got = restored_vfs
+            .getxattr(inode, format!("user.blob_{idx:03}").as_bytes())
+            .unwrap();
+        assert_eq!(blake3::hash(&got), *expected, "xattr {idx} mismatch");
+    }
+
+    // Tamper epoch-2 `.bsnap` on remote and verify a subsequent restore fails loud.
+    let mut bad_d2 = env.remote.get(&d2_path).await.unwrap();
+    let mid = bad_d2.len() / 2;
+    bad_d2[mid] ^= 0xff;
+    env.remote.put(&d2_path, bad_d2).await.unwrap();
+
+    let tamper_tmp = tempdir().unwrap();
+    let mut bad_opts = RestoreOptions::new("parallel-bsnap-tampered", "memory://")
+        .with_recovery_key(env.recovery_key.clone());
+    bad_opts.config_dir = Some(tamper_tmp.path().join("cfg"));
+    bad_opts.data_dir = Some(tamper_tmp.path().join("data"));
+    bad_opts.settle_window = Duration::ZERO;
+    let err = restore_volume(bad_opts, env.remote.as_ref(), None, env.clock.as_ref())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, RestoreError::Replicator(_)),
+        "tampered multi-frame .bsnap must fail restore, got: {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn crash_after_needs_full_snapshot_and_passive_pre_checkpoint_forces_full_snapshot() {
+    let env = setup_volume("crash-after-passive").await;
+    let cfg = ReplicatorConfig {
+        retry_base_backoff: Duration::ZERO,
+        ..Default::default()
+    };
+    let (vfs, _lm, _packer, replicator) = open_vfs_and_services(&env, cfg.clone());
+
+    // 1. Establish baseline snapshot (gen 1) and ship an initial `.bwal` (seq 1).
+    assert_eq!(replicator.flush().await.unwrap().snapshot_uploaded, Some(1));
+    create_and_write_file(&vfs, ROOT_INODE, "base.txt", b"initial-shipped-data");
+    assert_eq!(replicator.flush().await.unwrap().bwal_uploaded, Some(1));
+
+    // 2. Write new local WAL frames that have NOT yet been shipped remotely.
+    create_and_write_file(
+        &vfs,
+        ROOT_INODE,
+        "pre-passive.txt",
+        b"flushed-by-passive-before-crash",
+    );
+
+    // 3. Simulate crash right after `needs_full_snapshot = 1` (`synchronous = FULL`) + unlocked
+    //    `PRAGMA wal_checkpoint(PASSIVE)` pre-checkpoint (BEFORE exclusive `TRUNCATE` & upload):
+    //    also commit one more file afterward so SQLite wraps the WAL to frame 1 with a fresh salt.
+    vfs.local_cache().set_needs_full_snapshot(true).unwrap();
+    {
+        let ext_conn = open_meta_db(&env.data_dir.join("meta.db")).unwrap();
+        let (_busy, _log, checkpointed): (i64, i64, i64) = ext_conn
+            .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap();
+        assert!(
+            checkpointed > 0,
+            "PASSIVE pre-checkpoint must copy dirty WAL pages into meta.db, got checkpointed={checkpointed}"
+        );
+    }
+    create_and_write_file(
+        &vfs,
+        ROOT_INODE,
+        "post-passive-wrap.txt",
+        b"committed-after-passive-before-crash",
+    );
+    drop(replicator);
+    drop(vfs);
+
+    // 4. Restart on the same data_dir: `needs_full_snapshot` must still be 1 and the very next
+    //    periodic `tick()` MUST force a full `.bsnap` snapshot (gen 2) and clear the flag.
+    let (vfs2, _lm2, _packer2, replicator2) = open_vfs_and_services(&env, cfg);
+    assert!(
+        vfs2.local_cache()
+            .replication_state()
+            .unwrap()
+            .needs_full_snapshot
+    );
+
+    let tick_sum = replicator2.tick().await.unwrap();
+    assert_eq!(tick_sum.snapshot_uploaded, Some(2));
+    assert!(
+        !vfs2
+            .local_cache()
+            .replication_state()
+            .unwrap()
+            .needs_full_snapshot
+    );
+    drop(replicator2);
+    drop(vfs2);
+
+    // 5. Wipe local state and restore from remote: every pre-crash file must survive bit-for-bit!
+    fs::remove_dir_all(&env.data_dir).unwrap();
+    let restore_tmp = tempdir().unwrap();
+    let restored_data = restore_tmp.path().join("restored");
+    let mut r_opts = RestoreOptions::new("crash-passive-restored", "memory://")
+        .with_recovery_key(env.recovery_key.clone());
+    r_opts.config_dir = Some(restore_tmp.path().join("cfg"));
+    r_opts.data_dir = Some(restored_data.clone());
+    r_opts.settle_window = Duration::ZERO;
+
+    let report = restore_volume(r_opts, env.remote.as_ref(), None, env.clock.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(report.source_snap_gen, 2);
+
+    let restored_vfs =
+        LocalVfs::open_with_keys(&restored_data, env.keys.clone(), env.clock.clone()).unwrap();
+    for (name, expected) in [
+        ("base.txt", b"initial-shipped-data".as_slice()),
+        (
+            "pre-passive.txt",
+            b"flushed-by-passive-before-crash".as_slice(),
+        ),
+        (
+            "post-passive-wrap.txt",
+            b"committed-after-passive-before-crash".as_slice(),
+        ),
+    ] {
+        let attr = restored_vfs.lookup(ROOT_INODE, name.as_bytes()).unwrap();
+        let got = restored_vfs
+            .meta_store()
+            .read_inline_payload(attr.inode)
+            .unwrap();
+        assert_eq!(got.as_slice(), expected, "restored {name} mismatch");
+    }
+}
