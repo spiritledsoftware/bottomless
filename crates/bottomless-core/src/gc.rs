@@ -815,7 +815,12 @@ impl PackGc {
 
         let keys = self.vfs.keys().clone();
         let local_cache = self.vfs.local_cache().clone();
-        let mut chunk_payloads: Vec<(ChunkId, Vec<u8>)> = Vec::with_capacity(live_locs.len());
+        let loc_index: HashMap<ChunkId, usize> = live_locs
+            .iter()
+            .enumerate()
+            .map(|(idx, loc)| (loc.chunk_id, idx))
+            .collect();
+        let mut ordered_payloads: Vec<Option<(ChunkId, Vec<u8>)>> = vec![None; live_locs.len()];
         let mut remote_locs: Vec<ChunkLocation> = Vec::new();
 
         // Pass 1: Read already-cached local copies via the RAM-cache-bypassing path (single
@@ -849,7 +854,11 @@ impl PackGc {
                         "read_chunk_all_bypass_ram_cache join error: {e}"
                     )))
                 })??;
-            chunk_payloads.extend(local_hits);
+            for (cid, bytes) in local_hits {
+                if let Some(&idx) = loc_index.get(&cid) {
+                    ordered_payloads[idx] = Some((cid, bytes));
+                }
+            }
             remote_locs.extend(local_misses);
         }
 
@@ -965,12 +974,30 @@ impl PackGc {
 
             let mut stream = futures::stream::iter(run_futs).buffer_unordered(max_concurrent);
             while let Some(res) = stream.next().await {
-                chunk_payloads.extend(res?);
+                for (cid, bytes) in res? {
+                    if let Some(&idx) = loc_index.get(&cid) {
+                        ordered_payloads[idx] = Some((cid, bytes));
+                    }
+                }
                 if cancel_flag.load(Ordering::Acquire) {
                     return Err(GcError::Cancelled);
                 }
             }
         }
+
+        // Preserve `live_locs`'s deterministic `(batch_pack_ids, pack_offset ASC)` order so
+        // `P_new` maintains forward Pack locality regardless of local/remote split or async
+        // completion order.
+        let chunk_payloads: Vec<(ChunkId, Vec<u8>)> = ordered_payloads
+            .into_iter()
+            .map(|slot| {
+                slot.ok_or_else(|| {
+                    GcError::Vfs(VfsError::Io(
+                        "missing decoded Chunk payload during Pack GC repack".into(),
+                    ))
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
 
         if cancel_flag.load(Ordering::Acquire) {
             return Err(GcError::Cancelled);

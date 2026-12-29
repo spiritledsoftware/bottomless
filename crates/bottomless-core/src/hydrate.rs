@@ -334,16 +334,25 @@ pub fn plan_coalesced_runs(locations: &[ChunkLocation], max_gap_bytes: u64) -> V
         return Vec::new();
     }
 
+    let mut pack_order: Vec<(PackId, u64)> = Vec::new();
     let mut by_pack: HashMap<(PackId, u64), Vec<ChunkLocation>> = HashMap::new();
     for &loc in locations {
+        let key = (loc.pack_id, loc.created_epoch);
         by_pack
-            .entry((loc.pack_id, loc.created_epoch))
-            .or_default()
+            .entry(key)
+            .or_insert_with(|| {
+                pack_order.push(key);
+                Vec::new()
+            })
             .push(loc);
     }
 
     let mut runs = Vec::new();
-    for ((pack_id, created_epoch), mut items) in by_pack {
+    for key in pack_order {
+        let (pack_id, created_epoch) = key;
+        let Some(mut items) = by_pack.remove(&key) else {
+            continue;
+        };
         items.sort_by_key(|l| l.pack_offset);
         let mut iter = items.into_iter();
         let Some(first) = iter.next() else {
@@ -434,7 +443,9 @@ impl Hydrator {
     ) -> Self {
         let profile = remote.profile();
         let max_hydrates = profile.max_hydrates.max(1);
-        let max_prefetches = (max_hydrates / 4).max(2);
+        let max_prefetches = (max_hydrates / 4)
+            .max(2)
+            .min(max_hydrates.saturating_sub(1).max(1));
         Self {
             meta,
             local_cache,

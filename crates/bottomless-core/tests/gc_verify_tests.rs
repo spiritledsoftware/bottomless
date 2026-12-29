@@ -1584,198 +1584,14 @@ async fn verify_volume_single_list_metadata_and_concurrent_full_missing_corrupt_
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn repack_coalesces_range_gets_runs_on_background_lane_and_preempts_for_foreground() {
-    use std::ops::Range;
+    use bottomless_core::remote::{PriorityLimiterConfig, QuotaCostModel, RemoteLane};
 
-    use async_trait::async_trait;
-    use bottomless_core::remote::{
-        PriorityHttpTransport, PriorityLimiterConfig, QuotaCostModel, RemoteLane,
-        current_remote_lane,
-    };
-    use http::{Method, Request, Response, StatusCode};
-    use opendal::{Buffer, HttpBody, HttpTransport, HttpTransporter};
-    use parking_lot::Mutex;
-    use tokio::sync::Notify;
+    let env = setup_env("gc-coalesced-bg").await;
+    let (vfs, lm, packer, rep, pack_gc) = open_services(&env);
+    let remote = &env.remote;
 
-    #[derive(Clone)]
-    struct RecordingHttpTransport {
-        dispatched: Arc<Mutex<Vec<(String, RemoteLane)>>>,
-    }
-
-    impl HttpTransport for RecordingHttpTransport {
-        async fn fetch(&self, req: Request<Buffer>) -> opendal::Result<Response<HttpBody>> {
-            let lane = current_remote_lane(req.method());
-            let path = req.uri().path().to_string();
-            self.dispatched.lock().push((path, lane));
-            let body = HttpBody::new(
-                futures::stream::iter(std::iter::once(Ok(Buffer::new()))),
-                Some(0),
-            );
-            Ok(Response::builder()
-                .status(StatusCode::OK)
-                .body(body)
-                .unwrap())
-        }
-    }
-
-    struct LaneObservingRemoteStore {
-        inner: Arc<dyn RemoteStore>,
-        ops: Mutex<Vec<(&'static str, String, RemoteLane)>>,
-        range_pacer: Mutex<Option<Arc<PriorityHttpTransport>>>,
-        bg_range_submitted: AtomicUsize,
-        bg_range_notify: Notify,
-    }
-
-    impl LaneObservingRemoteStore {
-        fn new(inner: Arc<dyn RemoteStore>) -> Self {
-            Self {
-                inner,
-                ops: Mutex::new(Vec::new()),
-                range_pacer: Mutex::new(None),
-                bg_range_submitted: AtomicUsize::new(0),
-                bg_range_notify: Notify::new(),
-            }
-        }
-    }
-
-    #[async_trait]
-    impl RemoteStore for LaneObservingRemoteStore {
-        fn profile(&self) -> BackendProfile {
-            self.inner.profile()
-        }
-        async fn create_dir(&self, path: &str) -> Result<(), RemoteError> {
-            self.inner.create_dir(path).await
-        }
-        async fn put(&self, path: &str, data: Vec<u8>) -> Result<(), RemoteError> {
-            let lane = current_remote_lane(&Method::PUT);
-            self.ops.lock().push(("put", path.to_string(), lane));
-            self.inner.put(path, data).await
-        }
-        async fn put_if_not_exists(&self, path: &str, data: Vec<u8>) -> Result<bool, RemoteError> {
-            self.inner.put_if_not_exists(path, data).await
-        }
-        async fn get(&self, path: &str) -> Result<Vec<u8>, RemoteError> {
-            let lane = current_remote_lane(&Method::GET);
-            self.ops.lock().push(("get", path.to_string(), lane));
-            self.inner.get(path).await
-        }
-        async fn get_range(&self, path: &str, range: Range<u64>) -> Result<Vec<u8>, RemoteError> {
-            let lane = current_remote_lane(&Method::GET);
-            self.ops.lock().push(("get_range", path.to_string(), lane));
-            if lane == RemoteLane::Background {
-                self.bg_range_submitted.fetch_add(1, Ordering::SeqCst);
-                self.bg_range_notify.notify_waiters();
-            }
-            let pacer = self.range_pacer.lock().clone();
-            if let Some(transport) = pacer {
-                let req = Request::builder()
-                    .method(Method::GET)
-                    .uri(format!("https://mock.local/{path}"))
-                    .body(Buffer::new())
-                    .unwrap();
-                transport.fetch(req).await.unwrap();
-            }
-            self.inner.get_range(path, range).await
-        }
-        async fn exists(&self, path: &str) -> Result<bool, RemoteError> {
-            self.inner.exists(path).await
-        }
-        async fn list(&self, prefix: &str) -> Result<Vec<String>, RemoteError> {
-            let lane = current_remote_lane(&Method::GET);
-            self.ops.lock().push(("list", prefix.to_string(), lane));
-            self.inner.list(prefix).await
-        }
-        async fn delete(&self, path: &str) -> Result<(), RemoteError> {
-            let lane = current_remote_lane(&Method::DELETE);
-            self.ops.lock().push(("delete", path.to_string(), lane));
-            self.inner.delete(path).await
-        }
-    }
-
-    let tmp = tempdir().unwrap();
-    let config_dir = tmp.path().join("config");
-    let data_dir = tmp.path().join("data");
-    let clock = Arc::new(ManualClock::new(1_700_000_000_000_000_000));
-    let inner = Arc::new(OpenDalRemoteStore::in_memory().unwrap());
-    let remote = Arc::new(LaneObservingRemoteStore::new(inner));
-    let keystore = InMemoryKeyStore::new();
-
-    let init_res = init_volume(
-        InitOptions {
-            name: "gc-coalesced-bg".to_string(),
-            remote_uri: "memory://".to_string(),
-            config_dir: Some(config_dir),
-            data_dir: Some(data_dir.clone()),
-            case_policy: CasePolicy::Sensitive,
-            allow_spotlight: true,
-            key_store_config: KeyStoreConfig::Env,
-            s3_endpoint: None,
-            s3_region: None,
-            gdrive_account: None,
-            tls_policy: None,
-        },
-        remote.as_ref(),
-        Some(&keystore),
-        clock.as_ref(),
-    )
-    .await
-    .unwrap();
-    let master_key = keystore.load_master_key(&init_res.volume_id).unwrap();
-    let keys = VolumeKeys::derive(&master_key, &init_res.volume_id);
-
-    let vfs = Arc::new(
-        LocalVfs::open_with_runtime(
-            &data_dir,
-            keys.clone(),
-            clock.clone(),
-            0,
-            remote.clone(),
-            SpaceManagerConfig::for_data_dir(&data_dir),
-        )
-        .unwrap(),
-    );
-    let lm = Arc::new(
-        LeaseManager::open(
-            &data_dir,
-            remote.clone(),
-            init_res.volume_id,
-            keys.clone(),
-            clock.clone(),
-        )
-        .unwrap()
-        .with_settle_window(Duration::ZERO),
-    );
-    let packer = Arc::new(
-        Packer::new(
-            vfs.clone(),
-            remote.clone(),
-            PackerConfig {
-                retry_base_backoff: Duration::ZERO,
-                ..Default::default()
-            },
-        )
-        .with_lease_manager(lm.clone()),
-    );
-    let rep = Arc::new(Replicator::new(
-        vfs.clone(),
-        remote.clone(),
-        lm.clone(),
-        ReplicatorConfig {
-            retry_base_backoff: Duration::ZERO,
-            ..Default::default()
-        },
-    ));
-    let pack_gc = Arc::new(PackGc::new(
-        vfs.clone(),
-        remote.clone(),
-        lm.clone(),
-        rep.clone(),
-        GcConfig {
-            retry_base_backoff: Duration::ZERO,
-            ..Default::default()
-        },
-    ));
-
-    // --- Part 1: Coalesced GC repack Range-GET counts + Background lane ---
+    // --- Part 1: Coalesced GC repack Range-GET counts + Background lane
+    //             (with Lease verification staying on Foreground lane) ---
     // Create 2 sparse Packs, each with 6 kept ~32 KiB files interleaved with 6 dropped ~64 KiB
     // files (< 50% live ratio; each dropped gap is ~64 KiB <= 256 KiB coalesce gap).
     let mut kept_files: Vec<(String, Vec<u8>)> = Vec::new();
@@ -1810,22 +1626,32 @@ async fn repack_coalesces_range_gets_runs_on_background_lane_and_preempts_for_fo
         }
     }
 
-    // Take snapshot S1 + a subsequent .bwal so Part 2 exercises full retained-snapshot + .bwal reads.
+    // Take snapshot S1 so Part 2 exercises full retained-snapshot + .bwal reads.
     rep.force_snapshot().await.unwrap();
 
-    clock.advance_ns(DEFAULT_GC_MIN_PACK_AGE_NS + 10_000);
-    remote.ops.lock().clear();
+    env.clock.advance_ns(DEFAULT_GC_MIN_PACK_AGE_NS + 10_000);
+    remote.enable_op_recording(true);
+    remote.clear_recorded_ops();
 
     let report = pack_gc.run(false).await.unwrap();
     assert_eq!(report.packs_compacted, 2);
     assert_eq!(report.new_packs_created, 1);
     assert_eq!(report.chunks_migrated, 12);
 
-    let ops_part1 = remote.ops.lock().clone();
-    let range_gets: Vec<_> = ops_part1
+    let ops_part1 = remote.recorded_ops();
+    let lease_ops: Vec<_> = ops_part1
         .iter()
-        .filter(|(op, _, _)| *op == "get_range")
+        .filter(|op| op.path.starts_with(LEASE_REMOTE_PREFIX))
         .collect();
+    assert!(
+        !lease_ops.is_empty(),
+        "expected uncached Lease verification calls during GC Step 1"
+    );
+    assert!(
+        lease_ops.iter().all(|op| op.lane == RemoteLane::Foreground),
+        "meta/leases/ verification calls must stay on RemoteLane::Foreground (got {lease_ops:?})"
+    );
+    let range_gets: Vec<_> = ops_part1.iter().filter(|op| op.op == "get_range").collect();
     assert_eq!(
         range_gets.len(),
         2,
@@ -1834,7 +1660,7 @@ async fn repack_coalesces_range_gets_runs_on_background_lane_and_preempts_for_fo
     assert!(
         range_gets
             .iter()
-            .all(|(_, _, lane)| *lane == RemoteLane::Background),
+            .all(|op| op.lane == RemoteLane::Background),
         "all GC repack Range-GETs must run on RemoteLane::Background (got {range_gets:?})"
     );
 
@@ -1849,32 +1675,32 @@ async fn repack_coalesces_range_gets_runs_on_background_lane_and_preempts_for_fo
 
     // --- Part 2: Retained-snapshot (.bsnap, .manifest.json.enc, .bwal) & orphan-sweep `packs/`
     //             listing run on RemoteLane::Background ---
-    let orphan_id = PackId::new_v7_at_ns(clock.now_ns() - DEFAULT_GC_MIN_PACK_AGE_NS - 10_000);
+    let orphan_id = PackId::new_v7_at_ns(env.clock.now_ns() - DEFAULT_GC_MIN_PACK_AGE_NS - 10_000);
     let orphan_path = pack_remote_path(lm.local_epoch(), orphan_id);
     let dummy_chunk = vec![7u8; 4096];
-    let dummy_cid = keys.chunk_id(&dummy_chunk);
-    let enc = encode_pack(&keys, orphan_id, &[(dummy_cid, &dummy_chunk)]).unwrap();
+    let dummy_cid = env.keys.chunk_id(&dummy_chunk);
+    let enc = encode_pack(&env.keys, orphan_id, &[(dummy_cid, &dummy_chunk)]).unwrap();
     remote.put(&orphan_path, enc.bytes).await.unwrap();
 
-    remote.ops.lock().clear();
+    remote.clear_recorded_ops();
     let sweep_report = pack_gc.run(true).await.unwrap();
     assert_eq!(sweep_report.orphans_swept, 1);
 
-    let ops_part2 = remote.ops.lock().clone();
+    let ops_part2 = remote.recorded_ops();
     let packs_list_ops: Vec<_> = ops_part2
         .iter()
-        .filter(|(op, path, _)| *op == "list" && path == "packs/")
+        .filter(|op| op.op == "list" && op.path == "packs/")
         .collect();
     assert!(!packs_list_ops.is_empty());
     assert!(
         packs_list_ops
             .iter()
-            .all(|(_, _, lane)| *lane == RemoteLane::Background),
+            .all(|op| op.lane == RemoteLane::Background),
         "GC orphan sweep packs/ list must run on RemoteLane::Background (got {packs_list_ops:?})"
     );
     let snap_and_wal_ops: Vec<_> = ops_part2
         .iter()
-        .filter(|(_, path, _)| path.starts_with("meta/epochs/"))
+        .filter(|op| op.path.starts_with("meta/epochs/"))
         .collect();
     assert!(
         !snap_and_wal_ops.is_empty(),
@@ -1883,7 +1709,7 @@ async fn repack_coalesces_range_gets_runs_on_background_lane_and_preempts_for_fo
     assert!(
         snap_and_wal_ops
             .iter()
-            .all(|(_, _, lane)| *lane == RemoteLane::Background),
+            .all(|op| op.lane == RemoteLane::Background),
         "all GC retained-snapshot/bwal reads must run on RemoteLane::Background (got {snap_and_wal_ops:?})"
     );
 
@@ -1903,10 +1729,11 @@ async fn repack_coalesces_range_gets_runs_on_background_lane_and_preempts_for_fo
             .unwrap();
         p34_kept_names.push(keep_name);
     }
+
     // Advance clock > 24h BEFORE creating `fg_preempt.bin` so only the 2 sparse Packs (`P_3`,
     // `P_4`) are selected for compaction (total aged small Packs = 3 < `min_small_packs = 4`,
     // and `P_fg` is fresh with age 0).
-    clock.advance_ns(DEFAULT_GC_MIN_PACK_AGE_NS + 10_000);
+    env.clock.advance_ns(DEFAULT_GC_MIN_PACK_AGE_NS + 10_000);
 
     // Create a dedicated foreground file in its own fresh Pack so GC will NOT compact it.
     let fg_data = write_chunked_file(&vfs, "fg_preempt.bin", 250, 64 * 1024);
@@ -1934,60 +1761,49 @@ async fn repack_coalesces_range_gets_runs_on_background_lane_and_preempts_for_fo
     let _ = vfs.local_cache().evict_clean_chunk(&fg_cid).unwrap();
     assert!(!vfs.local_cache().is_chunk_cached(&fg_cid));
 
-    let dispatched = Arc::new(Mutex::new(Vec::new()));
-    let limiter = PriorityLimiterConfig {
-        requests_per_sec: 10.0, // 1 token per 100 ms
-        burst_capacity: 1.0,
-        max_retries: 0,
-        base_backoff: Duration::from_millis(10),
-        max_backoff: Duration::from_millis(50),
-        cost_model: QuotaCostModel::Uniform,
-        recovery_rate_per_sec: 0.0,
-    };
-    let priority_transport = Arc::new(PriorityHttpTransport::new(
-        HttpTransporter::new(RecordingHttpTransport {
-            dispatched: dispatched.clone(),
-        }),
-        limiter,
-    ));
-    *remote.range_pacer.lock() = Some(priority_transport);
-    remote.bg_range_submitted.store(0, Ordering::SeqCst);
+    // 400 ms token refill interval gives ~399 ms scheduling margin while completing in < 1s.
+    let dispatched = remote
+        .set_get_range_priority_limiter(Some(PriorityLimiterConfig {
+            requests_per_sec: 2.5,
+            burst_capacity: 1.0,
+            max_retries: 0,
+            base_backoff: Duration::from_millis(10),
+            max_backoff: Duration::from_millis(50),
+            cost_model: QuotaCostModel::Uniform,
+            recovery_rate_per_sec: 0.0,
+        }))
+        .unwrap();
 
     let gc_task = {
         let gc = pack_gc.clone();
         tokio::spawn(async move { gc.run(false).await })
     };
 
-    // Wait until both concurrent GC repack Range-GET runs have entered `get_range`:
-    // the first consumes the 1 initial burst token, the second queues in `bg_waiters`.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while remote.bg_range_submitted.load(Ordering::SeqCst) < 2 {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "timed out waiting for 2 concurrent GC repack Range-GETs"
-        );
-        tokio::select! {
-            _ = remote.bg_range_notify.notified() => {}
-            _ = tokio::time::sleep(Duration::from_millis(5)) => {}
-        }
-    }
-    tokio::time::sleep(Duration::from_millis(10)).await;
+    // Deterministically wait until the second concurrent GC repack Range-GET is actually queued in
+    // `PriorityHttpTransport`'s `bg_waiters` (zero sleep race).
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        remote.wait_for_bg_limiter_waiters(1),
+    )
+    .await
+    .expect("timed out waiting for GC repack Range-GET to enqueue in PriorityHttpTransport");
 
     // Issue foreground demand Hydrate while GC's second Range-GET is queued in `bg_waiters`.
     vfs.hydrator().unwrap().hydrate_chunk(fg_cid).await.unwrap();
     let gc_res = gc_task.await.unwrap().unwrap();
     assert_eq!(gc_res.packs_compacted, 2);
 
+    remote.set_get_range_priority_limiter(None);
     let order = dispatched.lock().clone();
     assert_eq!(
         order.len(),
         3,
-        "expected 2 GC repack + 1 foreground dispatch"
+        "expected 2 GC repack + 1 foreground dispatch (order: {order:?})"
     );
     assert_eq!(order[0].1, RemoteLane::Background);
     assert_eq!(
         order[1],
-        (format!("/{}", fg_pack_path), RemoteLane::Foreground),
+        (fg_pack_path, RemoteLane::Foreground),
         "foreground demand Hydrate MUST preempt queued GC repack Range-GETs (order: {order:?})"
     );
     assert_eq!(order[2].1, RemoteLane::Background);
