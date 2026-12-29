@@ -203,6 +203,50 @@ CREATE TABLE IF NOT EXISTS active_write_files (
     dirty_since_ns INTEGER NOT NULL,
     stage_meta TEXT
 );
+
+CREATE TABLE IF NOT EXISTS gdrive_path_cache (
+    scope TEXT NOT NULL,
+    rel_path TEXT NOT NULL,
+    file_id TEXT NOT NULL,
+    is_folder INTEGER NOT NULL,
+    updated_at_ns INTEGER NOT NULL,
+    PRIMARY KEY (scope, rel_path, file_id)
+) WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS idx_gdrive_path_cache_file_id
+    ON gdrive_path_cache (scope, file_id);
+
+CREATE INDEX IF NOT EXISTS idx_gdrive_path_cache_lru
+    ON gdrive_path_cache (scope, is_folder, updated_at_ns DESC);
+
+CREATE TABLE IF NOT EXISTS gdrive_change_state (
+    scope TEXT NOT NULL PRIMARY KEY,
+    page_token TEXT NOT NULL,
+    updated_at_ns INTEGER NOT NULL
+) WITHOUT ROWID;
+"#;
+
+const GDRIVE_CACHE_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS gdrive_path_cache (
+    scope TEXT NOT NULL,
+    rel_path TEXT NOT NULL,
+    file_id TEXT NOT NULL,
+    is_folder INTEGER NOT NULL,
+    updated_at_ns INTEGER NOT NULL,
+    PRIMARY KEY (scope, rel_path, file_id)
+) WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS idx_gdrive_path_cache_file_id
+    ON gdrive_path_cache (scope, file_id);
+
+CREATE INDEX IF NOT EXISTS idx_gdrive_path_cache_lru
+    ON gdrive_path_cache (scope, is_folder, updated_at_ns DESC);
+
+CREATE TABLE IF NOT EXISTS gdrive_change_state (
+    scope TEXT NOT NULL PRIMARY KEY,
+    page_token TEXT NOT NULL,
+    updated_at_ns INTEGER NOT NULL
+) WITHOUT ROWID;
 "#;
 
 /// Enable `SQLITE_FCNTL_PERSIST_WAL = 1` on `main` so closing SQLite never
@@ -310,6 +354,23 @@ pub fn open_local_db(path: &Path) -> Result<Connection, DbError> {
     Ok(conn)
 }
 
+/// Open `local.db` with WAL mode and `PRAGMA synchronous = NORMAL` for rebuildable caches
+/// (such as the Google Drive path-to-ID cache), ensuring the cache tables exist without
+/// contending with crash-durable `local_state` (`PRAGMA synchronous = FULL`) transactions.
+pub fn open_local_db_normal(path: &Path) -> Result<Connection, DbError> {
+    let conn = Connection::open(path)?;
+    conn.execute_batch(
+        "PRAGMA busy_timeout = 5000;
+         PRAGMA page_size = 4096;
+         PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;
+         PRAGMA cache_size = -4096;
+         PRAGMA temp_store = MEMORY;",
+    )?;
+    conn.execute_batch(GDRIVE_CACHE_SCHEMA)?;
+    Ok(conn)
+}
+
 /// Apply additive schema migrations to an existing `local.db` if needed.
 fn migrate_local_db(conn: &Connection) -> Result<(), DbError> {
     let table_exists: bool = conn.query_row(
@@ -329,6 +390,7 @@ fn migrate_local_db(conn: &Connection) -> Result<(), DbError> {
                 [],
             )?;
         }
+        conn.execute_batch(GDRIVE_CACHE_SCHEMA)?;
     }
 
     let local_chunks_exists: bool = conn.query_row(

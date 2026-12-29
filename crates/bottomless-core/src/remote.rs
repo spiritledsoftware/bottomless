@@ -38,6 +38,7 @@ use crate::gdrive_auth::{
     GDRIVE_SCOPE, GdriveCredentials, gdrive_keystore_account, is_invalid_grant_error,
     load_gdrive_credentials,
 };
+pub use crate::gdrive_direct::DEFAULT_GDRIVE_PATH_CACHE_CAPACITY;
 use crate::gdrive_direct::DirectGdriveClient;
 use crate::keystore::KeyStore;
 use crate::metrics::VolumeMetrics;
@@ -358,7 +359,7 @@ fn classify_request_quota_cost(req: &Request<Buffer>, model: QuotaCostModel) -> 
                 Method::GET | Method::HEAD => {
                     if uri_has_alt_media(uri) {
                         QuotaCost::GDRIVE_MEDIA_DOWNLOAD.0
-                    } else if path.ends_with("/files") {
+                    } else if path.ends_with("/files") || path.ends_with("/changes") {
                         QuotaCost::GDRIVE_LIST.0
                     } else {
                         QuotaCost::GDRIVE_METADATA_GET.0
@@ -1375,7 +1376,7 @@ impl S3StoreConfig {
     }
 }
 
-/// Explicit configuration for Google Drive remotes backed by OpenDAL `services-gdrive`.
+/// Explicit configuration for Google Drive remotes backed by [`DirectGdriveClient`].
 #[derive(Debug, Clone)]
 pub struct GdriveStoreConfig {
     pub root: String,
@@ -1383,6 +1384,12 @@ pub struct GdriveStoreConfig {
     pub limiter: PriorityLimiterConfig,
     pub tls_policy: TlsPolicy,
     pub custom_transport: Option<HttpTransporter>,
+    /// Optional path to the Volume's `local.db` SQLite database for persisting the Drive
+    /// path-to-ID cache and `changes.list` page token (`PRAGMA synchronous = NORMAL`).
+    pub local_db_path: Option<PathBuf>,
+    /// Optional upper bound on file path entries retained in the bounded RAM LRU cache
+    /// (defaults to [`DEFAULT_GDRIVE_PATH_CACHE_CAPACITY`]).
+    pub path_cache_capacity: Option<usize>,
 }
 
 /// Default bounded HTTP/2 concurrency for [`RemoteStore::delete_batch`].
@@ -2006,6 +2013,8 @@ impl OpenDalRemoteStore {
             priority_transport,
             cfg.limiter,
             metrics.clone(),
+            cfg.local_db_path,
+            cfg.path_cache_capacity,
         ));
 
         Ok(Self {
@@ -2067,7 +2076,11 @@ impl OpenDalRemoteStore {
         keystore: Option<&dyn KeyStore>,
         tls_policy: TlsPolicy,
     ) -> Result<Self, RemoteError> {
-        Self::from_uri_with_keystore_and_tls(
+        let local_db_path = vol_cfg
+            .data_dir
+            .is_dir()
+            .then(|| vol_cfg.data_dir.join("local.db"));
+        Self::from_uri_with_keystore_tls_and_local_db(
             &vol_cfg.remote_uri,
             keystore,
             vol_cfg.s3_endpoint.as_deref(),
@@ -2075,6 +2088,7 @@ impl OpenDalRemoteStore {
             vol_cfg.gdrive_account.as_deref(),
             Some(volume_name),
             tls_policy,
+            local_db_path,
         )
     }
 
@@ -2155,7 +2169,11 @@ impl OpenDalRemoteStore {
 
         let tls_policy = TlsPolicy::resolve(None, vol_cfg.tls_policy, None)
             .map_err(|e| RemoteError::Permanent(e.to_string()))?;
-        Self::from_uri_with_keystore_and_tls(
+        let local_db_path = vol_cfg
+            .data_dir
+            .is_dir()
+            .then(|| vol_cfg.data_dir.join("local.db"));
+        Self::from_uri_with_keystore_tls_and_local_db(
             uri,
             keystore,
             vol_cfg.s3_endpoint.as_deref(),
@@ -2163,6 +2181,7 @@ impl OpenDalRemoteStore {
             vol_cfg.gdrive_account.as_deref(),
             Some(volume_name),
             tls_policy,
+            local_db_path,
         )
     }
 
@@ -2203,6 +2222,29 @@ impl OpenDalRemoteStore {
         gdrive_account_override: Option<&str>,
         gdrive_volume_fallback: Option<&str>,
         tls_policy: TlsPolicy,
+    ) -> Result<Self, RemoteError> {
+        Self::from_uri_with_keystore_tls_and_local_db(
+            uri,
+            keystore,
+            s3_endpoint_override,
+            s3_region_override,
+            gdrive_account_override,
+            gdrive_volume_fallback,
+            tls_policy,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn from_uri_with_keystore_tls_and_local_db(
+        uri: &str,
+        keystore: Option<&dyn KeyStore>,
+        s3_endpoint_override: Option<&str>,
+        s3_region_override: Option<&str>,
+        gdrive_account_override: Option<&str>,
+        gdrive_volume_fallback: Option<&str>,
+        tls_policy: TlsPolicy,
+        local_db_path: Option<PathBuf>,
     ) -> Result<Self, RemoteError> {
         if uri == "memory://" || uri.starts_with("memory://") {
             return Self::in_memory();
@@ -2262,6 +2304,8 @@ impl OpenDalRemoteStore {
                 limiter: PriorityLimiterConfig::GDRIVE_DEFAULT,
                 tls_policy,
                 custom_transport: None,
+                local_db_path,
+                path_cache_capacity: None,
             });
         }
         Err(RemoteError::Unsupported(format!(
