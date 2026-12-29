@@ -11,7 +11,7 @@ use std::ops::Range;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use http::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, LOCATION, RANGE};
+use http::header::{ACCEPT_ENCODING, AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, LOCATION, RANGE};
 use http::{Method, Request, StatusCode};
 use opendal::{Buffer, HttpTransporter};
 use parking_lot::RwLock;
@@ -21,7 +21,10 @@ use tokio::sync::Mutex as AsyncMutex;
 use url::form_urlencoded;
 
 use crate::gdrive_auth::{GdriveCredentials, is_invalid_grant_error};
-use crate::remote::{RemoteError, RemoteLane, with_default_remote_lane, with_remote_lane};
+use crate::remote::{
+    GdriveErrorClass, RemoteError, RemoteLane, classify_gdrive_error_body, parse_retry_after,
+    with_default_remote_lane, with_remote_lane,
+};
 
 const OAUTH_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const DRIVE_FILES_API: &str = "https://www.googleapis.com/drive/v3/files";
@@ -192,12 +195,19 @@ impl DirectGdriveClient {
             .await
             .map_err(RemoteError::from)?;
         let status = resp.status();
+        let headers = resp.headers().clone();
         let body_bytes = resp.into_body().to_bytes();
 
         if !status.is_success() {
             let text = String::from_utf8_lossy(&body_bytes).into_owned();
             if is_invalid_grant_error(&text) {
                 return Err(RemoteError::InvalidGrant(text));
+            }
+            if status == StatusCode::TOO_MANY_REQUESTS {
+                return Err(RemoteError::RateLimited {
+                    message: format!("Google OAuth token refresh failed ({status}): {text}"),
+                    retry_after_secs: parse_retry_after(&headers).map(|d| d.as_secs()),
+                });
             }
             if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
                 return Err(RemoteError::PermissionDenied(format!(
@@ -257,10 +267,35 @@ impl DirectGdriveClient {
         unreachable!()
     }
 
-    fn map_http_error(status: StatusCode, body: &[u8], context: &str) -> RemoteError {
+    fn map_http_error(
+        status: StatusCode,
+        headers: &http::HeaderMap,
+        body: &[u8],
+        context: &str,
+    ) -> RemoteError {
         let text = String::from_utf8_lossy(body);
-        if is_invalid_grant_error(&text) {
-            return RemoteError::InvalidGrant(format!("{context} ({status}): {text}"));
+        let retry_after_secs = parse_retry_after(headers).map(|d| d.as_secs());
+        match classify_gdrive_error_body(body) {
+            GdriveErrorClass::InvalidGrant => {
+                return RemoteError::InvalidGrant(format!("{context} ({status}): {text}"));
+            }
+            GdriveErrorClass::PermanentQuota(reason) => {
+                return RemoteError::Permanent(format!(
+                    "{context} ({status}, reason={reason}): {text}"
+                ));
+            }
+            GdriveErrorClass::RateLimit(reason) => {
+                return RemoteError::RateLimited {
+                    message: format!("{context} ({status}, reason={reason}): {text}"),
+                    retry_after_secs,
+                };
+            }
+            GdriveErrorClass::BackendError => {
+                return RemoteError::Backend(format!(
+                    "{context} ({status}, reason=backendError): {text}"
+                ));
+            }
+            GdriveErrorClass::Other => {}
         }
         match status {
             StatusCode::NOT_FOUND => RemoteError::NotFound(format!("{context}: {text}")),
@@ -269,7 +304,7 @@ impl DirectGdriveClient {
             }
             StatusCode::TOO_MANY_REQUESTS => RemoteError::RateLimited {
                 message: format!("{context} ({status}): {text}"),
-                retry_after_secs: None,
+                retry_after_secs,
             },
             StatusCode::RANGE_NOT_SATISFIABLE => {
                 RemoteError::Permanent(format!("{context} ({status}): {text}"))
@@ -311,11 +346,16 @@ impl DirectGdriveClient {
                 format!("{DRIVE_FILES_API}?{}", ser.finish())
             };
 
-            let (status, _, bytes) = self
+            let (status, headers, bytes) = self
                 .send_authed(Method::GET, &uri, &[], Buffer::new())
                 .await?;
             if !status.is_success() {
-                return Err(Self::map_http_error(status, &bytes, "drive files.list"));
+                return Err(Self::map_http_error(
+                    status,
+                    &headers,
+                    &bytes,
+                    "drive files.list",
+                ));
             }
             let parsed: DriveFileList = serde_json::from_slice(&bytes)
                 .map_err(|e| RemoteError::Backend(format!("parse drive files.list failed: {e}")))?;
@@ -340,7 +380,7 @@ impl DirectGdriveClient {
         })
         .to_string();
         let uri = format!("{DRIVE_FILES_API}?fields=id&supportsAllDrives=true");
-        let (status, _, bytes) = self
+        let (status, headers, bytes) = self
             .send_authed(
                 Method::POST,
                 &uri,
@@ -349,7 +389,12 @@ impl DirectGdriveClient {
             )
             .await?;
         if !status.is_success() {
-            return Err(Self::map_http_error(status, &bytes, "drive create folder"));
+            return Err(Self::map_http_error(
+                status,
+                &headers,
+                &bytes,
+                "drive create folder",
+            ));
         }
         let parsed: DriveIdOnly = serde_json::from_slice(&bytes)
             .map_err(|e| RemoteError::Backend(format!("parse drive create folder failed: {e}")))?;
@@ -508,7 +553,7 @@ impl DirectGdriveClient {
             let uri = format!(
                 "{DRIVE_UPLOAD_API}/{existing_id}?uploadType=media&fields=id&supportsAllDrives=true"
             );
-            let (status, _, bytes) = self
+            let (status, headers, bytes) = self
                 .send_authed(
                     Method::PATCH,
                     &uri,
@@ -525,7 +570,12 @@ impl DirectGdriveClient {
             if status == StatusCode::NOT_FOUND {
                 return Ok(Some(StatusCode::NOT_FOUND));
             }
-            return Err(Self::map_http_error(status, &bytes, "drive media PATCH"));
+            return Err(Self::map_http_error(
+                status,
+                &headers,
+                &bytes,
+                "drive media PATCH",
+            ));
         }
 
         // Payloads > 5 MiB must use resumable PATCH (Google Drive v3 5 MiB `uploadType=media` cap).
@@ -553,6 +603,7 @@ impl DirectGdriveClient {
         if !init_status.is_success() {
             return Err(Self::map_http_error(
                 init_status,
+                &init_headers,
                 &init_bytes,
                 "drive resumable PATCH initiate",
             ));
@@ -579,6 +630,7 @@ impl DirectGdriveClient {
             .await
             .map_err(RemoteError::from)?;
         let status = resp.status();
+        let resp_headers = resp.headers().clone();
         let resp_bytes = resp.into_body().to_bytes();
         if status.is_success() {
             return Ok(None);
@@ -588,6 +640,7 @@ impl DirectGdriveClient {
         }
         Err(Self::map_http_error(
             status,
+            &resp_headers,
             &resp_bytes,
             "drive resumable PATCH PUT",
         ))
@@ -665,7 +718,7 @@ impl DirectGdriveClient {
             format!("{DRIVE_UPLOAD_API}?uploadType=multipart&fields=id&supportsAllDrives=true");
         let content_type = format!("multipart/related; boundary={boundary}");
 
-        let (status, _, bytes) = self
+        let (status, headers, bytes) = self
             .send_authed(
                 Method::POST,
                 &uri,
@@ -676,6 +729,7 @@ impl DirectGdriveClient {
         if !status.is_success() {
             return Err(Self::map_http_error(
                 status,
+                &headers,
                 &bytes,
                 "drive multipart upload",
             ));
@@ -721,6 +775,7 @@ impl DirectGdriveClient {
         if !init_status.is_success() {
             return Err(Self::map_http_error(
                 init_status,
+                &init_headers,
                 &init_bytes,
                 "drive resumable initiate",
             ));
@@ -749,10 +804,12 @@ impl DirectGdriveClient {
             .await
             .map_err(RemoteError::from)?;
         let status = resp.status();
+        let resp_headers = resp.headers().clone();
         let resp_bytes = resp.into_body().to_bytes();
         if !status.is_success() {
             return Err(Self::map_http_error(
                 status,
+                &resp_headers,
                 &resp_bytes,
                 "drive resumable PUT",
             ));
@@ -781,12 +838,15 @@ impl DirectGdriveClient {
                 return Err(RemoteError::NotFound(rel));
             };
             let uri = format!("{DRIVE_FILES_API}/{file_id}?alt=media&supportsAllDrives=true");
-            let headers: Vec<(&str, String)> = match range {
-                Some(ref r) => vec![(RANGE.as_str(), format!("bytes={}-{}", r.start, r.end - 1))],
-                None => Vec::new(),
-            };
+            // ADR-0002: Packs are already compressed + AEAD-encrypted; force identity transfer so
+            // proxies or HTTP stacks never re-encode or shift Range-GET byte offsets.
+            let mut headers: Vec<(&str, String)> =
+                vec![(ACCEPT_ENCODING.as_str(), "identity".to_string())];
+            if let Some(ref r) = range {
+                headers.push((RANGE.as_str(), format!("bytes={}-{}", r.start, r.end - 1)));
+            }
 
-            let (status, _, bytes) = self
+            let (status, resp_headers, bytes) = self
                 .send_authed(Method::GET, &uri, &headers, Buffer::new())
                 .await?;
             if status == StatusCode::NOT_FOUND && attempt == 0 && !bypass_cache {
@@ -795,7 +855,12 @@ impl DirectGdriveClient {
                 continue;
             }
             if !status.is_success() {
-                return Err(Self::map_http_error(status, &bytes, "drive media GET"));
+                return Err(Self::map_http_error(
+                    status,
+                    &resp_headers,
+                    &bytes,
+                    "drive media GET",
+                ));
             }
             return Ok(bytes.to_vec());
         }
@@ -826,7 +891,7 @@ impl DirectGdriveClient {
                 let uri = format!(
                     "{DRIVE_FILES_API}/{cached_id}?fields=id,trashed&supportsAllDrives=true"
                 );
-                let (status, _, bytes) = self
+                let (status, headers, bytes) = self
                     .send_authed(Method::GET, &uri, &[], Buffer::new())
                     .await?;
                 if status.is_success() {
@@ -839,7 +904,12 @@ impl DirectGdriveClient {
                 } else if status == StatusCode::NOT_FOUND {
                     self.path_cache.write().remove(&rel);
                 } else {
-                    return Err(Self::map_http_error(status, &bytes, "drive exists GET"));
+                    return Err(Self::map_http_error(
+                        status,
+                        &headers,
+                        &bytes,
+                        "drive exists GET",
+                    ));
                 }
             }
             Ok(self.resolve_file_id(&rel, true).await?.is_some())
@@ -880,7 +950,7 @@ impl DirectGdriveClient {
                         format!("{DRIVE_FILES_API}?{}", ser.finish())
                     };
 
-                    let (status, _, bytes) = self
+                    let (status, headers, bytes) = self
                         .send_authed(Method::GET, &uri, &[], Buffer::new())
                         .await?;
                     if status == StatusCode::NOT_FOUND {
@@ -892,7 +962,7 @@ impl DirectGdriveClient {
                         return Ok(Vec::new());
                     }
                     if !status.is_success() {
-                        return Err(Self::map_http_error(status, &bytes, "drive list"));
+                        return Err(Self::map_http_error(status, &headers, &bytes, "drive list"));
                     }
 
                     let parsed: DriveFileList = serde_json::from_slice(&bytes).map_err(|e| {
@@ -946,11 +1016,16 @@ impl DirectGdriveClient {
                 .await?;
             for item in matches {
                 let uri = format!("{DRIVE_FILES_API}/{}?supportsAllDrives=true", item.id);
-                let (status, _, bytes) = self
+                let (status, headers, bytes) = self
                     .send_authed(Method::DELETE, &uri, &[], Buffer::new())
                     .await?;
                 if !status.is_success() && status != StatusCode::NOT_FOUND {
-                    return Err(Self::map_http_error(status, &bytes, "drive delete"));
+                    return Err(Self::map_http_error(
+                        status,
+                        &headers,
+                        &bytes,
+                        "drive delete",
+                    ));
                 }
             }
             Ok(())
