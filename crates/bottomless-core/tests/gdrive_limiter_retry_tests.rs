@@ -1479,6 +1479,7 @@ async fn gdrive_resumable_negative_409_strict_2xx_308_no_range_401_refresh_and_s
         ConflictWrongParent,
         Upload409TransientNotFoundThenProbe200,
         Resume308WithoutRangeHeader,
+        Ok200EmptyBody,
         Ok200NonJsonHtml,
         Ok200MismatchedSize,
         MidUpload401Refresh,
@@ -1705,6 +1706,7 @@ async fn gdrive_resumable_negative_409_strict_2xx_308_no_range_401_refresh_and_s
                         None,
                     ))
                 }
+                Mode::Ok200EmptyBody => Ok(bytes_response(StatusCode::OK, Vec::new())),
                 Mode::Ok200NonJsonHtml => Ok(bytes_response(
                     StatusCode::OK,
                     b"<html>captive portal</html>".to_vec(),
@@ -1812,8 +1814,12 @@ async fn gdrive_resumable_negative_409_strict_2xx_308_no_range_401_refresh_and_s
         );
     }
 
-    // (c) 200 OK non-JSON HTML or mismatched size MUST fail even when pregen_id is present!
-    for mode in [Mode::Ok200NonJsonHtml, Mode::Ok200MismatchedSize] {
+    // (c) 200 OK empty body, non-JSON HTML, or mismatched size MUST fail even when pregen_id is present!
+    for mode in [
+        Mode::Ok200EmptyBody,
+        Mode::Ok200NonJsonHtml,
+        Mode::Ok200MismatchedSize,
+    ] {
         state.lock().mode = mode;
         let err = store
             .put_bytes("packs/neg_bad_200.bpack", payload.clone())

@@ -249,12 +249,9 @@ fn parse_completed_file(
     context: &str,
 ) -> Result<String, RemoteError> {
     if resp_bytes.is_empty() {
-        return match *target {
-            ResumableTarget::Patch { existing_id } => Ok(existing_id.to_string()),
-            ResumableTarget::Create { .. } => Err(RemoteError::Backend(format!(
-                "{context} returned empty 2xx response body"
-            ))),
-        };
+        return Err(RemoteError::Backend(format!(
+            "{context} returned empty 2xx response body"
+        )));
     }
 
     let parsed: DriveCompletedFile = serde_json::from_slice(resp_bytes).map_err(|e| {
@@ -859,19 +856,19 @@ impl DirectGdriveClient {
     }
 
     async fn next_generated_id(&self) -> Result<Option<String>, RemoteError> {
-        if let Some(id) = self.id_pool.lock().pop_front() {
-            return Ok(Some(id));
-        }
         if !self.generate_ids_supported.load(Ordering::Acquire) {
             return Ok(None);
+        }
+        if let Some(id) = self.id_pool.lock().pop_front() {
+            return Ok(Some(id));
         }
 
         let _refill_guard = self.id_refill_lock.lock().await;
-        if let Some(id) = self.id_pool.lock().pop_front() {
-            return Ok(Some(id));
-        }
         if !self.generate_ids_supported.load(Ordering::Acquire) {
             return Ok(None);
+        }
+        if let Some(id) = self.id_pool.lock().pop_front() {
+            return Ok(Some(id));
         }
 
         let uri = format!(
