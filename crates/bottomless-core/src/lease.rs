@@ -335,11 +335,58 @@ pub async fn acquire_next_epoch(
     Ok(record)
 }
 
+/// Perform an uncached live scan of `meta/leases/` and return the winning AEAD-verified
+/// [`LeaseRecord`] (or [`LeaseError::NoValidLeases`] if none exist).
+///
+/// Allows cold-start paths to overlap the remote `meta/leases/` scan with `LocalVfs` open
+/// without a throwaway `local.db` open; feed the result to
+/// [`LeaseManager::apply_live_verify_winner`] (or [`persist_fence_if_superseded`] if local VFS
+/// open failed) immediately once both finish.
+pub async fn fetch_winning_lease(
+    remote: &dyn RemoteStore,
+    volume_id: VolumeId,
+    keys: &VolumeKeys,
+) -> Result<LeaseRecord, LeaseError> {
+    let (winner_opt, _) = find_winning_lease_and_max_epoch(remote, volume_id, keys).await?;
+    winner_opt.ok_or(LeaseError::NoValidLeases)
+}
+
+/// Fallback durable fencing check when `LocalVfs` open fails during parallel cold startup after
+/// [`fetch_winning_lease`] already observed a remote winner.
+///
+/// If `local.db` exists and `winner` supersedes the locally persisted `(lease_epoch,
+/// lease_holder_id)`, durably persists `lease_fenced = 1` (`PRAGMA synchronous = FULL`)
+/// immediately so a superseded epoch is never forgotten (`ADR-0001`/`0007`).
+pub async fn persist_fence_if_superseded(
+    data_dir: &Path,
+    winner: &LeaseRecord,
+) -> Result<bool, LeaseError> {
+    let local_db_path = data_dir.join("local.db");
+    let winner_epoch = winner.epoch;
+    let winner_holder = winner.holder_id;
+    tokio::task::spawn_blocking(move || {
+        let local_state = read_local_lease_state_readonly(&local_db_path)?;
+        if local_state.lease_epoch == winner_epoch && local_state.lease_holder_id == winner_holder {
+            return Ok(false);
+        }
+        if !local_state.lease_fenced {
+            run_local_state_write_with_retry(&local_db_path, |tx| {
+                tx.execute("UPDATE local_state SET lease_fenced = 1 WHERE id = 1", [])
+                    .map(|_| ())
+            })?;
+        }
+        Ok(true)
+    })
+    .await
+    .map_err(|e| LeaseError::InvalidLocalState(format!("blocking sqlite task failed: {e}")))?
+}
+
 #[derive(Debug, Clone)]
 struct LeaseRuntimeState {
     last_verified_ns: Option<i64>,
     verified_generation: u64,
     last_persisted_verified_ns: Option<i64>,
+    pending_verified_at_ns: Option<i64>,
     fenced_by: Option<(u64, Uuid)>,
 }
 
@@ -355,6 +402,7 @@ pub struct LeaseManager {
     local_epoch: u64,
     local_holder_id: Uuid,
     fenced: Arc<AtomicBool>,
+    defer_verified_at_until_attach: bool,
     verify_cache_ttl_ns: i64,
     settle_window: Duration,
     verify_generation: AtomicU64,
@@ -384,16 +432,89 @@ impl LeaseManager {
     ) -> Result<Self, LeaseError> {
         let local_db_path = data_dir.join("local.db");
         let local_state = read_local_lease_state(&local_db_path)?;
-        Ok(Self {
+        Ok(Self::from_parts(
+            local_db_path,
+            None,
+            local_state,
+            remote,
+            volume_id,
+            keys,
+            clock,
+            false,
+        ))
+    }
+
+    /// Construct a [`LeaseManager`] directly from an already-open [`LocalCache`], reading
+    /// `LocalLeaseState` through its `local_state_db` connection with zero extra `local.db` opens.
+    pub fn from_local_cache(
+        local_cache: &Arc<LocalCache>,
+        remote: Arc<dyn RemoteStore>,
+        volume_id: VolumeId,
+        keys: VolumeKeys,
+        clock: Arc<dyn Clock>,
+    ) -> Result<Self, LeaseError> {
+        let local_db_path = local_cache.data_dir().join("local.db");
+        let local_state = local_cache.read_local_lease_state()?;
+        Ok(Self::from_parts(
+            local_db_path,
+            Some(Arc::downgrade(local_cache)),
+            local_state,
+            remote,
+            volume_id,
+            keys,
+            clock,
+            false,
+        ))
+    }
+
+    /// Construct a [`LeaseManager`] from an already-read [`LocalLeaseState`] (e.g., from
+    /// [`read_local_lease_state_readonly`]) and defer persisting `lease_verified_at_ns` until
+    /// [`Self::attach_local_cache`] is called.
+    ///
+    /// Fencing transitions (`lease_fenced = 1`) are NEVER deferred and still persist durably
+    /// (`PRAGMA synchronous = FULL`) immediately upon detection (`ADR-0001`/`0007`).
+    pub fn from_local_state_deferred(
+        data_dir: &Path,
+        local_state: LocalLeaseState,
+        remote: Arc<dyn RemoteStore>,
+        volume_id: VolumeId,
+        keys: VolumeKeys,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        Self::from_parts(
+            data_dir.join("local.db"),
+            None,
+            local_state,
+            remote,
+            volume_id,
+            keys,
+            clock,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn from_parts(
+        local_db_path: PathBuf,
+        local_cache: Option<Weak<LocalCache>>,
+        local_state: LocalLeaseState,
+        remote: Arc<dyn RemoteStore>,
+        volume_id: VolumeId,
+        keys: VolumeKeys,
+        clock: Arc<dyn Clock>,
+        defer_verified_at_until_attach: bool,
+    ) -> Self {
+        Self {
             remote,
             volume_id,
             keys,
             clock,
             local_db_path,
-            local_cache: RwLock::new(None),
+            local_cache: RwLock::new(local_cache),
             local_epoch: local_state.lease_epoch,
             local_holder_id: local_state.lease_holder_id,
             fenced: Arc::new(AtomicBool::new(local_state.lease_fenced)),
+            defer_verified_at_until_attach,
             verify_cache_ttl_ns: DEFAULT_LEASE_VERIFY_CACHE_TTL_NS,
             settle_window: DEFAULT_LEASE_SETTLE_WINDOW,
             verify_generation: AtomicU64::new(0),
@@ -403,17 +524,31 @@ impl LeaseManager {
                 last_verified_ns: None,
                 verified_generation: 0,
                 last_persisted_verified_ns: None,
+                pending_verified_at_ns: None,
                 fenced_by: None,
             }),
-        })
+        }
     }
 
     /// Attach the process's [`LocalCache`] so `local_state` durability writes
     /// (`lease_verified_at_ns`, `lease_fenced`) route through its dedicated `synchronous = FULL`
     /// `local_state_db` connection rather than opening an extra per-call SQLite connection.
+    ///
+    /// Also flushes any deferred `lease_verified_at_ns` recorded prior to attach.
     pub fn attach_local_cache(&self, local_cache: &Arc<LocalCache>) {
         if local_cache.data_dir().join("local.db") == self.local_db_path {
             *self.local_cache.write() = Some(Arc::downgrade(local_cache));
+            let pending = {
+                let mut st = self.state.lock();
+                st.pending_verified_at_ns.take()
+            };
+            if let Some(ts) = pending
+                && !self.is_fenced()
+                && local_cache.set_lease_verified_at(ts).is_ok()
+            {
+                let mut st = self.state.lock();
+                st.last_persisted_verified_ns = Some(ts);
+            }
         }
     }
 
@@ -519,14 +654,62 @@ impl LeaseManager {
         self.run_live_verify_locked(check_gen).await
     }
 
+    /// Apply the winning [`LeaseRecord`] obtained from a live uncached `meta/leases/` scan
+    /// (e.g., [`fetch_winning_lease`] overlapped with `LocalVfs` open during cold startup).
+    ///
+    /// - If already fenced locally, returns [`LeaseError::Fenced`].
+    /// - If `winner` matches `(local_epoch, local_holder_id)`, updates the burst cache and
+    ///   persists `lease_verified_at_ns` (via the attached `LocalCache`, or deferred until attach).
+    /// - If `winner` supersedes this host's Lease, sets `fenced = true` and durably persists
+    ///   `lease_fenced = 1` (`PRAGMA synchronous = FULL`) IMMEDIATELY before returning
+    ///   [`LeaseError::Fenced`].
+    pub async fn apply_live_verify_winner(
+        &self,
+        winner: LeaseRecord,
+    ) -> Result<LeaseRecord, LeaseError> {
+        if self.is_fenced() {
+            return Err(self.fenced_error());
+        }
+
+        let _guard = self.verify_lock.lock().await;
+        if self.is_fenced() {
+            return Err(self.fenced_error());
+        }
+        let check_gen = self.verify_generation.load(Ordering::Acquire);
+        self.apply_winner_locked(winner, check_gen).await
+    }
+
     async fn run_live_verify_locked(&self, check_gen: u64) -> Result<LeaseRecord, LeaseError> {
         let (winner_opt, _) =
             find_winning_lease_and_max_epoch(self.remote.as_ref(), self.volume_id, &self.keys)
                 .await?;
         let winner = winner_opt.ok_or(LeaseError::NoValidLeases)?;
+        self.apply_winner_locked(winner, check_gen).await
+    }
 
+    async fn apply_winner_locked(
+        &self,
+        winner: LeaseRecord,
+        check_gen: u64,
+    ) -> Result<LeaseRecord, LeaseError> {
         if winner.epoch == self.local_epoch && winner.holder_id == self.local_holder_id {
             let now_ns = self.clock.now_ns();
+            let has_local_cache = self
+                .local_cache
+                .read()
+                .as_ref()
+                .and_then(Weak::upgrade)
+                .is_some();
+            if self.defer_verified_at_until_attach && !has_local_cache {
+                let mut st = self.state.lock();
+                st.pending_verified_at_ns = Some(now_ns);
+                if self.verify_generation.load(Ordering::Acquire) == check_gen {
+                    st.last_verified_ns = Some(now_ns);
+                    st.verified_generation = check_gen;
+                }
+                return Ok(winner);
+            }
+
             let should_persist = {
                 let st = self.state.lock();
                 match st.last_persisted_verified_ns {
@@ -544,6 +727,7 @@ impl LeaseManager {
                 let mut st = self.state.lock();
                 if should_persist {
                     st.last_persisted_verified_ns = Some(now_ns);
+                    st.pending_verified_at_ns = None;
                 }
                 // Only populate the burst cache if no `invalidate_verify_cache()` bumped
                 // `verify_generation` while our live `meta/leases/` listing was in flight.
@@ -561,6 +745,7 @@ impl LeaseManager {
         {
             let mut st = self.state.lock();
             st.last_verified_ns = None;
+            st.pending_verified_at_ns = None;
             st.fenced_by = Some((winner.epoch, winner.holder_id));
         }
         self.persist_fenced().await?;

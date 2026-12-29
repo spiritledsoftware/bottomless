@@ -406,6 +406,12 @@ impl DirectGdriveClient {
         &self.root_display
     }
 
+    /// Eagerly prime the cached OAuth2 access token once before fanning out concurrent requests
+    /// during Volume cold startup.
+    pub(crate) async fn prime_auth(&self) -> Result<(), RemoteError> {
+        self.access_token(None).await.map(|_| ())
+    }
+
     async fn access_token(&self, failed_token: Option<&str>) -> Result<String, RemoteError> {
         let mut guard = self.token.lock().await;
         if let Some((ref tok, expires_at)) = *guard
