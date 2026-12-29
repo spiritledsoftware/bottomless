@@ -1,4 +1,6 @@
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier};
+use std::thread;
 
 use bottomless_core::bpack::{PackChunkEntry, PackId};
 use bottomless_core::clock::{Clock, ManualClock};
@@ -812,4 +814,92 @@ fn readdirplus_limited_populates_hot_cache_and_respects_epoch_invalidation() {
     ));
     let (_, new_name) = vfs.lookup_with_name(ROOT_INODE, b"renamed.txt").unwrap();
     assert_eq!(new_name, "Renamed.TXT");
+}
+
+#[test]
+fn read_pool_16_thread_race_with_passive_and_quiesced_truncate() {
+    let (_dir, _clock, vfs) = setup_vfs(CasePolicy::Sensitive);
+    let owner = PrincipalId { uid: 501, gid: 20 };
+
+    // Seed an inode with an xattr so reader threads always hit `ReadPool::checkout()`
+    // (xattr reads bypass `HotCache`), saturating the <=8-connection pool with 16 threads.
+    let (attr, fh) = vfs
+        .create(ROOT_INODE, b"shared.txt", 0o644, OpenFlags::WRITE, owner)
+        .unwrap();
+    vfs.release(fh.fh).unwrap();
+    let expected_xattr = b"read-pool-race-value".to_vec();
+    vfs.setxattr(
+        attr.inode,
+        b"user.probe",
+        &expected_xattr,
+        XattrFlags::Create,
+    )
+    .unwrap();
+
+    let reader_count = 16usize;
+    let start_barrier = Arc::new(Barrier::new(reader_count + 1));
+    let stop = Arc::new(AtomicBool::new(false));
+    let total_reads = Arc::new(AtomicUsize::new(0));
+
+    let mut handles = Vec::with_capacity(reader_count);
+    for _ in 0..reader_count {
+        let vfs_r = Arc::clone(&vfs);
+        let barrier_r = Arc::clone(&start_barrier);
+        let stop_r = Arc::clone(&stop);
+        let reads_r = Arc::clone(&total_reads);
+        let expected_r = expected_xattr.clone();
+        let inode = attr.inode;
+        handles.push(thread::spawn(move || {
+            barrier_r.wait();
+            let mut local_reads = 0usize;
+            while !stop_r.load(Ordering::Relaxed) {
+                let got = vfs_r
+                    .meta_store()
+                    .get_xattr(inode, "user.probe")
+                    .expect("concurrent ReadPool xattr read must succeed");
+                assert_eq!(got, expected_r);
+                local_reads += 1;
+            }
+            reads_r.fetch_add(local_reads, Ordering::Relaxed);
+        }));
+    }
+
+    start_barrier.wait();
+
+    // Race 12 rounds of WAL writes + unlocked PASSIVE + quiesced TRUNCATE against 16 readers.
+    let mut prev_ts = 0i64;
+    for round in 0..12usize {
+        for j in 0..8usize {
+            let name = format!("round_{round:02}_file_{j:02}.txt");
+            let (f_attr, f_open) = vfs
+                .create(ROOT_INODE, name.as_bytes(), 0o644, OpenFlags::WRITE, owner)
+                .unwrap();
+            vfs.write(f_open.fh, 0, b"wal-growth-payload").unwrap();
+            vfs.release(f_open.fh).unwrap();
+            vfs.setxattr(
+                f_attr.inode,
+                b"user.round",
+                round.to_string().as_bytes(),
+                XattrFlags::Create,
+            )
+            .unwrap();
+        }
+        let cp = vfs
+            .meta_store()
+            .checkpoint_truncate_quiesced()
+            .expect("quiesced PASSIVE+TRUNCATE must complete cleanly without deadlock");
+        assert_eq!(cp.busy, 0);
+        assert_eq!(cp.log, cp.checkpointed);
+        assert!(cp.checkpoint_ts_ns > prev_ts);
+        prev_ts = cp.checkpoint_ts_ns;
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    for h in handles {
+        h.join().expect("reader thread must exit cleanly");
+    }
+    assert!(
+        total_reads.load(Ordering::Relaxed) > reader_count,
+        "all 16 concurrent readers must make progress across checkpoints"
+    );
 }
