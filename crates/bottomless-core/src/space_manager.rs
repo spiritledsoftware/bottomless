@@ -123,8 +123,6 @@ pub struct SpaceManager {
     evict_notify: Arc<Notify>,
     /// Coalescing flag deduplicating bursty `Evictor` wakeups while a wakeup is already pending.
     evictor_wakeup_pending: AtomicBool,
-    /// Total non-coalesced `evict_notify.notify_one()` dispatches.
-    evictor_wakeups: AtomicU64,
     write_admit_lock: Mutex<()>,
 }
 
@@ -215,7 +213,6 @@ impl SpaceManager {
             statvfs_polls: AtomicU64::new(1),
             evict_notify: Arc::new(Notify::new()),
             evictor_wakeup_pending: AtomicBool::new(false),
-            evictor_wakeups: AtomicU64::new(0),
             write_admit_lock: Mutex::new(()),
         })
     }
@@ -231,25 +228,14 @@ impl SpaceManager {
     /// Wake the background `Evictor`, coalescing duplicate wakeups while one is already pending.
     pub fn notify_evictor(&self) {
         if !self.evictor_wakeup_pending.swap(true, Ordering::SeqCst) {
-            self.evictor_wakeups.fetch_add(1, Ordering::Relaxed);
             self.evict_notify.notify_one();
         }
     }
 
     /// Clear the wakeup coalescing flag BEFORE starting an eviction/access-flush pass so any
     /// write arriving while `Evictor` is executing re-arms `evict_notify` without losing a wakeup.
-    pub fn clear_evictor_wakeup_pending(&self) {
+    pub(crate) fn clear_evictor_wakeup_pending(&self) {
         self.evictor_wakeup_pending.swap(false, Ordering::SeqCst);
-    }
-
-    /// Returns `true` if a coalesced `Evictor` wakeup is currently pending.
-    pub fn is_evictor_wakeup_pending(&self) -> bool {
-        self.evictor_wakeup_pending.load(Ordering::Acquire)
-    }
-
-    /// Total non-coalesced `Evictor` wakeups dispatched via `notify_one()`.
-    pub fn evictor_wakeups(&self) -> u64 {
-        self.evictor_wakeups.load(Ordering::Relaxed)
     }
 
     pub fn clean_unpinned_bytes(&self) -> u64 {

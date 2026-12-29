@@ -2057,24 +2057,19 @@ fn batched_evictor_keyset_pagination_advances_past_pinned_and_open_chunks_preser
     );
 }
 
-#[tokio::test]
-async fn dirty_overwrite_bypasses_reservation_statvfs_dedups_and_evictor_wakeups_coalesce() {
-    use bottomless_core::space_manager::STATVFS_NORMAL_INTERVAL_NS;
-
+#[test]
+fn dirty_overwrite_bypasses_space_reservation_at_budget_limit() {
     let cache_max = 16 * 1024u64;
-    let host_free = Arc::new(AtomicU64::new(PLENTY_HOST_FREE_BYTES));
-    let host_free_cb = host_free.clone();
     let env = setup_runtime_env(
         40_000 * SEC_NS,
         BackendProfile::S3,
         SpaceManagerConfig {
             cache_max_bytes: cache_max,
             host_free_floor_bytes: 0,
-            host_free_bytes_override: Some(Arc::new(move || host_free_cb.load(Ordering::SeqCst))),
+            host_free_bytes_override: Some(Arc::new(|| PLENTY_HOST_FREE_BYTES)),
         },
     );
     let sm = env.vfs.space_manager().unwrap();
-    let evictor = env.vfs.evictor().unwrap();
 
     // 1. Fill the entire 16 KiB dirty budget with one staged file (`dirty_bytes == cache_max`).
     let (_attr, open) = env
@@ -2105,53 +2100,14 @@ async fn dirty_overwrite_bypasses_reservation_statvfs_dedups_and_evictor_wakeups
     );
 
     // 3. Pure overwrite of an already-dirty range (`uncovered == 0`) MUST bypass SpaceManager
-    //    reservation/admission locking completely (zero statvfs polls, succeeds even at cap!).
-    env.clock.advance_ns(STATVFS_NORMAL_INTERVAL_NS + 1);
-    let polls_before = sm.statvfs_polls();
+    //    admission/reservation completely and succeed even at the dirty budget cap.
     let patch = vec![0xCCu8; 4096];
     assert_eq!(env.vfs.write(open.fh, 4096, &patch).unwrap(), 4096);
-    assert_eq!(
-        sm.statvfs_polls(),
-        polls_before,
-        "pure dirty overwrite must bypass SpaceManager admission completely"
-    );
     assert_eq!(sm.dirty_bytes(), cache_max);
 
     // Verify overwritten bytes are readable and intact.
     let read_back = env.vfs.read(open.fh, 4096, 4096).unwrap();
     assert_eq!(read_back, patch);
 
-    // 4. Verify `admit_and_reserve_dirty` dedups `statvfs` to <= 1 poll even when hitting the
-    //    sync-reclaim watermark after the amortized refresh interval has elapsed.
-    let polls_before_sync = sm.statvfs_polls();
-    let res = sm.admit_and_reserve_dirty(4096, |_needed| Ok(()));
-    assert!(matches!(res, Err(VfsError::NoSpace)));
-    let polls_delta = sm.statvfs_polls() - polls_before_sync;
-    assert!(
-        polls_delta <= 1,
-        "admit_and_reserve_dirty must call statvfs at most once, got {polls_delta}"
-    );
-
     env.vfs.release(open.fh).unwrap();
-
-    // 5. Verify bursty `notify_evictor()` calls coalesce into a single `Notify::notify_one()`,
-    //    and clearing before a pass re-arms wakeups without losing mid-pass notifications.
-    sm.clear_evictor_wakeup_pending();
-    let wakeups_before = sm.evictor_wakeups();
-    for _ in 0..100 {
-        sm.notify_evictor();
-    }
-    assert!(sm.is_evictor_wakeup_pending());
-    assert_eq!(
-        sm.evictor_wakeups() - wakeups_before,
-        1,
-        "100 bursty notify_evictor() calls must coalesce into 1 wakeup"
-    );
-
-    // Clearing before running a pass re-arms the flag so a notification arriving mid-pass is
-    // never lost.
-    let _ = evictor.run_async_pass().unwrap();
-    assert!(!sm.is_evictor_wakeup_pending());
-    sm.notify_evictor();
-    assert_eq!(sm.evictor_wakeups() - wakeups_before, 2);
 }

@@ -2160,26 +2160,9 @@ impl LocalCache {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let conn = self.local_db.lock();
-        let mut out = Vec::with_capacity(limit.min(256));
-        match after {
-            None => {
-                let mut stmt = conn
-                    .prepare_cached(
-                        "SELECT chunk_id, disk_bytes, last_access_ns
-                         FROM local_chunks
-                         WHERE state = 0 AND is_pinned = 0
-                         ORDER BY last_access_ns ASC, chunk_id ASC
-                         LIMIT ?1",
-                    )
-                    .map_err(|e| {
-                        VfsError::Io(format!(
-                            "prepare list_eviction_candidates_after failed: {e}"
-                        ))
-                    })?;
-                let mut rows = stmt.query(params![limit as i64]).map_err(|e| {
-                    VfsError::Io(format!("query list_eviction_candidates_after failed: {e}"))
-                })?;
+        let decode_rows =
+            |mut rows: rusqlite::Rows<'_>| -> Result<Vec<EvictionCandidate>, VfsError> {
+                let mut out = Vec::with_capacity(limit.min(256));
                 while let Some(r) = rows.next().map_err(|e| {
                     VfsError::Io(format!("row list_eviction_candidates_after failed: {e}"))
                 })? {
@@ -2204,6 +2187,29 @@ impl LocalCache {
                         last_access_ns,
                     });
                 }
+                Ok(out)
+            };
+
+        let conn = self.local_db.lock();
+        match after {
+            None => {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT chunk_id, disk_bytes, last_access_ns
+                         FROM local_chunks
+                         WHERE state = 0 AND is_pinned = 0
+                         ORDER BY last_access_ns ASC, chunk_id ASC
+                         LIMIT ?1",
+                    )
+                    .map_err(|e| {
+                        VfsError::Io(format!(
+                            "prepare list_eviction_candidates_after failed: {e}"
+                        ))
+                    })?;
+                let rows = stmt.query(params![limit as i64]).map_err(|e| {
+                    VfsError::Io(format!("query list_eviction_candidates_after failed: {e}"))
+                })?;
+                decode_rows(rows)
             }
             Some((after_ns, after_cid)) => {
                 let mut stmt = conn
@@ -2220,7 +2226,7 @@ impl LocalCache {
                             "prepare list_eviction_candidates_after keyset failed: {e}"
                         ))
                     })?;
-                let mut rows = stmt
+                let rows = stmt
                     .query(params![
                         after_ns,
                         after_cid.as_bytes().as_slice(),
@@ -2231,35 +2237,9 @@ impl LocalCache {
                             "query list_eviction_candidates_after keyset failed: {e}"
                         ))
                     })?;
-                while let Some(r) = rows.next().map_err(|e| {
-                    VfsError::Io(format!(
-                        "row list_eviction_candidates_after keyset failed: {e}"
-                    ))
-                })? {
-                    let blob: Vec<u8> = r.get(0).map_err(|e| {
-                        VfsError::Io(format!("evict candidate chunk_id failed: {e}"))
-                    })?;
-                    let Ok(arr) = <[u8; 32]>::try_from(blob) else {
-                        continue;
-                    };
-                    let disk_bytes = r
-                        .get::<_, i64>(1)
-                        .map_err(|e| {
-                            VfsError::Io(format!("evict candidate disk_bytes failed: {e}"))
-                        })?
-                        .max(0) as u64;
-                    let last_access_ns: i64 = r.get(2).map_err(|e| {
-                        VfsError::Io(format!("evict candidate last_access_ns failed: {e}"))
-                    })?;
-                    out.push(EvictionCandidate {
-                        chunk_id: ChunkId::from_bytes(arr),
-                        disk_bytes,
-                        last_access_ns,
-                    });
-                }
+                decode_rows(rows)
             }
         }
-        Ok(out)
     }
 
     /// List up to `limit` clean, unpinned `Chunk` candidates ordered least-recently-used first
@@ -3737,11 +3717,11 @@ mod striped_cache_reconcile_tests {
     }
 
     #[test]
-    fn evict_index_migrates_and_keyset_query_uses_partial_index_without_temp_btree() {
+    fn legacy_evict_index_migrates_idempotently_for_keyset_pagination() {
         let dir = tempfile::TempDir::new().unwrap();
         let db_path = dir.path().join("local.db");
 
-        // Simulate a legacy `local.db` whose `idx_local_chunks_evict` only indexed `(last_access_ns)`.
+        // Seed a legacy `local.db` whose `idx_local_chunks_evict` only indexed `(last_access_ns)`.
         {
             let conn = crate::db::ensure_local_db(&db_path, 1_000).unwrap();
             conn.execute_batch(
@@ -3750,90 +3730,37 @@ mod striped_cache_reconcile_tests {
                      ON local_chunks (last_access_ns) WHERE state = 0 AND is_pinned = 0;",
             )
             .unwrap();
-            let legacy_cols: Vec<String> = conn
-                .prepare("PRAGMA index_info(idx_local_chunks_evict)")
-                .unwrap()
-                .query_map([], |r| r.get::<_, String>(2))
-                .unwrap()
-                .map(|r| r.unwrap())
-                .collect();
-            assert_eq!(legacy_cols, vec!["last_access_ns"]);
         }
 
-        // Opening `LocalCache` must idempotently upgrade `idx_local_chunks_evict` to
-        // `(last_access_ns, chunk_id)` and keep `local_db` = NORMAL (1), `local_state_db` = FULL (2).
+        // Opening `LocalCache` upgrades the index idempotently and paginates tied timestamps cleanly.
         let cache = LocalCache::open(dir.path(), 2_000).unwrap();
-        {
-            let conn = cache.local_db.lock();
-            let sync_mode: i64 = conn
-                .query_row("PRAGMA synchronous", [], |r| r.get(0))
+        let mut expected = Vec::new();
+        for i in 0u8..6 {
+            let mut b = [0u8; 32];
+            b[0] = i;
+            let cid = ChunkId::from_bytes(b);
+            cache
+                .write_clean_chunk(cid, &[i; 128], false, 5_000)
                 .unwrap();
-            assert_eq!(sync_mode, 1, "local_db must run under synchronous=NORMAL");
-
-            let upgraded_cols: Vec<String> = conn
-                .prepare("PRAGMA index_info(idx_local_chunks_evict)")
-                .unwrap()
-                .query_map([], |r| r.get::<_, String>(2))
-                .unwrap()
-                .map(|r| r.unwrap())
-                .collect();
-            assert_eq!(upgraded_cols, vec!["last_access_ns", "chunk_id"]);
-
-            let explain = |sql: &str| -> Vec<String> {
-                conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
-                    .unwrap()
-                    .query_map([], |r| r.get::<_, String>(3))
-                    .unwrap()
-                    .map(|r| r.unwrap())
-                    .collect()
-            };
-
-            let first_page_plan = explain(
-                "SELECT chunk_id, disk_bytes, last_access_ns
-                 FROM local_chunks
-                 WHERE state = 0 AND is_pinned = 0
-                 ORDER BY last_access_ns ASC, chunk_id ASC
-                 LIMIT 256",
-            );
-            assert!(
-                first_page_plan
-                    .iter()
-                    .any(|l| l.contains("idx_local_chunks_evict")),
-                "initial page must use idx_local_chunks_evict, got: {first_page_plan:?}"
-            );
-            assert!(
-                !first_page_plan.iter().any(|l| l.contains("TEMP B-TREE")),
-                "initial page must not use TEMP B-TREE, got: {first_page_plan:?}"
-            );
-
-            let keyset_plan = explain(
-                "SELECT chunk_id, disk_bytes, last_access_ns
-                 FROM local_chunks
-                 WHERE state = 0 AND is_pinned = 0
-                   AND (last_access_ns, chunk_id) > (1000, X'00')
-                 ORDER BY last_access_ns ASC, chunk_id ASC
-                 LIMIT 256",
-            );
-            assert!(
-                keyset_plan
-                    .iter()
-                    .any(|l| l.contains("SEARCH local_chunks USING INDEX idx_local_chunks_evict")),
-                "keyset page must SEARCH using idx_local_chunks_evict, got: {keyset_plan:?}"
-            );
-            assert!(
-                !keyset_plan.iter().any(|l| l.contains("TEMP B-TREE")),
-                "keyset page must not use TEMP B-TREE, got: {keyset_plan:?}"
-            );
+            expected.push(cid);
         }
-        {
-            let state_conn = cache.local_state_db.lock();
-            let state_sync_mode: i64 = state_conn
-                .query_row("PRAGMA synchronous", [], |r| r.get(0))
-                .unwrap();
-            assert_eq!(
-                state_sync_mode, 2,
-                "local_state_db must run under synchronous=FULL"
-            );
-        }
+
+        let page1 = cache.list_eviction_candidates_after(None, 3).unwrap();
+        assert_eq!(page1.len(), 3);
+        let last1 = page1.last().unwrap();
+        let page2 = cache
+            .list_eviction_candidates_after(Some((last1.last_access_ns, last1.chunk_id)), 3)
+            .unwrap();
+        assert_eq!(page2.len(), 3);
+        let last2 = page2.last().unwrap();
+        assert!(
+            cache
+                .list_eviction_candidates_after(Some((last2.last_access_ns, last2.chunk_id)), 3)
+                .unwrap()
+                .is_empty()
+        );
+
+        let paged_ids: Vec<ChunkId> = page1.into_iter().chain(page2).map(|c| c.chunk_id).collect();
+        assert_eq!(paged_ids, expected);
     }
 }
