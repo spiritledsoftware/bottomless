@@ -39,7 +39,7 @@ use crate::local_cache::{CachedSnapshotPackEntry, LocalCache};
 use crate::local_vfs::LocalVfs;
 use crate::meta_store::{
     ChunkLocation, GcCutoverRequest, GcNewPackMeta, PACK_STATE_ACTIVE, PACK_STATE_DRAINING_GRACE,
-    PackRow,
+    PackRow, collect_referenced_pack_ids_from_conn,
 };
 use crate::remote::{RemoteError, RemoteLane, RemoteStore, with_remote_lane};
 use crate::replicator::{
@@ -1518,6 +1518,13 @@ async fn collect_snapshot_referenced_packs(
     let mut newly_cached: Vec<CachedSnapshotPackEntry> = Vec::new();
     let mut fast_pack_ids: HashSet<PackId> = HashSet::new();
     let mut needs_full_replay = false;
+    let mut initial_page_size: Option<u32> = None;
+
+    if let Some(base_entry) = cached.get(&0)
+        && is_valid_sqlite_page_size(base_entry.page_size)
+    {
+        initial_page_size = Some(base_entry.page_size);
+    }
 
     if let Some(ref manifest_pack_ids) = snap.manifest.referenced_pack_ids {
         fast_pack_ids.extend(manifest_pack_ids.iter().copied());
@@ -1525,6 +1532,7 @@ async fn collect_snapshot_referenced_packs(
             newly_cached.push(CachedSnapshotPackEntry {
                 bwal_seq: 0,
                 page_size: 0,
+                first_frame: 0,
                 last_frame: 0,
                 wal_salt1: 0,
                 wal_salt2: 0,
@@ -1538,27 +1546,32 @@ async fn collect_snapshot_referenced_packs(
     }
 
     if !needs_full_replay {
-        let mut prev_last_frame: u32 = 0;
-        let mut expected_salts: Option<(u32, u32)> = None;
-        let mut expected_page_size: Option<u32> = None;
+        let mut continuity = BwalContinuityValidator::new(initial_page_size);
+        let mut cache_hit_prefix = true;
 
         for (seq, path) in &contiguous_bwals {
-            if let Some(hit) = cached.get(seq) {
-                let valid_cached = hit.page_size.is_power_of_two()
-                    && (512..=65536).contains(&hit.page_size)
-                    && hit.last_frame > prev_last_frame
-                    && expected_page_size.is_none_or(|ps| ps == hit.page_size)
-                    && expected_salts.is_none_or(|salts| salts == (hit.wal_salt1, hit.wal_salt2));
-                if !valid_cached {
+            if cache_hit_prefix && let Some(hit) = cached.get(seq) {
+                if continuity
+                    .validate_and_advance(
+                        *seq,
+                        hit.page_size,
+                        None,
+                        hit.first_frame,
+                        hit.last_frame,
+                        hit.wal_salt1,
+                        hit.wal_salt2,
+                    )
+                    .is_err()
+                {
                     needs_full_replay = true;
                     break;
                 }
                 fast_pack_ids.extend(hit.pack_ids.iter().copied());
-                prev_last_frame = hit.last_frame;
-                expected_salts = Some((hit.wal_salt1, hit.wal_salt2));
-                expected_page_size = Some(hit.page_size);
                 continue;
             }
+            // Once any sequence misses `local.db`, stop trusting higher cached sequences so the
+            // remaining suffix is freshly authenticated and continuity-checked.
+            cache_hit_prefix = false;
 
             let ciphertext = with_remote_lane(RemoteLane::Background, remote.get(path))
                 .await
@@ -1589,44 +1602,15 @@ async fn collect_snapshot_referenced_packs(
             .await
             .map_err(|e| GcError::Vfs(VfsError::Io(format!("bwal decode join error: {e}"))))??;
 
-            if hdr.db_size_after_commit == 0 {
-                return Err(GcError::RetainedSnapshotError(format!(
-                    "retained .bwal {seq} has db_size_after_commit == 0"
-                )));
-            }
-            if let Some(ps) = expected_page_size
-                && hdr.page_size != ps
-            {
-                return Err(GcError::RetainedSnapshotError(format!(
-                    "retained .bwal {seq} page_size {} != expected {ps}",
-                    hdr.page_size
-                )));
-            }
-            if hdr.last_frame < hdr.first_frame {
-                return Err(GcError::RetainedSnapshotError(format!(
-                    "retained .bwal seq {seq} has last_frame {} < first_frame {}",
-                    hdr.last_frame, hdr.first_frame
-                )));
-            }
-            let expected_first = if *seq == 1 {
-                1
-            } else {
-                prev_last_frame.saturating_add(1)
-            };
-            if hdr.first_frame != expected_first {
-                return Err(GcError::RetainedSnapshotError(format!(
-                    "retained .bwal seq {seq} expected first_frame {expected_first}, got {}",
-                    hdr.first_frame
-                )));
-            }
-            let salts = (hdr.wal_salt1, hdr.wal_salt2);
-            if let Some(prev_salts) = expected_salts
-                && salts != prev_salts
-            {
-                return Err(GcError::RetainedSnapshotError(format!(
-                    "retained .bwal seq {seq} WAL salt mismatch: expected {prev_salts:?}, got {salts:?}"
-                )));
-            }
+            continuity.validate_and_advance(
+                *seq,
+                hdr.page_size,
+                Some(hdr.db_size_after_commit),
+                hdr.first_frame,
+                hdr.last_frame,
+                hdr.wal_salt1,
+                hdr.wal_salt2,
+            )?;
 
             match hdr.referenced_pack_ids {
                 Some(bwal_pack_ids) => {
@@ -1634,14 +1618,12 @@ async fn collect_snapshot_referenced_packs(
                     newly_cached.push(CachedSnapshotPackEntry {
                         bwal_seq: *seq,
                         page_size: hdr.page_size,
+                        first_frame: hdr.first_frame,
                         last_frame: hdr.last_frame,
                         wal_salt1: hdr.wal_salt1,
                         wal_salt2: hdr.wal_salt2,
                         pack_ids: bwal_pack_ids,
                     });
-                    prev_last_frame = hdr.last_frame;
-                    expected_salts = Some(salts);
-                    expected_page_size = Some(hdr.page_size);
                 }
                 None => {
                     // Legacy `.bwal` v1 lacking authenticated `referenced_pack_ids`: fall back
@@ -1734,14 +1716,14 @@ async fn collect_snapshot_referenced_packs_full_replay(
     let mut entries_to_store = vec![CachedSnapshotPackEntry {
         bwal_seq: 0,
         page_size,
+        first_frame: 0,
         last_frame: 0,
         wal_salt1: 0,
         wal_salt2: 0,
         pack_ids: base_pack_ids.into_iter().collect(),
     }];
 
-    let mut prev_last_frame: u32 = 0;
-    let mut expected_salts: Option<(u32, u32)> = None;
+    let mut continuity = BwalContinuityValidator::new(Some(page_size));
 
     for (seq, path) in contiguous_bwals {
         let ciphertext = with_remote_lane(RemoteLane::Background, remote.get(path))
@@ -1757,11 +1739,14 @@ async fn collect_snapshot_referenced_packs_full_replay(
         let snap_holder = snap.holder_id;
         let snap_gen = snap.snap_gen;
         let seq_val = *seq;
+        let mut step_continuity = continuity;
 
         struct ReplayedBwalStep {
+            first_frame: u32,
             last_frame: u32,
             salts: (u32, u32),
             pack_ids: HashSet<PackId>,
+            continuity: BwalContinuityValidator,
         }
 
         let step = tokio::task::spawn_blocking(move || -> Result<ReplayedBwalStep, GcError> {
@@ -1779,36 +1764,15 @@ async fn collect_snapshot_referenced_packs_full_replay(
                     "failed to decode retained .bwal {seq_val}: {e}"
                 ))
             })?;
-            if decoded.page_size != page_size || decoded.db_size_after_commit == 0 {
-                return Err(GcError::RetainedSnapshotError(format!(
-                    "retained .bwal {seq_val} has invalid page_size/db_size"
-                )));
-            }
-            if decoded.last_frame < decoded.first_frame {
-                return Err(GcError::RetainedSnapshotError(format!(
-                    "retained .bwal seq {seq_val} has last_frame {} < first_frame {}",
-                    decoded.last_frame, decoded.first_frame
-                )));
-            }
-            let expected_first = if seq_val == 1 {
-                1
-            } else {
-                prev_last_frame.saturating_add(1)
-            };
-            if decoded.first_frame != expected_first {
-                return Err(GcError::RetainedSnapshotError(format!(
-                    "retained .bwal seq {seq_val} expected first_frame {expected_first}, got {}",
-                    decoded.first_frame
-                )));
-            }
-            let salts = (decoded.wal_salt1, decoded.wal_salt2);
-            if let Some(prev_salts) = expected_salts
-                && salts != prev_salts
-            {
-                return Err(GcError::RetainedSnapshotError(format!(
-                    "retained .bwal seq {seq_val} WAL salt mismatch: expected {prev_salts:?}, got {salts:?}"
-                )));
-            }
+            step_continuity.validate_and_advance(
+                seq_val,
+                decoded.page_size,
+                Some(decoded.db_size_after_commit),
+                decoded.first_frame,
+                decoded.last_frame,
+                decoded.wal_salt1,
+                decoded.wal_salt2,
+            )?;
             apply_pages_to_sqlite_file(
                 &db_p,
                 page_size,
@@ -1817,9 +1781,11 @@ async fn collect_snapshot_referenced_packs_full_replay(
             )?;
             let ids = read_pack_ids_from_sqlite(&db_p)?;
             Ok(ReplayedBwalStep {
+                first_frame: decoded.first_frame,
                 last_frame: decoded.last_frame,
-                salts,
+                salts: (decoded.wal_salt1, decoded.wal_salt2),
                 pack_ids: ids,
+                continuity: step_continuity,
             })
         })
         .await
@@ -1829,17 +1795,105 @@ async fn collect_snapshot_referenced_packs_full_replay(
         entries_to_store.push(CachedSnapshotPackEntry {
             bwal_seq: seq_val,
             page_size,
+            first_frame: step.first_frame,
             last_frame: step.last_frame,
             wal_salt1: step.salts.0,
             wal_salt2: step.salts.1,
             pack_ids: step.pack_ids.into_iter().collect(),
         });
 
-        prev_last_frame = step.last_frame;
-        expected_salts = Some(step.salts);
+        continuity = step.continuity;
     }
 
     Ok((pack_ids, entries_to_store))
+}
+
+#[inline]
+fn is_valid_sqlite_page_size(page_size: u32) -> bool {
+    page_size.is_power_of_two() && (512..=65536).contains(&page_size)
+}
+
+/// Shared `.bwal` chain continuity validator used identically across `local.db` cache hits,
+/// uncached `.bwal` v2 header decoding, and full `.bsnap` + `.bwal` replay.
+#[derive(Debug, Clone, Copy)]
+struct BwalContinuityValidator {
+    prev_last_frame: u32,
+    expected_salts: Option<(u32, u32)>,
+    expected_page_size: Option<u32>,
+}
+
+impl BwalContinuityValidator {
+    fn new(expected_page_size: Option<u32>) -> Self {
+        Self {
+            prev_last_frame: 0,
+            expected_salts: None,
+            expected_page_size,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn validate_and_advance(
+        &mut self,
+        seq: u64,
+        page_size: u32,
+        db_size_after_commit: Option<u32>,
+        first_frame: u32,
+        last_frame: u32,
+        wal_salt1: u32,
+        wal_salt2: u32,
+    ) -> Result<(), GcError> {
+        if !is_valid_sqlite_page_size(page_size) {
+            return Err(GcError::RetainedSnapshotError(format!(
+                "retained .bwal {seq} has invalid page_size {page_size}"
+            )));
+        }
+        if let Some(db_size) = db_size_after_commit
+            && db_size == 0
+        {
+            return Err(GcError::RetainedSnapshotError(format!(
+                "retained .bwal {seq} has db_size_after_commit == 0"
+            )));
+        }
+        if let Some(ps) = self.expected_page_size
+            && page_size != ps
+        {
+            return Err(GcError::RetainedSnapshotError(format!(
+                "retained .bwal {seq} page_size {page_size} != expected {ps}"
+            )));
+        }
+        if last_frame < first_frame {
+            return Err(GcError::RetainedSnapshotError(format!(
+                "retained .bwal seq {seq} has last_frame {last_frame} < first_frame {first_frame}"
+            )));
+        }
+        let expected_first = if seq == 1 {
+            1
+        } else {
+            self.prev_last_frame.checked_add(1).ok_or_else(|| {
+                GcError::RetainedSnapshotError(format!(
+                    "retained .bwal seq {seq} frame counter overflow"
+                ))
+            })?
+        };
+        if first_frame != expected_first {
+            return Err(GcError::RetainedSnapshotError(format!(
+                "retained .bwal seq {seq} expected first_frame {expected_first}, got {first_frame}"
+            )));
+        }
+        let salts = (wal_salt1, wal_salt2);
+        if let Some(prev_salts) = self.expected_salts
+            && salts != prev_salts
+        {
+            return Err(GcError::RetainedSnapshotError(format!(
+                "retained .bwal seq {seq} WAL salt mismatch: expected {prev_salts:?}, got {salts:?}"
+            )));
+        }
+
+        self.prev_last_frame = last_frame;
+        self.expected_salts = Some(salts);
+        self.expected_page_size = Some(page_size);
+        Ok(())
+    }
 }
 
 fn read_pack_ids_from_sqlite(path: &Path) -> Result<HashSet<PackId>, GcError> {
@@ -1847,21 +1901,13 @@ fn read_pack_ids_from_sqlite(path: &Path) -> Result<HashSet<PackId>, GcError> {
         path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
-    let mut stmt = conn.prepare(
-        "SELECT pack_id FROM packs
-         UNION
-         SELECT DISTINCT pack_id FROM chunks WHERE pack_id IS NOT NULL",
-    )?;
-    let mut out = HashSet::new();
-    let rows = stmt.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
-    for row in rows {
-        let blob = row?;
-        let arr: [u8; 16] = blob.try_into().map_err(|_| {
+    let ids = collect_referenced_pack_ids_from_conn(&conn).map_err(|e| match e {
+        rusqlite::Error::FromSqlConversionFailure(_, _, _) => {
             GcError::RetainedSnapshotError("invalid pack_id length in retained snapshot".into())
-        })?;
-        out.insert(PackId::from_bytes(arr));
-    }
-    Ok(out)
+        }
+        other => GcError::Sqlite(other),
+    })?;
+    Ok(ids.into_iter().collect())
 }
 
 fn create_private_scratch_dir(dir: &Path) -> Result<(), io::Error> {

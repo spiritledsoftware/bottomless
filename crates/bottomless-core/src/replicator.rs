@@ -761,6 +761,13 @@ fn encode_bwal_inner(
         plaintext.extend_from_slice(page_bytes);
     }
 
+    if plaintext.len() > MAX_BWAL_DECOMPRESSED_BYTES {
+        return Err(ReplicatorError::InvalidBwal(format!(
+            ".bwal plaintext size {} exceeds maximum decodable limit {MAX_BWAL_DECOMPRESSED_BYTES}",
+            plaintext.len()
+        )));
+    }
+
     let compressed = compress_replication_zstd(&plaintext)
         .map_err(|e| ReplicatorError::InvalidBwal(format!("zstd compress failed: {e}")))?;
 
@@ -1755,15 +1762,36 @@ fn build_owned_from_full(
     }
 }
 
-/// Fsync `meta.db-wal` and parse committed WAL frames, resuming incrementally from `cached_cursor`
-/// when header salts match and falling back cleanly to a full WAL scan on any mismatch or truncation.
+/// Fsync `meta.db-wal` and parse committed WAL frames, capping reads strictly to
+/// `min(wal_file_len, committed_end)` captured atomically alongside `referenced_pack_ids` on the
+/// `MetaStore` writer thread so concurrent commits overwriting uncommitted trailing frames
+/// in-place can never enter `.bwal` v2 pages without appearing in `referenced_pack_ids`.
 fn read_and_parse_wal_blocking(
     vfs: &LocalVfs,
     state: &LocalReplicationState,
     cached_cursor: Option<WalParseCursor>,
 ) -> Result<WalReadParseOutput, ReplicatorError> {
-    let (synced_len, referenced_pack_ids) = vfs.meta_store().fsync_wal_with_pack_refs()?;
-    if synced_len == 0 {
+    let (wal_file_len, committed_end, referenced_pack_ids) =
+        vfs.meta_store().fsync_wal_with_pack_refs()?;
+    read_wal_capped_blocking(
+        &vfs.meta_store().wal_path(),
+        wal_file_len,
+        committed_end,
+        state,
+        cached_cursor,
+        referenced_pack_ids,
+    )
+}
+
+fn read_wal_capped_blocking(
+    wal_path: &Path,
+    wal_file_len: u64,
+    committed_end: Option<u64>,
+    state: &LocalReplicationState,
+    cached_cursor: Option<WalParseCursor>,
+    referenced_pack_ids: Vec<PackId>,
+) -> Result<WalReadParseOutput, ReplicatorError> {
+    if wal_file_len == 0 {
         return Ok(WalReadParseOutput {
             synced_len: 0,
             bytes_read: 0,
@@ -1773,8 +1801,8 @@ fn read_and_parse_wal_blocking(
         });
     }
 
-    let wal_path = vfs.meta_store().wal_path();
-    let mut file = match File::open(&wal_path) {
+    let read_limit = committed_end.map_or(wal_file_len, |end| wal_file_len.min(end));
+    let mut file = match File::open(wal_path) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             return Ok(WalReadParseOutput {
@@ -1797,7 +1825,7 @@ fn read_and_parse_wal_blocking(
     });
 
     if let Some(cursor) = usable_cursor
-        && synced_len >= WAL_HEADER_SIZE as u64
+        && read_limit >= WAL_HEADER_SIZE as u64
     {
         let mut hdr_buf = [0u8; WAL_HEADER_SIZE];
         let hdr_read = read_exact_or_eof(&mut file, &mut hdr_buf)?;
@@ -1808,8 +1836,8 @@ fn read_and_parse_wal_blocking(
             && cursor.matches_header(&header)
         {
             let resume_offset = cursor.next_frame_offset();
-            if synced_len >= resume_offset {
-                let tail_expected = synced_len - resume_offset;
+            if read_limit >= resume_offset {
+                let tail_expected = read_limit - resume_offset;
                 if tail_expected == 0 {
                     let owned = ParsedWalOwned {
                         header,
@@ -1821,7 +1849,7 @@ fn read_and_parse_wal_blocking(
                         referenced_pack_ids,
                     };
                     return Ok(WalReadParseOutput {
-                        synced_len,
+                        synced_len: wal_file_len,
                         bytes_read: prior_bytes_read,
                         did_full_parse: false,
                         did_incremental_parse: true,
@@ -1843,7 +1871,7 @@ fn read_and_parse_wal_blocking(
                     )
                 {
                     return Ok(WalReadParseOutput {
-                        synced_len,
+                        synced_len: wal_file_len,
                         bytes_read: prior_bytes_read,
                         did_full_parse: false,
                         did_incremental_parse: true,
@@ -1857,15 +1885,20 @@ fn read_and_parse_wal_blocking(
         file.seek(SeekFrom::Start(0))?;
     }
 
-    let mut wal_bytes = Vec::with_capacity(synced_len.min(64 * 1024 * 1024) as usize);
-    (&file).take(synced_len).read_to_end(&mut wal_bytes)?;
+    let mut wal_bytes = Vec::with_capacity(read_limit.min(64 * 1024 * 1024) as usize);
+    (&file).take(read_limit).read_to_end(&mut wal_bytes)?;
     let read_len = wal_bytes.len() as u64;
     let total_bytes_read = prior_bytes_read.saturating_add(read_len);
+    let synced_len = if read_len < read_limit {
+        read_len
+    } else {
+        wal_file_len
+    };
 
     let parse_res = build_owned_from_full(wal_bytes, state, referenced_pack_ids);
 
     Ok(WalReadParseOutput {
-        synced_len: read_len,
+        synced_len,
         bytes_read: total_bytes_read,
         did_full_parse: true,
         did_incremental_parse: false,
@@ -3355,4 +3388,335 @@ fn checkpoint_truncate_and_reset_wal(
         .reset_wal_progress_keep_needs_snapshot(cp.checkpoint_ts_ns)?;
     sweep_wal_stage_dir(vfs.local_cache().data_dir());
     Ok((cp.checkpoint_ts_ns, cp.referenced_pack_ids))
+}
+
+#[cfg(test)]
+mod trailing_wal_race_tests {
+    use super::*;
+    use crate::bpack::PackChunkEntry;
+    use crate::clock::{Clock, ManualClock};
+    use crate::crypto::{MasterKey, VolumeId, VolumeKeys};
+    use crate::db::{init_local_db, init_meta_db};
+    use crate::meta_store::{CommitPackRequest, collect_referenced_pack_ids_from_conn};
+    use crate::vfs::{CasePolicy, OpenFlags, PrincipalId, ROOT_INODE, Vfs};
+
+    fn apply_decoded_bwal_to_db(db_path: &Path, decoded: &DecodedBwal) {
+        let mut f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(db_path)
+            .unwrap();
+        let ps = u64::from(decoded.page_size);
+        for (pgno, page_data) in &decoded.pages {
+            let offset = u64::from(*pgno - 1) * ps;
+            f.seek(SeekFrom::Start(offset)).unwrap();
+            f.write_all(page_data).unwrap();
+        }
+        f.set_len(u64::from(decoded.db_size_after_commit) * ps)
+            .unwrap();
+    }
+
+    #[test]
+    fn fsync_wal_with_pack_refs_caps_read_against_trailing_wal_commit_pack_race() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("vol");
+        fs::create_dir_all(&data_dir).unwrap();
+
+        let volume_id = VolumeId::new_v4();
+        let holder_id = Uuid::new_v4();
+        let master = MasterKey::generate();
+        let keys = VolumeKeys::derive(&master, &volume_id);
+        let clock = Arc::new(ManualClock::new(1_700_000_000_000_000_000));
+        let owner = PrincipalId {
+            uid: 1000,
+            gid: 1000,
+        };
+
+        drop(
+            init_meta_db(
+                &data_dir.join("meta.db"),
+                volume_id,
+                CasePolicy::Sensitive,
+                clock.now_ns(),
+                true,
+            )
+            .unwrap(),
+        );
+        drop(init_local_db(&data_dir.join("local.db"), holder_id, clock.now_ns()).unwrap());
+
+        let snap_copy = tmp.path().join("snap_copy.db");
+        let p_base = PackId::new_v7_at_ns(clock.now_ns());
+        let p_wal1 = PackId::new_v7_at_ns(clock.now_ns() + 1_000);
+        let p_race = PackId::new_v7_at_ns(clock.now_ns() + 2_000);
+
+        // 1. Seed `p_base` into a clean checkpointed baseline snapshot copy, then commit `p_wal1`
+        //    into `meta.db-wal`.
+        let wal_path = data_dir.join("meta.db-wal");
+        {
+            let vfs = LocalVfs::open_with_keys(&data_dir, keys.clone(), clock.clone()).unwrap();
+            let (attr0, open0) = vfs
+                .create(
+                    ROOT_INODE,
+                    b"base.bin",
+                    0o644,
+                    OpenFlags(OpenFlags::READ.0 | OpenFlags::WRITE.0),
+                    owner,
+                )
+                .unwrap();
+            vfs.write(open0.fh, 0, &[0x11u8; 8192]).unwrap();
+            vfs.release(open0.fh).unwrap();
+            let base_cids: Vec<_> = vfs
+                .meta_store()
+                .read_extents(attr0.inode)
+                .unwrap()
+                .into_iter()
+                .filter_map(|e| e.chunk_id)
+                .collect();
+            vfs.meta_store()
+                .commit_pack(CommitPackRequest {
+                    pack_id: p_base,
+                    created_epoch: 1,
+                    total_bytes: 8192,
+                    payload_raw_bytes: 8192,
+                    created_at_ns: clock.now_ns(),
+                    entries: base_cids
+                        .into_iter()
+                        .map(|cid| PackChunkEntry {
+                            chunk_id: cid,
+                            pack_offset: 32,
+                            pack_enc_len: 8200,
+                            raw_len: 8192,
+                            compression: 0,
+                        })
+                        .collect(),
+                })
+                .unwrap();
+            vfs.meta_store().checkpoint_truncate_quiesced().unwrap();
+            fs::copy(data_dir.join("meta.db"), &snap_copy).unwrap();
+
+            let (attr1, open1) = vfs
+                .create(
+                    ROOT_INODE,
+                    b"wal1.bin",
+                    0o644,
+                    OpenFlags(OpenFlags::READ.0 | OpenFlags::WRITE.0),
+                    owner,
+                )
+                .unwrap();
+            vfs.write(open1.fh, 0, &[0x22u8; 8192]).unwrap();
+            vfs.release(open1.fh).unwrap();
+            let wal1_cids: Vec<_> = vfs
+                .meta_store()
+                .read_extents(attr1.inode)
+                .unwrap()
+                .into_iter()
+                .filter_map(|e| e.chunk_id)
+                .collect();
+            vfs.meta_store()
+                .commit_pack(CommitPackRequest {
+                    pack_id: p_wal1,
+                    created_epoch: 1,
+                    total_bytes: 8192,
+                    payload_raw_bytes: 8192,
+                    created_at_ns: clock.now_ns() + 1_000,
+                    entries: wal1_cids
+                        .into_iter()
+                        .map(|cid| PackChunkEntry {
+                            chunk_id: cid,
+                            pack_offset: 32,
+                            pack_enc_len: 8200,
+                            raw_len: 8192,
+                            compression: 0,
+                        })
+                        .collect(),
+                })
+                .unwrap();
+        }
+
+        // 2. Append 24 uncommitted trailing frames (zeroed, matching a pre-allocated / rolled-back
+        //    WAL tail under `PERSIST_WAL = 1`) so `st_size > committed_end` even after any
+        //    mount-time reconciliation commits.
+        let committed_wal_before = fs::read(&wal_path).unwrap();
+        let parsed_before = parse_sqlite_wal(&committed_wal_before).unwrap().unwrap();
+        let frame_stride = WAL_FRAME_HEADER_SIZE + parsed_before.header.page_size as usize;
+        {
+            let mut f = OpenOptions::new().append(true).open(&wal_path).unwrap();
+            f.write_all(&vec![0u8; 24 * frame_stride]).unwrap();
+            f.sync_data().unwrap();
+        }
+
+        // 3. Reopen `LocalVfs`, call `fsync_wal_with_pack_refs()`, and THEN inject a concurrent
+        //    `CommitPack(p_race)` right before reading `meta.db-wal`. SQLite overwrites the
+        //    trailing frames IN-PLACE strictly inside `0..wal_file_len`.
+        let vfs = LocalVfs::open_with_keys(&data_dir, keys.clone(), clock.clone()).unwrap();
+        let wal_after_open = fs::read(&wal_path).unwrap();
+        let parsed_after_open = parse_sqlite_wal(&wal_after_open).unwrap().unwrap();
+        let expected_committed_end = WAL_HEADER_SIZE as u64
+            + (parsed_after_open.mx_committed_frame as u64) * frame_stride as u64;
+
+        let (wal_file_len, committed_end, pack_refs_before) =
+            vfs.meta_store().fsync_wal_with_pack_refs().unwrap();
+        assert_eq!(committed_end, Some(expected_committed_end));
+        assert!(
+            expected_committed_end < wal_file_len,
+            "trailing uncommitted WAL bytes must make wal_file_len > committed_end"
+        );
+        assert!(pack_refs_before.contains(&p_base));
+        assert!(pack_refs_before.contains(&p_wal1));
+        assert!(!pack_refs_before.contains(&p_race));
+
+        // Concurrent `CommitPack(p_race)` lands right after `fsync_wal_with_pack_refs()`!
+        vfs.meta_store()
+            .commit_pack(CommitPackRequest {
+                pack_id: p_race,
+                created_epoch: 1,
+                total_bytes: 4096,
+                payload_raw_bytes: 4096,
+                created_at_ns: clock.now_ns() + 2_000,
+                entries: Vec::new(),
+            })
+            .unwrap();
+
+        // Prove the race is real: reading the uncapped `0..wal_file_len` slice WOULD observe
+        // `p_race`'s frames written in-place beyond `parsed_after_open.mx_committed_frame`.
+        let uncapped_bytes = fs::read(&wal_path).unwrap();
+        assert!(uncapped_bytes.len() as u64 <= wal_file_len);
+        let uncapped_parsed = parse_sqlite_wal(&uncapped_bytes[..wal_file_len as usize])
+            .unwrap()
+            .unwrap();
+        assert!(
+            uncapped_parsed.mx_committed_frame > parsed_after_open.mx_committed_frame,
+            "concurrent CommitPack must have overwritten trailing frames in-place inside 0..wal_file_len"
+        );
+
+        // 4. Production capped reader MUST stop strictly at `committed_end`, so `.bwal` v2 #1
+        //    never includes `p_race` in its pages without including `p_race` in `referenced_pack_ids`.
+        let init_state = LocalReplicationState {
+            needs_full_snapshot: false,
+            active_snap_gen: 1,
+            last_shipped_bwal_seq: 0,
+            last_shipped_frame: 0,
+            last_shipped_wal_salt1: 0,
+            last_shipped_wal_salt2: 0,
+            last_checkpoint_ts_ns: 0,
+        };
+        let out1 = read_wal_capped_blocking(
+            &wal_path,
+            wal_file_len,
+            committed_end,
+            &init_state,
+            None,
+            pack_refs_before.clone(),
+        )
+        .unwrap();
+        assert_eq!(out1.synced_len, wal_file_len);
+        let parsed1 = out1.parse_res.unwrap().unwrap();
+        assert_eq!(
+            parsed1.mx_committed_frame,
+            parsed_after_open.mx_committed_frame
+        );
+
+        let page_size = parsed1.header.page_size as usize;
+        let frames1: Vec<WalFrame<'_>> = parsed1
+            .new_frames
+            .iter()
+            .map(|f| WalFrame {
+                frame_no: f.frame_no,
+                pgno: f.pgno,
+                db_size_after_commit: f.db_size_after_commit,
+                page_data: &parsed1.new_frames_buf[f.page_offset..f.page_offset + page_size],
+            })
+            .collect();
+        let (bwal1_bytes, _) = encode_bwal_v2(
+            &keys,
+            &volume_id,
+            1,
+            &holder_id,
+            1,
+            1,
+            &parsed1.header,
+            &frames1,
+            parsed1.last_commit_db_size,
+            &parsed1.referenced_pack_ids,
+        )
+        .unwrap();
+        let dec1 = decode_bwal(&keys, &volume_id, 1, &holder_id, 1, 1, &bwal1_bytes).unwrap();
+        apply_decoded_bwal_to_db(&snap_copy, &dec1);
+        let replayed1 = {
+            let conn = rusqlite::Connection::open_with_flags(
+                &snap_copy,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            collect_referenced_pack_ids_from_conn(&conn).unwrap()
+        };
+        assert!(
+            !replayed1.contains(&p_race),
+            "p_race must NOT leak into .bwal v2 #1 pages when absent from referenced_pack_ids"
+        );
+        assert_eq!(dec1.referenced_pack_ids, Some(replayed1));
+
+        // 5. The subsequent `fsync_wal_with_pack_refs()` + incremental read captures `p_race`
+        //    in BOTH `.bwal` v2 #2's replayed pages AND its authenticated `referenced_pack_ids`.
+        let cursor1 = parsed1.to_cursor();
+        let state2 = LocalReplicationState {
+            last_shipped_bwal_seq: 1,
+            last_shipped_frame: parsed1.mx_committed_frame,
+            last_shipped_wal_salt1: parsed1.header.salt1,
+            last_shipped_wal_salt2: parsed1.header.salt2,
+            ..init_state
+        };
+        let (wal_file_len2, committed_end2, pack_refs2) =
+            vfs.meta_store().fsync_wal_with_pack_refs().unwrap();
+        assert!(pack_refs2.contains(&p_race));
+        let out2 = read_wal_capped_blocking(
+            &wal_path,
+            wal_file_len2,
+            committed_end2,
+            &state2,
+            Some(cursor1),
+            pack_refs2,
+        )
+        .unwrap();
+        let parsed2 = out2.parse_res.unwrap().unwrap();
+        assert_eq!(
+            parsed2.mx_committed_frame,
+            uncapped_parsed.mx_committed_frame
+        );
+        let frames2: Vec<WalFrame<'_>> = parsed2
+            .new_frames
+            .iter()
+            .map(|f| WalFrame {
+                frame_no: f.frame_no,
+                pgno: f.pgno,
+                db_size_after_commit: f.db_size_after_commit,
+                page_data: &parsed2.new_frames_buf[f.page_offset..f.page_offset + page_size],
+            })
+            .collect();
+        let (bwal2_bytes, _) = encode_bwal_v2(
+            &keys,
+            &volume_id,
+            1,
+            &holder_id,
+            1,
+            2,
+            &parsed2.header,
+            &frames2,
+            parsed2.last_commit_db_size,
+            &parsed2.referenced_pack_ids,
+        )
+        .unwrap();
+        let dec2 = decode_bwal(&keys, &volume_id, 1, &holder_id, 1, 2, &bwal2_bytes).unwrap();
+        apply_decoded_bwal_to_db(&snap_copy, &dec2);
+        let replayed2 = {
+            let conn = rusqlite::Connection::open_with_flags(
+                &snap_copy,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            collect_referenced_pack_ids_from_conn(&conn).unwrap()
+        };
+        assert!(replayed2.contains(&p_race));
+        assert_eq!(dec2.referenced_pack_ids, Some(replayed2));
+    }
 }
