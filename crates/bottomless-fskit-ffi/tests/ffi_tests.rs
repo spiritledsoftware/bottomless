@@ -23,14 +23,27 @@ extern "C" fn status_cb(ctx: *mut c_void, errno_code: i32) {
     let _ = tx.send(errno_code);
 }
 
-extern "C" fn read_cb(ctx: *mut c_void, errno_code: i32, data: *const u8, len: usize) {
-    let tx = unsafe { Box::from_raw(ctx.cast::<mpsc::Sender<(i32, Vec<u8>)>>()) };
+extern "C" fn read_cb(
+    ctx: *mut c_void,
+    errno_code: i32,
+    data: *const u8,
+    len: usize,
+    attr: *const BottomlessFileAttr,
+) {
+    let tx = unsafe {
+        Box::from_raw(ctx.cast::<mpsc::Sender<(i32, Vec<u8>, Option<BottomlessFileAttr>)>>())
+    };
     let bytes = if errno_code == 0 && !data.is_null() && len > 0 {
         unsafe { std::slice::from_raw_parts(data, len).to_vec() }
     } else {
         Vec::new()
     };
-    let _ = tx.send((errno_code, bytes));
+    let copied_attr = if !attr.is_null() {
+        Some(unsafe { *attr })
+    } else {
+        None
+    };
+    let _ = tx.send((errno_code, bytes, copied_attr));
 }
 
 #[test]
@@ -46,7 +59,7 @@ fn c_header_struct_layouts_match_rust_repr_c_byte_for_byte() {
 #include <stddef.h>
 #include "bottomless_fskit.h"
 
-/* Compile-time prototype verification without referencing the symbol at link time. */
+/* Compile-time prototype verification without referencing the symbols at link time. */
 extern int32_t bottomless_vfs_readdirplus_limited(
     const BottomlessSession *,
     uint64_t,
@@ -54,6 +67,89 @@ extern int32_t bottomless_vfs_readdirplus_limited(
     size_t,
     BottomlessByteBuf *,
     size_t *
+);
+extern int32_t bottomless_vfs_try_read_inline_into(
+    const BottomlessSession *,
+    uint64_t,
+    uint64_t,
+    uint8_t *,
+    size_t,
+    size_t *,
+    BottomlessFileAttr *
+);
+extern int32_t bottomless_vfs_try_read_inode_into(
+    const BottomlessSession *,
+    uint64_t,
+    uint64_t,
+    uint8_t *,
+    size_t,
+    size_t *,
+    BottomlessFileAttr *
+);
+extern void bottomless_vfs_read_cold_async(
+    const BottomlessSession *,
+    uint64_t,
+    uint64_t,
+    uint32_t,
+    void *,
+    BottomlessReadCallback
+);
+extern void bottomless_vfs_read_inode_cold_async(
+    const BottomlessSession *,
+    uint64_t,
+    uint64_t,
+    uint32_t,
+    void *,
+    BottomlessReadCallback
+);
+extern int32_t bottomless_vfs_create(
+    const BottomlessSession *,
+    uint64_t,
+    const uint8_t *,
+    size_t,
+    uint32_t,
+    uint32_t,
+    uint32_t,
+    BottomlessFileAttr *,
+    BottomlessFileAttr *
+);
+extern int32_t bottomless_vfs_mkdir(
+    const BottomlessSession *,
+    uint64_t,
+    const uint8_t *,
+    size_t,
+    uint32_t,
+    uint32_t,
+    uint32_t,
+    BottomlessFileAttr *,
+    BottomlessFileAttr *
+);
+extern int32_t bottomless_vfs_link(
+    const BottomlessSession *,
+    uint64_t,
+    uint64_t,
+    const uint8_t *,
+    size_t,
+    BottomlessFileAttr *,
+    BottomlessFileAttr *
+);
+extern int32_t bottomless_vfs_symlink(
+    const BottomlessSession *,
+    uint64_t,
+    const uint8_t *,
+    size_t,
+    const uint8_t *,
+    size_t,
+    uint32_t,
+    uint32_t,
+    BottomlessFileAttr *,
+    BottomlessFileAttr *
+);
+extern int32_t bottomless_vfs_readlink(
+    const BottomlessSession *,
+    uint64_t,
+    BottomlessByteBuf *,
+    BottomlessFileAttr *
 );
 
 #define CHECK(expr) do {{ if (!(expr)) {{ fprintf(stderr, "FAIL: %s\n", #expr); return 1; }} }} while (0)
@@ -234,6 +330,7 @@ fn full_c_abi_round_trip_lifecycle() {
 
     // 5. create + lookup canonical name
     let mut file_attr = BottomlessFileAttr::default();
+    let mut root_dir_attr = BottomlessFileAttr::default();
     let create_name = b"HelloWorld.TXT";
     assert_eq!(
         unsafe {
@@ -246,11 +343,14 @@ fn full_c_abi_round_trip_lifecycle() {
                 501,
                 20,
                 &raw mut file_attr,
+                &raw mut root_dir_attr,
             )
         },
         0
     );
     assert_eq!(file_attr.kind, BOTTOMLESS_NODE_REGULAR);
+    assert_eq!(root_dir_attr.inode, ROOT_INODE.0);
+    assert_eq!(root_dir_attr.kind, BOTTOMLESS_NODE_DIRECTORY);
 
     let mut looked_attr = BottomlessFileAttr::default();
     let mut canonical_buf = BottomlessByteBuf::empty();
@@ -341,6 +441,7 @@ fn full_c_abi_round_trip_lifecycle() {
 
     let mut read_buf = vec![0u8; payload.len()];
     let mut bytes_read = 0usize;
+    let mut inline_read_attr = BottomlessFileAttr::default();
     assert_eq!(
         unsafe {
             bottomless_vfs_try_read_inline_into(
@@ -350,12 +451,59 @@ fn full_c_abi_round_trip_lifecycle() {
                 read_buf.as_mut_ptr(),
                 read_buf.len(),
                 &raw mut bytes_read,
+                &raw mut inline_read_attr,
             )
         },
         0
     );
     assert_eq!(bytes_read, payload.len());
     assert_eq!(read_buf, payload);
+    assert_eq!(inline_read_attr.inode, file_attr.inode);
+    assert_eq!(inline_read_attr.size as usize, payload.len());
+    assert_eq!(inline_read_attr.mtime_ns, explicit_mtime);
+
+    // Handle-less warm read returns exact bytes + inline FileAttr without opening a handle.
+    let mut inode_read_buf = vec![0u8; payload.len()];
+    let mut inode_bytes_read = 0usize;
+    let mut inode_read_attr = BottomlessFileAttr::default();
+    assert_eq!(
+        unsafe {
+            bottomless_vfs_try_read_inode_into(
+                session,
+                file_attr.inode,
+                0,
+                inode_read_buf.as_mut_ptr(),
+                inode_read_buf.len(),
+                &raw mut inode_bytes_read,
+                &raw mut inode_read_attr,
+            )
+        },
+        0
+    );
+    assert_eq!(inode_bytes_read, payload.len());
+    assert_eq!(inode_read_buf, payload);
+    assert_eq!(inode_read_attr.inode, file_attr.inode);
+    assert_eq!(inode_read_attr.size as usize, payload.len());
+    assert_eq!(inode_read_attr.mtime_ns, explicit_mtime);
+
+    // Null/error checks zero out-params deterministically.
+    inode_bytes_read = 999;
+    assert_eq!(
+        unsafe {
+            bottomless_vfs_try_read_inode_into(
+                session,
+                file_attr.inode,
+                0,
+                ptr::null_mut(),
+                16,
+                &raw mut inode_bytes_read,
+                &raw mut inode_read_attr,
+            )
+        },
+        libc::EINVAL
+    );
+    assert_eq!(inode_bytes_read, 0);
+    assert_eq!(inode_read_attr, BottomlessFileAttr::default());
 
     // 7. Downgrade handle read-only -> reads succeed, writes fail with EBADF
     assert_eq!(unsafe { bottomless_vfs_downgrade_readonly(session, fh) }, 0);
@@ -415,7 +563,11 @@ fn full_c_abi_round_trip_lifecycle() {
         0
     );
     let mut cold_buf = vec![0u8; payload.len()];
-    let mut cold_n = 0usize;
+    let mut cold_n = 77usize;
+    let mut cold_attr = BottomlessFileAttr {
+        inode: 999,
+        ..Default::default()
+    };
     let inline_rc = unsafe {
         bottomless_vfs_try_read_inline_into(
             session,
@@ -424,24 +576,54 @@ fn full_c_abi_round_trip_lifecycle() {
             cold_buf.as_mut_ptr(),
             cold_buf.len(),
             &raw mut cold_n,
+            &raw mut cold_attr,
         )
     };
     assert_eq!(inline_rc, BOTTOMLESS_READ_NEEDS_HYDRATE);
+    assert_eq!(cold_n, 0);
+    assert_eq!(cold_attr, BottomlessFileAttr::default());
 
-    let (rtx, rrx) = mpsc::channel::<(i32, Vec<u8>)>();
+    // Handle-less cold miss also returns BOTTOMLESS_READ_NEEDS_HYDRATE with zeroed out-params,
+    // and bottomless_vfs_read_inode_cold_async hydrates bytes + inline attr with zero handles!
+    let mut inode_cold_n = 88usize;
+    let mut inode_cold_attr = BottomlessFileAttr {
+        inode: 888,
+        ..Default::default()
+    };
+    assert_eq!(
+        unsafe {
+            bottomless_vfs_try_read_inode_into(
+                session,
+                file_attr.inode,
+                0,
+                cold_buf.as_mut_ptr(),
+                cold_buf.len(),
+                &raw mut inode_cold_n,
+                &raw mut inode_cold_attr,
+            )
+        },
+        BOTTOMLESS_READ_NEEDS_HYDRATE
+    );
+    assert_eq!(inode_cold_n, 0);
+    assert_eq!(inode_cold_attr, BottomlessFileAttr::default());
+
+    let (rtx, rrx) = mpsc::channel::<(i32, Vec<u8>, Option<BottomlessFileAttr>)>();
     unsafe {
-        bottomless_vfs_read_cold_async(
+        bottomless_vfs_read_inode_cold_async(
             session,
-            ro_fh,
+            file_attr.inode,
             0,
             payload.len() as u32,
             Box::into_raw(Box::new(rtx)).cast::<c_void>(),
             read_cb,
         );
     }
-    let (cold_errno, cold_bytes) = rrx.recv_timeout(Duration::from_secs(10)).unwrap();
+    let (cold_errno, cold_bytes, cb_attr) = rrx.recv_timeout(Duration::from_secs(10)).unwrap();
     assert_eq!(cold_errno, 0);
     assert_eq!(cold_bytes, payload);
+    let cb_attr = cb_attr.expect("cold read callback must provide inline FileAttr");
+    assert_eq!(cb_attr.inode, file_attr.inode);
+    assert_eq!(cb_attr.size as usize, payload.len());
     assert_eq!(unsafe { bottomless_vfs_release(session, ro_fh) }, 0);
 
     // 9. xattrs
@@ -495,6 +677,7 @@ fn full_c_abi_round_trip_lifecycle() {
 
     // 10. mkdir, symlink/readlink, hardlink, readdirplus packed decoding, rename, unlink, rmdir
     let mut dir_attr = BottomlessFileAttr::default();
+    let mut parent_dir_attr = BottomlessFileAttr::default();
     assert_eq!(
         unsafe {
             bottomless_vfs_mkdir(
@@ -506,10 +689,12 @@ fn full_c_abi_round_trip_lifecycle() {
                 501,
                 20,
                 &raw mut dir_attr,
+                &raw mut parent_dir_attr,
             )
         },
         0
     );
+    assert_eq!(parent_dir_attr.inode, ROOT_INODE.0);
     let mut sym_attr = BottomlessFileAttr::default();
     assert_eq!(
         unsafe {
@@ -523,15 +708,26 @@ fn full_c_abi_round_trip_lifecycle() {
                 501,
                 20,
                 &raw mut sym_attr,
+                &raw mut parent_dir_attr,
             )
         },
         0
     );
     let mut target_buf = BottomlessByteBuf::empty();
+    let mut readlink_attr = BottomlessFileAttr::default();
     assert_eq!(
-        unsafe { bottomless_vfs_readlink(session, sym_attr.inode, &raw mut target_buf) },
+        unsafe {
+            bottomless_vfs_readlink(
+                session,
+                sym_attr.inode,
+                &raw mut target_buf,
+                &raw mut readlink_attr,
+            )
+        },
         0
     );
+    assert_eq!(readlink_attr.inode, sym_attr.inode);
+    assert_eq!(readlink_attr.kind, BOTTOMLESS_NODE_SYMLINK);
     let target_bytes =
         unsafe { std::slice::from_raw_parts(target_buf.ptr, target_buf.len).to_vec() };
     unsafe { bottomless_byte_buf_free(target_buf) };
@@ -547,6 +743,7 @@ fn full_c_abi_round_trip_lifecycle() {
                 b"hardlink.txt".as_ptr(),
                 12,
                 &raw mut link_attr,
+                &raw mut parent_dir_attr,
             )
         },
         0
@@ -699,6 +896,7 @@ fn fenced_session_allows_draining_fence_write_then_returns_erofs_after_downgrade
                 501,
                 20,
                 &raw mut file_attr,
+                ptr::null_mut(),
             )
         },
         0
@@ -763,9 +961,10 @@ fn fenced_session_allows_draining_fence_write_then_returns_erofs_after_downgrade
         libc::EROFS
     );
 
-    // Reads on the downgraded handle still succeed.
+    // Reads on the downgraded handle still succeed and return inline attributes.
     let mut read_buf = [0u8; 32];
     let mut n = 0usize;
+    let mut read_attr = BottomlessFileAttr::default();
     assert_eq!(
         unsafe {
             bottomless_vfs_try_read_inline_into(
@@ -775,13 +974,32 @@ fn fenced_session_allows_draining_fence_write_then_returns_erofs_after_downgrade
                 read_buf.as_mut_ptr(),
                 read_buf.len(),
                 &raw mut n,
+                &raw mut read_attr,
             )
         },
         0
     );
     assert_eq!(&read_buf[..n], b"pre-fence-dirty-pages");
+    assert_eq!(read_attr.size, 21);
 
     assert_eq!(unsafe { bottomless_vfs_release(session, fh) }, 0);
+
+    // Writing to a released/invalid handle on a fenced session MUST return EBADF (not EROFS).
+    assert_eq!(
+        unsafe {
+            bottomless_vfs_write(
+                session,
+                fh,
+                0,
+                b"bad-fh".as_ptr(),
+                6,
+                false,
+                &raw mut written,
+                ptr::null_mut(),
+            )
+        },
+        libc::EBADF
+    );
 
     let (ctx_tx, ctx_rx) = mpsc::channel::<i32>();
     unsafe {
@@ -857,6 +1075,7 @@ fn close_async_completes_cleanly_with_in_flight_read_cold_async() {
                 501,
                 20,
                 &raw mut file_attr,
+                ptr::null_mut(),
             )
         },
         0
@@ -933,7 +1152,7 @@ fn close_async_completes_cleanly_with_in_flight_read_cold_async() {
     );
 
     // Fire `read_cold_async` and immediately race `close_async` without waiting for read first.
-    let (rtx, rrx) = mpsc::channel::<(i32, Vec<u8>)>();
+    let (rtx, rrx) = mpsc::channel::<(i32, Vec<u8>, Option<BottomlessFileAttr>)>();
     let (ctx_tx, ctx_rx) = mpsc::channel::<i32>();
     unsafe {
         bottomless_vfs_read_cold_async(
@@ -951,9 +1170,10 @@ fn close_async_completes_cleanly_with_in_flight_read_cold_async() {
         );
     }
 
-    let (cold_errno, cold_bytes) = rrx.recv_timeout(Duration::from_secs(10)).unwrap();
+    let (cold_errno, cold_bytes, cb_attr) = rrx.recv_timeout(Duration::from_secs(10)).unwrap();
     assert_eq!(cold_errno, 0);
     assert_eq!(cold_bytes, payload);
+    assert_eq!(cb_attr.unwrap().size as usize, payload.len());
     assert_eq!(ctx_rx.recv_timeout(Duration::from_secs(15)).unwrap(), 0);
 }
 
@@ -1020,6 +1240,7 @@ fn readdirplus_limited_streams_packed_pages_with_exact_cookies_and_bounds() {
                 501,
                 20,
                 &raw mut dir_attr,
+                ptr::null_mut(),
             )
         },
         0
@@ -1040,6 +1261,7 @@ fn readdirplus_limited_streams_packed_pages_with_exact_cookies_and_bounds() {
                     501,
                     20,
                     &raw mut out,
+                    ptr::null_mut(),
                 )
             }
         } else {
@@ -1053,6 +1275,7 @@ fn readdirplus_limited_streams_packed_pages_with_exact_cookies_and_bounds() {
                     501,
                     20,
                     &raw mut out,
+                    ptr::null_mut(),
                 )
             }
         };

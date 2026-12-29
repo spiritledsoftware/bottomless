@@ -9,10 +9,10 @@ use std::time::{Duration, Instant};
 
 use bottomless_core::clock::Clock;
 use bottomless_core::vfs::{
-    ByteRangeLock, ByteRangeLockKind, DEFAULT_VIRTUAL_CAPACITY_BYTES, FileAttr as VfsFileAttr,
-    FileHandle as VfsFileHandle, FlockOp, InodeFlags, InodeId, LockOwner as VfsLockOwner, NodeKind,
-    OpenFlags as VfsOpenFlags, OwnerUpdate, PrincipalId, ROOT_INODE, ReadIntoOutcome, SetAttr,
-    StatFs, VFS_BLOCK_SIZE, Vfs, VfsError,
+    ByteRangeLock, ByteRangeLockKind, CasePolicy, DEFAULT_VIRTUAL_CAPACITY_BYTES,
+    FileAttr as VfsFileAttr, FileHandle as VfsFileHandle, FlockOp, InodeFlags, InodeId,
+    LockOwner as VfsLockOwner, NodeKind, OpenFlags as VfsOpenFlags, OwnerUpdate, PrincipalId,
+    ROOT_INODE, ReadIntoOutcome, SetAttr, StatFs, VFS_BLOCK_SIZE, Vfs, VfsError,
 };
 use parking_lot::{Mutex, RwLock};
 
@@ -38,6 +38,9 @@ use crate::wire::{
 
 /// Default entry and attribute cache TTL (`60s` per `DESIGN.md` §9).
 pub const DEFAULT_TTL: Duration = Duration::from_secs(60);
+
+/// Upper bound on Linux negative dentry cache TTL (`nodeid = 0` on `FUSE_LOOKUP` `NotFound`).
+pub const DEFAULT_NEGATIVE_ENTRY_TTL: Duration = Duration::from_secs(5);
 
 /// Default Linux dirty-page writeback headroom reserved before hard `ENOSPC` (`1 GiB`).
 pub const DEFAULT_LINUX_WRITEBACK_HEADROOM_BYTES: u64 = 1024 * 1024 * 1024;
@@ -519,6 +522,11 @@ impl BottomlessFs {
         reply.entry_with_ttls(self.attr_ttl, self.entry_ttl, &fuse_attr, attr.generation);
     }
 
+    #[inline]
+    fn negative_entry_ttl(&self) -> Duration {
+        self.entry_ttl.min(DEFAULT_NEGATIVE_ENTRY_TTL)
+    }
+
     /// Returns `true` if mounted read-only or dynamically fenced by a remote `Lease` takeover.
     pub fn is_read_only(&self) -> bool {
         self.read_only
@@ -579,12 +587,23 @@ impl FuseHandler for BottomlessFs {
         }
     }
 
-    fn lookup(&self, _req: &RequestCtx, parent: u64, name: &[u8], reply: ReplyEntry) {
+    fn lookup(&self, req: &RequestCtx, parent: u64, name: &[u8], reply: ReplyEntry) {
         let parent_id = InodeId(parent);
         match self.vfs.lookup(parent_id, name) {
             Ok(attr) => {
                 self.record_parent(attr.inode, parent_id);
                 self.reply_entry(&attr, reply);
+            }
+            Err(VfsError::NotFound)
+                if req.dialect == Dialect::Linux
+                    && self.vfs.case_policy() == CasePolicy::Sensitive =>
+            {
+                let neg_ttl = self.negative_entry_ttl();
+                if !neg_ttl.is_zero() {
+                    reply.negative_entry(neg_ttl);
+                } else {
+                    reply.error(FuseErrno::ENOENT);
+                }
             }
             Err(err) => reply.error(vfs_error_to_errno(&err)),
         }
@@ -1070,7 +1089,13 @@ impl FuseHandler for BottomlessFs {
 
         let old_parent_id = InodeId(parent);
         let new_parent_id = InodeId(new_parent);
-        let moved_inode = self.vfs.lookup(old_parent_id, name).ok().map(|a| a.inode);
+        // Same-directory rename does not change the child's parent inode, so skip the redundant
+        // pre-lookup that only exists to update `parent_map` on cross-directory moves.
+        let moved_inode = if old_parent_id != new_parent_id {
+            self.vfs.lookup(old_parent_id, name).ok().map(|a| a.inode)
+        } else {
+            None
+        };
 
         let rename_res = if no_replace {
             self.vfs
@@ -2339,6 +2364,7 @@ mod tests {
 
     struct CountingVfs {
         inner: Arc<dyn Vfs>,
+        lookup_calls: AtomicU64,
         getattr_calls: AtomicU64,
         setattr_calls: AtomicU64,
         write_calls: AtomicU64,
@@ -2351,6 +2377,7 @@ mod tests {
         fn new(inner: Arc<dyn Vfs>) -> Self {
             Self {
                 inner,
+                lookup_calls: AtomicU64::new(0),
                 getattr_calls: AtomicU64::new(0),
                 setattr_calls: AtomicU64::new(0),
                 write_calls: AtomicU64::new(0),
@@ -2361,6 +2388,7 @@ mod tests {
         }
 
         fn reset_counts(&self) {
+            self.lookup_calls.store(0, Ordering::SeqCst);
             self.getattr_calls.store(0, Ordering::SeqCst);
             self.setattr_calls.store(0, Ordering::SeqCst);
             self.write_calls.store(0, Ordering::SeqCst);
@@ -2370,10 +2398,14 @@ mod tests {
     }
 
     impl Vfs for CountingVfs {
+        fn case_policy(&self) -> CasePolicy {
+            self.inner.case_policy()
+        }
         fn statfs(&self) -> Result<StatFs, VfsError> {
             self.inner.statfs()
         }
         fn lookup(&self, p: InodeId, n: &[u8]) -> Result<VfsFileAttr, VfsError> {
+            self.lookup_calls.fetch_add(1, Ordering::SeqCst);
             self.inner.lookup(p, n)
         }
         fn getattr(&self, i: InodeId) -> Result<VfsFileAttr, VfsError> {
@@ -3072,5 +3104,351 @@ mod tests {
         }
 
         vfs.release(opened.fh).unwrap();
+    }
+
+    fn make_lookup_msg(unique: u64, parent: u64, name: &[u8]) -> Vec<u8> {
+        let mut body = Vec::with_capacity(name.len() + 1);
+        body.extend_from_slice(name);
+        body.push(0);
+        build_msg(Opcode::Lookup, unique, parent, &body)
+    }
+
+    fn make_rename2_msg(
+        unique: u64,
+        old_parent: u64,
+        old_name: &[u8],
+        new_parent: u64,
+        new_name: &[u8],
+        flags: u32,
+    ) -> Vec<u8> {
+        let mut body = Vec::with_capacity(16 + old_name.len() + new_name.len() + 2);
+        body.extend_from_slice(&new_parent.to_ne_bytes());
+        body.extend_from_slice(&flags.to_ne_bytes());
+        body.extend_from_slice(&0u32.to_ne_bytes());
+        body.extend_from_slice(old_name);
+        body.push(0);
+        body.extend_from_slice(new_name);
+        body.push(0);
+        build_msg(Opcode::Rename2, unique, old_parent, &body)
+    }
+
+    #[test]
+    fn linux_lookup_emits_bounded_negative_entry_and_invalidates_after_create_rename_link() {
+        let (_tmp, fs) = make_test_fs();
+        let linux_state = SessionState::new(Dialect::Linux, SessionAcl::All, 501, 1024 * 1024);
+        let darwin_state =
+            SessionState::new(Dialect::Darwin, SessionAcl::All, 501, 4 * 1024 * 1024);
+        let sink = MockSink::new();
+        let mut scratch = Vec::new();
+
+        // 1. Linux FUSE_LOOKUP on missing entry emits 128 B negative fuse_entry_out (`nodeid = 0`)
+        //    with bounded `entry_valid = DEFAULT_NEGATIVE_ENTRY_TTL` (5s) and zeroed `fuse_attr`.
+        let miss = make_lookup_msg(1, ROOT_INODE.0, b"absent.txt");
+        dispatch_message(
+            &linux_state,
+            &fs,
+            ReplySink::Mock(sink.clone()),
+            &miss,
+            None,
+            None,
+            &mut scratch,
+        );
+        let rep = sink.take_all().pop().unwrap();
+        assert_eq!(rep.error, 0);
+        assert_eq!(
+            rep.payload.len(),
+            crate::wire::entry_out_wire_size(Dialect::Linux)
+        );
+        let nodeid = u64::from_ne_bytes(rep.payload[0..8].try_into().unwrap());
+        let generation = u64::from_ne_bytes(rep.payload[8..16].try_into().unwrap());
+        let entry_valid = u64::from_ne_bytes(rep.payload[16..24].try_into().unwrap());
+        let attr_valid = u64::from_ne_bytes(rep.payload[24..32].try_into().unwrap());
+        let entry_valid_nsec = u32::from_ne_bytes(rep.payload[32..36].try_into().unwrap());
+        let attr_valid_nsec = u32::from_ne_bytes(rep.payload[36..40].try_into().unwrap());
+        assert_eq!(nodeid, 0);
+        assert_eq!(generation, 0);
+        assert_eq!(entry_valid, DEFAULT_NEGATIVE_ENTRY_TTL.as_secs());
+        assert_eq!(entry_valid_nsec, DEFAULT_NEGATIVE_ENTRY_TTL.subsec_nanos());
+        assert_eq!(attr_valid, 0);
+        assert_eq!(attr_valid_nsec, 0);
+        assert!(rep.payload[40..].iter().all(|&b| b == 0));
+
+        // 2. Darwin FUSE_LOOKUP on missing entry replies -ENOENT (never nodeid = 0).
+        dispatch_message(
+            &darwin_state,
+            &fs,
+            ReplySink::Mock(sink.clone()),
+            &miss,
+            None,
+            None,
+            &mut scratch,
+        );
+        let darwin_rep = sink.take_all().pop().unwrap();
+        assert_eq!(
+            darwin_rep.error,
+            -FuseErrno::ENOENT.to_wire(Dialect::Darwin)
+        );
+        assert!(darwin_rep.payload.is_empty());
+
+        // 3. Creating the previously missing name resolves to a positive fuse_entry_out immediately.
+        let (created_attr, opened) = fs
+            .vfs
+            .create(
+                ROOT_INODE,
+                b"absent.txt",
+                0o644,
+                VfsOpenFlags::READ.union(VfsOpenFlags::WRITE),
+                PrincipalId { uid: 501, gid: 20 },
+            )
+            .unwrap();
+        fs.vfs.release(opened.fh).unwrap();
+        dispatch_message(
+            &linux_state,
+            &fs,
+            ReplySink::Mock(sink.clone()),
+            &make_lookup_msg(2, ROOT_INODE.0, b"absent.txt"),
+            None,
+            None,
+            &mut scratch,
+        );
+        let pos = sink.take_all().pop().unwrap();
+        assert_eq!(pos.error, 0);
+        assert_eq!(
+            u64::from_ne_bytes(pos.payload[0..8].try_into().unwrap()),
+            created_attr.inode.0
+        );
+
+        // 4. Negative lookup on target name -> rename into that name -> lookup returns positive.
+        dispatch_message(
+            &linux_state,
+            &fs,
+            ReplySink::Mock(sink.clone()),
+            &make_lookup_msg(3, ROOT_INODE.0, b"renamed.txt"),
+            None,
+            None,
+            &mut scratch,
+        );
+        let neg2 = sink.take_all().pop().unwrap();
+        assert_eq!(neg2.error, 0);
+        assert_eq!(
+            u64::from_ne_bytes(neg2.payload[0..8].try_into().unwrap()),
+            0
+        );
+
+        dispatch_message(
+            &linux_state,
+            &fs,
+            ReplySink::Mock(sink.clone()),
+            &make_rename2_msg(
+                4,
+                ROOT_INODE.0,
+                b"absent.txt",
+                ROOT_INODE.0,
+                b"renamed.txt",
+                0,
+            ),
+            None,
+            None,
+            &mut scratch,
+        );
+        assert_eq!(sink.take_all().pop().unwrap().error, 0);
+
+        dispatch_message(
+            &linux_state,
+            &fs,
+            ReplySink::Mock(sink.clone()),
+            &make_lookup_msg(5, ROOT_INODE.0, b"renamed.txt"),
+            None,
+            None,
+            &mut scratch,
+        );
+        let pos_after_rename = sink.take_all().pop().unwrap();
+        assert_eq!(pos_after_rename.error, 0);
+        assert_eq!(
+            u64::from_ne_bytes(pos_after_rename.payload[0..8].try_into().unwrap()),
+            created_attr.inode.0
+        );
+
+        // 5. Negative lookup on link target -> link -> lookup returns positive.
+        dispatch_message(
+            &linux_state,
+            &fs,
+            ReplySink::Mock(sink.clone()),
+            &make_lookup_msg(6, ROOT_INODE.0, b"linked.txt"),
+            None,
+            None,
+            &mut scratch,
+        );
+        assert_eq!(
+            u64::from_ne_bytes(
+                sink.take_all().pop().unwrap().payload[0..8]
+                    .try_into()
+                    .unwrap()
+            ),
+            0
+        );
+        let mut link_body = Vec::new();
+        link_body.extend_from_slice(&created_attr.inode.0.to_ne_bytes());
+        link_body.extend_from_slice(b"linked.txt\0");
+        dispatch_message(
+            &linux_state,
+            &fs,
+            ReplySink::Mock(sink.clone()),
+            &build_msg(Opcode::Link, 7, ROOT_INODE.0, &link_body),
+            None,
+            None,
+            &mut scratch,
+        );
+        assert_eq!(sink.take_all().pop().unwrap().error, 0);
+        dispatch_message(
+            &linux_state,
+            &fs,
+            ReplySink::Mock(sink.clone()),
+            &make_lookup_msg(8, ROOT_INODE.0, b"linked.txt"),
+            None,
+            None,
+            &mut scratch,
+        );
+        let pos_after_link = sink.take_all().pop().unwrap();
+        assert_eq!(pos_after_link.error, 0);
+        assert_eq!(
+            u64::from_ne_bytes(pos_after_link.payload[0..8].try_into().unwrap()),
+            created_attr.inode.0
+        );
+
+        // 6. Case-insensitive Volume on Linux MUST return -ENOENT (never negative entry) so
+        //    creating `"foo"` cannot be shadowed by a cached negative dentry for `"Foo"`.
+        let tmp_ci = tempfile::tempdir().unwrap();
+        let remote_ci = OpenDalRemoteStore::from_uri("memory://").unwrap();
+        let clock_ci = Arc::new(SystemClock::new());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            init_volume(
+                InitOptions {
+                    name: "ci".into(),
+                    remote_uri: "memory://".into(),
+                    config_dir: Some(tmp_ci.path().join("cfg")),
+                    data_dir: Some(tmp_ci.path().join("data")),
+                    case_policy: CasePolicy::Insensitive,
+                    allow_spotlight: true,
+                    key_store_config: KeyStoreConfig::Env,
+                    s3_endpoint: None,
+                    s3_region: None,
+                    gdrive_account: None,
+                    tls_policy: None,
+                },
+                &remote_ci,
+                None,
+                clock_ci.as_ref(),
+            )
+            .await
+            .unwrap();
+        });
+        let vfs_ci: Arc<dyn Vfs> =
+            Arc::new(LocalVfs::open(&tmp_ci.path().join("data"), clock_ci.clone()).unwrap());
+        let fs_ci = BottomlessFs::new(vfs_ci, clock_ci, MountConfig::new("ci")).unwrap();
+        dispatch_message(
+            &linux_state,
+            &fs_ci,
+            ReplySink::Mock(sink.clone()),
+            &make_lookup_msg(9, ROOT_INODE.0, b"Missing.TXT"),
+            None,
+            None,
+            &mut scratch,
+        );
+        let ci_rep = sink.take_all().pop().unwrap();
+        assert_eq!(ci_rep.error, -FuseErrno::ENOENT.to_wire(Dialect::Linux));
+    }
+
+    #[test]
+    fn same_dir_rename_skips_pre_lookup_while_cross_dir_updates_parent_map() {
+        let (_tmp, base_fs) = make_test_fs();
+        let spy = Arc::new(CountingVfs::new(base_fs.vfs.clone()));
+        let fs =
+            BottomlessFs::new(spy.clone(), base_fs.clock.clone(), MountConfig::new("ren")).unwrap();
+        let linux_state = SessionState::new(Dialect::Linux, SessionAcl::All, 501, 1024 * 1024);
+        let sink = MockSink::new();
+        let mut scratch = Vec::new();
+        let owner = PrincipalId { uid: 501, gid: 20 };
+
+        let (_, h1) = base_fs
+            .vfs
+            .create(ROOT_INODE, b"src.txt", 0o644, VfsOpenFlags::WRITE, owner)
+            .unwrap();
+        base_fs.vfs.write(h1.fh, 0, b"new-content").unwrap();
+        base_fs.vfs.release(h1.fh).unwrap();
+        let (_, h2) = base_fs
+            .vfs
+            .create(ROOT_INODE, b"dst.txt", 0o644, VfsOpenFlags::WRITE, owner)
+            .unwrap();
+        base_fs.vfs.write(h2.fh, 0, b"old-content").unwrap();
+        base_fs.vfs.release(h2.fh).unwrap();
+
+        let dir_a = base_fs
+            .vfs
+            .mkdir(ROOT_INODE, b"dir_a", 0o755, owner)
+            .unwrap();
+        let dir_b = base_fs
+            .vfs
+            .mkdir(ROOT_INODE, b"dir_b", 0o755, owner)
+            .unwrap();
+        let child_dir = base_fs
+            .vfs
+            .mkdir(dir_a.inode, b"moved_dir", 0o755, owner)
+            .unwrap();
+
+        // 1. Same-directory rename overwriting existing target skips redundant vfs.lookup.
+        spy.reset_counts();
+        dispatch_message(
+            &linux_state,
+            &fs,
+            ReplySink::Mock(sink.clone()),
+            &make_rename2_msg(1, ROOT_INODE.0, b"src.txt", ROOT_INODE.0, b"dst.txt", 0),
+            None,
+            None,
+            &mut scratch,
+        );
+        assert_eq!(sink.take_all().pop().unwrap().error, 0);
+        assert_eq!(
+            spy.lookup_calls.load(Ordering::SeqCst),
+            0,
+            "same-directory FUSE rename must skip redundant pre-lookup"
+        );
+        assert!(matches!(
+            base_fs.vfs.lookup(ROOT_INODE, b"src.txt"),
+            Err(VfsError::NotFound)
+        ));
+        let dst_attr = base_fs.vfs.lookup(ROOT_INODE, b"dst.txt").unwrap();
+        let ro = base_fs
+            .vfs
+            .open(dst_attr.inode, VfsOpenFlags::READ)
+            .unwrap();
+        assert_eq!(base_fs.vfs.read(ro.fh, 0, 64).unwrap(), b"new-content");
+        base_fs.vfs.release(ro.fh).unwrap();
+
+        // 2. Cross-directory rename updates `parent_map` so `..` resolves to `dir_b`.
+        spy.reset_counts();
+        dispatch_message(
+            &linux_state,
+            &fs,
+            ReplySink::Mock(sink.clone()),
+            &make_rename2_msg(
+                2,
+                dir_a.inode.0,
+                b"moved_dir",
+                dir_b.inode.0,
+                b"moved_dir",
+                0,
+            ),
+            None,
+            None,
+            &mut scratch,
+        );
+        assert_eq!(sink.take_all().pop().unwrap().error, 0);
+        assert_eq!(spy.lookup_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(fs.parent_of(child_dir.inode), dir_b.inode);
     }
 }

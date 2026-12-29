@@ -586,4 +586,82 @@ struct ConcurrencyAndFenceHardeningTests {
         #expect(backend.events.contains(.downgradeReadonly(fh: 101)))
         #expect(!backend.events.contains(.downgradeReadonly(fh: 102)))
     }
+
+    @Test("Sharded WriteBackCoordinator tracks active writableInodes accurately across >64 shards under concurrency")
+    func shardedWritableInodesTrackingAndConcurrentSafety() async {
+        let backend = MockVolumeBackend()
+        let controller = MockKernelCacheController()
+        let coordinator = WriteBackCoordinator<UInt64>(backend: backend, cacheController: controller)
+
+        let pushed = OSAllocatedUnfairLock(initialState: [UInt64]())
+        controller.onSetCacheState = { call in
+            #expect(coordinator.isTableLockHeld == false)
+            if call.action == .push {
+                pushed.withLock { $0.append(call.inode) }
+            }
+            return 0
+        }
+
+        // Populate 160 inodes across all 64 shards:
+        // - inodes 1...80 opened RW
+        // - inodes 81...120 opened RO
+        // - inodes 121...160 left closed
+        await withTaskGroup(of: Void.self) { group in
+            for inode in UInt64(1)...UInt64(160) {
+                group.addTask {
+                    _ = coordinator.getOrInsertItem(inode: inode) { inode }
+                    if inode <= 80 {
+                        let res = coordinator.openItem(
+                            inode: inode,
+                            wantWrite: true,
+                            requestedCacheMode: .readWriteWithCache,
+                            isFenced: false
+                        )
+                        #expect(res == .success(.writeBack))
+                        if let pinned = coordinator.acquireReadHandle(for: inode) {
+                            coordinator.releaseReadHandle(fh: pinned)
+                        }
+                        let w = coordinator.write(inode: inode, offset: 0, data: Data("abc".utf8))
+                        if case .failure(let err) = w {
+                            Issue.record("Unexpected write error on inode \(inode): \(err)")
+                        }
+                    } else if inode <= 120 {
+                        let res = coordinator.openItem(
+                            inode: inode,
+                            wantWrite: false,
+                            requestedCacheMode: .readWithCache,
+                            isFenced: false
+                        )
+                        #expect(res == .success(.readCache))
+                    }
+                }
+            }
+        }
+
+        // Close half of the RW inodes (1...20) and reclaim another quarter (21...40).
+        for inode in UInt64(1)...UInt64(20) {
+            coordinator.closeItem(inode: inode)
+        }
+        for inode in UInt64(21)...UInt64(40) {
+            #expect(coordinator.reclaim(inode: inode) { _ in true } == true)
+        }
+
+        // pushAllDirtyCaches must push EXACTLY the remaining active RW inodes (41...80).
+        #expect(coordinator.pushAllDirtyCaches() == 0)
+        let pushedSet = Set(pushed.withLock { $0 })
+        #expect(pushedSet == Set(UInt64(41)...UInt64(80)))
+
+        // Fencing drains and clears all remaining writable inodes; a follow-up push sees 0 inodes.
+        coordinator.handleLeaseFenced()
+        pushed.withLock { $0.removeAll() }
+        #expect(coordinator.pushAllDirtyCaches() == 0)
+        #expect(pushed.withLock { $0 }.isEmpty)
+        for inode in UInt64(41)...UInt64(80) {
+            if case .openRead = coordinator.state(for: inode) {
+                // Expected.
+            } else {
+                Issue.record("Expected .openRead for fenced inode \(inode), got \(String(describing: coordinator.state(for: inode)))")
+            }
+        }
+    }
 }
