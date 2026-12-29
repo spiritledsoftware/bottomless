@@ -795,3 +795,259 @@ fn over_4gib_sparse_file_splices_holes_without_u32_overflow() {
     );
     vfs.release(ro.fh).unwrap();
 }
+
+#[test]
+fn dirty_range_insert_clip_and_uncovered_match_reference_oracle() {
+    use bottomless_core::staging::{clip_dirty_ranges, insert_dirty_range, uncovered_dirty_bytes};
+
+    const DOMAIN: usize = 4096;
+    let mut ranges: Vec<(u64, u64)> = Vec::new();
+    let mut dirty_total: u64 = 0;
+    let mut oracle = vec![false; DOMAIN];
+
+    let check_invariants = |ranges: &[(u64, u64)], dirty_total: u64, oracle: &[bool]| {
+        for pair in ranges.windows(2) {
+            assert!(
+                pair[0].0 < pair[0].1 && pair[1].0 < pair[1].1,
+                "empty/inverted range in {ranges:?}"
+            );
+            assert!(
+                pair[0].1 < pair[1].0,
+                "unsorted or uncoalesced ranges in {ranges:?}"
+            );
+        }
+        if let Some(&(s, e)) = ranges.first() {
+            assert!(s < e);
+        }
+        let sum: u64 = ranges.iter().map(|&(s, e)| e - s).sum();
+        let oracle_count = oracle.iter().filter(|&&b| b).count() as u64;
+        assert_eq!(dirty_total, sum, "incremental total != range sum");
+        assert_eq!(dirty_total, oracle_count, "incremental total != oracle");
+        for (idx, &is_dirty) in oracle.iter().enumerate() {
+            let pos = idx as u64;
+            let in_ranges = ranges.iter().any(|&(s, e)| s <= pos && pos < e);
+            assert_eq!(in_ranges, is_dirty, "mismatch at byte {pos}");
+        }
+    };
+
+    let apply_insert = |ranges: &mut Vec<(u64, u64)>,
+                        dirty_total: &mut u64,
+                        oracle: &mut [bool],
+                        start: u64,
+                        end: u64| {
+        let predicted = uncovered_dirty_bytes(ranges, start, end);
+        let added = insert_dirty_range(ranges, start, end);
+        assert_eq!(predicted, added, "uncovered_dirty_bytes != insert delta");
+        *dirty_total += added;
+        let mut oracle_added = 0u64;
+        for b in &mut oracle[start as usize..end as usize] {
+            if !*b {
+                *b = true;
+                oracle_added += 1;
+            }
+        }
+        assert_eq!(added, oracle_added, "insert delta != oracle delta");
+        check_invariants(ranges, *dirty_total, oracle);
+    };
+
+    let apply_clip =
+        |ranges: &mut Vec<(u64, u64)>, dirty_total: &mut u64, oracle: &mut [bool], max_len: u64| {
+            let removed = clip_dirty_ranges(ranges, max_len);
+            *dirty_total -= removed;
+            let mut oracle_removed = 0u64;
+            for b in &mut oracle[max_len as usize..] {
+                if *b {
+                    *b = false;
+                    oracle_removed += 1;
+                }
+            }
+            assert_eq!(removed, oracle_removed, "clip delta != oracle delta");
+            check_invariants(ranges, *dirty_total, oracle);
+        };
+
+    // Explicit edge cases: empty, tail append, tail adjacent, tail overlap, tail full-cover,
+    // interior front insert, interior bridge merge, adjacent-both-sides merge, clips.
+    assert_eq!(uncovered_dirty_bytes(&ranges, 10, 10), 0);
+    assert_eq!(insert_dirty_range(&mut ranges, 10, 10), 0);
+    apply_insert(&mut ranges, &mut dirty_total, &mut oracle, 100, 200);
+    apply_insert(&mut ranges, &mut dirty_total, &mut oracle, 200, 250); // tail adjacent
+    apply_insert(&mut ranges, &mut dirty_total, &mut oracle, 220, 300); // tail overlap
+    apply_insert(&mut ranges, &mut dirty_total, &mut oracle, 150, 280); // tail full-cover
+    apply_insert(&mut ranges, &mut dirty_total, &mut oracle, 400, 500); // disjoint tail
+    apply_insert(&mut ranges, &mut dirty_total, &mut oracle, 10, 50); // interior front
+    apply_insert(&mut ranges, &mut dirty_total, &mut oracle, 50, 100); // adjacent both sides
+    apply_insert(&mut ranges, &mut dirty_total, &mut oracle, 350, 380); // interior gap
+    apply_insert(&mut ranges, &mut dirty_total, &mut oracle, 290, 410); // multi-interval bridge
+    apply_clip(&mut ranges, &mut dirty_total, &mut oracle, 450); // clip mid-last-range
+    apply_clip(&mut ranges, &mut dirty_total, &mut oracle, 450); // no-op clip
+    apply_clip(&mut ranges, &mut dirty_total, &mut oracle, 0); // clip to zero
+
+    // Deterministic randomized property sweep against reference byte bitmap.
+    let mut state: u64 = 0x5eed_cafe_1234_5678;
+    let mut next_u64 = || {
+        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    };
+
+    for step in 0..400 {
+        if step % 37 == 36 {
+            let cut = next_u64() % (DOMAIN as u64 + 1);
+            apply_clip(&mut ranges, &mut dirty_total, &mut oracle, cut);
+        } else {
+            let a = next_u64() % DOMAIN as u64;
+            let len = (next_u64() % 256) + 1;
+            let b = (a + len).min(DOMAIN as u64);
+            apply_insert(&mut ranges, &mut dirty_total, &mut oracle, a, b);
+        }
+    }
+}
+
+#[test]
+fn vfs_total_staged_bytes_tracks_overlaps_merges_and_truncates_incrementally() {
+    let (_dir, _clock, _keys, vfs) = setup_volume();
+    let owner = PrincipalId { uid: 501, gid: 20 };
+
+    let (attr, open) = vfs
+        .create(
+            ROOT_INODE,
+            b"staged_accounting.bin",
+            0o644,
+            OpenFlags::READ.union(OpenFlags::WRITE),
+            owner,
+        )
+        .unwrap();
+
+    // Write past INLINE_MAX_BYTES to enter staged working file: [0, 8192).
+    vfs.write(open.fh, 0, &vec![0x11; 8192]).unwrap();
+    assert_eq!(vfs.total_staged_bytes(), 8192);
+
+    // Adjacent tail append: [8192, 12288) -> total 12288.
+    vfs.write(open.fh, 8192, &vec![0x22; 4096]).unwrap();
+    assert_eq!(vfs.total_staged_bytes(), 12288);
+
+    // Full-cover interior overwrite: [2048, 6144) -> total unchanged.
+    vfs.write(open.fh, 2048, &vec![0x33; 4096]).unwrap();
+    assert_eq!(vfs.total_staged_bytes(), 12288);
+
+    // Disjoint tail write leaving sparse hole [12288, 20480): [20480, 24576) -> total 16384.
+    vfs.write(open.fh, 20480, &vec![0x44; 4096]).unwrap();
+    assert_eq!(vfs.total_staged_bytes(), 16384);
+
+    // Bridge write overlapping both ranges: [10240, 22528) adds exact hole [12288, 20480) = 8192.
+    vfs.write(open.fh, 10240, &vec![0x55; 12288]).unwrap();
+    assert_eq!(vfs.total_staged_bytes(), 24576);
+
+    // Truncate mid-range to 10000 -> total 10000.
+    vfs.setattr(
+        attr.inode,
+        SetAttr {
+            size: Some(10000),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(vfs.total_staged_bytes(), 10000);
+
+    // Seal clears staged dirty bytes to 0.
+    vfs.release(open.fh).unwrap();
+    vfs.seal_all_now().unwrap();
+    assert_eq!(vfs.total_staged_bytes(), 0);
+}
+
+#[test]
+fn compute_sealed_extents_batch_hydrates_and_falls_back_to_single_chunk_on_nospace() {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+
+    use bottomless_core::crypto::ChunkId;
+    use bottomless_core::staging::{SealPlan, StagedFile, compute_sealed_extents_with_hydrate};
+    use bottomless_core::vfs::VfsError;
+
+    let (_dir, clock, keys, vfs) = setup_volume();
+    let owner = PrincipalId { uid: 501, gid: 20 };
+
+    // Create a ~3 MiB file spanning >= 4 FastCDC Chunks and seal it.
+    let mut data = deterministic_bytes(0xFA11, 3 * 1024 * 1024);
+    let (attr, open) = vfs
+        .create(
+            ROOT_INODE,
+            b"fallback_seal.bin",
+            0o644,
+            OpenFlags::READ.union(OpenFlags::WRITE),
+            owner,
+        )
+        .unwrap();
+    vfs.write(open.fh, 0, &data).unwrap();
+    vfs.release(open.fh).unwrap();
+    vfs.seal_all_now().unwrap();
+
+    let extents = vfs.meta_store().read_extents(attr.inode).unwrap();
+    let chunk_extents: Vec<_> = extents.iter().filter(|e| e.chunk_id.is_some()).collect();
+    assert!(chunk_extents.len() >= 4);
+
+    // Save raw bytes of all base Chunks, mark them Clean, and evict them from Local Cache.
+    let local_cache = vfs.local_cache();
+    let mut saved: HashMap<ChunkId, Vec<u8>> = HashMap::new();
+    let all_cids: Vec<ChunkId> = chunk_extents
+        .iter()
+        .map(|ext| ext.chunk_id.unwrap())
+        .collect();
+    for ext in &chunk_extents {
+        let cid = ext.chunk_id.unwrap();
+        let mut buf = vec![0u8; ext.length as usize];
+        local_cache.read_chunk_exact(&cid, 0, &mut buf).unwrap();
+        saved.insert(cid, buf);
+    }
+    local_cache.mark_chunks_clean(&all_cids).unwrap();
+    for &cid in &all_cids {
+        local_cache.evict_clean_chunk(&cid).unwrap();
+        assert!(!local_cache.is_chunk_cached(&cid));
+    }
+
+    // Create a StagedFile with scattered edits across ext[1] and ext[2].
+    let mut stage = StagedFile::create(
+        local_cache,
+        attr.inode,
+        data.len() as u64,
+        extents.clone(),
+        None,
+        clock.now_ns(),
+    )
+    .unwrap();
+    for ext in chunk_extents.iter().skip(1).take(2) {
+        let off = ext.logical_offset + ext.length / 2;
+        let patch = b"FALLBACK_PATCH!";
+        stage.write_at(off, patch, clock.now_ns()).unwrap();
+        data[off as usize..off as usize + patch.len()].copy_from_slice(patch);
+    }
+
+    // Simulate tight host free space: reject the upfront multi-Chunk batch with `NoSpace`,
+    // then allow single-Chunk fallback calls inside `StagedWindowReader`.
+    let calls: RefCell<Vec<usize>> = RefCell::new(Vec::new());
+    let plan = compute_sealed_extents_with_hydrate(&stage, local_cache, &keys, &|cids| {
+        calls.borrow_mut().push(cids.len());
+        if cids.len() > 1 {
+            return Err(VfsError::NoSpace);
+        }
+        let cid = cids[0];
+        let bytes = saved.get(&cid).expect("saved base chunk");
+        local_cache.write_clean_chunk(cid, bytes, false, clock.now_ns())?;
+        Ok(())
+    })
+    .unwrap();
+
+    let call_sizes = calls.into_inner();
+    assert!(
+        call_sizes.first().copied().unwrap_or(0) > 1,
+        "first call must be a multi-Chunk batch, got {call_sizes:?}"
+    );
+    assert!(
+        call_sizes[1..].iter().all(|&n| n == 1) && call_sizes.len() >= 3,
+        "expected single-Chunk fallback calls after batch NoSpace, got {call_sizes:?}"
+    );
+    assert!(matches!(plan, SealPlan::Chunks { .. }));
+    stage.remove_work_file();
+}

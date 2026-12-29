@@ -1401,11 +1401,14 @@ fn compute_seal_plan_with_hydrator(
     shared: &SealerShared,
     stage: &StagedFile,
 ) -> Result<SealPlan, VfsError> {
-    compute_sealed_extents_with_hydrate(stage, &shared.local_cache, &shared.keys, &|cid| {
+    compute_sealed_extents_with_hydrate(stage, &shared.local_cache, &shared.keys, &|cids| {
+        if cids.is_empty() {
+            return Ok(());
+        }
         let hydrator = shared.hydrator.read().clone().ok_or_else(|| {
             VfsError::Io("base chunk evicted before seal and no Hydrator attached".into())
         })?;
-        hydrate_chunks_for_seal_blocking(&hydrator, &[cid])
+        hydrate_chunks_for_seal_blocking(&hydrator, cids)
     })
 }
 
@@ -1698,10 +1701,11 @@ fn recover_surviving_work_files(
         )?;
 
         let missing_base_chunk = std::cell::Cell::new(false);
-        let plan = match compute_sealed_extents_with_hydrate(&stage, local_cache, keys, &|cid| {
+        let plan = match compute_sealed_extents_with_hydrate(&stage, local_cache, keys, &|cids| {
             missing_base_chunk.set(true);
             Err(VfsError::Io(format!(
-                "base chunk {cid} evicted from Local Cache during recovery"
+                "base chunk(s) {:?} evicted from Local Cache during recovery",
+                cids.first()
             )))
         }) {
             Ok(plan) => plan,
@@ -2879,11 +2883,7 @@ fn try_read_inline_detailed_parts(
 }
 
 fn staged_dirty_bytes(stage: &StagedFile) -> u64 {
-    stage
-        .dirty_ranges
-        .iter()
-        .map(|(s, e)| e.saturating_sub(*s))
-        .sum()
+    stage.dirty_bytes_total()
 }
 
 fn find_extent_containing(extents: &[FileExtent], pos: u64) -> Option<&FileExtent> {

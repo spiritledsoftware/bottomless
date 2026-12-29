@@ -878,3 +878,157 @@ fn concurrent_writes_respect_tight_cache_max_bytes_without_racing() {
     assert_eq!(sm.dirty_bytes(), (ok_count as u64) * (write_len as u64));
     assert!(sm.total_cache_bytes() <= cache_max);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn seal_mid_file_edits_over_evicted_base_chunks_coalesces_range_gets() {
+    let env = setup_runtime_env(
+        30_000 * SEC_NS,
+        BackendProfile::S3,
+        default_space_config(16 * 1024 * 1024),
+    );
+    let evictor = env.vfs.evictor().unwrap();
+
+    // 1. Create a ~4 MiB high-entropy file spanning >= 6 FastCDC Chunks and pack into ONE Pack.
+    let mut data = deterministic_bytes(2101, 4 * 1024 * 1024);
+    let inode = write_and_seal(&env.vfs, b"coalesce_seal.bin", &data);
+    env.packer.flush().await.unwrap();
+
+    let extents = env.vfs.meta_store().read_extents(inode).unwrap();
+    let chunk_extents: Vec<_> = extents.iter().filter(|e| e.chunk_id.is_some()).collect();
+    assert!(
+        chunk_extents.len() >= 6,
+        "expected >= 6 Chunks in 2 MiB file, got {}",
+        chunk_extents.len()
+    );
+    let first_cid = chunk_extents[0].chunk_id.unwrap();
+
+    // 2. Evict all Clean Chunks from Local Cache so sealing must hydrate touched base Chunks.
+    let evicted = evictor.evict_to_target(0).unwrap();
+    assert!(evicted.chunks_evicted > 0);
+    for ext in &chunk_extents {
+        assert!(
+            !env.vfs
+                .local_cache()
+                .is_chunk_cached(&ext.chunk_id.unwrap())
+        );
+    }
+
+    // 3. Apply scattered small mid-file edits inside 4 distinct interior Chunks (skipping
+    //    extent 0 so untouched prefix remains evicted).
+    let open = env
+        .vfs
+        .open(inode, OpenFlags(OpenFlags::READ.0 | OpenFlags::WRITE.0))
+        .unwrap();
+    for (idx, ext) in chunk_extents.iter().skip(1).take(4).enumerate() {
+        let patch_off = ext.logical_offset + (ext.length / 2);
+        let patch = format!("SEAL_PATCH_{idx:02}!");
+        env.vfs.write(open.fh, patch_off, patch.as_bytes()).unwrap();
+        let off = patch_off as usize;
+        data[off..off + patch.len()].copy_from_slice(patch.as_bytes());
+    }
+    env.vfs.release(open.fh).unwrap();
+
+    // 4. Reset remote counters and seal: pre-collected evicted base Chunks in the same Pack must
+    //    coalesce into 1–2 Range-GETs instead of >= 4 serial Range-GETs.
+    env.remote.reset_counts();
+    let vfs_seal = env.vfs.clone();
+    tokio::task::spawn_blocking(move || vfs_seal.seal_all_now())
+        .await
+        .unwrap()
+        .unwrap();
+
+    let range_gets = env.remote.counts().get_range;
+    assert!(
+        (1..=2).contains(&range_gets),
+        "expected 1..=2 coalesced remote Range-GETs for 4 evicted base Chunks, got {range_gets}"
+    );
+    assert!(
+        !env.vfs.local_cache().is_chunk_cached(&first_cid),
+        "untouched prefix base Chunk must NOT be hydrated during sealing"
+    );
+
+    // 5. Verify full file reads back intact byte-for-byte.
+    let open_r = env.vfs.open(inode, OpenFlags::READ).unwrap();
+    let mut got = Vec::with_capacity(data.len());
+    let mut off = 0u64;
+    while (off as usize) < data.len() {
+        let slice = env
+            .vfs
+            .read_async(open_r.fh, off, 256 * 1024)
+            .await
+            .unwrap();
+        assert!(!slice.is_empty());
+        off += slice.len() as u64;
+        got.extend_from_slice(&slice);
+    }
+    env.vfs.release(open_r.fh).unwrap();
+    assert_eq!(got, data);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn seal_fastcdc_non_resync_overshoot_hydrates_via_single_chunk_fallback() {
+    let env = setup_runtime_env(
+        31_000 * SEC_NS,
+        BackendProfile::S3,
+        default_space_config(16 * 1024 * 1024),
+    );
+    let evictor = env.vfs.evictor().unwrap();
+
+    // Create a multi-Chunk file, pack it, and evict all Clean Chunks.
+    let mut data = deterministic_bytes(2202, 2 * 1024 * 1024);
+    let inode = write_and_seal(&env.vfs, b"overshoot_seal.bin", &data);
+    env.packer.flush().await.unwrap();
+
+    let extents = env.vfs.meta_store().read_extents(inode).unwrap();
+    let chunk_extents: Vec<_> = extents.iter().filter(|e| e.chunk_id.is_some()).collect();
+    assert!(chunk_extents.len() >= 4);
+
+    evictor.evict_to_target(0).unwrap();
+
+    // Overwrite the final 4 KiB of extent 1 ONLY (strictly inside `[ext1.start, ext1.end)`).
+    // Changing the tail bytes right before `ext1.end()` alters FastCDC's cut boundary so
+    // `StreamCDC` overshoots into `ext2` (which was evicted and NOT pre-collected), exercising
+    // the single-Chunk fallback inside `StagedWindowReader`.
+    let ext1 = chunk_extents[1];
+    let ext2_cid = chunk_extents[2].chunk_id.unwrap();
+    let patch_len = 4096usize.min(ext1.length as usize);
+    let patch_off = ext1.end() - patch_len as u64;
+    let patch = deterministic_bytes(2299, patch_len);
+
+    let open = env
+        .vfs
+        .open(inode, OpenFlags(OpenFlags::READ.0 | OpenFlags::WRITE.0))
+        .unwrap();
+    env.vfs.write(open.fh, patch_off, &patch).unwrap();
+    data[patch_off as usize..patch_off as usize + patch_len].copy_from_slice(&patch);
+    env.vfs.release(open.fh).unwrap();
+
+    let vfs_seal = env.vfs.clone();
+    tokio::task::spawn_blocking(move || vfs_seal.seal_all_now())
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Confirm FastCDC actually overshot into ext2 and hydrated it via the fallback path.
+    assert!(
+        env.vfs.local_cache().is_chunk_cached(&ext2_cid),
+        "expected FastCDC boundary shift to overshoot into ext2 and hydrate via fallback"
+    );
+
+    // Verify full file reads back intact byte-for-byte.
+    let open_r = env.vfs.open(inode, OpenFlags::READ).unwrap();
+    let mut got = Vec::with_capacity(data.len());
+    let mut off = 0u64;
+    while (off as usize) < data.len() {
+        let slice = env
+            .vfs
+            .read_async(open_r.fh, off, 256 * 1024)
+            .await
+            .unwrap();
+        assert!(!slice.is_empty());
+        off += slice.len() as u64;
+        got.extend_from_slice(&slice);
+    }
+    env.vfs.release(open_r.fh).unwrap();
+    assert_eq!(got, data);
+}
