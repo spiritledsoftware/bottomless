@@ -103,7 +103,7 @@ impl BackendProfile {
 }
 
 /// Errors returned by [`RemoteStore`] operations.
-#[derive(Debug, Error)]
+#[derive(Debug, Clone, Error)]
 pub enum RemoteError {
     #[error("remote object not found: {0}")]
     NotFound(String),
@@ -306,17 +306,15 @@ fn count_batch_subrequests(body: &Buffer) -> usize {
     let count = text
         .lines()
         .filter(|line| {
-            let trimmed = line.trim();
-            trimmed.len() >= 30
-                && trimmed.to_ascii_lowercase().starts_with("content-type:")
-                && trimmed.to_ascii_lowercase().contains("application/http")
+            let lower = line.trim().to_ascii_lowercase();
+            lower.starts_with("content-type:") && lower.contains("application/http")
         })
         .count();
     count.max(1)
 }
 
 /// Classify the token-bucket quota-unit cost of an outbound HTTP request under `model`.
-pub fn classify_request_quota_cost(req: &Request<Buffer>, model: QuotaCostModel) -> u32 {
+fn classify_request_quota_cost(req: &Request<Buffer>, model: QuotaCostModel) -> u32 {
     if let Some(explicit) = req.extensions().get::<QuotaCost>() {
         return explicit.0.max(1);
     }
@@ -361,7 +359,7 @@ pub fn classify_request_quota_cost(req: &Request<Buffer>, model: QuotaCostModel)
 
 /// Structured classification of a Google Drive API error response body (`error.errors[].reason`).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum GdriveErrorClass {
+pub(crate) enum GdriveErrorClass {
     /// Transient per-user / per-project rate limit (`userRateLimitExceeded`, `rateLimitExceeded`,
     /// `sharingRateLimitExceeded`); triggers AIMD backoff and retry.
     RateLimit(String),
@@ -395,7 +393,7 @@ struct GdriveErrorItem {
 
 /// Parse Google Drive JSON `error.errors[].reason` (with safe fallback for non-JSON bodies)
 /// so permanent quota failures fail fast while rate-limit and backend errors trigger AIMD backoff.
-pub fn classify_gdrive_error_body(bytes: &[u8]) -> GdriveErrorClass {
+pub(crate) fn classify_gdrive_error_body(bytes: &[u8]) -> GdriveErrorClass {
     let text = String::from_utf8_lossy(bytes);
     if is_invalid_grant_error(&text) {
         return GdriveErrorClass::InvalidGrant;
@@ -444,6 +442,9 @@ pub fn classify_gdrive_error_body(bytes: &[u8]) -> GdriveErrorClass {
     if text.contains("userRateLimitExceeded") {
         return GdriveErrorClass::RateLimit("userRateLimitExceeded".to_string());
     }
+    if text.contains("sharingRateLimitExceeded") {
+        return GdriveErrorClass::RateLimit("sharingRateLimitExceeded".to_string());
+    }
     if text.contains("rateLimitExceeded") {
         return GdriveErrorClass::RateLimit("rateLimitExceeded".to_string());
     }
@@ -488,22 +489,17 @@ impl PriorityLimiterConfig {
         cost_model: QuotaCostModel::GdriveQuotaUnits,
         recovery_rate_per_sec: 0.04,
     };
-
-    /// Default uniform-cost (`1` token/request) rate-limiter profile for S3/B2 HTTP remotes.
-    pub const S3_DEFAULT: Self = Self {
-        requests_per_sec: 200.0,
-        burst_capacity: 64.0,
-        max_retries: 5,
-        base_backoff: Duration::from_millis(200),
-        max_backoff: Duration::from_secs(15),
-        cost_model: QuotaCostModel::Uniform,
-        recovery_rate_per_sec: 0.05,
-    };
 }
 
 struct Waiter {
     cost: f64,
     tx: oneshot::Sender<()>,
+}
+
+fn prune_closed_front(queue: &mut VecDeque<Waiter>) {
+    while queue.front().is_some_and(|w| w.tx.is_closed()) {
+        queue.pop_front();
+    }
 }
 
 struct SchedulerState {
@@ -554,17 +550,6 @@ impl PriorityScheduler {
 
     fn required_tokens(&self, cost: f64) -> f64 {
         cost.max(1.0).min(self.burst_capacity)
-    }
-
-    fn current_rate(&self) -> f64 {
-        self.state.lock().current_rate
-    }
-
-    fn available_tokens(&self) -> f64 {
-        let mut st = self.state.lock();
-        let now = Instant::now();
-        self.refill_locked(&mut st, now);
-        st.tokens
     }
 
     fn on_rate_limit(&self, delay: Duration) {
@@ -679,6 +664,8 @@ impl PriorityScheduler {
             let mut st = self.state.lock();
             let now = Instant::now();
             self.refill_locked(&mut st, now);
+            prune_closed_front(&mut st.fg_waiters);
+            prune_closed_front(&mut st.bg_waiters);
 
             let cooled_down = st.cooldown_until.is_none();
             let can_take_fast = cooled_down
@@ -726,13 +713,13 @@ impl PriorityScheduler {
                 let mut st = self.state.lock();
                 let now = Instant::now();
                 self.refill_locked(&mut st, now);
+                prune_closed_front(&mut st.fg_waiters);
+                prune_closed_front(&mut st.bg_waiters);
 
                 // Dispatch foreground waiters strictly before background waiters while cooled down.
                 if st.cooldown_until.is_none() {
                     loop {
-                        while st.fg_waiters.front().is_some_and(|w| w.tx.is_closed()) {
-                            st.fg_waiters.pop_front();
-                        }
+                        prune_closed_front(&mut st.fg_waiters);
                         if let Some(front) = st.fg_waiters.front() {
                             let req = self.required_tokens(front.cost);
                             if st.tokens >= req {
@@ -747,9 +734,7 @@ impl PriorityScheduler {
                             break;
                         }
 
-                        while st.bg_waiters.front().is_some_and(|w| w.tx.is_closed()) {
-                            st.bg_waiters.pop_front();
-                        }
+                        prune_closed_front(&mut st.bg_waiters);
                         if let Some(front) = st.bg_waiters.front() {
                             let req = self.required_tokens(front.cost);
                             if st.tokens >= req {
@@ -762,13 +747,6 @@ impl PriorityScheduler {
                             break;
                         }
                         break;
-                    }
-                } else {
-                    while st.fg_waiters.front().is_some_and(|w| w.tx.is_closed()) {
-                        st.fg_waiters.pop_front();
-                    }
-                    while st.bg_waiters.front().is_some_and(|w| w.tx.is_closed()) {
-                        st.bg_waiters.pop_front();
                     }
                 }
 
@@ -791,12 +769,28 @@ impl PriorityScheduler {
 }
 
 /// Apply full jitter (`Uniform[0, cap]`) to an exponential backoff duration cap.
-pub(crate) fn full_jitter_duration(cap: Duration) -> Duration {
+fn full_jitter_duration(cap: Duration) -> Duration {
     let cap_nanos = cap.as_nanos().min(u128::from(u64::MAX)) as u64;
     if cap_nanos == 0 {
         return Duration::ZERO;
     }
     Duration::from_nanos(rand::rng().random_range(0..=cap_nanos))
+}
+
+/// Compute retry backoff honoring positive `Retry-After` headers (clamped to `max`) and
+/// falling back to AWS Full Jitter (`Uniform[0, min(max, base * 2^attempt)]`) when absent or zero.
+pub(crate) fn compute_jittered_backoff(
+    base: Duration,
+    max: Duration,
+    retry_after: Option<Duration>,
+    attempt: usize,
+) -> Duration {
+    if let Some(ra) = retry_after.filter(|d| !d.is_zero()) {
+        return ra.min(max);
+    }
+    let mult = 1u32.checked_shl(attempt.min(10) as u32).unwrap_or(u32::MAX);
+    let cap = base.saturating_mul(mult).min(max);
+    full_jitter_duration(cap)
 }
 
 tokio::task_local! {
@@ -852,29 +846,35 @@ impl PriorityHttpTransport {
         }
     }
 
-    /// Current adaptive refill rate in tokens (requests or quota units) per second.
-    pub fn current_rate(&self) -> f64 {
-        self.scheduler.current_rate()
+    fn compute_backoff(&self, retry_after: Option<Duration>, attempt: usize) -> Duration {
+        compute_jittered_backoff(
+            self.config.base_backoff,
+            self.config.max_backoff,
+            retry_after,
+            attempt,
+        )
     }
 
-    /// Current available token balance after refilling up to `Instant::now()`.
-    pub fn available_tokens(&self) -> f64 {
-        self.scheduler.available_tokens()
-    }
-
-    /// Compute retry sleep duration: honors explicit `Retry-After` (clamped to `max_backoff`),
-    /// otherwise applies AWS Full Jitter (`Uniform[0, min(max_backoff, base_backoff * 2^attempt)]`).
-    pub fn compute_backoff(&self, retry_after: Option<Duration>, attempt: usize) -> Duration {
-        if let Some(ra) = retry_after {
-            return ra.min(self.config.max_backoff);
+    /// Consume one retry slot, applying AIMD rate reduction when requested and marking
+    /// `TRANSPORT_RETRIES_EXHAUSTED` once retries are spent so outer layers do not amplify.
+    fn try_consume_retry(
+        &self,
+        attempt: &mut usize,
+        retry_after: Option<Duration>,
+        apply_aimd: bool,
+    ) -> Option<Duration> {
+        let delay = self.compute_backoff(retry_after, *attempt);
+        if apply_aimd {
+            self.scheduler.on_rate_limit(delay);
         }
-        let mult = 1u32.checked_shl(attempt.min(10) as u32).unwrap_or(u32::MAX);
-        let cap = self
-            .config
-            .base_backoff
-            .saturating_mul(mult)
-            .min(self.config.max_backoff);
-        full_jitter_duration(cap)
+        if *attempt < self.config.max_retries {
+            *attempt += 1;
+            return Some(delay);
+        }
+        if self.config.max_retries > 0 {
+            mark_transport_retries_exhausted();
+        }
+        None
     }
 
     fn request_cost(&self, req: &Request<Buffer>) -> u32 {
@@ -1060,18 +1060,14 @@ impl HttpTransport for PriorityHttpTransport {
             let resp = match self.inner.fetch(attempt_req).await {
                 Ok(r) => r,
                 Err(err) => {
-                    if is_idempotent && is_retryable_transport_error(&err) {
-                        if attempt < self.config.max_retries {
-                            let delay = self.compute_backoff(None, attempt);
-                            attempt += 1;
-                            if !delay.is_zero() {
-                                tokio::time::sleep(delay).await;
-                            }
-                            continue;
+                    if is_idempotent
+                        && is_retryable_transport_error(&err)
+                        && let Some(delay) = self.try_consume_retry(&mut attempt, None, false)
+                    {
+                        if !delay.is_zero() {
+                            tokio::time::sleep(delay).await;
                         }
-                        if self.config.max_retries > 0 {
-                            mark_transport_retries_exhausted();
-                        }
+                        continue;
                     }
                     return Err(err);
                 }
@@ -1085,17 +1081,12 @@ impl HttpTransport for PriorityHttpTransport {
                 let bytes = match body.to_buffer().await {
                     Ok(buf) => buf.to_bytes(),
                     Err(err) => {
-                        let delay = self.compute_backoff(retry_after, attempt);
-                        self.scheduler.on_rate_limit(delay);
-                        if attempt < self.config.max_retries {
-                            attempt += 1;
+                        if let Some(delay) = self.try_consume_retry(&mut attempt, retry_after, true)
+                        {
                             if !delay.is_zero() {
                                 tokio::time::sleep(delay).await;
                             }
                             continue;
-                        }
-                        if self.config.max_retries > 0 {
-                            mark_transport_retries_exhausted();
                         }
                         return Err(err);
                     }
@@ -1106,17 +1097,11 @@ impl HttpTransport for PriorityHttpTransport {
                 ) {
                     return Ok(replay_response(parts, bytes));
                 }
-                let delay = self.compute_backoff(retry_after, attempt);
-                self.scheduler.on_rate_limit(delay);
-                if attempt < self.config.max_retries {
-                    attempt += 1;
+                if let Some(delay) = self.try_consume_retry(&mut attempt, retry_after, true) {
                     if !delay.is_zero() {
                         tokio::time::sleep(delay).await;
                     }
                     continue;
-                }
-                if self.config.max_retries > 0 {
-                    mark_transport_retries_exhausted();
                 }
                 return Err(rate_limited_opendal_error(status, retry_after));
             }
@@ -1129,10 +1114,9 @@ impl HttpTransport for PriorityHttpTransport {
                     Err(err) => {
                         if is_idempotent
                             && is_retryable_transport_error(&err)
-                            && attempt < self.config.max_retries
+                            && let Some(delay) =
+                                self.try_consume_retry(&mut attempt, retry_after, false)
                         {
-                            let delay = self.compute_backoff(retry_after, attempt);
-                            attempt += 1;
                             if !delay.is_zero() {
                                 tokio::time::sleep(delay).await;
                             }
@@ -1143,34 +1127,28 @@ impl HttpTransport for PriorityHttpTransport {
                 };
                 match classify_gdrive_error_body(&bytes) {
                     GdriveErrorClass::RateLimit(_) => {
-                        let delay = self.compute_backoff(retry_after, attempt);
-                        self.scheduler.on_rate_limit(delay);
-                        if attempt < self.config.max_retries {
-                            attempt += 1;
+                        if let Some(delay) = self.try_consume_retry(&mut attempt, retry_after, true)
+                        {
                             if !delay.is_zero() {
                                 tokio::time::sleep(delay).await;
                             }
                             continue;
                         }
-                        if self.config.max_retries > 0 {
-                            mark_transport_retries_exhausted();
-                        }
                         return Err(rate_limited_opendal_error(status, retry_after));
                     }
                     GdriveErrorClass::BackendError => {
-                        let delay = self.compute_backoff(retry_after, attempt);
-                        self.scheduler.on_rate_limit(delay);
                         if is_idempotent {
-                            if attempt < self.config.max_retries {
-                                attempt += 1;
+                            if let Some(delay) =
+                                self.try_consume_retry(&mut attempt, retry_after, true)
+                            {
                                 if !delay.is_zero() {
                                     tokio::time::sleep(delay).await;
                                 }
                                 continue;
                             }
-                            if self.config.max_retries > 0 {
-                                mark_transport_retries_exhausted();
-                            }
+                        } else {
+                            let delay = self.compute_backoff(retry_after, attempt);
+                            self.scheduler.on_rate_limit(delay);
                         }
                         return Ok(replay_response(parts, bytes));
                     }
@@ -1188,21 +1166,16 @@ impl HttpTransport for PriorityHttpTransport {
                 let bytes = match body.to_buffer().await {
                     Ok(buf) => buf.to_bytes(),
                     Err(err) => {
-                        if is_idempotent && is_retryable_transport_error(&err) {
-                            if attempt < self.config.max_retries {
-                                let delay = self.compute_backoff(retry_after, attempt);
-                                if status == StatusCode::SERVICE_UNAVAILABLE {
-                                    self.scheduler.on_rate_limit(delay);
-                                }
-                                attempt += 1;
-                                if !delay.is_zero() {
-                                    tokio::time::sleep(delay).await;
-                                }
-                                continue;
+                        let apply_aimd = status == StatusCode::SERVICE_UNAVAILABLE;
+                        if is_idempotent
+                            && is_retryable_transport_error(&err)
+                            && let Some(delay) =
+                                self.try_consume_retry(&mut attempt, retry_after, apply_aimd)
+                        {
+                            if !delay.is_zero() {
+                                tokio::time::sleep(delay).await;
                             }
-                            if self.config.max_retries > 0 {
-                                mark_transport_retries_exhausted();
-                            }
+                            continue;
                         }
                         return Err(err);
                     }
@@ -1214,26 +1187,23 @@ impl HttpTransport for PriorityHttpTransport {
                 ) {
                     return Ok(replay_response(parts, bytes));
                 }
-                let delay = self.compute_backoff(retry_after, attempt);
-                if status == StatusCode::SERVICE_UNAVAILABLE
+                let apply_aimd = status == StatusCode::SERVICE_UNAVAILABLE
                     || matches!(
                         class,
                         GdriveErrorClass::BackendError | GdriveErrorClass::RateLimit(_)
-                    )
-                {
-                    self.scheduler.on_rate_limit(delay);
-                }
+                    );
                 if is_idempotent {
-                    if attempt < self.config.max_retries {
-                        attempt += 1;
+                    if let Some(delay) =
+                        self.try_consume_retry(&mut attempt, retry_after, apply_aimd)
+                    {
                         if !delay.is_zero() {
                             tokio::time::sleep(delay).await;
                         }
                         continue;
                     }
-                    if self.config.max_retries > 0 {
-                        mark_transport_retries_exhausted();
-                    }
+                } else if apply_aimd {
+                    let delay = self.compute_backoff(retry_after, attempt);
+                    self.scheduler.on_rate_limit(delay);
                 }
                 return Ok(replay_response(parts, bytes));
             }

@@ -306,7 +306,10 @@ impl DirectGdriveClient {
                 message: format!("{context} ({status}): {text}"),
                 retry_after_secs,
             },
-            StatusCode::RANGE_NOT_SATISFIABLE => {
+            StatusCode::NOT_IMPLEMENTED => {
+                RemoteError::Unsupported(format!("{context} ({status}): {text}"))
+            }
+            s if s.is_client_error() && s != StatusCode::REQUEST_TIMEOUT => {
                 RemoteError::Permanent(format!("{context} ({status}): {text}"))
             }
             _ => RemoteError::Backend(format!("{context} ({status}): {text}")),

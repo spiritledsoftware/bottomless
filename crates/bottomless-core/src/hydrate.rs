@@ -19,7 +19,8 @@ use crate::evictor::Evictor;
 use crate::local_cache::LocalCache;
 use crate::meta_store::{ChunkLocation, MetaStore};
 use crate::remote::{
-    BackendProfile, RemoteError, RemoteStore, full_jitter_duration, with_retry_exhaustion_tracker,
+    BackendProfile, RemoteError, RemoteStore, compute_jittered_backoff,
+    with_retry_exhaustion_tracker,
 };
 use crate::space_manager::SpaceManager;
 use crate::vfs::{FileExtent, InodeId, VfsError};
@@ -100,61 +101,6 @@ const HYDRATE_RETRY_BASE_BACKOFF: Duration = Duration::from_millis(50);
 /// Maximum backoff for transient `Hydrate` retries.
 const HYDRATE_RETRY_MAX_BACKOFF: Duration = Duration::from_millis(500);
 
-#[derive(Debug, Clone)]
-enum SharedRemoteError {
-    NotFound(String),
-    AlreadyExists(String),
-    InvalidGrant(String),
-    PermissionDenied(String),
-    RateLimited {
-        message: String,
-        retry_after_secs: Option<u64>,
-    },
-    Unsupported(String),
-    Permanent(String),
-    Backend(String),
-}
-
-impl SharedRemoteError {
-    fn from_remote(err: &RemoteError) -> Self {
-        match err {
-            RemoteError::NotFound(m) => Self::NotFound(m.clone()),
-            RemoteError::AlreadyExists(m) => Self::AlreadyExists(m.clone()),
-            RemoteError::InvalidGrant(m) => Self::InvalidGrant(m.clone()),
-            RemoteError::PermissionDenied(m) => Self::PermissionDenied(m.clone()),
-            RemoteError::RateLimited {
-                message,
-                retry_after_secs,
-            } => Self::RateLimited {
-                message: message.clone(),
-                retry_after_secs: *retry_after_secs,
-            },
-            RemoteError::Unsupported(m) => Self::Unsupported(m.clone()),
-            RemoteError::Permanent(m) => Self::Permanent(m.clone()),
-            RemoteError::Backend(m) => Self::Backend(m.clone()),
-        }
-    }
-
-    fn into_remote(self) -> RemoteError {
-        match self {
-            Self::NotFound(m) => RemoteError::NotFound(m),
-            Self::AlreadyExists(m) => RemoteError::AlreadyExists(m),
-            Self::InvalidGrant(m) => RemoteError::InvalidGrant(m),
-            Self::PermissionDenied(m) => RemoteError::PermissionDenied(m),
-            Self::RateLimited {
-                message,
-                retry_after_secs,
-            } => RemoteError::RateLimited {
-                message,
-                retry_after_secs,
-            },
-            Self::Unsupported(m) => RemoteError::Unsupported(m),
-            Self::Permanent(m) => RemoteError::Permanent(m),
-            Self::Backend(m) => RemoteError::Backend(m),
-        }
-    }
-}
-
 /// Cloneable singleflight outcome broadcast over a Tokio `watch` channel to all concurrent waiters,
 /// preserving `Offline`, typed `VfsError` variants (`NoSpace`, `PermissionDenied`, `ReadOnly`,
 /// etc.), `NoRemoteLocation`, `Integrity`, and exact `RemoteError` kinds.
@@ -164,7 +110,7 @@ enum SharedOutcome {
     Offline,
     NoRemoteLocation(ChunkId),
     Integrity(String),
-    Remote(SharedRemoteError),
+    Remote(RemoteError),
     Vfs(VfsError),
 }
 
@@ -178,7 +124,7 @@ impl SharedOutcome {
     }
 
     fn from_remote_error(err: &RemoteError) -> Self {
-        Self::Remote(SharedRemoteError::from_remote(err))
+        Self::Remote(err.clone())
     }
 
     fn into_result(self) -> Result<(), HydrateError> {
@@ -189,13 +135,13 @@ impl SharedOutcome {
             Self::Integrity(msg) => {
                 Err(HydrateError::Integrity(BpackError::InvalidChunkRecord(msg)))
             }
-            Self::Remote(err) => Err(HydrateError::Remote(err.into_remote())),
+            Self::Remote(err) => Err(HydrateError::Remote(err)),
             Self::Vfs(err) => Err(HydrateError::Vfs(err)),
         }
     }
 }
 
-enum HydrateFetchError {
+enum HydrateRangeError {
     Offline,
     Remote(RemoteError),
 }
@@ -210,7 +156,7 @@ async fn get_range_with_transient_retry(
     range: Range<u64>,
     circuit_breaker: &CircuitBreaker,
     is_probe: bool,
-) -> Result<Vec<u8>, HydrateFetchError> {
+) -> Result<Vec<u8>, HydrateRangeError> {
     let max_retries = if is_probe {
         0
     } else {
@@ -220,7 +166,7 @@ async fn get_range_with_transient_retry(
 
     loop {
         if attempt > 0 && !is_probe && circuit_breaker.is_open_now() {
-            return Err(HydrateFetchError::Offline);
+            return Err(HydrateRangeError::Offline);
         }
 
         let (res, transport_exhausted) =
@@ -230,18 +176,19 @@ async fn get_range_with_transient_retry(
             Err(err) => {
                 let retryable = matches!(err, RemoteError::Backend(_)) && !transport_exhausted;
                 if retryable && attempt < max_retries {
-                    let mult = 1u32.checked_shl(attempt.min(10) as u32).unwrap_or(u32::MAX);
-                    let cap = HYDRATE_RETRY_BASE_BACKOFF
-                        .saturating_mul(mult)
-                        .min(HYDRATE_RETRY_MAX_BACKOFF);
-                    let delay = full_jitter_duration(cap);
+                    let delay = compute_jittered_backoff(
+                        HYDRATE_RETRY_BASE_BACKOFF,
+                        HYDRATE_RETRY_MAX_BACKOFF,
+                        None,
+                        attempt,
+                    );
                     attempt += 1;
                     if !delay.is_zero() {
                         tokio::time::sleep(delay).await;
                     }
                     continue;
                 }
-                return Err(HydrateFetchError::Remote(err));
+                return Err(HydrateRangeError::Remote(err));
             }
         }
     }
@@ -1500,7 +1447,7 @@ async fn execute_single_hydrate(
             *auth_error.write() = None;
             bytes
         }
-        Err(HydrateFetchError::Offline) => {
+        Err(HydrateRangeError::Offline) => {
             if let Some(mut c) = extra_cleanup {
                 c.remove_now();
             }
@@ -1509,7 +1456,7 @@ async fn execute_single_hydrate(
             }
             return SharedOutcome::Offline;
         }
-        Err(HydrateFetchError::Remote(err)) => {
+        Err(HydrateRangeError::Remote(err)) => {
             if matches!(err, RemoteError::InvalidGrant(_)) {
                 *auth_error.write() = Some(err.to_string());
             }
@@ -1760,14 +1707,14 @@ async fn execute_coalesced_run(
             *auth_error.write() = None;
             b
         }
-        Err(HydrateFetchError::Offline) => {
+        Err(HydrateRangeError::Offline) => {
             cleanup.remove_now();
             for (_, tx) in senders {
                 let _ = tx.send(Some(SharedOutcome::Offline));
             }
             return;
         }
-        Err(HydrateFetchError::Remote(err)) => {
+        Err(HydrateRangeError::Remote(err)) => {
             if matches!(err, RemoteError::InvalidGrant(_)) {
                 *auth_error.write() = Some(err.to_string());
             }
