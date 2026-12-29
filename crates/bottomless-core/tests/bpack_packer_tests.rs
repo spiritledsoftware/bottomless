@@ -1148,3 +1148,76 @@ async fn packer_and_hydrator_roundtrip_on_persistent_codec_pool() {
         task.await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn packer_fails_fast_on_permanent_errors_and_retries_only_transport_failures() {
+    use bottomless_core::circuit_breaker::{BreakerState, CircuitBreaker};
+    use bottomless_core::remote::RemoteError;
+    use parking_lot::RwLock;
+
+    let (_tmp, clock, _keys, vfs) = setup_volume(14_000 * SEC_NS);
+    let data = deterministic_random_bytes(1401, 256 * 1024);
+    write_and_seal_file(&vfs, b"fail_fast.bin", &data);
+
+    let mem = Arc::new(OpenDalRemoteStore::in_memory().unwrap());
+    let fault_remote = Arc::new(FaultInjectingRemoteStore::new(mem));
+    let breaker = Arc::new(CircuitBreaker::new(clock));
+    let auth_error = Arc::new(RwLock::new(None));
+
+    let packer = Packer::new(
+        vfs.clone(),
+        fault_remote.clone(),
+        PackerConfig {
+            max_upload_retries: 3,
+            retry_base_backoff: Duration::from_millis(1),
+            ..stable_packer_config()
+        },
+    )
+    .with_circuit_breaker(breaker.clone())
+    .with_auth_error(auth_error.clone());
+
+    // Permanent / non-transport errors MUST fail fast in 1 attempt (0 retries) without tripping
+    // CircuitBreaker.
+    for err in [
+        RemoteError::PermissionDenied("403 forbidden".into()),
+        RemoteError::NotFound("404 missing bucket".into()),
+        RemoteError::Permanent("403 dailyLimitExceeded".into()),
+        RemoteError::Unsupported("501 unsupported".into()),
+        RemoteError::InvalidGrant("token revoked".into()),
+    ] {
+        let is_invalid_grant = err.is_invalid_grant();
+        fault_remote.reset_counts();
+        fault_remote.queue_put_errors([err]);
+        let res = packer.flush().await;
+        assert!(res.is_err(), "permanent error must fail flush");
+        assert_eq!(
+            fault_remote.counts().put,
+            1,
+            "Packer must NOT retry non-transport/permanent upload errors"
+        );
+        assert_eq!(breaker.state(), BreakerState::Closed);
+        assert_eq!(breaker.consecutive_transport_failures(), 0);
+        if is_invalid_grant {
+            assert!(auth_error.read().is_some());
+        }
+    }
+
+    // Transient transport/availability errors (RateLimited + Backend) MUST retry and recover.
+    fault_remote.reset_counts();
+    fault_remote.queue_put_errors([
+        RemoteError::RateLimited {
+            message: "429 rate limited".into(),
+            retry_after_secs: None,
+        },
+        RemoteError::Backend("503 service unavailable".into()),
+    ]);
+    let summary = packer.flush().await.unwrap();
+    assert_eq!(summary.packs_uploaded, 1);
+    assert_eq!(
+        fault_remote.counts().put,
+        3,
+        "Packer must retry transient RateLimited/Backend errors until success"
+    );
+    assert_eq!(breaker.state(), BreakerState::Closed);
+    assert!(auth_error.read().is_none());
+}

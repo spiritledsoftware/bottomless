@@ -2,13 +2,14 @@
 
 use std::cmp::{Ordering as CmpOrdering, Reverse};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use parking_lot::{Mutex, RwLock};
 use rusqlite::{Connection, ErrorCode, OpenFlags as SqliteOpenFlags, TransactionBehavior, params};
 use thiserror::Error;
+use tokio::sync::Mutex as AsyncMutex;
 use uuid::Uuid;
 
 use crate::clock::Clock;
@@ -29,6 +30,11 @@ pub const DEFAULT_LEASE_SETTLE_WINDOW: Duration = Duration::from_secs(2);
 
 /// Maximum burst-cache TTL for [`LeaseManager::verify_lease_for_upload`] (`30s` per DESIGN.md §7).
 pub const DEFAULT_LEASE_VERIFY_CACHE_TTL_NS: i64 = 30 * 1_000_000_000;
+
+/// Minimum clock advance before persisting another `PRAGMA synchronous = FULL` update of
+/// `lease_verified_at_ns` to `local.db` (`5s`). The first verification after startup and any
+/// fencing transition always persist immediately.
+pub const DEFAULT_LEASE_PERSIST_DEBOUNCE_NS: i64 = 5 * 1_000_000_000;
 
 /// Errors returned by [`LeaseManager`] and [`acquire_next_epoch`].
 #[derive(Debug, Error)]
@@ -316,11 +322,13 @@ pub async fn acquire_next_epoch(
 #[derive(Debug, Clone)]
 struct LeaseRuntimeState {
     last_verified_ns: Option<i64>,
+    verified_generation: u64,
+    last_persisted_verified_ns: Option<i64>,
     fenced_by: Option<(u64, Uuid)>,
 }
 
-/// Manages Lease verification, `30s` upload burst caching, and durable `lease_fenced` transitions
-/// in `local.db` for an active Volume host.
+/// Manages Lease verification, `30s` upload burst caching, singleflight generation coalescing,
+/// and durable `lease_fenced` transitions in `local.db` for an active Volume host.
 pub struct LeaseManager {
     remote: Arc<dyn RemoteStore>,
     volume_id: VolumeId,
@@ -333,6 +341,8 @@ pub struct LeaseManager {
     fenced: Arc<AtomicBool>,
     verify_cache_ttl_ns: i64,
     settle_window: Duration,
+    verify_generation: AtomicU64,
+    verify_lock: AsyncMutex<()>,
     state: Mutex<LeaseRuntimeState>,
 }
 
@@ -370,9 +380,13 @@ impl LeaseManager {
             fenced: Arc::new(AtomicBool::new(local_state.lease_fenced)),
             verify_cache_ttl_ns: DEFAULT_LEASE_VERIFY_CACHE_TTL_NS,
             settle_window: DEFAULT_LEASE_SETTLE_WINDOW,
+            verify_generation: AtomicU64::new(0),
+            verify_lock: AsyncMutex::new(()),
             state: Mutex::new(LeaseRuntimeState {
                 // Force an uncached remote verification on first upload after startup/reconnect.
                 last_verified_ns: None,
+                verified_generation: 0,
+                last_persisted_verified_ns: None,
                 fenced_by: None,
             }),
         })
@@ -422,10 +436,26 @@ impl LeaseManager {
         self.fenced.load(Ordering::Acquire)
     }
 
-    /// Invalidate the `30s` upload burst cache (call on reconnect / after transport errors so the
-    /// next upload always performs an uncached remote Lease verification).
+    /// Invalidate the `30s` upload burst cache and bump the monotonic verification generation
+    /// (call on reconnect / after transport errors so the next upload always performs a fresh
+    /// live `meta/leases/` verification per ADR-0001/0007).
     pub fn invalidate_verify_cache(&self) {
-        self.state.lock().last_verified_ns = None;
+        let mut st = self.state.lock();
+        st.last_verified_ns = None;
+        self.verify_generation.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn is_verified_within_ttl(
+        &self,
+        st: &LeaseRuntimeState,
+        required_gen: u64,
+        now_ns: i64,
+    ) -> bool {
+        st.verified_generation >= required_gen
+            && st.last_verified_ns.is_some_and(|verified_at| {
+                now_ns >= verified_at
+                    && now_ns.saturating_sub(verified_at) < self.verify_cache_ttl_ns
+            })
     }
 
     fn fenced_error(&self) -> LeaseError {
@@ -465,6 +495,15 @@ impl LeaseManager {
             return Err(self.fenced_error());
         }
 
+        let _guard = self.verify_lock.lock().await;
+        if self.is_fenced() {
+            return Err(self.fenced_error());
+        }
+        let check_gen = self.verify_generation.load(Ordering::Acquire);
+        self.run_live_verify_locked(check_gen).await
+    }
+
+    async fn run_live_verify_locked(&self, check_gen: u64) -> Result<LeaseRecord, LeaseError> {
         let (winner_opt, _) =
             find_winning_lease_and_max_epoch(self.remote.as_ref(), self.volume_id, &self.keys)
                 .await?;
@@ -472,8 +511,31 @@ impl LeaseManager {
 
         if winner.epoch == self.local_epoch && winner.holder_id == self.local_holder_id {
             let now_ns = self.clock.now_ns();
-            self.persist_verified_at(now_ns).await?;
-            self.state.lock().last_verified_ns = Some(now_ns);
+            let should_persist = {
+                let st = self.state.lock();
+                match st.last_persisted_verified_ns {
+                    None => true,
+                    Some(prev_ns) => {
+                        now_ns < prev_ns
+                            || now_ns.saturating_sub(prev_ns) >= DEFAULT_LEASE_PERSIST_DEBOUNCE_NS
+                    }
+                }
+            };
+            if should_persist {
+                self.persist_verified_at(now_ns).await?;
+            }
+            {
+                let mut st = self.state.lock();
+                if should_persist {
+                    st.last_persisted_verified_ns = Some(now_ns);
+                }
+                // Only populate the burst cache if no `invalidate_verify_cache()` bumped
+                // `verify_generation` while our live `meta/leases/` listing was in flight.
+                if self.verify_generation.load(Ordering::Acquire) == check_gen {
+                    st.last_verified_ns = Some(now_ns);
+                    st.verified_generation = check_gen;
+                }
+            }
             return Ok(winner);
         }
 
@@ -494,27 +556,42 @@ impl LeaseManager {
         })
     }
 
-    /// Burst-cached Lease verification for normal Pack/`.bwal` upload bursts:
-    /// skips re-listing if verified within `verify_cache_ttl_ns` (`30s` default) without a
-    /// backward clock jump, otherwise runs [`Self::verify_lease_uncached`].
+    /// Burst-cached, singleflight Lease verification for normal Pack/`.bwal` upload bursts:
+    /// skips re-listing if verified within `verify_cache_ttl_ns` (`30s` default) for the current
+    /// invalidation generation without a backward clock jump; otherwise coalesces concurrent
+    /// callers onto ONE live `meta/leases/` verification per generation.
     pub async fn verify_lease_for_upload(&self) -> Result<(), LeaseError> {
         if self.is_fenced() {
             return Err(self.fenced_error());
         }
 
-        let now_ns = self.clock.now_ns();
-        let within_ttl = {
+        let required_gen = {
             let st = self.state.lock();
-            st.last_verified_ns.is_some_and(|verified_at| {
-                now_ns >= verified_at
-                    && now_ns.saturating_sub(verified_at) < self.verify_cache_ttl_ns
-            })
+            let current_gen = self.verify_generation.load(Ordering::Acquire);
+            let now_ns = self.clock.now_ns();
+            if self.is_verified_within_ttl(&st, current_gen, now_ns) {
+                return Ok(());
+            }
+            current_gen
         };
-        if within_ttl {
-            return Ok(());
+
+        let _guard = self.verify_lock.lock().await;
+        if self.is_fenced() {
+            return Err(self.fenced_error());
         }
 
-        self.verify_lease_uncached().await.map(|_| ())
+        let check_gen = {
+            let st = self.state.lock();
+            let current_gen = self.verify_generation.load(Ordering::Acquire);
+            let needed_gen = required_gen.max(current_gen);
+            let now_ns = self.clock.now_ns();
+            if self.is_verified_within_ttl(&st, needed_gen, now_ns) {
+                return Ok(());
+            }
+            needed_gen
+        };
+
+        self.run_live_verify_locked(check_gen).await.map(|_| ())
     }
 
     /// Run an uncached Lease verification immediately before deleting a batch of remote objects

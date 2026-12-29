@@ -810,8 +810,26 @@ tokio::task_local! {
     static TRANSPORT_RETRIES_EXHAUSTED: AtomicBool;
 }
 
-fn mark_transport_retries_exhausted() {
+pub(crate) fn mark_transport_retries_exhausted() {
     let _ = TRANSPORT_RETRIES_EXHAUSTED.try_with(|flag| flag.store(true, Ordering::Relaxed));
+}
+
+/// Request extension marker instructing [`PriorityHttpTransport`] to bypass internal HTTP retries
+/// and return responses/errors directly to the caller while still enforcing token-bucket pacing
+/// and AIMD rate halving/cooldown on rate-limit and backend errors.
+///
+/// Attached to Google Drive resumable upload `PUT`s so interruptions enter the single-layer
+/// `308`/`Content-Range` recovery loop instead of replaying multi-MiB payloads from byte 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BypassTransportRetries;
+
+fn is_gdrive_resumable_upload_uri(uri: &http::Uri) -> bool {
+    let path = uri.path();
+    let query = uri.query().unwrap_or("");
+    path.contains("/upload/drive/")
+        && query
+            .split('&')
+            .any(|p| p == "uploadType=resumable" || p.starts_with("upload_id="))
 }
 
 /// Run `fut` while tracking whether an inner [`PriorityHttpTransport`] already exhausted its
@@ -1063,7 +1081,9 @@ impl HttpTransport for PriorityHttpTransport {
     async fn fetch(&self, req: Request<Buffer>) -> opendal::Result<Response<HttpBody>> {
         let lane = current_remote_lane(req.method());
         let cost = self.request_cost(&req);
-        let is_idempotent = is_idempotent_method(req.method());
+        let bypass_retries = req.extensions().get::<BypassTransportRetries>().is_some()
+            || (*req.method() == Method::PUT && is_gdrive_resumable_upload_uri(req.uri()));
+        let is_idempotent = !bypass_retries && is_idempotent_method(req.method());
         let mut attempt = 0usize;
 
         loop {
@@ -1094,6 +1114,11 @@ impl HttpTransport for PriorityHttpTransport {
                 let bytes = match body.to_buffer().await {
                     Ok(buf) => buf.to_bytes(),
                     Err(err) => {
+                        if bypass_retries {
+                            let delay = self.compute_backoff(retry_after, attempt);
+                            self.scheduler.on_rate_limit(delay);
+                            return Err(err);
+                        }
                         if let Some(delay) = self.try_consume_retry(&mut attempt, retry_after, true)
                         {
                             if !delay.is_zero() {
@@ -1108,6 +1133,11 @@ impl HttpTransport for PriorityHttpTransport {
                     classify_gdrive_error_body(&bytes),
                     GdriveErrorClass::PermanentQuota(_) | GdriveErrorClass::InvalidGrant
                 ) {
+                    return Ok(replay_response(parts, bytes));
+                }
+                if bypass_retries {
+                    let delay = self.compute_backoff(retry_after, attempt);
+                    self.scheduler.on_rate_limit(delay);
                     return Ok(replay_response(parts, bytes));
                 }
                 if let Some(delay) = self.try_consume_retry(&mut attempt, retry_after, true) {
@@ -1140,6 +1170,11 @@ impl HttpTransport for PriorityHttpTransport {
                 };
                 match classify_gdrive_error_body(&bytes) {
                     GdriveErrorClass::RateLimit(_) => {
+                        if bypass_retries {
+                            let delay = self.compute_backoff(retry_after, attempt);
+                            self.scheduler.on_rate_limit(delay);
+                            return Ok(replay_response(parts, bytes));
+                        }
                         if let Some(delay) = self.try_consume_retry(&mut attempt, retry_after, true)
                         {
                             if !delay.is_zero() {
@@ -1873,6 +1908,7 @@ impl OpenDalRemoteStore {
             &cfg.root,
             cfg.credentials,
             priority_transport,
+            cfg.limiter,
         ));
 
         Ok(Self {
@@ -2384,6 +2420,7 @@ pub struct FaultInjectingRemoteStore {
     recorded_puts: Mutex<Vec<(String, Vec<u8>)>>,
     fail_puts_remaining: AtomicUsize,
     fail_after_puts_remaining: AtomicUsize,
+    put_fault_queue: Mutex<VecDeque<RemoteError>>,
     range_tamper: Mutex<Option<RangeTamperHook>>,
     range_fault_hook: Mutex<Option<RangeFaultHook>>,
     range_fault_queue: Mutex<VecDeque<RemoteError>>,
@@ -2414,6 +2451,7 @@ impl FaultInjectingRemoteStore {
             recorded_puts: Mutex::new(Vec::new()),
             fail_puts_remaining: AtomicUsize::new(0),
             fail_after_puts_remaining: AtomicUsize::new(0),
+            put_fault_queue: Mutex::new(VecDeque::new()),
             range_tamper: Mutex::new(None),
             range_fault_hook: Mutex::new(None),
             range_fault_queue: Mutex::new(VecDeque::new()),
@@ -2465,6 +2503,16 @@ impl FaultInjectingRemoteStore {
     /// return an error to simulate a crash/disconnect after upload before local SQLite commit.
     pub fn fail_after_next_puts(&self, n: usize) {
         self.fail_after_puts_remaining.store(n, Ordering::SeqCst);
+    }
+
+    /// Enqueue a sequence of [`RemoteError`]s to return on subsequent `put` / `put_bytes` calls.
+    pub fn queue_put_errors(&self, errors: impl IntoIterator<Item = RemoteError>) {
+        self.put_fault_queue.lock().extend(errors);
+    }
+
+    /// Clear any queued `put` / `put_bytes` errors.
+    pub fn clear_put_errors(&self) {
+        self.put_fault_queue.lock().clear();
     }
 
     /// Install or clear a tamper hook invoked on every `get_range` response.
@@ -2535,6 +2583,10 @@ impl RemoteStore for FaultInjectingRemoteStore {
         self.recorded_puts
             .lock()
             .push((path.to_string(), data.clone()));
+
+        if let Some(err) = self.put_fault_queue.lock().pop_front() {
+            return Err(err);
+        }
 
         if Self::take_fault(&self.fail_puts_remaining) {
             return Err(RemoteError::Backend(format!(
