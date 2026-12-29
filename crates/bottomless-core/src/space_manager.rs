@@ -7,7 +7,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 
 use parking_lot::Mutex;
 use tokio::sync::Notify;
@@ -121,6 +121,8 @@ pub struct SpaceManager {
     bytes_written_since_statvfs: AtomicU64,
     statvfs_polls: AtomicU64,
     evict_notify: Arc<Notify>,
+    /// Coalescing flag deduplicating bursty `Evictor` wakeups while a wakeup is already pending.
+    evictor_wakeup_pending: AtomicBool,
     write_admit_lock: Mutex<()>,
 }
 
@@ -210,6 +212,7 @@ impl SpaceManager {
             bytes_written_since_statvfs: AtomicU64::new(0),
             statvfs_polls: AtomicU64::new(1),
             evict_notify: Arc::new(Notify::new()),
+            evictor_wakeup_pending: AtomicBool::new(false),
             write_admit_lock: Mutex::new(()),
         })
     }
@@ -222,8 +225,17 @@ impl SpaceManager {
         &self.evict_notify
     }
 
+    /// Wake the background `Evictor`, coalescing duplicate wakeups while one is already pending.
     pub fn notify_evictor(&self) {
-        self.evict_notify.notify_one();
+        if !self.evictor_wakeup_pending.swap(true, Ordering::SeqCst) {
+            self.evict_notify.notify_one();
+        }
+    }
+
+    /// Clear the wakeup coalescing flag BEFORE starting an eviction/access-flush pass so any
+    /// write arriving while `Evictor` is executing re-arms `evict_notify` without losing a wakeup.
+    pub(crate) fn clear_evictor_wakeup_pending(&self) {
+        self.evictor_wakeup_pending.swap(false, Ordering::SeqCst);
     }
 
     pub fn clean_unpinned_bytes(&self) -> u64 {
@@ -346,10 +358,12 @@ impl SpaceManager {
 
     /// Returns `true` if admitting `additional_bytes` crosses the async eviction watermark.
     pub fn needs_async_eviction_with(&self, additional_bytes: u64) -> bool {
+        self.needs_async_eviction_with_free(additional_bytes, self.cached_host_free_bytes())
+    }
+
+    fn needs_async_eviction_with_free(&self, additional_bytes: u64, cached_host_free: u64) -> bool {
         let projected_total = self.total_cache_bytes().saturating_add(additional_bytes);
-        let host_free = self
-            .cached_host_free_bytes()
-            .saturating_sub(additional_bytes);
+        let host_free = cached_host_free.saturating_sub(additional_bytes);
         let host_trigger = self
             .config
             .host_free_floor_bytes
@@ -374,10 +388,16 @@ impl SpaceManager {
     /// Returns `true` if admitting `additional_bytes` hits the sync reclaim watermark
     /// (`total_cache >= 98%` OR `host_free <= host_free_floor_bytes`).
     pub fn needs_sync_reclaim(&self, additional_bytes: u64) -> bool {
+        self.needs_sync_reclaim_with_free(additional_bytes, self.effective_host_free_bytes())
+    }
+
+    fn needs_sync_reclaim_with_free(
+        &self,
+        additional_bytes: u64,
+        effective_host_free: u64,
+    ) -> bool {
         let projected_total = self.total_cache_bytes().saturating_add(additional_bytes);
-        let host_free = self
-            .effective_host_free_bytes()
-            .saturating_sub(additional_bytes);
+        let host_free = effective_host_free.saturating_sub(additional_bytes);
         projected_total >= self.sync_trigger_bytes()
             || host_free <= self.config.host_free_floor_bytes
     }
@@ -385,24 +405,32 @@ impl SpaceManager {
     /// Bytes that synchronous LRU eviction should attempt to reclaim to make headroom for
     /// `additional_bytes` (aiming down to `80%` / `floor + 1 GiB`, or at minimum fitting
     /// `additional_bytes` below `cache_max_bytes` and above `host_free_floor_bytes`).
+    ///
+    /// Reuses the current `cached_host_free_bytes` reading (callers refresh once beforehand via
+    /// [`Self::refresh_host_free_if_due`] or [`Self::force_refresh_host_free`]).
     pub fn sync_reclaim_bytes_needed(&self, additional_bytes: u64) -> u64 {
+        self.sync_reclaim_bytes_needed_with_free(additional_bytes, self.effective_host_free_bytes())
+    }
+
+    fn sync_reclaim_bytes_needed_with_free(
+        &self,
+        additional_bytes: u64,
+        effective_host_free: u64,
+    ) -> u64 {
         let projected_total = self.total_cache_bytes().saturating_add(additional_bytes);
-        let host_free = self
-            .force_refresh_host_free()
-            .saturating_sub(self.reserved_dirty_bytes());
 
         let cache_need = projected_total.saturating_sub(self.async_target_bytes());
         let host_target = self
             .config
             .host_free_floor_bytes
             .saturating_add(ASYNC_HOST_TARGET_MARGIN_BYTES);
-        // Use u128 so `additional_bytes > host_free` never saturates away the deficit.
+        // Use u128 so `additional_bytes > effective_host_free` never saturates away the deficit.
         let required_floor =
             u128::from(self.config.host_free_floor_bytes) + u128::from(additional_bytes);
-        let host_need = if u128::from(host_free) <= required_floor {
+        let host_need = if u128::from(effective_host_free) <= required_floor {
             let desired_free = u128::from(host_target) + u128::from(additional_bytes);
             desired_free
-                .saturating_sub(u128::from(host_free))
+                .saturating_sub(u128::from(effective_host_free))
                 .min(u128::from(u64::MAX)) as u64
         } else {
             0
@@ -430,6 +458,10 @@ impl SpaceManager {
     /// Returns `true` if `additional_bytes` can be admitted without violating `cache_max_bytes`
     /// or `host_free_floor_bytes`.
     pub fn can_admit(&self, additional_bytes: u64) -> bool {
+        self.can_admit_with_free(additional_bytes, self.effective_host_free_bytes())
+    }
+
+    fn can_admit_with_free(&self, additional_bytes: u64, effective_host_free: u64) -> bool {
         if additional_bytes == 0 {
             return true;
         }
@@ -437,7 +469,7 @@ impl SpaceManager {
         if projected_total > self.config.cache_max_bytes {
             return false;
         }
-        self.can_admit_host_floor(additional_bytes)
+        self.can_admit_host_floor_with_free(additional_bytes, effective_host_free)
     }
 
     /// Returns `true` if `additional_bytes` can be admitted without violating the host
@@ -445,20 +477,32 @@ impl SpaceManager {
     /// `cache_max_bytes`. Used by seal-time base-`Chunk` hydration so dirty staged files can
     /// seal and pack instead of livelocking on `VfsError::NoSpace`.
     pub fn can_admit_host_floor(&self, additional_bytes: u64) -> bool {
+        self.can_admit_host_floor_with_free(additional_bytes, self.effective_host_free_bytes())
+    }
+
+    fn can_admit_host_floor_with_free(
+        &self,
+        additional_bytes: u64,
+        effective_host_free: u64,
+    ) -> bool {
         if additional_bytes == 0 {
             return true;
         }
-        let host_free = self.effective_host_free_bytes();
-        if host_free <= self.config.host_free_floor_bytes {
+        if effective_host_free <= self.config.host_free_floor_bytes {
             return false;
         }
-        u128::from(host_free)
+        u128::from(effective_host_free)
             >= u128::from(self.config.host_free_floor_bytes) + u128::from(additional_bytes)
     }
 
     /// Atomically enforce dual-guard write admission and reserve `additional_bytes` in
     /// `dirty_bytes` under `write_admit_lock` so concurrent writers cannot race past
     /// `cache_max_bytes` or `host_free_floor_bytes`.
+    ///
+    /// Probes host free space at most once on admission (reusing the cached/refreshed reading
+    /// across `needs_sync_reclaim`, `sync_reclaim_bytes_needed`, `can_admit`, and async watermark
+    /// checks) and avoids duplicate post-reclaim `statvfs` probes when `reclaim_fn` already
+    /// refreshed or host free space is not constraining.
     pub fn admit_and_reserve_dirty<F>(
         self: &Arc<Self>,
         additional_bytes: u64,
@@ -475,21 +519,50 @@ impl SpaceManager {
         }
 
         let _admit_guard = self.write_admit_lock.lock();
-        self.refresh_host_free_if_due(0);
-        if self.needs_sync_reclaim(additional_bytes) {
-            let needed = self.sync_reclaim_bytes_needed(additional_bytes);
+        let polls_at_entry = self.statvfs_polls();
+        let mut host_free = self.refresh_host_free_if_due(0);
+        let effective_free = host_free.saturating_sub(self.reserved_dirty_bytes());
+
+        if self.needs_sync_reclaim_with_free(additional_bytes, effective_free) {
+            let needed = self.sync_reclaim_bytes_needed_with_free(additional_bytes, effective_free);
+            let polls_before_reclaim = self.statvfs_polls();
+            let total_before_reclaim = self.total_cache_bytes();
             if needed > 0 {
                 reclaim_fn(needed)?;
             }
-            self.force_refresh_host_free();
-            if !self.can_admit(additional_bytes) {
+            if self.statvfs_polls() != polls_before_reclaim {
+                // `reclaim_fn` (e.g. `Evictor`) already refreshed host free space after freeing.
+                host_free = self.cached_host_free_bytes();
+            } else {
+                let post_effective = host_free.saturating_sub(self.reserved_dirty_bytes());
+                let host_still_short =
+                    !self.can_admit_host_floor_with_free(additional_bytes, post_effective);
+                if host_still_short
+                    && (self.statvfs_polls() == polls_at_entry
+                        || self.total_cache_bytes() < total_before_reclaim)
+                {
+                    host_free = self.force_refresh_host_free();
+                }
+            }
+            let final_effective = host_free.saturating_sub(self.reserved_dirty_bytes());
+            if !self.can_admit_with_free(additional_bytes, final_effective) {
                 return Err(VfsError::NoSpace);
             }
         } else {
-            if !self.can_admit(additional_bytes) {
-                return Err(VfsError::NoSpace);
+            if !self.can_admit_with_free(additional_bytes, effective_free) {
+                if !self.can_admit_host_floor_with_free(additional_bytes, effective_free)
+                    && self.statvfs_polls() == polls_at_entry
+                {
+                    host_free = self.force_refresh_host_free();
+                    let refreshed_effective = host_free.saturating_sub(self.reserved_dirty_bytes());
+                    if !self.can_admit_with_free(additional_bytes, refreshed_effective) {
+                        return Err(VfsError::NoSpace);
+                    }
+                } else {
+                    return Err(VfsError::NoSpace);
+                }
             }
-            if self.needs_async_eviction_with(additional_bytes) {
+            if self.needs_async_eviction_with_free(additional_bytes, host_free) {
                 self.notify_evictor();
             }
         }

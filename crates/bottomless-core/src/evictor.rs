@@ -8,9 +8,10 @@
 //! - Explicit manual eviction (`evict_chunk`, `evict_inode`, `evict_to_target`).
 //!
 //! Always flushes coalesced read-path `last_access_ns` touches before LRU selection, skips
-//! `Dirty Chunks`, `Pinned` Chunks, and `ChunkIds` held in active `open_chunk_refs`, and
-//! delegates deletion to [`LocalCache::evict_clean_chunk`] (which calls `fd_cache.evict`
-//! strictly BEFORE `fs::remove_file`).
+//! `Dirty Chunks`, `Pinned` Chunks, and `ChunkIds` held in active `open_chunk_refs`, advances
+//! across skipped entries via `(last_access_ns, chunk_id)` keyset pagination, and delegates
+//! batched deletion to [`LocalCache::evict_clean_chunks_batch`] (which calls `data_cache.evict`
+//! and `fd_cache.evict` strictly BEFORE `fs::remove_file`, `ADR-0008`).
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -140,27 +141,29 @@ impl Evictor {
         }
         let extents = self.meta.read_extents(inode)?;
         let mut seen = HashSet::new();
-        let mut summary = EvictSummary::default();
-
+        let mut chunk_ids = Vec::new();
         for ext in extents {
+            if let Some(cid) = ext.chunk_id
+                && seen.insert(cid)
+            {
+                chunk_ids.push(cid);
+            }
+        }
+        if chunk_ids.is_empty() {
+            return Ok(EvictSummary::default());
+        }
+
+        let mut summary = EvictSummary::default();
+        for chunk_slice in chunk_ids.chunks(EVICT_BATCH_LIMIT) {
             if self.is_eviction_blocked() {
                 break;
             }
-            let Some(cid) = ext.chunk_id else {
-                continue;
-            };
-            if !seen.insert(cid) {
-                continue;
-            }
-            match self.evict_chunk(cid)? {
-                Some(bytes) => {
-                    summary.chunks_evicted += 1;
-                    summary.bytes_freed = summary.bytes_freed.saturating_add(bytes);
-                }
-                None => {
-                    summary.chunks_skipped += 1;
-                }
-            }
+            let batch = self
+                .local_cache
+                .evict_clean_chunks_batch(chunk_slice, None, || self.is_eviction_blocked())?;
+            summary.chunks_evicted += batch.chunks_evicted;
+            summary.bytes_freed = summary.bytes_freed.saturating_add(batch.bytes_freed);
+            summary.chunks_skipped += batch.chunks_skipped;
         }
         Ok(summary)
     }
@@ -217,7 +220,7 @@ impl Evictor {
         let _ = self.local_cache.flush_access_times(now_ns)?;
 
         let mut summary = EvictSummary::default();
-        let mut skipped_in_pass: HashSet<ChunkId> = HashSet::new();
+        let mut cursor: Option<(i64, ChunkId)> = None;
 
         while summary.bytes_freed < needed_bytes {
             if cancelled.load(Ordering::Acquire) {
@@ -226,46 +229,37 @@ impl Evictor {
             if self.is_eviction_blocked() {
                 break;
             }
-            // Request enough rows to look past any chunks skipped because they are open for read.
-            let prev_skipped = skipped_in_pass.len();
-            let limit = EVICT_BATCH_LIMIT.saturating_add(prev_skipped);
-            let candidates = self.local_cache.list_eviction_candidates(limit)?;
+
+            let candidates = self
+                .local_cache
+                .list_eviction_candidates_after(cursor, EVICT_BATCH_LIMIT)?;
             if candidates.is_empty() {
                 break;
             }
             let fetched_len = candidates.len();
-
-            let mut progressed = false;
-            for (cid, _disk_bytes) in candidates {
-                if cancelled.load(Ordering::Acquire) {
-                    return Err(VfsError::WouldBlock);
-                }
-                if self.is_eviction_blocked() {
-                    break;
-                }
-                if skipped_in_pass.contains(&cid) {
-                    continue;
-                }
-                if summary.bytes_freed >= needed_bytes {
-                    break;
-                }
-                match self.local_cache.evict_clean_chunk(&cid)? {
-                    Some(freed) => {
-                        summary.chunks_evicted += 1;
-                        summary.bytes_freed = summary.bytes_freed.saturating_add(freed);
-                        progressed = true;
-                        if summary.chunks_evicted.is_multiple_of(32) {
-                            on_progress(summary.chunks_evicted as u64, summary.bytes_freed);
-                        }
-                    }
-                    None => {
-                        summary.chunks_skipped += 1;
-                        skipped_in_pass.insert(cid);
-                    }
-                }
+            if let Some(last) = candidates.last() {
+                cursor = Some((last.last_access_ns, last.chunk_id));
             }
 
-            if !progressed && (fetched_len < limit || skipped_in_pass.len() == prev_skipped) {
+            let remaining_needed = needed_bytes.saturating_sub(summary.bytes_freed);
+            let candidate_ids: Vec<ChunkId> = candidates.iter().map(|c| c.chunk_id).collect();
+            let batch = self.local_cache.evict_clean_chunks_batch(
+                &candidate_ids,
+                Some(remaining_needed),
+                || cancelled.load(Ordering::Acquire) || self.is_eviction_blocked(),
+            )?;
+
+            summary.chunks_evicted += batch.chunks_evicted;
+            summary.bytes_freed = summary.bytes_freed.saturating_add(batch.bytes_freed);
+            summary.chunks_skipped += batch.chunks_skipped;
+
+            if batch.chunks_evicted > 0 {
+                on_progress(summary.chunks_evicted as u64, summary.bytes_freed);
+            }
+            if cancelled.load(Ordering::Acquire) {
+                return Err(VfsError::WouldBlock);
+            }
+            if self.is_eviction_blocked() || fetched_len < EVICT_BATCH_LIMIT {
                 break;
             }
         }
@@ -281,6 +275,7 @@ impl Evictor {
     /// Execute one async eviction pass if the `90%` / `floor + 512 MiB` watermark is crossed,
     /// evicting down to `80%` / `floor + 1 GiB`.
     pub fn run_async_pass(&self) -> Result<EvictSummary, VfsError> {
+        self.space_manager.clear_evictor_wakeup_pending();
         if self.is_eviction_blocked() || !self.space_manager.needs_async_eviction() {
             return Ok(EvictSummary::default());
         }
@@ -313,6 +308,9 @@ impl Evictor {
                         }
                     }
                     _ = notify.notified() => {
+                        // Clear coalescing flag BEFORE scanning/evicting so any wakeup triggered
+                        // while this pass executes re-arms `notify_one()` with zero lost wakeups.
+                        self.space_manager.clear_evictor_wakeup_pending();
                         let evictor = self.clone();
                         let _ = tokio::task::spawn_blocking(move || {
                             let now_ns = evictor.clock.now_ns();

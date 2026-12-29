@@ -393,8 +393,8 @@ impl LeaseManager {
     }
 
     /// Attach the process's [`LocalCache`] so `local_state` durability writes
-    /// (`lease_verified_at_ns`, `lease_fenced`) serialize through its single `local.db`
-    /// connection rather than opening a second SQLite connection.
+    /// (`lease_verified_at_ns`, `lease_fenced`) route through its dedicated `synchronous = FULL`
+    /// `local_state_db` connection rather than opening an extra per-call SQLite connection.
     pub fn attach_local_cache(&self, local_cache: &Arc<LocalCache>) {
         if local_cache.data_dir().join("local.db") == self.local_db_path {
             *self.local_cache.write() = Some(Arc::downgrade(local_cache));

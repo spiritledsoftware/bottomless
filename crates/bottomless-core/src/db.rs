@@ -195,7 +195,7 @@ CREATE TABLE IF NOT EXISTS local_chunks (
 ) WITHOUT ROWID;
 
 CREATE INDEX IF NOT EXISTS idx_local_chunks_evict
-    ON local_chunks (last_access_ns) WHERE state = 0 AND is_pinned = 0;
+    ON local_chunks (last_access_ns, chunk_id) WHERE state = 0 AND is_pinned = 0;
 
 CREATE TABLE IF NOT EXISTS active_write_files (
     inode INTEGER PRIMARY KEY,
@@ -327,6 +327,26 @@ fn migrate_local_db(conn: &Connection) -> Result<(), DbError> {
             conn.execute(
                 "ALTER TABLE local_state ADD COLUMN last_checkpoint_ts_ns INTEGER NOT NULL DEFAULT 0",
                 [],
+            )?;
+        }
+    }
+
+    let local_chunks_exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'local_chunks')",
+        [],
+        |r| r.get(0),
+    )?;
+    if local_chunks_exists {
+        let evict_idx_cols: Vec<String> = conn
+            .prepare("PRAGMA index_info(idx_local_chunks_evict)")?
+            .query_map([], |r| r.get::<_, String>(2))?
+            .filter_map(Result::ok)
+            .collect();
+        if evict_idx_cols.as_slice() != ["last_access_ns", "chunk_id"] {
+            conn.execute_batch(
+                "DROP INDEX IF EXISTS idx_local_chunks_evict;
+                 CREATE INDEX IF NOT EXISTS idx_local_chunks_evict
+                     ON local_chunks (last_access_ns, chunk_id) WHERE state = 0 AND is_pinned = 0;",
             )?;
         }
     }

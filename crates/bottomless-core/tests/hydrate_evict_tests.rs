@@ -1937,3 +1937,177 @@ async fn raced_phase3_abort_on_dedup_packed_chunk_stays_clean_and_seal_all_now_r
     env.vfs.release(ro.fh).unwrap();
     assert_eq!(got_staller, staller_expected);
 }
+
+#[test]
+fn batched_evictor_keyset_pagination_advances_past_pinned_and_open_chunks_preserving_adr0008() {
+    use bottomless_core::crypto::ChunkId;
+
+    let env = setup_runtime_env(
+        35_000 * SEC_NS,
+        BackendProfile::S3,
+        SpaceManagerConfig {
+            cache_max_bytes: 64 * 1024 * 1024,
+            host_free_floor_bytes: 0,
+            host_free_bytes_override: Some(Arc::new(|| PLENTY_HOST_FREE_BYTES)),
+        },
+    );
+    let lc = env.vfs.local_cache();
+    let sm = env.vfs.space_manager().unwrap();
+    let evictor = env.vfs.evictor().unwrap();
+
+    // Populate > 256 (EVICT_BATCH_LIMIT) Clean Chunks with shared & ascending timestamps so
+    // keyset pagination MUST advance across multiple pages using `(last_access_ns, chunk_id)`:
+    // - 20 pinned chunks (oldest timestamps)
+    // - 280 open-read-guarded chunks (next oldest timestamps, spanning an entire 256-row page!)
+    // - 100 evictable chunks (newest timestamps, sitting past page 1)
+    const CHUNK_LEN: usize = 4096;
+    let make_cid = |idx: u32| -> ChunkId {
+        let mut b = [0u8; 32];
+        // Use little-endian so `bytes[0..2]` assigns each test chunk to a distinct
+        // `open_chunk_refs` stripe (out of 4,096) rather than colliding on stripe 0.
+        b[..4].copy_from_slice(&idx.to_le_bytes());
+        ChunkId::from_bytes(b)
+    };
+
+    let mut pinned_cids = Vec::new();
+    for i in 0u32..20 {
+        let cid = make_cid(i);
+        lc.write_clean_chunk(cid, &vec![0x11u8; CHUNK_LEN], true, 1_000)
+            .unwrap();
+        pinned_cids.push(cid);
+    }
+
+    let mut open_guards = Vec::new();
+    let mut open_cids = Vec::new();
+    for i in 20u32..300 {
+        let cid = make_cid(i);
+        // Deliberately assign tied timestamps (every 4 chunks share `last_access_ns`) to test
+        // `(last_access_ns, chunk_id)` tie-breaking across page boundaries.
+        let ts = 2_000 + i64::from(i / 4);
+        lc.write_clean_chunk(cid, &vec![0x22u8; CHUNK_LEN], false, ts)
+            .unwrap();
+        open_guards.push(lc.acquire_owned_chunk_read_guard(cid));
+        open_cids.push(cid);
+    }
+
+    let mut evictable_cids = Vec::new();
+    for i in 300u32..400 {
+        let cid = make_cid(i);
+        let ts = 10_000 + i64::from(i / 4);
+        let data = vec![0x33u8; CHUNK_LEN];
+        lc.write_clean_chunk(cid, &data, false, ts).unwrap();
+        // Warm FD cache too so we verify ADR-0008 evicts RAM + FD caches before unlink.
+        let _ = lc
+            .fd_cache()
+            .get_or_open(&cid, &lc.chunk_path(&cid))
+            .unwrap();
+        assert!(lc.get_cached_chunk_arc(&cid).is_some());
+        assert!(lc.fd_cache().contains(&cid));
+        evictable_cids.push(cid);
+    }
+
+    assert_eq!(
+        sm.clean_pinned_bytes(),
+        (pinned_cids.len() * CHUNK_LEN) as u64
+    );
+    assert_eq!(
+        sm.clean_unpinned_bytes(),
+        ((open_cids.len() + evictable_cids.len()) * CHUNK_LEN) as u64
+    );
+
+    // Reclaim 60 chunks' worth of bytes: Evictor must paginate past all 280 open-read chunks
+    // (multiple 256-row pages) and evict exactly 60 of the 100 evictable chunks in LRU order.
+    let summary = evictor.reclaim_to_budget((60 * CHUNK_LEN) as u64).unwrap();
+    assert_eq!(summary.chunks_evicted, 60);
+    assert_eq!(summary.bytes_freed, (60 * CHUNK_LEN) as u64);
+    assert_eq!(summary.chunks_skipped, open_cids.len());
+
+    // First 60 evictable chunks must be gone from RAM cache, FD cache, and disk (ADR-0008).
+    for cid in &evictable_cids[..60] {
+        assert!(lc.get_cached_chunk_arc(cid).is_none());
+        assert!(!lc.fd_cache().contains(cid));
+        assert!(!lc.is_chunk_cached(cid));
+    }
+    // Remaining 40 evictable chunks, all 280 open chunks, and all 20 pinned chunks must remain.
+    for cid in &evictable_cids[60..] {
+        assert!(lc.is_chunk_cached(cid));
+    }
+    for cid in &open_cids {
+        assert!(lc.is_chunk_cached(cid));
+    }
+    for cid in &pinned_cids {
+        assert!(lc.is_chunk_cached(cid));
+    }
+
+    // SpaceManager byte counters must strictly match `local.db`.
+    let (db_unpinned, db_pinned, db_dirty) = lc.local_chunk_byte_totals().unwrap();
+    assert_eq!(sm.clean_unpinned_bytes(), db_unpinned);
+    assert_eq!(sm.clean_pinned_bytes(), db_pinned);
+    assert_eq!(sm.dirty_bytes(), db_dirty);
+    assert_eq!(db_unpinned, ((open_cids.len() + 40) * CHUNK_LEN) as u64);
+
+    // Dropping open guards allows remaining unpinned chunks to evict cleanly in batches.
+    drop(open_guards);
+    let rest = evictor.evict_to_target(0).unwrap();
+    assert_eq!(rest.chunks_evicted, open_cids.len() + 40);
+    assert_eq!(sm.clean_unpinned_bytes(), 0);
+    assert_eq!(
+        sm.clean_pinned_bytes(),
+        (pinned_cids.len() * CHUNK_LEN) as u64
+    );
+}
+
+#[test]
+fn dirty_overwrite_bypasses_space_reservation_at_budget_limit() {
+    let cache_max = 16 * 1024u64;
+    let env = setup_runtime_env(
+        40_000 * SEC_NS,
+        BackendProfile::S3,
+        SpaceManagerConfig {
+            cache_max_bytes: cache_max,
+            host_free_floor_bytes: 0,
+            host_free_bytes_override: Some(Arc::new(|| PLENTY_HOST_FREE_BYTES)),
+        },
+    );
+    let sm = env.vfs.space_manager().unwrap();
+
+    // 1. Fill the entire 16 KiB dirty budget with one staged file (`dirty_bytes == cache_max`).
+    let (_attr, open) = env
+        .vfs
+        .create(
+            ROOT_INODE,
+            b"overwrite_fastpath.bin",
+            0o644,
+            OpenFlags(OpenFlags::READ.0 | OpenFlags::WRITE.0),
+            PrincipalId { uid: 0, gid: 0 },
+        )
+        .unwrap();
+    let initial = vec![0xAAu8; cache_max as usize];
+    assert_eq!(
+        env.vfs.write(open.fh, 0, &initial).unwrap() as u64,
+        cache_max
+    );
+    assert_eq!(sm.dirty_bytes(), cache_max);
+
+    // 2. Appending new uncovered bytes MUST fail with ENOSPC (budget full, nothing evictable).
+    let err = env
+        .vfs
+        .write(open.fh, cache_max, &[0xBBu8; 4096])
+        .unwrap_err();
+    assert!(
+        matches!(err, VfsError::NoSpace),
+        "expected NoSpace, got {err:?}"
+    );
+
+    // 3. Pure overwrite of an already-dirty range (`uncovered == 0`) MUST bypass SpaceManager
+    //    admission/reservation completely and succeed even at the dirty budget cap.
+    let patch = vec![0xCCu8; 4096];
+    assert_eq!(env.vfs.write(open.fh, 4096, &patch).unwrap(), 4096);
+    assert_eq!(sm.dirty_bytes(), cache_max);
+
+    // Verify overwritten bytes are readable and intact.
+    let read_back = env.vfs.read(open.fh, 4096, 4096).unwrap();
+    assert_eq!(read_back, patch);
+
+    env.vfs.release(open.fh).unwrap();
+}

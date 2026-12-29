@@ -832,7 +832,6 @@ impl StagedFile {
 
     /// Exact number of bytes in `[offset, end)` not yet covered by `dirty_ranges`.
     #[inline]
-    #[allow(dead_code)] // Shared seam for SpaceManager overwrite fast-path (#96).
     pub(crate) fn uncovered_bytes(&self, offset: u64, end: u64) -> u64 {
         uncovered_dirty_bytes(&self.dirty_ranges, offset, end)
     }
