@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use argon2::{Algorithm, Argon2, Params, Version};
 use serde::{Deserialize, Serialize};
@@ -29,6 +29,10 @@ const SECRETS_FILE_AAD_PREFIX: &[u8] = b"bottomless-secrets-v1\0";
 pub const ARGON2_M_COST_KIB: u32 = 65_536;
 pub const ARGON2_T_COST: u32 = 3;
 pub const ARGON2_P_COST: u32 = 4;
+
+/// Bounded per-instance KEK cache capacity. Sized so both the primary keyfile salt and
+/// companion `.secrets` salt (plus recent rotations) stay resident without thrashing.
+const KEK_CACHE_CAPACITY: usize = 8;
 
 /// Errors returned by [`KeyStore`] implementations.
 #[derive(Debug, Error)]
@@ -173,6 +177,71 @@ struct Argon2ParamsJson {
     p_cost: u32,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct KekCacheKey {
+    algorithm: Algorithm,
+    version: Version,
+    m_cost_kib: u32,
+    t_cost: u32,
+    p_cost: u32,
+    salt: Vec<u8>,
+}
+
+/// Heap-pinned, zeroized Argon2id KEK handle shared across cache hits without copying key bytes.
+type CachedKek = Arc<Zeroizing<[u8; 32]>>;
+
+/// Bounded LRU cache of heap-pinned, zeroized Argon2id KEKs keyed by `(algorithm, version, params, salt)`.
+struct KekCache {
+    entries: Mutex<Vec<(KekCacheKey, CachedKek)>>,
+}
+
+impl KekCache {
+    fn new() -> Self {
+        Self {
+            entries: Mutex::new(Vec::with_capacity(KEK_CACHE_CAPACITY)),
+        }
+    }
+
+    fn get(&self, key: &KekCacheKey) -> Option<CachedKek> {
+        let mut entries = self
+            .entries
+            .lock()
+            .expect("KeyfileKeyStore KEK cache mutex poisoned");
+        let idx = entries.iter().position(|(k, _)| k == key)?;
+        let last = entries.len() - 1;
+        if idx != last {
+            let entry = entries.remove(idx);
+            entries.push(entry);
+        }
+        Some(Arc::clone(&entries[last].1))
+    }
+
+    fn insert(&self, key: KekCacheKey, kek: CachedKek) {
+        let mut entries = self
+            .entries
+            .lock()
+            .expect("KeyfileKeyStore KEK cache mutex poisoned");
+        if let Some(idx) = entries.iter().position(|(k, _)| k == &key) {
+            entries.remove(idx);
+        } else if entries.len() >= KEK_CACHE_CAPACITY {
+            // Dropping the evicted `Arc<Zeroizing<[u8; 32]>>` zeroes the single heap-pinned
+            // allocation in place once no readers hold a reference.
+            entries.remove(0);
+        }
+        entries.push((key, kek));
+    }
+}
+
+impl Zeroize for KekCache {
+    fn zeroize(&mut self) {
+        let entries = self
+            .entries
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        entries.clear();
+    }
+}
+
 /// Passphrase-protected JSON keyfile encrypted with Argon2id (`m=64 MiB, t=3, p=4`)
 /// + XChaCha20-Poly1305 (`0600`).
 #[derive(Zeroize, ZeroizeOnDrop)]
@@ -180,6 +249,7 @@ pub struct KeyfileKeyStore {
     #[zeroize(skip)]
     path: PathBuf,
     passphrase: String,
+    kek_cache: KekCache,
     #[zeroize(skip)]
     secrets_lock: Mutex<()>,
 }
@@ -190,24 +260,54 @@ impl KeyfileKeyStore {
         Self {
             path,
             passphrase: passphrase.into(),
+            kek_cache: KekCache::new(),
             secrets_lock: Mutex::new(()),
         }
     }
 
     fn derive_kek(
-        passphrase: &str,
+        &self,
         salt: &[u8],
         m_cost_kib: u32,
         t_cost: u32,
         p_cost: u32,
-    ) -> Result<[u8; 32], KeyStoreError> {
+    ) -> Result<CachedKek, KeyStoreError> {
         let params = Params::new(m_cost_kib, t_cost, p_cost, Some(32))
             .map_err(|e| KeyStoreError::Keyfile(format!("invalid Argon2id params: {e}")))?;
         let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
-        let mut kek = [0u8; 32];
+        let mut kek = Arc::new(Zeroizing::new([0u8; 32]));
         argon2
-            .hash_password_into(passphrase.as_bytes(), salt, &mut kek)
+            .hash_password_into(
+                self.passphrase.as_bytes(),
+                salt,
+                Arc::get_mut(&mut kek)
+                    .expect("freshly allocated KEK Arc is unique")
+                    .as_mut(),
+            )
             .map_err(|e| KeyStoreError::Keyfile(format!("Argon2id derivation failed: {e}")))?;
+        Ok(kek)
+    }
+
+    fn derive_or_cached_kek(
+        &self,
+        salt: &[u8],
+        m_cost_kib: u32,
+        t_cost: u32,
+        p_cost: u32,
+    ) -> Result<CachedKek, KeyStoreError> {
+        let cache_key = KekCacheKey {
+            algorithm: Algorithm::Argon2id,
+            version: Version::V0x13,
+            m_cost_kib,
+            t_cost,
+            p_cost,
+            salt: salt.to_vec(),
+        };
+        if let Some(cached) = self.kek_cache.get(&cache_key) {
+            return Ok(cached);
+        }
+        let kek = self.derive_kek(salt, m_cost_kib, t_cost, p_cost)?;
+        self.kek_cache.insert(cache_key, Arc::clone(&kek));
         Ok(kek)
     }
 
@@ -282,13 +382,12 @@ impl KeyfileKeyStore {
         let ciphertext =
             hex::decode(&file.ciphertext_hex).map_err(|e| KeyStoreError::Keyfile(e.to_string()))?;
 
-        let kek = Zeroizing::new(Self::derive_kek(
-            &self.passphrase,
+        let kek = self.derive_or_cached_kek(
             &salt,
             file.kdf.m_cost_kib,
             file.kdf.t_cost,
             file.kdf.p_cost,
-        )?);
+        )?;
         let aad = Self::secrets_aad_for(
             file.version,
             file.kdf.m_cost_kib,
@@ -320,13 +419,7 @@ impl KeyfileKeyStore {
         let mut salt = [0u8; 16];
         fill_os_random(&mut salt);
 
-        let kek = Zeroizing::new(Self::derive_kek(
-            &self.passphrase,
-            &salt,
-            ARGON2_M_COST_KIB,
-            ARGON2_T_COST,
-            ARGON2_P_COST,
-        )?);
+        let kek = self.derive_kek(&salt, ARGON2_M_COST_KIB, ARGON2_T_COST, ARGON2_P_COST)?;
         let aad = Self::secrets_aad_for(
             SECRETS_FILE_FORMAT_VERSION,
             ARGON2_M_COST_KIB,
@@ -364,6 +457,17 @@ impl KeyfileKeyStore {
             let _ = fs::remove_file(&tmp_path);
             return Err(err.into());
         }
+        self.kek_cache.insert(
+            KekCacheKey {
+                algorithm: Algorithm::Argon2id,
+                version: Version::V0x13,
+                m_cost_kib: ARGON2_M_COST_KIB,
+                t_cost: ARGON2_T_COST,
+                p_cost: ARGON2_P_COST,
+                salt: salt.to_vec(),
+            },
+            kek,
+        );
         Ok(())
     }
 }
@@ -380,13 +484,7 @@ impl KeyStore for KeyfileKeyStore {
         let mut salt = [0u8; 16];
         fill_os_random(&mut salt);
 
-        let mut kek = Self::derive_kek(
-            &self.passphrase,
-            &salt,
-            ARGON2_M_COST_KIB,
-            ARGON2_T_COST,
-            ARGON2_P_COST,
-        )?;
+        let kek = self.derive_kek(&salt, ARGON2_M_COST_KIB, ARGON2_T_COST, ARGON2_P_COST)?;
         let aad = Self::aad_for(
             KEYFILE_FORMAT_VERSION,
             volume_id,
@@ -395,9 +493,7 @@ impl KeyStore for KeyfileKeyStore {
             ARGON2_P_COST,
             &salt,
         );
-        let ct = encrypt_aead(&kek, &aad, key.as_bytes());
-        kek.zeroize();
-        let ciphertext = ct?;
+        let ciphertext = encrypt_aead(&kek, &aad, key.as_bytes())?;
 
         let payload = EncryptedKeyfile {
             version: KEYFILE_FORMAT_VERSION,
@@ -424,6 +520,17 @@ impl KeyStore for KeyfileKeyStore {
             let _ = fs::remove_file(&tmp_path);
             return Err(err.into());
         }
+        self.kek_cache.insert(
+            KekCacheKey {
+                algorithm: Algorithm::Argon2id,
+                version: Version::V0x13,
+                m_cost_kib: ARGON2_M_COST_KIB,
+                t_cost: ARGON2_T_COST,
+                p_cost: ARGON2_P_COST,
+                salt: salt.to_vec(),
+            },
+            kek,
+        );
         Ok(())
     }
 
@@ -459,8 +566,7 @@ impl KeyStore for KeyfileKeyStore {
         let ciphertext =
             hex::decode(&file.ciphertext_hex).map_err(|e| KeyStoreError::Keyfile(e.to_string()))?;
 
-        let mut kek = Self::derive_kek(
-            &self.passphrase,
+        let kek = self.derive_or_cached_kek(
             &salt,
             file.kdf.m_cost_kib,
             file.kdf.t_cost,
@@ -474,20 +580,16 @@ impl KeyStore for KeyfileKeyStore {
             file.kdf.p_cost,
             &salt,
         );
-        let pt = decrypt_aead(&kek, &aad, &ciphertext);
-        kek.zeroize();
-        let mut plaintext = pt?;
+        let plaintext = Zeroizing::new(decrypt_aead(&kek, &aad, &ciphertext)?);
 
         if plaintext.len() != 32 {
-            plaintext.zeroize();
             return Err(KeyStoreError::Keyfile(
                 "decrypted key material has invalid length".into(),
             ));
         }
-        let mut key_bytes = [0u8; 32];
+        let mut key_bytes = Zeroizing::new([0u8; 32]);
         key_bytes.copy_from_slice(&plaintext);
-        plaintext.zeroize();
-        Ok(MasterKey::from_bytes(key_bytes))
+        Ok(MasterKey::from_bytes(*key_bytes))
     }
 
     fn delete_master_key(&self, _volume_id: &VolumeId) -> Result<(), KeyStoreError> {

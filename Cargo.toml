@@ -37,6 +37,7 @@ icu_casemap = "2.4"
 keyring = { version = "4.2", default-features = false, features = ["v1"] }
 libc = "0.2"
 lru = "0.19"
+mimalloc = { version = "3.7", default-features = false }
 opendal = { version = "0.60.0", default-features = false, features = ["services-fs", "services-memory", "services-s3", "services-gdrive", "http-transport-reqwest", "executors-tokio", "reqsign-rustcrypto"] }
 opendal-http-transport-reqwest = "0.60.0"
 parking_lot = "0.13"

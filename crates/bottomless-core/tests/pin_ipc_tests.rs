@@ -791,3 +791,76 @@ async fn ipc_status_reports_live_volume_metrics_across_remote_cache_and_ipc() {
 
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn ipc_status_reports_live_local_state_lease_parity() {
+    let dir = tempdir().unwrap();
+    let (vfs, _remote, clock) = setup_volume(dir.path(), SpaceManagerConfig::default());
+
+    let local_db_path = dir.path().join("local.db");
+    let expected_initial = bottomless_core::lease::read_local_lease_state(&local_db_path).unwrap();
+
+    let sock_dir = tempdir().unwrap();
+    let sock_path = sock_dir.path().join("status-reuse.sock");
+    let handler = Arc::new(VolumeIpcHandler::new(
+        "status-reuse-vol",
+        None,
+        false,
+        vfs.clone(),
+        vfs.pin_propagator(),
+        None,
+        None,
+        None,
+    ));
+    let server = IpcServer::bind(&sock_path, handler).unwrap();
+    let client = IpcClient::new(&sock_path);
+
+    // 1. Initial Status matches local.db and LocalCache::read_local_lease_state exactly.
+    let data = client.request(&IpcRequest::Status, |_| {}).await.unwrap();
+    let report: StatusReport = serde_json::from_value(data).unwrap();
+    let from_cache = vfs.local_cache().read_local_lease_state().unwrap();
+    assert_eq!(from_cache, expected_initial);
+    assert_eq!(report.lease.epoch, expected_initial.lease_epoch);
+    assert_eq!(
+        report.lease.holder_id,
+        expected_initial.lease_holder_id.to_string()
+    );
+    assert_eq!(
+        report.lease.verified_at_ns,
+        expected_initial.lease_verified_at_ns
+    );
+    assert_eq!(report.lease.fenced, expected_initial.lease_fenced);
+
+    // 2. Update local_state in local.db and verify Status observes the updated WAL state
+    //    through LocalCache's persistent `local_state_db` handle.
+    let updated_verified_ns = clock.now_ns() + 42_000_000_000;
+    {
+        let conn = bottomless_core::db::open_local_db(&local_db_path).unwrap();
+        conn.execute(
+            "UPDATE local_state
+             SET lease_epoch = 7, lease_verified_at_ns = ?1, lease_fenced = 1
+             WHERE id = 1",
+            [updated_verified_ns],
+        )
+        .unwrap();
+    }
+
+    let expected_updated = bottomless_core::lease::read_local_lease_state(&local_db_path).unwrap();
+    let updated: StatusReport =
+        serde_json::from_value(client.request(&IpcRequest::Status, |_| {}).await.unwrap()).unwrap();
+    assert_eq!(updated.lease.epoch, expected_updated.lease_epoch);
+    assert_eq!(updated.lease.epoch, 7);
+    assert_eq!(
+        updated.lease.holder_id,
+        expected_updated.lease_holder_id.to_string()
+    );
+    assert_eq!(
+        updated.lease.verified_at_ns,
+        expected_updated.lease_verified_at_ns
+    );
+    assert_eq!(updated.lease.verified_at_ns, updated_verified_ns);
+    assert_eq!(updated.lease.fenced, expected_updated.lease_fenced);
+    assert!(updated.lease.fenced);
+
+    server.shutdown().await;
+}
