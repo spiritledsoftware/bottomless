@@ -229,6 +229,14 @@ impl ChunkDataCache {
         hit
     }
 
+    /// Peek an already-cached `Chunk` payload without promoting LRU recency, evicting entries,
+    /// or mutating foreground RAM-cache hit/miss metrics (used by background `Pack` GC reads).
+    #[inline]
+    fn peek_without_promote(&self, chunk_id: &ChunkId) -> Option<Arc<[u8]>> {
+        let shard = &self.shards[Self::shard_index(chunk_id)];
+        shard.read().cache.peek(chunk_id).cloned()
+    }
+
     fn put_if_gen(&self, chunk_id: ChunkId, data: Arc<[u8]>, expected_gen: Option<u64>) {
         self.put_inner(chunk_id, data.len(), expected_gen, true, || data);
     }
@@ -1732,33 +1740,39 @@ impl LocalCache {
             };
             (guard, seen_gen, file)
         };
-        let len = file
-            .metadata()
-            .map_err(|e| VfsError::Io(format!("stat chunk {} failed: {e}", chunk_id.to_hex())))?
-            .len() as usize;
-        let mut buf = vec![0u8; len];
-        let mut filled = 0usize;
-        while filled < len {
-            match file.read_at(&mut buf[filled..], filled as u64) {
-                Ok(0) => {
-                    return Err(VfsError::Io(format!(
-                        "unexpected EOF reading chunk {} at offset {filled}",
-                        chunk_id.to_hex()
-                    )));
-                }
-                Ok(n) => filled += n,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => {
-                    return Err(VfsError::Io(format!(
-                        "pread chunk {} failed: {e}",
-                        chunk_id.to_hex()
-                    )));
-                }
-            }
-        }
+        let buf = read_chunk_file_to_vec(chunk_id, &file)?;
         drop(file);
         self.data_cache
             .put_if_gen(*chunk_id, Arc::from(buf.as_slice()), Some(seen_gen));
+        Ok(Some(buf))
+    }
+
+    /// Read the full contents of a cached `Chunk` for background `Pack` GC repacking WITHOUT
+    /// inserting disk reads into the hot RAM `Chunk` cache, WITHOUT promoting RAM-cache LRU
+    /// recency, WITHOUT inserting into `ChunkFdCache`, and WITHOUT bumping `last_access_ns`.
+    ///
+    /// Acquires a single narrow striped `open_chunk_refs` read guard across disk I/O (`ADR-0008`),
+    /// returning `Ok(None)` if the `Chunk` file is absent or was unlinked concurrently.
+    pub fn read_chunk_all_bypass_ram_cache(
+        &self,
+        chunk_id: &ChunkId,
+    ) -> Result<Option<Vec<u8>>, VfsError> {
+        if let Some(cached) = self.data_cache.peek_without_promote(chunk_id) {
+            return Ok(Some(cached.as_ref().to_vec()));
+        }
+        let _read_guard = self.acquire_chunk_read_guard(*chunk_id);
+        let path = self.chunk_path(chunk_id);
+        let file = match File::open(&path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(VfsError::Io(format!(
+                    "open chunk {} failed: {e}",
+                    chunk_id.to_hex()
+                )));
+            }
+        };
+        let buf = read_chunk_file_to_vec(chunk_id, &file)?;
         Ok(Some(buf))
     }
 
@@ -3168,6 +3182,36 @@ pub(crate) fn pread_exact_into_read_buf(
         filled += n;
     }
     Ok(())
+}
+
+/// Read the entire contents of an already-opened `Chunk` file via positional `pread` without
+/// mutating file offsets.
+fn read_chunk_file_to_vec(chunk_id: &ChunkId, file: &File) -> Result<Vec<u8>, VfsError> {
+    let len = file
+        .metadata()
+        .map_err(|e| VfsError::Io(format!("stat chunk {} failed: {e}", chunk_id.to_hex())))?
+        .len() as usize;
+    let mut buf = vec![0u8; len];
+    let mut filled = 0usize;
+    while filled < len {
+        match file.read_at(&mut buf[filled..], filled as u64) {
+            Ok(0) => {
+                return Err(VfsError::Io(format!(
+                    "unexpected EOF reading chunk {} at offset {filled}",
+                    chunk_id.to_hex()
+                )));
+            }
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                return Err(VfsError::Io(format!(
+                    "pread chunk {} failed: {e}",
+                    chunk_id.to_hex()
+                )));
+            }
+        }
+    }
+    Ok(buf)
 }
 
 #[cfg(test)]

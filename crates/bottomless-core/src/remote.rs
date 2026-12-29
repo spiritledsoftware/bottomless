@@ -536,6 +536,7 @@ struct PriorityScheduler {
     recovery_rate_per_sec: f64,
     state: Mutex<SchedulerState>,
     wake: Notify,
+    bg_enqueued: Notify,
 }
 
 impl PriorityScheduler {
@@ -561,7 +562,12 @@ impl PriorityScheduler {
                 drainer_running: false,
             }),
             wake: Notify::new(),
+            bg_enqueued: Notify::new(),
         })
+    }
+
+    fn bg_waiter_count(&self) -> usize {
+        self.state.lock().bg_waiters.len()
     }
 
     fn required_tokens(&self, cost: f64) -> f64 {
@@ -676,7 +682,7 @@ impl PriorityScheduler {
     async fn acquire(self: &Arc<Self>, lane: RemoteLane, cost: u32) {
         let cost_f = f64::from(cost.max(1));
         let required = self.required_tokens(cost_f);
-        let (rx, should_wake) = {
+        let (rx, should_wake, pushed_bg) = {
             let mut st = self.state.lock();
             let now = Instant::now();
             self.refill_locked(&mut st, now);
@@ -701,10 +707,16 @@ impl PriorityScheduler {
             let fg_was_empty = st.fg_waiters.is_empty();
             let (tx, rx) = oneshot::channel();
             let waiter = Waiter { cost: cost_f, tx };
-            match lane {
-                RemoteLane::Foreground => st.fg_waiters.push_back(waiter),
-                RemoteLane::Background => st.bg_waiters.push_back(waiter),
-            }
+            let pushed_bg = match lane {
+                RemoteLane::Foreground => {
+                    st.fg_waiters.push_back(waiter);
+                    false
+                }
+                RemoteLane::Background => {
+                    st.bg_waiters.push_back(waiter);
+                    true
+                }
+            };
 
             let wake = st.drainer_running && lane == RemoteLane::Foreground && fg_was_empty;
             if !st.drainer_running {
@@ -714,9 +726,12 @@ impl PriorityScheduler {
                     sched.drain_loop().await;
                 });
             }
-            (rx, wake)
+            (rx, wake, pushed_bg)
         };
 
+        if pushed_bg {
+            self.bg_enqueued.notify_waiters();
+        }
         if should_wake {
             self.wake.notify_one();
         }
@@ -2530,6 +2545,45 @@ pub type RangeTamperHook = Arc<dyn Fn(&str, Range<u64>, &mut Vec<u8>) + Send + S
 /// Optional fault-injection callback invoked before `get_range` in [`FaultInjectingRemoteStore`].
 pub type RangeFaultHook = Arc<dyn Fn(&str, Range<u64>) -> Option<RemoteError> + Send + Sync>;
 
+/// Optional async callback invoked before `get_range` in [`FaultInjectingRemoteStore`]
+/// (e.g., for deterministic background release gates in concurrency tests).
+pub type RangeAsyncHook = Arc<
+    dyn Fn(&str, Range<u64>, RemoteLane) -> futures::future::BoxFuture<'static, ()> + Send + Sync,
+>;
+
+/// Recorded remote operation and its active [`RemoteLane`] captured by [`FaultInjectingRemoteStore`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedRemoteOp {
+    pub op: &'static str,
+    pub path: String,
+    pub lane: RemoteLane,
+}
+
+/// Shared log of `(path, lane)` entries recorded immediately after [`PriorityHttpTransport`]
+/// token acquisition in [`FaultInjectingRemoteStore::set_get_range_priority_limiter`].
+pub type PriorityDispatchLog = Arc<Mutex<Vec<(String, RemoteLane)>>>;
+
+#[derive(Clone)]
+struct DispatchRecordingTransport {
+    dispatched: PriorityDispatchLog,
+}
+
+impl HttpTransport for DispatchRecordingTransport {
+    async fn fetch(&self, req: Request<Buffer>) -> opendal::Result<Response<HttpBody>> {
+        let lane = current_remote_lane(req.method());
+        let path = req.uri().path().trim_start_matches('/').to_string();
+        self.dispatched.lock().push((path, lane));
+        let body = HttpBody::new(
+            futures::stream::iter(std::iter::once(Ok(Buffer::new()))),
+            Some(0),
+        );
+        Ok(Response::builder()
+            .status(StatusCode::OK)
+            .body(body)
+            .unwrap())
+    }
+}
+
 /// Snapshot of operation counts recorded by [`FaultInjectingRemoteStore`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct RemoteCallCounts {
@@ -2543,8 +2597,9 @@ pub struct RemoteCallCounts {
     pub delete: u64,
 }
 
-/// Reusable [`RemoteStore`] wrapper that records call counts and PUT payloads and supports
-/// programmable fault injection and Range-GET tampering for deterministic tests.
+/// Reusable [`RemoteStore`] wrapper that records call counts, active [`RemoteLane`]s, and PUT
+/// payloads and supports programmable fault injection, deterministic async gates,
+/// [`PriorityHttpTransport`] pacing, and Range-GET tampering for tests.
 pub struct FaultInjectingRemoteStore {
     inner: Arc<dyn RemoteStore>,
     profile_override: Mutex<Option<BackendProfile>>,
@@ -2556,6 +2611,8 @@ pub struct FaultInjectingRemoteStore {
     exists_calls: AtomicU64,
     list_calls: AtomicU64,
     delete_calls: AtomicU64,
+    record_ops: AtomicBool,
+    recorded_ops: Mutex<Vec<RecordedRemoteOp>>,
     recorded_puts: Mutex<Vec<(String, Vec<u8>)>>,
     fail_puts_remaining: AtomicUsize,
     fail_after_puts_remaining: AtomicUsize,
@@ -2564,6 +2621,10 @@ pub struct FaultInjectingRemoteStore {
     range_fault_hook: Mutex<Option<RangeFaultHook>>,
     range_fault_queue: Mutex<VecDeque<RemoteError>>,
     range_get_delay: Mutex<Option<Duration>>,
+    range_async_hook: Mutex<Option<RangeAsyncHook>>,
+    range_priority_limiter: Mutex<Option<Arc<PriorityHttpTransport>>>,
+    active_bg_get_range: AtomicUsize,
+    peak_bg_get_range: AtomicUsize,
 }
 
 impl fmt::Debug for FaultInjectingRemoteStore {
@@ -2587,6 +2648,8 @@ impl FaultInjectingRemoteStore {
             exists_calls: AtomicU64::new(0),
             list_calls: AtomicU64::new(0),
             delete_calls: AtomicU64::new(0),
+            record_ops: AtomicBool::new(false),
+            recorded_ops: Mutex::new(Vec::new()),
             recorded_puts: Mutex::new(Vec::new()),
             fail_puts_remaining: AtomicUsize::new(0),
             fail_after_puts_remaining: AtomicUsize::new(0),
@@ -2595,6 +2658,10 @@ impl FaultInjectingRemoteStore {
             range_fault_hook: Mutex::new(None),
             range_fault_queue: Mutex::new(VecDeque::new()),
             range_get_delay: Mutex::new(None),
+            range_async_hook: Mutex::new(None),
+            range_priority_limiter: Mutex::new(None),
+            active_bg_get_range: AtomicUsize::new(0),
+            peak_bg_get_range: AtomicUsize::new(0),
         }
     }
 
@@ -2679,6 +2746,86 @@ impl FaultInjectingRemoteStore {
         *self.range_get_delay.lock() = delay;
     }
 
+    /// Enable or disable recording `(op, path, lane)` on remote operations.
+    pub fn enable_op_recording(&self, enabled: bool) {
+        self.record_ops.store(enabled, Ordering::Release);
+    }
+
+    /// Return all recorded `(op, path, lane)` entries since the last clear.
+    pub fn recorded_ops(&self) -> Vec<RecordedRemoteOp> {
+        self.recorded_ops.lock().clone()
+    }
+
+    /// Clear recorded `(op, path, lane)` entries.
+    pub fn clear_recorded_ops(&self) {
+        self.recorded_ops.lock().clear();
+    }
+
+    /// Install or clear an async callback invoked before `get_range` executes.
+    pub fn set_get_range_async_hook(&self, hook: Option<RangeAsyncHook>) {
+        *self.range_async_hook.lock() = hook;
+    }
+
+    /// Pace `get_range` calls through a real [`PriorityHttpTransport`] configured with `config`,
+    /// returning a shared dispatch log `(path, lane)` recorded immediately after token acquisition.
+    pub fn set_get_range_priority_limiter(
+        &self,
+        config: Option<PriorityLimiterConfig>,
+    ) -> Option<PriorityDispatchLog> {
+        match config {
+            Some(cfg) => {
+                let dispatched = Arc::new(Mutex::new(Vec::new()));
+                let transport = Arc::new(PriorityHttpTransport::new(
+                    HttpTransporter::new(DispatchRecordingTransport {
+                        dispatched: dispatched.clone(),
+                    }),
+                    cfg,
+                ));
+                *self.range_priority_limiter.lock() = Some(transport);
+                Some(dispatched)
+            }
+            None => {
+                *self.range_priority_limiter.lock() = None;
+                None
+            }
+        }
+    }
+
+    /// Deterministically wait until at least `min_waiters` background requests are queued inside
+    /// the active [`PriorityHttpTransport`] attached via [`Self::set_get_range_priority_limiter`].
+    pub async fn wait_for_bg_limiter_waiters(&self, min_waiters: usize) {
+        let Some(limiter) = self.range_priority_limiter.lock().clone() else {
+            return;
+        };
+        loop {
+            let notified = limiter.scheduler.bg_enqueued.notified();
+            if limiter.scheduler.bg_waiter_count() >= min_waiters {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    /// Current number of active `RemoteLane::Background` `get_range` calls in flight.
+    pub fn active_bg_get_range(&self) -> usize {
+        self.active_bg_get_range.load(Ordering::SeqCst)
+    }
+
+    /// Peak concurrent `RemoteLane::Background` `get_range` calls observed since last reset.
+    pub fn peak_bg_get_range(&self) -> usize {
+        self.peak_bg_get_range.load(Ordering::SeqCst)
+    }
+
+    fn maybe_record_op(&self, op: &'static str, path: &str, method: &Method) {
+        if self.record_ops.load(Ordering::Acquire) {
+            self.recorded_ops.lock().push(RecordedRemoteOp {
+                op,
+                path: path.to_string(),
+                lane: current_remote_lane(method),
+            });
+        }
+    }
+
     /// Reset all recorded operation counters to zero.
     pub fn reset_counts(&self) {
         self.create_dir_calls.store(0, Ordering::SeqCst);
@@ -2689,6 +2836,7 @@ impl FaultInjectingRemoteStore {
         self.exists_calls.store(0, Ordering::SeqCst);
         self.list_calls.store(0, Ordering::SeqCst);
         self.delete_calls.store(0, Ordering::SeqCst);
+        self.peak_bg_get_range.store(0, Ordering::SeqCst);
     }
 
     fn take_fault(counter: &AtomicUsize) -> bool {
@@ -2723,6 +2871,7 @@ impl RemoteStore for FaultInjectingRemoteStore {
 
     async fn put(&self, path: &str, data: Vec<u8>) -> Result<(), RemoteError> {
         self.put_calls.fetch_add(1, Ordering::SeqCst);
+        self.maybe_record_op("put", path, &Method::PUT);
         self.recorded_puts
             .lock()
             .push((path.to_string(), data.clone()));
@@ -2754,11 +2903,42 @@ impl RemoteStore for FaultInjectingRemoteStore {
 
     async fn get(&self, path: &str) -> Result<Vec<u8>, RemoteError> {
         self.get_calls.fetch_add(1, Ordering::SeqCst);
+        self.maybe_record_op("get", path, &Method::GET);
         self.inner.get(path).await
     }
 
     async fn get_range(&self, path: &str, range: Range<u64>) -> Result<Vec<u8>, RemoteError> {
         self.get_range_calls.fetch_add(1, Ordering::SeqCst);
+        let lane = current_remote_lane(&Method::GET);
+        self.maybe_record_op("get_range", path, &Method::GET);
+
+        struct ActiveBgGuard<'a>(&'a AtomicUsize);
+        impl Drop for ActiveBgGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        let _bg_guard = if lane == RemoteLane::Background {
+            let prev = self.active_bg_get_range.fetch_add(1, Ordering::SeqCst);
+            self.peak_bg_get_range.fetch_max(prev + 1, Ordering::SeqCst);
+            Some(ActiveBgGuard(&self.active_bg_get_range))
+        } else {
+            None
+        };
+
+        let async_hook = self.range_async_hook.lock().clone();
+        if let Some(hook) = async_hook {
+            hook(path, range.clone(), lane).await;
+        }
+        let limiter = self.range_priority_limiter.lock().clone();
+        if let Some(transport) = limiter {
+            let req = Request::builder()
+                .method(Method::GET)
+                .uri(format!("https://fault-injecting.local/{path}"))
+                .body(Buffer::new())
+                .map_err(|e| RemoteError::Backend(format!("build pacing req failed: {e}")))?;
+            transport.fetch(req).await.map_err(RemoteError::from)?;
+        }
         let delay = *self.range_get_delay.lock();
         if let Some(d) = delay
             && !d.is_zero()
@@ -2789,11 +2969,13 @@ impl RemoteStore for FaultInjectingRemoteStore {
 
     async fn list(&self, prefix: &str) -> Result<Vec<String>, RemoteError> {
         self.list_calls.fetch_add(1, Ordering::SeqCst);
+        self.maybe_record_op("list", prefix, &Method::GET);
         self.inner.list(prefix).await
     }
 
     async fn delete(&self, path: &str) -> Result<(), RemoteError> {
         self.delete_calls.fetch_add(1, Ordering::SeqCst);
+        self.maybe_record_op("delete", path, &Method::DELETE);
         self.inner.delete(path).await
     }
 }

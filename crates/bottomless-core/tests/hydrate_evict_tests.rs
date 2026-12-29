@@ -2111,3 +2111,252 @@ fn dirty_overwrite_bypasses_space_reservation_at_budget_limit() {
 
     env.vfs.release(open.fh).unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn prefetch_uses_background_lane_respects_budget_and_yields_to_foreground() {
+    use std::sync::atomic::AtomicUsize;
+
+    use bottomless_core::remote::{PriorityLimiterConfig, QuotaCostModel, RemoteLane};
+    use tokio::sync::{Notify, watch};
+
+    // `max_hydrates = 8` -> prefetch cap = `max(2, 8 / 4) = 2`.
+    let profile = BackendProfile {
+        max_hydrates: 8,
+        ..BackendProfile::S3
+    };
+    let env = setup_runtime_env(
+        50_000 * SEC_NS,
+        profile,
+        default_space_config(64 * 1024 * 1024),
+    );
+    let remote = &env.remote;
+    let vfs = &env.vfs;
+
+    // Write 6 single-Chunk files into 6 distinct Packs so prefetch produces 6 independent runs.
+    let mut payloads = Vec::new();
+    let mut inodes = Vec::new();
+    let mut cids = Vec::new();
+    let mut pack_paths = Vec::new();
+    for idx in 0..6u64 {
+        let data = deterministic_bytes(900 + idx, 96 * 1024);
+        let name = format!("pf_{idx}.bin");
+        let ino = write_and_seal(vfs, name.as_bytes(), &data);
+        env.packer.flush().await.unwrap();
+        let cid = vfs.meta_store().read_extents(ino).unwrap()[0]
+            .chunk_id
+            .unwrap();
+        let loc = vfs.meta_store().get_chunk_location(&cid).unwrap().unwrap();
+        let path = bottomless_core::bpack::pack_remote_path(loc.created_epoch, loc.pack_id);
+        payloads.push(data);
+        inodes.push(ino);
+        cids.push(cid);
+        pack_paths.push(path);
+    }
+
+    let evictor = vfs.evictor().unwrap();
+    let hydrator = vfs.hydrator().unwrap();
+
+    // --- Part 1: Deterministic release gate proving prefetch cap (`<= 2`), Background lane,
+    //             zero foreground starvation behind `prefetch_sem`, and unified singleflight ---
+    let _ = evictor.evict_to_target(0).unwrap();
+    for cid in &cids {
+        assert!(!vfs.local_cache().is_chunk_cached(cid));
+    }
+
+    remote.enable_op_recording(true);
+    remote.clear_recorded_ops();
+    remote.reset_counts();
+
+    let (release_tx, release_rx) = watch::channel(false);
+    let bg_entered = Arc::new(AtomicUsize::new(0));
+    let bg_notify = Arc::new(Notify::new());
+    {
+        let bg_entered = bg_entered.clone();
+        let bg_notify = bg_notify.clone();
+        remote.set_get_range_async_hook(Some(Arc::new(move |_path, _range, lane| {
+            let bg_entered = bg_entered.clone();
+            let bg_notify = bg_notify.clone();
+            let mut rx = release_rx.clone();
+            Box::pin(async move {
+                if lane == RemoteLane::Background {
+                    bg_entered.fetch_add(1, Ordering::SeqCst);
+                    bg_notify.notify_waiters();
+                    while !*rx.borrow() {
+                        if rx.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            })
+        })));
+    }
+
+    let submitted = hydrator.spawn_coalesced_prefetch(cids.clone());
+    assert_eq!(submitted, 6);
+
+    // Deterministically wait until the first 2 background prefetch runs are held at the gate.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while bg_entered.load(Ordering::SeqCst) < 2 {
+        let notified = bg_notify.notified();
+        if bg_entered.load(Ordering::SeqCst) >= 2 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for 2 active prefetch runs"
+        );
+        tokio::select! {
+            _ = notified => {}
+            _ = tokio::time::sleep(Duration::from_millis(5)) => {}
+        }
+    }
+
+    // Because `plan_coalesced_runs` preserves first-seen Pack order and `prefetch_sem` caps at 2,
+    // `cids[0]` and `cids[1]` are held at the gate while `cids[2..6]` are queued behind `prefetch_sem`.
+    assert_eq!(remote.active_bg_get_range(), 2);
+    assert_eq!(remote.peak_bg_get_range(), 2);
+
+    // While BOTH background prefetch slots are deterministically held inside `get_range`,
+    // foreground `hydrate_chunk(cids[5])` MUST run to completion on `RemoteLane::Foreground`
+    // (proving zero starvation or deadlock behind `prefetch_sem`).
+    hydrator.hydrate_chunk(cids[5]).await.unwrap();
+    assert!(vfs.local_cache().is_chunk_cached(&cids[5]));
+    assert_eq!(
+        remote.active_bg_get_range(),
+        2,
+        "held background prefetches must still be capped at 2"
+    );
+
+    // Start foreground `hydrate_chunk(cids[0])` while `cids[0]` is held in-flight on prefetch so
+    // it joins the unified singleflight `watch::Receiver`, then release the background gate.
+    let join_task = {
+        let h = hydrator.clone();
+        let cid = cids[0];
+        tokio::spawn(async move { h.hydrate_chunk(cid).await })
+    };
+    tokio::task::yield_now().await;
+    let _ = release_tx.send(true);
+    join_task.await.unwrap().unwrap();
+
+    // Wait for all 6 chunks to finish hydrating and release in-flight singleflight/write guards.
+    let wait_all = tokio::time::Instant::now() + Duration::from_secs(5);
+    while cids.iter().any(|c| !vfs.local_cache().is_chunk_cached(c))
+        || hydrator.in_flight_count() > 0
+    {
+        assert!(
+            tokio::time::Instant::now() < wait_all,
+            "timed out waiting for background prefetches to complete"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    remote.set_get_range_async_hook(None);
+    assert!(
+        remote.peak_bg_get_range() <= 2,
+        "speculative prefetch concurrency exceeded max(2, max_hydrates / 4) = 2 (observed {})",
+        remote.peak_bg_get_range()
+    );
+    let range_ops: Vec<_> = remote
+        .recorded_ops()
+        .into_iter()
+        .filter(|op| op.op == "get_range")
+        .collect();
+    assert_eq!(
+        range_ops.len(),
+        6,
+        "unified singleflight deduplication must execute exactly 1 Range-GET per Chunk (got {range_ops:?})"
+    );
+    let fg_ops: Vec<_> = range_ops
+        .iter()
+        .filter(|op| op.lane == RemoteLane::Foreground)
+        .collect();
+    assert_eq!(
+        fg_ops.len(),
+        1,
+        "only the non-in-flight foreground demand read should run on Foreground lane (ops: {range_ops:?})"
+    );
+    assert_eq!(fg_ops[0].path, pack_paths[5]);
+
+    // --- Part 2: Real `PriorityHttpTransport` foreground preemption over queued prefetch ---
+    let _ = evictor.evict_to_target(0).unwrap();
+    for cid in &cids {
+        assert!(!vfs.local_cache().is_chunk_cached(cid));
+    }
+
+    // 400 ms token refill interval gives ~399 ms scheduling margin while completing in < 1s.
+    let dispatched = remote
+        .set_get_range_priority_limiter(Some(PriorityLimiterConfig {
+            requests_per_sec: 2.5,
+            burst_capacity: 1.0,
+            max_retries: 0,
+            base_backoff: Duration::from_millis(10),
+            max_backoff: Duration::from_millis(50),
+            cost_model: QuotaCostModel::Uniform,
+            recovery_rate_per_sec: 0.0,
+        }))
+        .unwrap();
+
+    // Prefetch 2 chunks (`cids[0..2]`): run 0 consumes the 1 initial burst token; run 1 queues in
+    // `PriorityHttpTransport`'s `bg_waiters` waiting for the next 400 ms token refill.
+    let submitted2 = hydrator.spawn_coalesced_prefetch(cids[..2].to_vec());
+    assert_eq!(submitted2, 2);
+
+    // Deterministically wait until run 1 is actually enqueued in `bg_waiters` (zero sleep race).
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        remote.wait_for_bg_limiter_waiters(1),
+    )
+    .await
+    .expect("timed out waiting for background prefetch to enqueue in PriorityHttpTransport");
+
+    // Demand-hydrate `cids[5]` on `RemoteLane::Foreground`: MUST preempt queued background run 1!
+    hydrator.hydrate_chunk(cids[5]).await.unwrap();
+
+    // Wait for queued background prefetches to finish cleanly.
+    let wait_bg = tokio::time::Instant::now() + Duration::from_secs(5);
+    while cids[..2]
+        .iter()
+        .any(|c| !vfs.local_cache().is_chunk_cached(c))
+        || hydrator.in_flight_count() > 0
+    {
+        assert!(
+            tokio::time::Instant::now() < wait_bg,
+            "timed out waiting for remaining prefetches"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    remote.set_get_range_priority_limiter(None);
+    let order = dispatched.lock().clone();
+    assert_eq!(
+        order.len(),
+        3,
+        "expected 2 prefetch + 1 foreground dispatch (order: {order:?})"
+    );
+    assert_eq!(
+        order[0].1,
+        RemoteLane::Background,
+        "first burst token taken by initial background prefetch"
+    );
+    assert_eq!(
+        order[1],
+        (pack_paths[5].clone(), RemoteLane::Foreground),
+        "foreground demand Hydrate MUST preempt queued background prefetches (order: {order:?})"
+    );
+    assert_eq!(
+        order[2].1,
+        RemoteLane::Background,
+        "remaining queued dispatch should be background prefetch (order: {order:?})"
+    );
+
+    // Verify hydrated files read back byte-for-byte identical.
+    for idx in [0usize, 1, 5] {
+        let open = vfs.open(inodes[idx], OpenFlags::READ).unwrap();
+        let read_back = vfs
+            .read_async(open.fh, 0, payloads[idx].len() as u32)
+            .await
+            .unwrap();
+        vfs.release(open.fh).unwrap();
+        assert_eq!(read_back, payloads[idx]);
+    }
+}

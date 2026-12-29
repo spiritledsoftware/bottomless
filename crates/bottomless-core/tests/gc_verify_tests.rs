@@ -1581,3 +1581,358 @@ async fn verify_volume_single_list_metadata_and_concurrent_full_missing_corrupt_
     assert_eq!(r_full_err.chunks_verified, 2);
     assert_eq!(env.remote.counts().exists - exists_before_full_err, 0);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repack_coalesces_range_gets_runs_on_background_lane_and_preempts_for_foreground() {
+    use bottomless_core::remote::{PriorityLimiterConfig, QuotaCostModel, RemoteLane};
+
+    let env = setup_env("gc-coalesced-bg").await;
+    let (vfs, lm, packer, rep, pack_gc) = open_services(&env);
+    let remote = &env.remote;
+
+    // --- Part 1: Coalesced GC repack Range-GET counts + Background lane
+    //             (with Lease verification staying on Foreground lane) ---
+    // Create 2 sparse Packs, each with 6 kept ~32 KiB files interleaved with 6 dropped ~64 KiB
+    // files (< 50% live ratio; each dropped gap is ~64 KiB <= 256 KiB coalesce gap).
+    let mut kept_files: Vec<(String, Vec<u8>)> = Vec::new();
+    for p_idx in 0..2u8 {
+        for f_idx in 0..6u8 {
+            let keep_name = format!("p{p_idx}_keep_{f_idx}.bin");
+            let keep_data =
+                write_chunked_file(&vfs, &keep_name, 10 + p_idx * 30 + f_idx, 32 * 1024);
+            kept_files.push((keep_name, keep_data));
+
+            let drop_name = format!("p{p_idx}_drop_{f_idx}.bin");
+            write_chunked_file(&vfs, &drop_name, 100 + p_idx * 30 + f_idx, 64 * 1024);
+        }
+        packer.flush().await.unwrap();
+    }
+    assert_eq!(vfs.meta_store().list_packs().unwrap().len(), 2);
+
+    // Unlink all dropped files and evict every kept Chunk so Step 2 must download from remote.
+    for p_idx in 0..2u8 {
+        for f_idx in 0..6u8 {
+            vfs.unlink(ROOT_INODE, format!("p{p_idx}_drop_{f_idx}.bin").as_bytes())
+                .unwrap();
+        }
+    }
+    for (name, _) in &kept_files {
+        let attr = vfs.lookup(ROOT_INODE, name.as_bytes()).unwrap();
+        for ext in vfs.meta_store().read_extents(attr.inode).unwrap() {
+            if let Some(cid) = ext.chunk_id {
+                let _ = vfs.local_cache().evict_clean_chunk(&cid).unwrap();
+                assert!(!vfs.local_cache().is_chunk_cached(&cid));
+            }
+        }
+    }
+
+    // Take snapshot S1 so Part 2 exercises full retained-snapshot + .bwal reads.
+    rep.force_snapshot().await.unwrap();
+
+    env.clock.advance_ns(DEFAULT_GC_MIN_PACK_AGE_NS + 10_000);
+    remote.enable_op_recording(true);
+    remote.clear_recorded_ops();
+
+    let report = pack_gc.run(false).await.unwrap();
+    assert_eq!(report.packs_compacted, 2);
+    assert_eq!(report.new_packs_created, 1);
+    assert_eq!(report.chunks_migrated, 12);
+
+    let ops_part1 = remote.recorded_ops();
+    let lease_ops: Vec<_> = ops_part1
+        .iter()
+        .filter(|op| op.path.starts_with(LEASE_REMOTE_PREFIX))
+        .collect();
+    assert!(
+        !lease_ops.is_empty(),
+        "expected uncached Lease verification calls during GC Step 1"
+    );
+    assert!(
+        lease_ops.iter().all(|op| op.lane == RemoteLane::Foreground),
+        "meta/leases/ verification calls must stay on RemoteLane::Foreground (got {lease_ops:?})"
+    );
+    let range_gets: Vec<_> = ops_part1.iter().filter(|op| op.op == "get_range").collect();
+    assert_eq!(
+        range_gets.len(),
+        2,
+        "12 evicted Chunks across 2 Packs must coalesce into exactly 2 Range-GETs (got {range_gets:?})"
+    );
+    assert!(
+        range_gets
+            .iter()
+            .all(|op| op.lane == RemoteLane::Background),
+        "all GC repack Range-GETs must run on RemoteLane::Background (got {range_gets:?})"
+    );
+
+    // Verify every repacked file hydrates from P_new byte-for-byte identical.
+    for (name, expected) in &kept_files {
+        let attr = vfs.lookup(ROOT_INODE, name.as_bytes()).unwrap();
+        let fh = vfs.open(attr.inode, OpenFlags::READ).unwrap().fh;
+        let got = vfs.read_async(fh, 0, expected.len() as u32).await.unwrap();
+        vfs.release(fh).unwrap();
+        assert_eq!(&got, expected);
+    }
+
+    // --- Part 2: Retained-snapshot (.bsnap, .manifest.json.enc, .bwal) & orphan-sweep `packs/`
+    //             listing run on RemoteLane::Background ---
+    let orphan_id = PackId::new_v7_at_ns(env.clock.now_ns() - DEFAULT_GC_MIN_PACK_AGE_NS - 10_000);
+    let orphan_path = pack_remote_path(lm.local_epoch(), orphan_id);
+    let dummy_chunk = vec![7u8; 4096];
+    let dummy_cid = env.keys.chunk_id(&dummy_chunk);
+    let enc = encode_pack(&env.keys, orphan_id, &[(dummy_cid, &dummy_chunk)]).unwrap();
+    remote.put(&orphan_path, enc.bytes).await.unwrap();
+
+    remote.clear_recorded_ops();
+    let sweep_report = pack_gc.run(true).await.unwrap();
+    assert_eq!(sweep_report.orphans_swept, 1);
+
+    let ops_part2 = remote.recorded_ops();
+    let packs_list_ops: Vec<_> = ops_part2
+        .iter()
+        .filter(|op| op.op == "list" && op.path == "packs/")
+        .collect();
+    assert!(!packs_list_ops.is_empty());
+    assert!(
+        packs_list_ops
+            .iter()
+            .all(|op| op.lane == RemoteLane::Background),
+        "GC orphan sweep packs/ list must run on RemoteLane::Background (got {packs_list_ops:?})"
+    );
+    let snap_and_wal_ops: Vec<_> = ops_part2
+        .iter()
+        .filter(|op| op.path.starts_with("meta/epochs/"))
+        .collect();
+    assert!(
+        !snap_and_wal_ops.is_empty(),
+        "expected retained-snapshot/bwal reads during orphan sweep"
+    );
+    assert!(
+        snap_and_wal_ops
+            .iter()
+            .all(|op| op.lane == RemoteLane::Background),
+        "all GC retained-snapshot/bwal reads must run on RemoteLane::Background (got {snap_and_wal_ops:?})"
+    );
+
+    // --- Part 3: Foreground Hydrate preempts queued GC repack Range-GETs in PriorityHttpTransport ---
+    let mut p34_kept_names = Vec::new();
+    for p_idx in 3..5u8 {
+        let keep_name = format!("preempt_p{p_idx}_keep.bin");
+        write_chunked_file(&vfs, &keep_name, 200 + p_idx, 32 * 1024);
+        write_chunked_file(
+            &vfs,
+            &format!("preempt_p{p_idx}_drop.bin"),
+            210 + p_idx,
+            96 * 1024,
+        );
+        packer.flush().await.unwrap();
+        vfs.unlink(ROOT_INODE, format!("preempt_p{p_idx}_drop.bin").as_bytes())
+            .unwrap();
+        p34_kept_names.push(keep_name);
+    }
+
+    // Advance clock > 24h BEFORE creating `fg_preempt.bin` so only the 2 sparse Packs (`P_3`,
+    // `P_4`) are selected for compaction (total aged small Packs = 3 < `min_small_packs = 4`,
+    // and `P_fg` is fresh with age 0).
+    env.clock.advance_ns(DEFAULT_GC_MIN_PACK_AGE_NS + 10_000);
+
+    // Create a dedicated foreground file in its own fresh Pack so GC will NOT compact it.
+    let fg_data = write_chunked_file(&vfs, "fg_preempt.bin", 250, 64 * 1024);
+    packer.flush().await.unwrap();
+    let fg_attr = vfs.lookup(ROOT_INODE, b"fg_preempt.bin").unwrap();
+    let fg_cid = vfs.meta_store().read_extents(fg_attr.inode).unwrap()[0]
+        .chunk_id
+        .unwrap();
+    let fg_loc = vfs
+        .meta_store()
+        .get_chunk_location(&fg_cid)
+        .unwrap()
+        .unwrap();
+    let fg_pack_path = pack_remote_path(fg_loc.created_epoch, fg_loc.pack_id);
+
+    // Evict P3/P4 kept chunks and the foreground chunk so all require remote Range-GETs.
+    for name in &p34_kept_names {
+        let attr = vfs.lookup(ROOT_INODE, name.as_bytes()).unwrap();
+        for ext in vfs.meta_store().read_extents(attr.inode).unwrap() {
+            if let Some(cid) = ext.chunk_id {
+                let _ = vfs.local_cache().evict_clean_chunk(&cid).unwrap();
+            }
+        }
+    }
+    let _ = vfs.local_cache().evict_clean_chunk(&fg_cid).unwrap();
+    assert!(!vfs.local_cache().is_chunk_cached(&fg_cid));
+
+    // 400 ms token refill interval gives ~399 ms scheduling margin while completing in < 1s.
+    let dispatched = remote
+        .set_get_range_priority_limiter(Some(PriorityLimiterConfig {
+            requests_per_sec: 2.5,
+            burst_capacity: 1.0,
+            max_retries: 0,
+            base_backoff: Duration::from_millis(10),
+            max_backoff: Duration::from_millis(50),
+            cost_model: QuotaCostModel::Uniform,
+            recovery_rate_per_sec: 0.0,
+        }))
+        .unwrap();
+
+    let gc_task = {
+        let gc = pack_gc.clone();
+        tokio::spawn(async move { gc.run(false).await })
+    };
+
+    // Deterministically wait until the second concurrent GC repack Range-GET is actually queued in
+    // `PriorityHttpTransport`'s `bg_waiters` (zero sleep race).
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        remote.wait_for_bg_limiter_waiters(1),
+    )
+    .await
+    .expect("timed out waiting for GC repack Range-GET to enqueue in PriorityHttpTransport");
+
+    // Issue foreground demand Hydrate while GC's second Range-GET is queued in `bg_waiters`.
+    vfs.hydrator().unwrap().hydrate_chunk(fg_cid).await.unwrap();
+    let gc_res = gc_task.await.unwrap().unwrap();
+    assert_eq!(gc_res.packs_compacted, 2);
+
+    remote.set_get_range_priority_limiter(None);
+    let order = dispatched.lock().clone();
+    assert_eq!(
+        order.len(),
+        3,
+        "expected 2 GC repack + 1 foreground dispatch (order: {order:?})"
+    );
+    assert_eq!(order[0].1, RemoteLane::Background);
+    assert_eq!(
+        order[1],
+        (fg_pack_path, RemoteLane::Foreground),
+        "foreground demand Hydrate MUST preempt queued GC repack Range-GETs (order: {order:?})"
+    );
+    assert_eq!(order[2].1, RemoteLane::Background);
+
+    let fh = vfs.open(fg_attr.inode, OpenFlags::READ).unwrap().fh;
+    let got_fg = vfs.read_async(fh, 0, fg_data.len() as u32).await.unwrap();
+    vfs.release(fh).unwrap();
+    assert_eq!(got_fg, fg_data);
+}
+
+#[tokio::test]
+async fn repack_local_reads_bypass_ram_cache_with_zero_hot_eviction() {
+    use bottomless_core::local_cache::{DATA_CACHE_SHARDS, DEFAULT_CHUNK_DATA_CACHE_BYTES};
+
+    let env = setup_env("gc-ram-bypass").await;
+    let (vfs, _lm, packer, _rep, pack_gc) = open_services(&env);
+
+    // Create a sparse Pack (< 50% live): 1 kept Chunk (`cold_keep.bin`) + 2 dropped files.
+    let kept_data = write_chunked_file(&vfs, "cold_keep.bin", 41, 128 * 1024);
+    write_chunked_file(&vfs, "cold_drop_1.bin", 42, 256 * 1024);
+    write_chunked_file(&vfs, "cold_drop_2.bin", 43, 256 * 1024);
+    packer.flush().await.unwrap();
+
+    vfs.unlink(ROOT_INODE, b"cold_drop_1.bin").unwrap();
+    vfs.unlink(ROOT_INODE, b"cold_drop_2.bin").unwrap();
+
+    let kept_attr = vfs.lookup(ROOT_INODE, b"cold_keep.bin").unwrap();
+    let kept_cids: Vec<_> = vfs
+        .meta_store()
+        .read_extents(kept_attr.inode)
+        .unwrap()
+        .into_iter()
+        .filter_map(|e| e.chunk_id)
+        .collect();
+    assert!(!kept_cids.is_empty());
+    let cold_cid = kept_cids[0];
+
+    // Drop the kept Chunk from RAM + FD caches while keeping it on disk in Local Cache.
+    vfs.local_cache().trim_memory(true);
+    assert!(vfs.local_cache().is_chunk_cached(&cold_cid));
+    assert!(vfs.local_cache().get_cached_chunk_arc(&cold_cid).is_none());
+    assert!(!vfs.local_cache().fd_cache().contains(&cold_cid));
+
+    // Flush access times and record `cold_cid`'s `last_access_ns` in `local.db`.
+    vfs.local_cache()
+        .flush_access_times(env.clock.now_ns())
+        .unwrap();
+    let local_conn = open_local_db(&env.data_dir.join("local.db")).unwrap();
+    let before_access: i64 = local_conn
+        .query_row(
+            "SELECT last_access_ns FROM local_chunks WHERE chunk_id = ?1",
+            [cold_cid.as_bytes().as_slice()],
+            |r| r.get(0),
+        )
+        .unwrap();
+
+    // Fill `cold_cid`'s exact RAM-cache shard (`16 MiB` = `8 * 2 MiB`) with hot Chunks so any
+    // RAM-cache insertion of `cold_cid` during GC repack would immediately evict a hot Chunk.
+    let target_shard = (cold_cid.as_bytes()[0] as usize) & (DATA_CACHE_SHARDS - 1);
+    let per_shard_budget = DEFAULT_CHUNK_DATA_CACHE_BYTES / DATA_CACHE_SHARDS;
+    const HOT_CHUNK_BYTES: usize = 2 * 1024 * 1024;
+    let hot_count = per_shard_budget / HOT_CHUNK_BYTES;
+    assert_eq!(hot_count * HOT_CHUNK_BYTES, per_shard_budget);
+
+    let mut hot_cids = Vec::with_capacity(hot_count);
+    let mut seed: u64 = 1;
+    let mut buf = vec![0xA5u8; HOT_CHUNK_BYTES];
+    while hot_cids.len() < hot_count {
+        buf[..8].copy_from_slice(&seed.to_le_bytes());
+        seed += 1;
+        let cid = env.keys.chunk_id(&buf);
+        if ((cid.as_bytes()[0] as usize) & (DATA_CACHE_SHARDS - 1)) == target_shard {
+            vfs.local_cache()
+                .write_clean_chunk(cid, &buf, false, env.clock.now_ns())
+                .unwrap();
+            assert!(vfs.local_cache().get_cached_chunk_arc(&cid).is_some());
+            hot_cids.push(cid);
+        }
+    }
+
+    // Advance clock > 24h and run Pack GC compaction (reads `cold_cid` from local disk).
+    env.clock.advance_ns(DEFAULT_GC_MIN_PACK_AGE_NS + 10_000);
+    env.remote.reset_counts();
+    let report = pack_gc.run(false).await.unwrap();
+    assert_eq!(report.packs_compacted, 1);
+    assert_eq!(report.new_packs_created, 1);
+    assert_eq!(report.chunks_migrated, kept_cids.len());
+    assert_eq!(
+        env.remote.counts().get_range,
+        0,
+        "GC repack must read locally cached cold Chunk from disk without remote Range-GET"
+    );
+
+    // Cold Chunk must NOT have been inserted into RAM cache or FD cache, and its `last_access_ns`
+    // must remain completely untouched.
+    assert!(
+        vfs.local_cache().get_cached_chunk_arc(&cold_cid).is_none(),
+        "Pack GC local read must bypass hot RAM Chunk cache insertion"
+    );
+    assert!(
+        !vfs.local_cache().fd_cache().contains(&cold_cid),
+        "Pack GC local read must not pollute ChunkFdCache"
+    );
+    vfs.local_cache()
+        .flush_access_times(env.clock.now_ns())
+        .unwrap();
+    let after_access: i64 = local_conn
+        .query_row(
+            "SELECT last_access_ns FROM local_chunks WHERE chunk_id = ?1",
+            [cold_cid.as_bytes().as_slice()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        before_access, after_access,
+        "Pack GC local read must leave last_access_ns untouched"
+    );
+
+    // ZERO hot RAM-cache evictions: every single hot Chunk in `target_shard` must still be hot!
+    for (idx, hot_cid) in hot_cids.iter().enumerate() {
+        assert!(
+            vfs.local_cache().get_cached_chunk_arc(hot_cid).is_some(),
+            "hot RAM Chunk #{idx} in shard {target_shard} was unexpectedly evicted by Pack GC repack"
+        );
+    }
+
+    // Repacked file still reads back byte-for-byte identical.
+    let fh = vfs.open(kept_attr.inode, OpenFlags::READ).unwrap().fh;
+    let got = vfs.read_async(fh, 0, kept_data.len() as u32).await.unwrap();
+    vfs.release(fh).unwrap();
+    assert_eq!(got, kept_data);
+}
