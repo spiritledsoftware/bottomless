@@ -1152,3 +1152,102 @@ fn readdirplus_limited_pagination_query_plan_and_semantics() {
     );
     vfs.release(he.fh).unwrap();
 }
+
+#[test]
+fn removexattr_fast_path_and_vfs_write_with_options() {
+    let (_tmp, clock, vfs) = setup_vfs(CasePolicy::Sensitive);
+    let owner = PrincipalId {
+        uid: 1000,
+        gid: 1000,
+    };
+    let (file, opened) = vfs
+        .create(
+            ROOT_INODE,
+            b"fastpath.bin",
+            0o644,
+            OpenFlags::READ.union(OpenFlags::WRITE),
+            owner,
+        )
+        .unwrap();
+
+    // 1. removexattr short-circuits with NoData when !has_xattrs with zero writer-op submissions.
+    let ops_before = vfs.meta_store().submitted_ops();
+    let ctime_before = vfs.getattr(file.inode).unwrap().ctime_ns;
+    clock.advance_ns(1_000_000);
+    assert!(matches!(
+        vfs.removexattr(file.inode, b"security.capability"),
+        Err(VfsError::NoData)
+    ));
+    assert_eq!(vfs.meta_store().submitted_ops(), ops_before);
+    assert_eq!(vfs.getattr(file.inode).unwrap().ctime_ns, ctime_before);
+    assert!(matches!(
+        vfs.removexattr(
+            bottomless_core::vfs::InodeId(999_999),
+            b"security.capability"
+        ),
+        Err(VfsError::NotFound)
+    ));
+    assert_eq!(vfs.meta_store().submitted_ops(), ops_before);
+
+    // Set xattr -> has_xattrs becomes true -> removing missing name returns NoData,
+    // removing real name succeeds and flips has_xattrs back to false -> next remove short-circuits.
+    vfs.setxattr(
+        file.inode,
+        b"security.capability",
+        b"cap-blob",
+        XattrFlags::Create,
+    )
+    .unwrap();
+    assert!(matches!(
+        vfs.removexattr(file.inode, b"user.absent"),
+        Err(VfsError::NoData)
+    ));
+    vfs.removexattr(file.inode, b"security.capability").unwrap();
+    let ops_after_remove = vfs.meta_store().submitted_ops();
+    let ctime_after_remove = vfs.getattr(file.inode).unwrap().ctime_ns;
+    clock.advance_ns(1_000_000);
+    assert!(matches!(
+        vfs.removexattr(file.inode, b"security.capability"),
+        Err(VfsError::NoData)
+    ));
+    assert_eq!(vfs.meta_store().submitted_ops(), ops_after_remove);
+    assert_eq!(
+        vfs.getattr(file.inode).unwrap().ctime_ns,
+        ctime_after_remove
+    );
+
+    // 2. Vfs::write_with_options via `&dyn Vfs` preserves mtime for both inline and staged writes.
+    let dyn_vfs: &dyn Vfs = vfs.as_ref();
+    let initial_mtime = dyn_vfs.getattr(file.inode).unwrap().mtime_ns;
+    clock.advance_ns(5_000_000);
+    assert_eq!(
+        dyn_vfs
+            .write_with_options(opened.fh, 0, b"inline", true)
+            .unwrap(),
+        6
+    );
+    assert_eq!(dyn_vfs.getattr(file.inode).unwrap().mtime_ns, initial_mtime);
+
+    let big = vec![0x77u8; INLINE_MAX_BYTES + 128];
+    assert_eq!(
+        dyn_vfs
+            .write_with_options(opened.fh, 0, &big, true)
+            .unwrap(),
+        big.len() as u32
+    );
+    assert_eq!(dyn_vfs.getattr(file.inode).unwrap().mtime_ns, initial_mtime);
+
+    // preserve_mtime = false advances mtime normally.
+    assert_eq!(
+        dyn_vfs
+            .write_with_options(opened.fh, 0, b"adv", false)
+            .unwrap(),
+        3
+    );
+    assert_eq!(
+        dyn_vfs.getattr(file.inode).unwrap().mtime_ns,
+        clock.now_ns()
+    );
+
+    vfs.release(opened.fh).unwrap();
+}

@@ -396,8 +396,9 @@ impl BottomlessFs {
         self.writeback_cache_enabled.load(Ordering::Acquire)
     }
 
-    /// Execute a `Vfs::write`, preserving kernel-driven `mtime_ns` when `FUSE_WRITEBACK_CACHE`
-    /// is active and the write is a delayed page-cache flush (`FUSE_WRITE_CACHE`).
+    /// Execute a `Vfs::write_with_options`, preserving kernel-driven `mtime_ns` atomically when
+    /// `FUSE_WRITEBACK_CACHE` is active and the write is a delayed page-cache flush
+    /// (`FUSE_WRITE_CACHE`).
     pub fn write_preserving_mtime(
         &self,
         inode: InodeId,
@@ -412,30 +413,26 @@ impl BottomlessFs {
         } else {
             None
         };
-        let prev_mtime_ns = if preserve_mtime {
-            self.vfs.getattr(inode).ok().map(|a| a.mtime_ns)
-        } else {
-            None
-        };
 
-        let written = self.vfs.write(fh, offset, data)?;
-
-        if let Some(prev_mtime) = prev_mtime_ns {
-            let _ = self.vfs.setattr(
-                inode,
-                SetAttr {
-                    mtime_ns: Some(prev_mtime),
-                    ..Default::default()
-                },
-            );
-        }
-
-        Ok(written)
+        self.vfs
+            .write_with_options(fh, offset, data, preserve_mtime)
     }
 
-    /// Honor `FUSE_HANDLE_KILLPRIV_V2`: strip suid/sgid (`0o6000`) and clear
+    /// Honor `FUSE_HANDLE_KILLPRIV_V2`: strip suid/sgid (`0o6000`) and, on Linux, clear
     /// `security.capability` xattr (ignoring `VfsError::NoData`).
     pub fn clear_killpriv(&self, inode: InodeId) -> Result<(), VfsError> {
+        self.clear_killpriv_for_dialect(Dialect::Linux, inode)
+    }
+
+    /// Dialect-aware variant of [`BottomlessFs::clear_killpriv`].
+    ///
+    /// `security.capability` is a Linux-only VFS extended attribute; on Darwin it is skipped so
+    /// macOS callers never issue redundant `removexattr` calls.
+    pub fn clear_killpriv_for_dialect(
+        &self,
+        dialect: Dialect,
+        inode: InodeId,
+    ) -> Result<(), VfsError> {
         let cur = self.vfs.getattr(inode)?;
         if (cur.mode & 0o6000) != 0 {
             self.vfs.setattr(
@@ -446,10 +443,13 @@ impl BottomlessFs {
                 },
             )?;
         }
-        self.clear_security_capability(inode)
+        self.clear_security_capability(dialect, inode)
     }
 
-    fn clear_security_capability(&self, inode: InodeId) -> Result<(), VfsError> {
+    fn clear_security_capability(&self, dialect: Dialect, inode: InodeId) -> Result<(), VfsError> {
+        if dialect != Dialect::Linux {
+            return Ok(());
+        }
         match self.vfs.removexattr(inode, SECURITY_CAPABILITY_XATTR) {
             Ok(()) | Err(VfsError::NoData) => Ok(()),
             Err(err) => Err(err),
@@ -561,7 +561,7 @@ impl FuseHandler for BottomlessFs {
         }
     }
 
-    fn setattr(&self, _req: &RequestCtx, ino: u64, sa: SetattrIn, reply: ReplyAttr) {
+    fn setattr(&self, req: &RequestCtx, ino: u64, sa: SetattrIn, reply: ReplyAttr) {
         if let Err(errno) = self.check_writable() {
             reply.error(errno);
             return;
@@ -616,7 +616,7 @@ impl FuseHandler for BottomlessFs {
         match self.vfs.setattr(inode, update) {
             Ok(attr) => {
                 if should_clear_cap {
-                    let _ = self.clear_security_capability(inode);
+                    let _ = self.clear_security_capability(req.dialect, inode);
                 }
                 reply.attr(self.attr_ttl, &self.fuse_attr(&attr));
             }
@@ -789,9 +789,9 @@ impl FuseHandler for BottomlessFs {
 
         let inode = InodeId(ino);
         if kill_suid_gid {
-            let _ = self.clear_killpriv(inode);
+            let _ = self.clear_killpriv_for_dialect(req.dialect, inode);
         } else if vfs_flags.contains(VfsOpenFlags::TRUNCATE) {
-            let _ = self.clear_security_capability(inode);
+            let _ = self.clear_security_capability(req.dialect, inode);
         }
 
         match self.vfs.open(inode, vfs_flags) {
@@ -867,7 +867,7 @@ impl FuseHandler for BottomlessFs {
         }
     }
 
-    fn write(&self, _req: &RequestCtx, ino: u64, write_in: WriteIn<'_>, reply: ReplyWrite) {
+    fn write(&self, req: &RequestCtx, ino: u64, write_in: WriteIn<'_>, reply: ReplyWrite) {
         if let Err(errno) = self.check_writable() {
             reply.error(errno);
             return;
@@ -878,7 +878,7 @@ impl FuseHandler for BottomlessFs {
             .write_flags
             .contains(WriteFlags::FUSE_WRITE_KILL_SUIDGID)
         {
-            let _ = self.clear_killpriv(inode);
+            let _ = self.clear_killpriv_for_dialect(req.dialect, inode);
         }
 
         let is_writeback_flush = write_in.write_flags.contains(WriteFlags::FUSE_WRITE_CACHE);
@@ -928,7 +928,7 @@ impl FuseHandler for BottomlessFs {
         match self.vfs.create(parent_id, name, perm, vfs_flags, principal) {
             Ok((mut attr, opened)) => {
                 if kill_suid_gid {
-                    let _ = self.clear_killpriv(attr.inode);
+                    let _ = self.clear_killpriv_for_dialect(req.dialect, attr.inode);
                     if let Ok(refreshed) = self.vfs.getattr(attr.inode) {
                         attr = refreshed;
                     }
@@ -2211,5 +2211,742 @@ mod tests {
             sink.take_all()[0].error,
             -FuseErrno::ENOENT.to_wire(Dialect::Linux)
         );
+    }
+
+    struct CountingVfs {
+        inner: Arc<dyn Vfs>,
+        getattr_calls: AtomicU64,
+        setattr_calls: AtomicU64,
+        write_calls: AtomicU64,
+        write_with_options_calls: AtomicU64,
+        last_preserve_mtime: AtomicBool,
+        removexattr_calls: AtomicU64,
+    }
+
+    impl CountingVfs {
+        fn new(inner: Arc<dyn Vfs>) -> Self {
+            Self {
+                inner,
+                getattr_calls: AtomicU64::new(0),
+                setattr_calls: AtomicU64::new(0),
+                write_calls: AtomicU64::new(0),
+                write_with_options_calls: AtomicU64::new(0),
+                last_preserve_mtime: AtomicBool::new(false),
+                removexattr_calls: AtomicU64::new(0),
+            }
+        }
+
+        fn reset_counts(&self) {
+            self.getattr_calls.store(0, Ordering::SeqCst);
+            self.setattr_calls.store(0, Ordering::SeqCst);
+            self.write_calls.store(0, Ordering::SeqCst);
+            self.write_with_options_calls.store(0, Ordering::SeqCst);
+            self.removexattr_calls.store(0, Ordering::SeqCst);
+        }
+    }
+
+    impl Vfs for CountingVfs {
+        fn statfs(&self) -> Result<StatFs, VfsError> {
+            self.inner.statfs()
+        }
+        fn lookup(&self, p: InodeId, n: &[u8]) -> Result<VfsFileAttr, VfsError> {
+            self.inner.lookup(p, n)
+        }
+        fn getattr(&self, i: InodeId) -> Result<VfsFileAttr, VfsError> {
+            self.getattr_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.getattr(i)
+        }
+        fn setattr(&self, i: InodeId, a: SetAttr) -> Result<VfsFileAttr, VfsError> {
+            self.setattr_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.setattr(i, a)
+        }
+        fn readdir(
+            &self,
+            i: InodeId,
+            o: u64,
+        ) -> Result<Vec<bottomless_core::vfs::DirEntry>, VfsError> {
+            self.inner.readdir(i, o)
+        }
+        fn readdirplus(
+            &self,
+            i: InodeId,
+            o: u64,
+        ) -> Result<Vec<bottomless_core::vfs::DirEntryPlus>, VfsError> {
+            self.inner.readdirplus(i, o)
+        }
+        fn open(
+            &self,
+            i: InodeId,
+            f: VfsOpenFlags,
+        ) -> Result<bottomless_core::vfs::OpenResult, VfsError> {
+            self.inner.open(i, f)
+        }
+        fn read(&self, fh: VfsFileHandle, o: u64, s: u32) -> Result<Vec<u8>, VfsError> {
+            self.inner.read(fh, o, s)
+        }
+        fn write(&self, fh: VfsFileHandle, o: u64, d: &[u8]) -> Result<u32, VfsError> {
+            self.write_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.write(fh, o, d)
+        }
+        fn write_with_options(
+            &self,
+            fh: VfsFileHandle,
+            o: u64,
+            d: &[u8],
+            preserve_mtime: bool,
+        ) -> Result<u32, VfsError> {
+            self.write_with_options_calls.fetch_add(1, Ordering::SeqCst);
+            self.last_preserve_mtime
+                .store(preserve_mtime, Ordering::SeqCst);
+            self.inner.write_with_options(fh, o, d, preserve_mtime)
+        }
+        fn create(
+            &self,
+            p: InodeId,
+            n: &[u8],
+            m: u32,
+            f: VfsOpenFlags,
+            o: PrincipalId,
+        ) -> Result<(VfsFileAttr, bottomless_core::vfs::OpenResult), VfsError> {
+            self.inner.create(p, n, m, f, o)
+        }
+        fn mkdir(
+            &self,
+            p: InodeId,
+            n: &[u8],
+            m: u32,
+            o: PrincipalId,
+        ) -> Result<VfsFileAttr, VfsError> {
+            self.inner.mkdir(p, n, m, o)
+        }
+        fn unlink(&self, p: InodeId, n: &[u8]) -> Result<(), VfsError> {
+            self.inner.unlink(p, n)
+        }
+        fn rmdir(&self, p: InodeId, n: &[u8]) -> Result<(), VfsError> {
+            self.inner.rmdir(p, n)
+        }
+        fn rename(&self, op: InodeId, on: &[u8], np: InodeId, nn: &[u8]) -> Result<(), VfsError> {
+            self.inner.rename(op, on, np, nn)
+        }
+        fn link(&self, i: InodeId, np: InodeId, nn: &[u8]) -> Result<VfsFileAttr, VfsError> {
+            self.inner.link(i, np, nn)
+        }
+        fn symlink(
+            &self,
+            p: InodeId,
+            n: &[u8],
+            t: &[u8],
+            o: PrincipalId,
+        ) -> Result<VfsFileAttr, VfsError> {
+            self.inner.symlink(p, n, t, o)
+        }
+        fn readlink(&self, i: InodeId) -> Result<Vec<u8>, VfsError> {
+            self.inner.readlink(i)
+        }
+        fn setxattr(
+            &self,
+            i: InodeId,
+            n: &[u8],
+            v: &[u8],
+            f: bottomless_core::vfs::XattrFlags,
+        ) -> Result<(), VfsError> {
+            self.inner.setxattr(i, n, v, f)
+        }
+        fn getxattr(&self, i: InodeId, n: &[u8]) -> Result<Vec<u8>, VfsError> {
+            self.inner.getxattr(i, n)
+        }
+        fn listxattr(&self, i: InodeId) -> Result<Vec<String>, VfsError> {
+            self.inner.listxattr(i)
+        }
+        fn removexattr(&self, i: InodeId, n: &[u8]) -> Result<(), VfsError> {
+            self.removexattr_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.removexattr(i, n)
+        }
+        fn flock(&self, fh: VfsFileHandle, op: FlockOp) -> Result<(), VfsError> {
+            self.inner.flock(fh, op)
+        }
+        fn getlk(
+            &self,
+            i: InodeId,
+            o: VfsLockOwner,
+            l: ByteRangeLock,
+        ) -> Result<Option<ByteRangeLock>, VfsError> {
+            self.inner.getlk(i, o, l)
+        }
+        fn setlk(
+            &self,
+            i: InodeId,
+            o: VfsLockOwner,
+            l: ByteRangeLock,
+            b: bool,
+        ) -> Result<(), VfsError> {
+            self.inner.setlk(i, o, l, b)
+        }
+        fn release_posix_locks(&self, i: InodeId, o: VfsLockOwner) -> Result<(), VfsError> {
+            self.inner.release_posix_locks(i, o)
+        }
+        fn fsync(&self, fh: VfsFileHandle, ds: bool) -> Result<(), VfsError> {
+            self.inner.fsync(fh, ds)
+        }
+        fn fsyncdir(&self, i: InodeId, ds: bool) -> Result<(), VfsError> {
+            self.inner.fsyncdir(i, ds)
+        }
+        fn release(&self, fh: VfsFileHandle) -> Result<(), VfsError> {
+            self.inner.release(fh)
+        }
+    }
+
+    fn make_setattr_body(
+        dialect: Dialect,
+        valid: u32,
+        size: u64,
+        mtime_ns: Option<i64>,
+        uid: u32,
+        gid: u32,
+    ) -> Vec<u8> {
+        let (mtime_sec, mtime_nsec) = match mtime_ns {
+            Some(ns) => (
+                ns.div_euclid(1_000_000_000),
+                ns.rem_euclid(1_000_000_000) as u32,
+            ),
+            None => (0, 0),
+        };
+        let mut b = Vec::new();
+        b.extend_from_slice(&valid.to_ne_bytes()); // valid
+        b.extend_from_slice(&0u32.to_ne_bytes()); // padding
+        b.extend_from_slice(&0u64.to_ne_bytes()); // fh
+        b.extend_from_slice(&size.to_ne_bytes()); // size
+        b.extend_from_slice(&0u64.to_ne_bytes()); // lock_owner
+        b.extend_from_slice(&0i64.to_ne_bytes()); // atime
+        b.extend_from_slice(&mtime_sec.to_ne_bytes()); // mtime
+        b.extend_from_slice(&0i64.to_ne_bytes()); // ctime
+        b.extend_from_slice(&0u32.to_ne_bytes()); // atimensec
+        b.extend_from_slice(&mtime_nsec.to_ne_bytes()); // mtimensec
+        b.extend_from_slice(&0u32.to_ne_bytes()); // ctimensec
+        b.extend_from_slice(&0u32.to_ne_bytes()); // mode
+        b.extend_from_slice(&0u32.to_ne_bytes()); // unused4
+        b.extend_from_slice(&uid.to_ne_bytes()); // uid
+        b.extend_from_slice(&gid.to_ne_bytes()); // gid
+        b.extend_from_slice(&0u32.to_ne_bytes()); // unused5
+        if dialect == Dialect::Darwin {
+            b.extend_from_slice(&0i64.to_ne_bytes()); // bkuptime
+            b.extend_from_slice(&0i64.to_ne_bytes()); // ctime_darwin
+            b.extend_from_slice(&0i64.to_ne_bytes()); // btime
+            b.extend_from_slice(&0u32.to_ne_bytes()); // bkuptimensec
+            b.extend_from_slice(&0u32.to_ne_bytes()); // ctimensec_darwin
+            b.extend_from_slice(&0u32.to_ne_bytes()); // btimensec
+            b.extend_from_slice(&0u32.to_ne_bytes()); // flags
+        }
+        b
+    }
+
+    fn make_write_body(fh: u64, offset: u64, write_flags: u32, data: &[u8]) -> Vec<u8> {
+        let mut b = Vec::with_capacity(40 + data.len());
+        b.extend_from_slice(&fh.to_ne_bytes());
+        b.extend_from_slice(&offset.to_ne_bytes());
+        b.extend_from_slice(&(data.len() as u32).to_ne_bytes());
+        b.extend_from_slice(&write_flags.to_ne_bytes());
+        b.extend_from_slice(&0u64.to_ne_bytes()); // lock_owner
+        b.extend_from_slice(&0u32.to_ne_bytes()); // flags
+        b.extend_from_slice(&0u32.to_ne_bytes()); // padding
+        b.extend_from_slice(data);
+        b
+    }
+
+    #[test]
+    fn writeback_flush_uses_atomic_write_with_options_and_serializes_with_setattr_mtime() {
+        use crate::wire::fattr;
+        use bottomless_core::clock::ManualClock;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let config_dir = tmp.path().join("cfg");
+        let data_dir = tmp.path().join("data");
+        let remote = OpenDalRemoteStore::from_uri("memory://").unwrap();
+        let clock = Arc::new(ManualClock::new(1_000_000_000));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            init_volume(
+                InitOptions {
+                    name: "wb-atomic".into(),
+                    remote_uri: "memory://".into(),
+                    config_dir: Some(config_dir),
+                    data_dir: Some(data_dir.clone()),
+                    case_policy: CasePolicy::Sensitive,
+                    allow_spotlight: true,
+                    key_store_config: KeyStoreConfig::Env,
+                    s3_endpoint: None,
+                    s3_region: None,
+                    gdrive_account: None,
+                    tls_policy: None,
+                },
+                &remote,
+                None,
+                clock.as_ref(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let raw_vfs: Arc<dyn Vfs> = Arc::new(LocalVfs::open(&data_dir, clock.clone()).unwrap());
+        let spy = Arc::new(CountingVfs::new(raw_vfs.clone()));
+        let fs = Arc::new(
+            BottomlessFs::new(spy.clone(), clock.clone(), MountConfig::new("wb-atomic")).unwrap(),
+        );
+        fs.set_writeback_cache_enabled(true);
+
+        let (attr, opened) = raw_vfs
+            .create(
+                ROOT_INODE,
+                b"wb.bin",
+                0o644,
+                VfsOpenFlags::READ.union(VfsOpenFlags::WRITE),
+                PrincipalId { uid: 501, gid: 20 },
+            )
+            .unwrap();
+
+        let state = SessionState::new(Dialect::Linux, SessionAcl::Owner, 501, 1024 * 1024);
+        let sink = MockSink::new();
+        let mut scratch = Vec::new();
+
+        // Kernel sets authoritative mtime via FUSE_SETATTR.
+        let kernel_mtime_ns = 1_500_000_000i64;
+        let sa_msg = build_msg(
+            Opcode::Setattr,
+            1,
+            attr.inode.0,
+            &make_setattr_body(Dialect::Linux, fattr::MTIME, 0, Some(kernel_mtime_ns), 0, 0),
+        );
+        dispatch_message(
+            &state,
+            fs.as_ref(),
+            ReplySink::Mock(sink.clone()),
+            &sa_msg,
+            None,
+            None,
+            &mut scratch,
+        );
+        assert_eq!(sink.take_all()[0].error, 0);
+
+        // Advance clock, then send an inline FUSE_WRITE_CACHE flush: must invoke
+        // write_with_options(preserve_mtime=true) with ZERO getattr/setattr calls.
+        clock.set_ns(9_000_000_000);
+        spy.reset_counts();
+        let w_inline = build_msg(
+            Opcode::Write,
+            2,
+            attr.inode.0,
+            &make_write_body(
+                opened.fh.0,
+                0,
+                WriteFlags::FUSE_WRITE_CACHE.bits(),
+                b"inline-wb",
+            ),
+        );
+        dispatch_message(
+            &state,
+            fs.as_ref(),
+            ReplySink::Mock(sink.clone()),
+            &w_inline,
+            None,
+            None,
+            &mut scratch,
+        );
+        assert_eq!(sink.take_all()[0].error, 0);
+        assert_eq!(spy.write_with_options_calls.load(Ordering::SeqCst), 1);
+        assert!(spy.last_preserve_mtime.load(Ordering::SeqCst));
+        assert_eq!(spy.getattr_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(spy.setattr_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            raw_vfs.getattr(attr.inode).unwrap().mtime_ns,
+            kernel_mtime_ns
+        );
+
+        // Transition to staged chunked file (> 4 KiB) via FUSE_WRITE_CACHE: still zero
+        // getattr/setattr calls and mtime remains preserved.
+        spy.reset_counts();
+        let big = vec![0xABu8; bottomless_core::vfs::INLINE_MAX_BYTES + 512];
+        let w_staged = build_msg(
+            Opcode::Write,
+            3,
+            attr.inode.0,
+            &make_write_body(opened.fh.0, 0, WriteFlags::FUSE_WRITE_CACHE.bits(), &big),
+        );
+        dispatch_message(
+            &state,
+            fs.as_ref(),
+            ReplySink::Mock(sink.clone()),
+            &w_staged,
+            None,
+            None,
+            &mut scratch,
+        );
+        assert_eq!(sink.take_all()[0].error, 0);
+        assert_eq!(spy.write_with_options_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(spy.getattr_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(spy.setattr_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            raw_vfs.getattr(attr.inode).unwrap().mtime_ns,
+            kernel_mtime_ns
+        );
+
+        // Concurrent FUSE_WRITE_CACHE flushes must serialize with explicit FUSE_SETATTR(mtime)
+        // and never clobber the explicit utimensat timestamp.
+        let fs_writer = fs.clone();
+        let fh = opened.fh;
+        let ino = attr.inode;
+        let writer_handle = std::thread::spawn(move || {
+            for i in 0..40u64 {
+                fs_writer
+                    .write_preserving_mtime(ino, fh, i * 64, &[0xCCu8; 64], true)
+                    .unwrap();
+            }
+        });
+        let explicit_mtime_1 = 5_000_000_000i64;
+        let explicit_mtime_2 = 7_000_000_000i64;
+        for (unique, mtime) in [(10, explicit_mtime_1), (11, explicit_mtime_2)] {
+            let sa = build_msg(
+                Opcode::Setattr,
+                unique,
+                ino.0,
+                &make_setattr_body(Dialect::Linux, fattr::MTIME, 0, Some(mtime), 0, 0),
+            );
+            dispatch_message(
+                &state,
+                fs.as_ref(),
+                ReplySink::Mock(sink.clone()),
+                &sa,
+                None,
+                None,
+                &mut scratch,
+            );
+            assert_eq!(sink.take_all()[0].error, 0);
+        }
+        writer_handle.join().unwrap();
+        assert_eq!(
+            raw_vfs.getattr(ino).unwrap().mtime_ns,
+            explicit_mtime_2,
+            "writeback flushes must never clobber explicit setattr(mtime)"
+        );
+
+        raw_vfs.release(opened.fh).unwrap();
+    }
+
+    #[test]
+    fn security_capability_clearing_is_linux_only() {
+        use crate::wire::fattr;
+        use bottomless_core::vfs::XattrFlags;
+
+        let (_tmp, base_fs) = make_test_fs();
+        let spy = Arc::new(CountingVfs::new(base_fs.vfs.clone()));
+        let fs = BottomlessFs::new(
+            spy.clone(),
+            base_fs.clock.clone(),
+            MountConfig::new("cap-gate"),
+        )
+        .unwrap();
+
+        let (attr, opened) = base_fs
+            .vfs
+            .create(
+                ROOT_INODE,
+                b"tool",
+                0o6755,
+                VfsOpenFlags::READ.union(VfsOpenFlags::WRITE),
+                PrincipalId { uid: 501, gid: 20 },
+            )
+            .unwrap();
+        base_fs
+            .vfs
+            .setxattr(
+                attr.inode,
+                b"security.capability",
+                b"cap-v2",
+                XattrFlags::CreateOrReplace,
+            )
+            .unwrap();
+
+        let sink = MockSink::new();
+        let mut scratch = Vec::new();
+
+        // 1. Darwin dialect: O_TRUNC (0x0400), setattr(size), setattr(uid), and
+        //    write(FUSE_WRITE_KILL_SUIDGID) must NEVER invoke removexattr.
+        let darwin_state =
+            SessionState::new(Dialect::Darwin, SessionAcl::All, 501, 4 * 1024 * 1024);
+        spy.reset_counts();
+
+        let mut open_darwin = Vec::new();
+        open_darwin.extend_from_slice(&(0x0002u32 | 0x0400u32).to_ne_bytes()); // O_RDWR | O_TRUNC (Darwin)
+        open_darwin.extend_from_slice(&0u32.to_ne_bytes());
+        let open_msg = build_msg(Opcode::Open, 1, attr.inode.0, &open_darwin);
+        dispatch_message(
+            &darwin_state,
+            &fs,
+            ReplySink::Mock(sink.clone()),
+            &open_msg,
+            None,
+            None,
+            &mut scratch,
+        );
+        let open_reply = sink.take_all().pop().unwrap();
+        assert_eq!(open_reply.error, 0);
+        let darwin_fh = u64::from_ne_bytes(open_reply.payload[0..8].try_into().unwrap());
+        base_fs.vfs.release(VfsFileHandle(darwin_fh)).unwrap();
+
+        let sa_size_darwin = build_msg(
+            Opcode::Setattr,
+            2,
+            attr.inode.0,
+            &make_setattr_body(Dialect::Darwin, fattr::SIZE, 0, None, 0, 0),
+        );
+        dispatch_message(
+            &darwin_state,
+            &fs,
+            ReplySink::Mock(sink.clone()),
+            &sa_size_darwin,
+            None,
+            None,
+            &mut scratch,
+        );
+        assert_eq!(sink.take_all()[0].error, 0);
+
+        let sa_uid_darwin = build_msg(
+            Opcode::Setattr,
+            3,
+            attr.inode.0,
+            &make_setattr_body(Dialect::Darwin, fattr::UID, 0, None, 501, 20),
+        );
+        dispatch_message(
+            &darwin_state,
+            &fs,
+            ReplySink::Mock(sink.clone()),
+            &sa_uid_darwin,
+            None,
+            None,
+            &mut scratch,
+        );
+        assert_eq!(sink.take_all()[0].error, 0);
+
+        let w_killpriv_darwin = build_msg(
+            Opcode::Write,
+            4,
+            attr.inode.0,
+            &make_write_body(
+                opened.fh.0,
+                0,
+                WriteFlags::FUSE_WRITE_KILL_SUIDGID.bits(),
+                b"hi",
+            ),
+        );
+        dispatch_message(
+            &darwin_state,
+            &fs,
+            ReplySink::Mock(sink.clone()),
+            &w_killpriv_darwin,
+            None,
+            None,
+            &mut scratch,
+        );
+        assert_eq!(sink.take_all()[0].error, 0);
+
+        assert_eq!(
+            spy.removexattr_calls.load(Ordering::SeqCst),
+            0,
+            "Darwin dialect must never call removexattr(security.capability)"
+        );
+        assert_eq!(
+            base_fs
+                .vfs
+                .getxattr(attr.inode, b"security.capability")
+                .unwrap(),
+            b"cap-v2"
+        );
+        // suid/sgid bits were still stripped on FUSE_WRITE_KILL_SUIDGID.
+        assert_eq!(base_fs.vfs.getattr(attr.inode).unwrap().mode & 0o6000, 0);
+
+        // 2. Linux dialect: O_TRUNC (0x0200), setattr(size), and write(FUSE_WRITE_KILL_SUIDGID)
+        //    all clear security.capability when present.
+        let linux_state = SessionState::new(Dialect::Linux, SessionAcl::Owner, 501, 1024 * 1024);
+
+        let mut open_linux = Vec::new();
+        open_linux.extend_from_slice(&(0x0002u32 | 0x0200u32).to_ne_bytes()); // O_RDWR | O_TRUNC (Linux)
+        open_linux.extend_from_slice(&0u32.to_ne_bytes());
+        let open_linux_msg = build_msg(Opcode::Open, 10, attr.inode.0, &open_linux);
+        dispatch_message(
+            &linux_state,
+            &fs,
+            ReplySink::Mock(sink.clone()),
+            &open_linux_msg,
+            None,
+            None,
+            &mut scratch,
+        );
+        let open_linux_reply = sink.take_all().pop().unwrap();
+        assert_eq!(open_linux_reply.error, 0);
+        let linux_fh = u64::from_ne_bytes(open_linux_reply.payload[0..8].try_into().unwrap());
+        base_fs.vfs.release(VfsFileHandle(linux_fh)).unwrap();
+        assert!(matches!(
+            base_fs.vfs.getxattr(attr.inode, b"security.capability"),
+            Err(VfsError::NoData)
+        ));
+
+        // Re-set capability and verify Linux setattr(size) clears it.
+        base_fs
+            .vfs
+            .setxattr(
+                attr.inode,
+                b"security.capability",
+                b"cap-v3",
+                XattrFlags::CreateOrReplace,
+            )
+            .unwrap();
+        let sa_size_linux = build_msg(
+            Opcode::Setattr,
+            11,
+            attr.inode.0,
+            &make_setattr_body(Dialect::Linux, fattr::SIZE, 0, None, 0, 0),
+        );
+        dispatch_message(
+            &linux_state,
+            &fs,
+            ReplySink::Mock(sink.clone()),
+            &sa_size_linux,
+            None,
+            None,
+            &mut scratch,
+        );
+        assert_eq!(sink.take_all()[0].error, 0);
+        assert!(matches!(
+            base_fs.vfs.getxattr(attr.inode, b"security.capability"),
+            Err(VfsError::NoData)
+        ));
+
+        // Re-set capability and verify Linux write(FUSE_WRITE_KILL_SUIDGID) clears it.
+        base_fs
+            .vfs
+            .setxattr(
+                attr.inode,
+                b"security.capability",
+                b"cap-v4",
+                XattrFlags::CreateOrReplace,
+            )
+            .unwrap();
+        let w_killpriv_linux = build_msg(
+            Opcode::Write,
+            12,
+            attr.inode.0,
+            &make_write_body(
+                opened.fh.0,
+                0,
+                WriteFlags::FUSE_WRITE_KILL_SUIDGID.bits(),
+                b"ok",
+            ),
+        );
+        dispatch_message(
+            &linux_state,
+            &fs,
+            ReplySink::Mock(sink.clone()),
+            &w_killpriv_linux,
+            None,
+            None,
+            &mut scratch,
+        );
+        assert_eq!(sink.take_all()[0].error, 0);
+        assert!(matches!(
+            base_fs.vfs.getxattr(attr.inode, b"security.capability"),
+            Err(VfsError::NoData)
+        ));
+
+        base_fs.vfs.release(opened.fh).unwrap();
+    }
+
+    #[test]
+    fn open_trunc_without_xattrs_submits_zero_meta_ops_on_linux_and_darwin() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config_dir = tmp.path().join("cfg");
+        let data_dir = tmp.path().join("data");
+        let remote = OpenDalRemoteStore::from_uri("memory://").unwrap();
+        let clock = Arc::new(SystemClock::new());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            init_volume(
+                InitOptions {
+                    name: "otrunc-zero".into(),
+                    remote_uri: "memory://".into(),
+                    config_dir: Some(config_dir),
+                    data_dir: Some(data_dir.clone()),
+                    case_policy: CasePolicy::Sensitive,
+                    allow_spotlight: true,
+                    key_store_config: KeyStoreConfig::Env,
+                    s3_endpoint: None,
+                    s3_region: None,
+                    gdrive_account: None,
+                    tls_policy: None,
+                },
+                &remote,
+                None,
+                clock.as_ref(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let local_vfs = Arc::new(LocalVfs::open(&data_dir, clock.clone()).unwrap());
+        let vfs: Arc<dyn Vfs> = local_vfs.clone();
+        let fs = BottomlessFs::new(vfs.clone(), clock, MountConfig::new("otrunc-zero")).unwrap();
+
+        // Create a staged/chunked file (> INLINE_MAX_BYTES) with NO xattrs.
+        let (attr, opened) = vfs
+            .create(
+                ROOT_INODE,
+                b"staged.bin",
+                0o644,
+                VfsOpenFlags::READ.union(VfsOpenFlags::WRITE),
+                PrincipalId { uid: 501, gid: 20 },
+            )
+            .unwrap();
+        let payload = vec![0x42u8; bottomless_core::vfs::INLINE_MAX_BYTES + 1024];
+        vfs.write(opened.fh, 0, &payload).unwrap();
+
+        let sink = MockSink::new();
+        let mut scratch = Vec::new();
+
+        for (unique, dialect, o_trunc) in [
+            (1u64, Dialect::Linux, 0x0200u32),
+            (2u64, Dialect::Darwin, 0x0400u32),
+        ] {
+            let state = SessionState::new(dialect, SessionAcl::All, 501, 1024 * 1024);
+            let ops_before = local_vfs.meta_store().submitted_ops();
+
+            let mut body = Vec::new();
+            body.extend_from_slice(&(0x0002u32 | o_trunc).to_ne_bytes()); // O_RDWR | O_TRUNC
+            body.extend_from_slice(&0u32.to_ne_bytes());
+            let msg = build_msg(Opcode::Open, unique, attr.inode.0, &body);
+            dispatch_message(
+                &state,
+                &fs,
+                ReplySink::Mock(sink.clone()),
+                &msg,
+                None,
+                None,
+                &mut scratch,
+            );
+            let reply = sink.take_all().pop().unwrap();
+            assert_eq!(reply.error, 0);
+            assert_eq!(
+                local_vfs.meta_store().submitted_ops(),
+                ops_before,
+                "O_TRUNC on staged file without xattrs must submit zero metadata writer ops on {dialect:?}"
+            );
+            let fh = u64::from_ne_bytes(reply.payload[0..8].try_into().unwrap());
+            vfs.release(VfsFileHandle(fh)).unwrap();
+        }
+
+        vfs.release(opened.fh).unwrap();
     }
 }
