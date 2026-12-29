@@ -494,6 +494,24 @@ impl HotCache {
         self.dentry_epochs[dentry_shard(parent, name_folded)].load(Ordering::Acquire)
     }
 
+    #[inline]
+    fn with_dentry_ref<R>(
+        &self,
+        parent: InodeId,
+        name_folded: &str,
+        f: impl FnOnce(&CachedDentry) -> R,
+    ) -> Option<R> {
+        let shard = &self.dentry_shards[dentry_shard(parent, name_folded)];
+        with_dentry_key_slice(parent, name_folded, |key| {
+            if self.should_promote()
+                && let Some(mut guard) = shard.try_write()
+            {
+                return guard.get(key).map(f);
+            }
+            shard.read().peek(key).map(f)
+        })
+    }
+
     /// Look up `(parent, name_folded)` in `dentry_cache` with zero heap allocation on the hot path.
     ///
     /// Returns:
@@ -502,15 +520,7 @@ impl HotCache {
     /// - `Some(Some(entry))`: cached positive hit including optional canonical name
     #[inline]
     pub fn get_dentry(&self, parent: InodeId, name_folded: &str) -> Option<CachedDentry> {
-        let shard = &self.dentry_shards[dentry_shard(parent, name_folded)];
-        with_dentry_key_slice(parent, name_folded, |key| {
-            if self.should_promote()
-                && let Some(mut guard) = shard.try_write()
-            {
-                return guard.get(key).cloned();
-            }
-            shard.read().peek(key).cloned()
-        })
+        self.with_dentry_ref(parent, name_folded, Clone::clone)
     }
 
     /// Fast-path dentry lookup returning only `(InodeId, NodeKind)` without cloning `Arc<str>`.
@@ -525,19 +535,8 @@ impl HotCache {
         parent: InodeId,
         name_folded: &str,
     ) -> Option<Option<(InodeId, NodeKind)>> {
-        let shard = &self.dentry_shards[dentry_shard(parent, name_folded)];
-        with_dentry_key_slice(parent, name_folded, |key| {
-            if self.should_promote()
-                && let Some(mut guard) = shard.try_write()
-            {
-                return guard
-                    .get(key)
-                    .map(|val| val.as_ref().map(|e| (e.inode, e.kind)));
-            }
-            shard
-                .read()
-                .peek(key)
-                .map(|val| val.as_ref().map(|e| (e.inode, e.kind)))
+        self.with_dentry_ref(parent, name_folded, |val| {
+            val.as_ref().map(|e| (e.inode, e.kind))
         })
     }
 

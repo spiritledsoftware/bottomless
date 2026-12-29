@@ -730,69 +730,11 @@ impl MetaStore {
         Ok(entry)
     }
 
-    /// Read-through cached dentry lookup (caches both positive and negative `ENOENT` hits).
-    pub fn lookup_dentry(
-        &self,
-        parent: InodeId,
-        name_folded: &str,
-    ) -> Result<Option<(InodeId, NodeKind)>, VfsError> {
-        if let Some(hit) = self.cache.get_dentry_id(parent, name_folded) {
-            return Ok(hit);
-        }
-        let epoch = self.cache.dentry_epoch(parent, name_folded);
-        let conn = self.read_pool.checkout();
-        let mut stmt = conn
-            .prepare_cached(
-                "SELECT child_inode, child_kind, name FROM dentries WHERE parent_inode = ?1 AND name_folded = ?2",
-            )
-            .map_err(sqlite_err)?;
-        let row: Option<(i64, i64, String)> = stmt
-            .query_row(params![parent.0 as i64, name_folded], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-            })
-            .optional()
-            .map_err(sqlite_err)?;
-        drop(stmt);
-        drop(conn);
-
-        match row {
-            Some((child_id, child_kind, canonical_name)) => {
-                let id = InodeId(child_id as u64);
-                let kind = NodeKind::try_from_db_i64(child_kind)?;
-                let entry = CachedDentryEntry::new(id, kind, &canonical_name, name_folded);
-                let _ = self.cache.insert_dentry_if_epoch_matches(
-                    parent,
-                    name_folded,
-                    Some(entry),
-                    epoch,
-                );
-                Ok(Some((id, kind)))
-            }
-            None => {
-                let _ = self
-                    .cache
-                    .insert_dentry_if_epoch_matches(parent, name_folded, None, epoch);
-                Ok(None)
-            }
-        }
-    }
-
-    /// Look up `(parent, name_folded)` and return the canonical stored `dentries.name`.
-    ///
-    /// Serves both positive and negative (`ENOENT`) hits directly from [`HotCache`] for all
-    /// [`CasePolicy`] values and Unicode filenames (storing an optional canonical name in
-    /// [`CachedDentryEntry`] whenever `dentries.name != dentries.name_folded`).
-    pub fn lookup_dentry_with_name(
+    fn lookup_dentry_miss(
         &self,
         parent: InodeId,
         name_folded: &str,
     ) -> Result<Option<(InodeId, NodeKind, String)>, VfsError> {
-        if let Some(hit) = self.cache.get_dentry(parent, name_folded) {
-            return Ok(hit.map(|entry| {
-                let canonical = entry.canonical_name_or(name_folded).to_owned();
-                (entry.inode, entry.kind, canonical)
-            }));
-        }
         let epoch = self.cache.dentry_epoch(parent, name_folded);
         let conn = self.read_pool.checkout();
         let mut stmt = conn
@@ -829,6 +771,39 @@ impl MetaStore {
                 Ok(None)
             }
         }
+    }
+
+    /// Read-through cached dentry lookup (caches both positive and negative `ENOENT` hits).
+    pub fn lookup_dentry(
+        &self,
+        parent: InodeId,
+        name_folded: &str,
+    ) -> Result<Option<(InodeId, NodeKind)>, VfsError> {
+        if let Some(hit) = self.cache.get_dentry_id(parent, name_folded) {
+            return Ok(hit);
+        }
+        Ok(self
+            .lookup_dentry_miss(parent, name_folded)?
+            .map(|(id, kind, _)| (id, kind)))
+    }
+
+    /// Look up `(parent, name_folded)` and return the canonical stored `dentries.name`.
+    ///
+    /// Serves both positive and negative (`ENOENT`) hits directly from [`HotCache`] for all
+    /// [`CasePolicy`] values and Unicode filenames (storing an optional canonical name in
+    /// [`CachedDentryEntry`] whenever `dentries.name != dentries.name_folded`).
+    pub fn lookup_dentry_with_name(
+        &self,
+        parent: InodeId,
+        name_folded: &str,
+    ) -> Result<Option<(InodeId, NodeKind, String)>, VfsError> {
+        if let Some(hit) = self.cache.get_dentry(parent, name_folded) {
+            return Ok(hit.map(|entry| {
+                let canonical = entry.canonical_name_or(name_folded).to_owned();
+                (entry.inode, entry.kind, canonical)
+            }));
+        }
+        self.lookup_dentry_miss(parent, name_folded)
     }
 
     pub fn readdir(&self, parent: InodeId, offset: u64) -> Result<Vec<DirEntry>, VfsError> {
