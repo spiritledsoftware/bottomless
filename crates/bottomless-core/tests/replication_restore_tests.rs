@@ -2881,6 +2881,9 @@ struct OutOfOrderBwalRemoteStore {
     inner: Arc<OpenDalRemoteStore>,
     in_flight_bwals: std::sync::atomic::AtomicUsize,
     max_in_flight_bwals: std::sync::atomic::AtomicUsize,
+    higher_seq_finished: std::sync::atomic::AtomicBool,
+    seq1_release: tokio::sync::Notify,
+    completed_seqs: std::sync::Mutex<Vec<u64>>,
 }
 
 impl OutOfOrderBwalRemoteStore {
@@ -2889,6 +2892,9 @@ impl OutOfOrderBwalRemoteStore {
             inner,
             in_flight_bwals: std::sync::atomic::AtomicUsize::new(0),
             max_in_flight_bwals: std::sync::atomic::AtomicUsize::new(0),
+            higher_seq_finished: std::sync::atomic::AtomicBool::new(false),
+            seq1_release: tokio::sync::Notify::new(),
+            completed_seqs: std::sync::Mutex::new(Vec::new()),
         }
     }
 }
@@ -2933,14 +2939,25 @@ impl RemoteStore for OutOfOrderBwalRemoteStore {
             self.max_in_flight_bwals
                 .fetch_max(cur, std::sync::atomic::Ordering::SeqCst);
 
-            // Invert completion order: lower `.bwal` sequences sleep longer than higher ones so
-            // later `.bwal`s finish downloading well before earlier ones.
-            let delay_ms = 12u64.saturating_sub(seq) * 8;
-            if delay_ms > 0 {
-                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            // Deterministically hold `seq == 1` until at least one higher `.bwal` (`seq >= 2`)
+            // has finished `inner.get(path)` so out-of-order completion is guaranteed without sleeps.
+            if seq == 1 {
+                let notified = self.seq1_release.notified();
+                if !self
+                    .higher_seq_finished
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    notified.await;
+                }
             }
 
             let res = self.inner.get(path).await;
+            self.completed_seqs.lock().unwrap().push(seq);
+            if seq >= 2 {
+                self.higher_seq_finished
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                self.seq1_release.notify_waiters();
+            }
             self.in_flight_bwals
                 .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
             return res;
@@ -3081,6 +3098,15 @@ async fn pipelined_multi_bwal_restore_bit_identical_under_out_of_order_downloads
     assert!(
         (2..=8).contains(&max_concurrent),
         "expected bounded concurrent .bwal prefetch in 2..=8, observed {max_concurrent}"
+    );
+    let completed = ooo_remote.completed_seqs.lock().unwrap().clone();
+    let seq1_pos = completed
+        .iter()
+        .position(|&s| s == 1)
+        .expect("seq 1 must have completed");
+    assert!(
+        seq1_pos > 0,
+        "expected at least one higher .bwal seq to complete before seq 1, got {completed:?}"
     );
 
     // Restored `meta.db` files must be bit-identical between in-order and out-of-order restores,

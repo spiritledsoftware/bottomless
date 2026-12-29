@@ -759,7 +759,7 @@ async fn replay_bwals(
     }
 
     let prefetch_window = remote.profile().max_hydrates.clamp(1, 8);
-    let (tx, mut rx) = mpsc::channel::<WalApplyMsg>(prefetch_window);
+    let (tx, mut rx) = mpsc::channel::<WalApplyMsg>(2);
 
     let apply_path = meta_db_path.to_path_buf();
     let applier_handle = tokio::task::spawn_blocking(move || -> Result<usize, RestoreError> {
@@ -884,6 +884,7 @@ async fn replay_bwals(
             }
         }
     }
+    drop(stream);
     if stream_err.is_none() {
         let _ = tx.send(WalApplyMsg::Finish).await;
     }
@@ -912,36 +913,51 @@ fn write_coalesced_pages(
     let mut idx = 0usize;
     while idx < pages.len() {
         let start_pgno = pages[idx].0;
+        let page_idx = start_pgno.checked_sub(1).ok_or_else(|| {
+            RestoreError::InvalidWalContinuity("invalid pgno 0 in .bwal payload".into())
+        })?;
         let mut end_idx = idx + 1;
         let mut prev_pgno = start_pgno;
         while end_idx < pages.len()
             && prev_pgno.checked_add(1) == Some(pages[end_idx].0)
-            && (end_idx - idx) * page_size_usize < MAX_COALESCE_WRITE_BYTES
+            && (end_idx - idx + 1).saturating_mul(page_size_usize) <= MAX_COALESCE_WRITE_BYTES
         {
             prev_pgno = pages[end_idx].0;
             end_idx += 1;
         }
 
-        let offset = u64::from(start_pgno - 1)
-            .checked_mul(page_size)
-            .ok_or_else(|| {
-                RestoreError::InvalidWalContinuity(format!(
-                    "page offset overflow for pgno {start_pgno}"
-                ))
-            })?;
-        db_file.seek(SeekFrom::Start(offset))?;
+        let offset = u64::from(page_idx).checked_mul(page_size).ok_or_else(|| {
+            RestoreError::InvalidWalContinuity(format!(
+                "page offset overflow for pgno {start_pgno}"
+            ))
+        })?;
 
         if end_idx == idx + 1 {
-            db_file.write_all(&pages[idx].1)?;
+            let page_bytes = &pages[idx].1;
+            if page_bytes.len() != page_size_usize {
+                return Err(RestoreError::InvalidWalContinuity(format!(
+                    "page {start_pgno} byte length {} != page_size {page_size_usize}",
+                    page_bytes.len()
+                )));
+            }
+            db_file.seek(SeekFrom::Start(offset))?;
+            db_file.write_all(page_bytes)?;
         } else {
             coalesce_buf.clear();
-            let run_bytes = (end_idx - idx) * page_size_usize;
+            let run_bytes = (end_idx - idx).saturating_mul(page_size_usize);
             if coalesce_buf.capacity() < run_bytes {
                 coalesce_buf.reserve(run_bytes - coalesce_buf.len());
             }
-            for (_, page_bytes) in &pages[idx..end_idx] {
+            for (pgno, page_bytes) in &pages[idx..end_idx] {
+                if page_bytes.len() != page_size_usize {
+                    return Err(RestoreError::InvalidWalContinuity(format!(
+                        "page {pgno} byte length {} != page_size {page_size_usize}",
+                        page_bytes.len()
+                    )));
+                }
                 coalesce_buf.extend_from_slice(page_bytes);
             }
+            db_file.seek(SeekFrom::Start(offset))?;
             db_file.write_all(coalesce_buf)?;
         }
 

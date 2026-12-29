@@ -285,32 +285,27 @@ async fn verify_packs_metadata_only(
                 report
                     .errors
                     .push(format!("failed to list remote Packs under 'packs/': {err}"));
-                for (pack_id, created_epoch) in referenced_packs {
-                    report.packs_checked += 1;
-                    let path = pack_remote_path(*created_epoch, *pack_id);
-                    report.missing_packs.push(path);
-                }
                 return;
             }
         }
     }
 
     for (pack_id, created_epoch) in referenced_packs {
-        report.packs_checked += 1;
         let path = pack_remote_path(*created_epoch, *pack_id);
-        let exists = match with_remote_lane(RemoteLane::Foreground, remote.exists(&path)).await {
-            Ok(ex) => ex,
-            Err(err) => {
+        match with_remote_lane(RemoteLane::Foreground, remote.exists(&path)).await {
+            Ok(true) => {
+                report.packs_checked += 1;
+            }
+            Ok(false) | Err(RemoteError::NotFound(_)) => {
+                report.packs_checked += 1;
                 report.missing_packs.push(path.clone());
+                report.errors.push(format!("missing remote Pack '{path}'"));
+            }
+            Err(err) => {
                 report
                     .errors
                     .push(format!("failed to stat remote Pack '{path}': {err}"));
-                continue;
             }
-        };
-        if !exists {
-            report.missing_packs.push(path.clone());
-            report.errors.push(format!("missing remote Pack '{path}'"));
         }
     }
 }
@@ -340,7 +335,7 @@ async fn verify_packs_full(
         return Ok(());
     }
 
-    let concurrency = remote.profile().max_hydrates.clamp(4, 8);
+    let concurrency = remote.profile().max_hydrates.clamp(1, 8);
     let tasks: Vec<(usize, PackId, String, Vec<LiveChunkMeta>)> = referenced_packs
         .iter()
         .enumerate()
@@ -387,19 +382,19 @@ async fn verify_packs_full(
     // Fold in deterministic `PackId` order regardless of download completion order.
     results.sort_by_key(|(idx, _)| *idx);
     for (_, res) in results {
-        report.packs_checked += 1;
         match res {
             PackFullResult::Missing { path } => {
+                report.packs_checked += 1;
                 report.missing_packs.push(path.clone());
                 report.errors.push(format!("missing remote Pack '{path}'"));
             }
             PackFullResult::DownloadError { path, err } => {
-                report.corrupt_packs.push(path.clone());
                 report
                     .errors
                     .push(format!("failed to download remote Pack '{path}': {err}"));
             }
             PackFullResult::Checked { path, outcome } => {
+                report.packs_checked += 1;
                 report.chunks_verified += outcome.chunks_verified;
                 report.bytes_verified =
                     report.bytes_verified.saturating_add(outcome.bytes_verified);
