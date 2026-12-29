@@ -9,8 +9,10 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use futures::StreamExt;
 use rusqlite::{Connection, OptionalExtension, params};
 use thiserror::Error;
+use tokio::sync::mpsc;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -27,8 +29,8 @@ use crate::lease::{
 use crate::manifest::{MANIFEST_REMOTE_PATH, ManifestError, VolumeManifest};
 use crate::remote::{RemoteError, RemoteLane, RemoteStore, with_remote_lane};
 use crate::replicator::{
-    ReplicatorError, SnapshotManifest, bwal_dir_prefix, bwal_remote_path, decode_bsnap,
-    decode_bwal, encode_bsnap_from_file, parse_bwal_seq, parse_snapshot_data_gen,
+    DecodedBwal, ReplicatorError, SnapshotManifest, bwal_dir_prefix, bwal_remote_path,
+    decode_bsnap, decode_bwal, encode_bsnap_from_file, parse_bwal_seq, parse_snapshot_data_gen,
     parse_snapshot_manifest_gen, snapshot_data_path, snapshot_manifest_path, snapshots_prefix,
 };
 use crate::tls::TlsPolicy;
@@ -37,6 +39,7 @@ use crate::vfs::{NodeKind, ROOT_INODE};
 const LOCAL_DATA_SUBDIRS: [&str; 4] = ["chunks", "tmp", "work", "wal_stage"];
 const BASELINE_UPLOAD_MAX_RETRIES: usize = 3;
 const BASELINE_UPLOAD_RETRY_BACKOFF: Duration = Duration::from_millis(100);
+const MAX_COALESCE_WRITE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Errors returned by [`restore_volume`] and [`restore_reconcile`].
 #[derive(Debug, Error)]
@@ -458,13 +461,14 @@ pub async fn restore_volume(
 
     let data_dir_preexisted = data_dir.exists();
     let restore_res: Result<RestoreReport, RestoreError> = async {
-        // Offload `.bsnap` decode, directory setup, stale sidecar removal, and atomic `meta.db` write.
+        // Offload `.bsnap` decode, directory setup, stale sidecar removal, and atomic `meta.db`
+        // write in parallel with listing `.bwal` objects under `wal/<snap_gen:012>/`.
         let meta_db_path = data_dir.join("meta.db");
         let setup_data_dir = data_dir.clone();
         let setup_meta_path = meta_db_path.clone();
         let setup_keys = keys.clone();
         let setup_manifest = snap_manifest.clone();
-        let db_page_size = spawn_blocking_restore(move || {
+        let decode_fut = spawn_blocking_restore(move || {
             let recovered_db_bytes = decode_bsnap(&bsnap_bytes, &setup_manifest, &setup_keys)?;
             fs::create_dir_all(&setup_data_dir)?;
             for sub in LOCAL_DATA_SUBDIRS {
@@ -473,12 +477,24 @@ pub async fn restore_volume(
             remove_stale_db_sidecars(&setup_data_dir);
             write_file_atomic(&setup_meta_path, &recovered_db_bytes)?;
             read_sqlite_header_page_size(&setup_meta_path)
-        })
-        .await?;
+        });
+        let wal_prefix = bwal_dir_prefix(source_epoch, source_holder_id, source_snap_gen);
+        let list_wal_fut = async {
+            match with_remote_lane(RemoteLane::Foreground, remote.list(&wal_prefix)).await {
+                Ok(paths) => Ok(paths),
+                Err(RemoteError::NotFound(_)) => Ok(Vec::new()),
+                Err(e) => Err(RestoreError::Remote(e)),
+            }
+        };
+        let (decode_res, list_wal_res) = tokio::join!(decode_fut, list_wal_fut);
+        let db_page_size = decode_res?;
+        let wal_paths = list_wal_res?;
 
-        // 5. List & replay contiguous `.bwal` files under that epoch's `wal/<snap_gen:012>/`.
+        // 5. Prefetch and replay contiguous `.bwal` files strictly in ascending sequence order
+        //    over one `meta.db` handle with coalesced adjacent writes and a single final `sync_data()`.
         let (replayed_bwals, wal_gap_stopped_at) = replay_bwals(
             remote,
+            wal_paths,
             &meta_db_path,
             db_page_size,
             &keys,
@@ -690,9 +706,15 @@ async fn discover_latest_complete_snapshot(
     Err(RestoreError::NoCompleteSnapshot)
 }
 
+enum WalApplyMsg {
+    Batch { seq: u64, decoded: DecodedBwal },
+    Finish,
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn replay_bwals(
     remote: &dyn RemoteStore,
+    wal_paths: Vec<String>,
     meta_db_path: &Path,
     db_page_size: u32,
     keys: &VolumeKeys,
@@ -702,15 +724,8 @@ async fn replay_bwals(
     source_snap_gen: u64,
     allow_partial_wal: bool,
 ) -> Result<(usize, Option<u64>), RestoreError> {
-    let wal_prefix = bwal_dir_prefix(source_epoch, source_holder_id, source_snap_gen);
-    let paths = match with_remote_lane(RemoteLane::Foreground, remote.list(&wal_prefix)).await {
-        Ok(p) => p,
-        Err(RemoteError::NotFound(_)) => return Ok((0, None)),
-        Err(e) => return Err(RestoreError::Remote(e)),
-    };
-
     let mut seq_to_path: BTreeMap<u64, String> = BTreeMap::new();
-    for p in paths {
+    for p in wal_paths {
         if let Some(seq) = parse_bwal_seq(source_epoch, source_holder_id, source_snap_gen, &p) {
             seq_to_path.insert(
                 seq,
@@ -723,11 +738,8 @@ async fn replay_bwals(
         return Ok((0, None));
     }
 
-    let mut replayed = 0usize;
+    let mut contiguous: Vec<(u64, String)> = Vec::with_capacity(seq_to_path.len());
     let mut wal_gap_stopped_at = None;
-    let mut prev_last_frame: u32 = 0;
-    let mut expected_salts: Option<(u32, u32)> = None;
-
     for (expected_seq, (seq, path)) in (1u64..).zip(seq_to_path) {
         if seq != expected_seq {
             if !allow_partial_wal {
@@ -739,91 +751,219 @@ async fn replay_bwals(
             wal_gap_stopped_at = Some(expected_seq);
             break;
         }
+        contiguous.push((seq, path));
+    }
 
-        let ciphertext = with_remote_lane(RemoteLane::Foreground, remote.get(&path)).await?;
-        let apply_path = meta_db_path.to_path_buf();
-        let apply_keys = keys.clone();
-        let (last_frame, salts) = spawn_blocking_restore(move || {
-            let decoded = decode_bwal(
-                &apply_keys,
-                &volume_id,
-                source_epoch,
-                &source_holder_id,
-                source_snap_gen,
-                seq,
-                &ciphertext,
-            )?;
+    if contiguous.is_empty() {
+        return Ok((0, wal_gap_stopped_at));
+    }
 
-            if decoded.page_size != db_page_size {
-                return Err(RestoreError::InvalidWalContinuity(format!(
-                    ".bwal seq {seq} page_size {} != meta.db page_size {db_page_size}",
-                    decoded.page_size
-                )));
-            }
-            if decoded.db_size_after_commit == 0 {
-                return Err(RestoreError::InvalidWalContinuity(format!(
-                    ".bwal seq {seq} has db_size_after_commit == 0"
-                )));
-            }
-            if decoded.last_frame < decoded.first_frame {
-                return Err(RestoreError::InvalidWalContinuity(format!(
-                    ".bwal seq {seq} has last_frame {} < first_frame {}",
-                    decoded.last_frame, decoded.first_frame
-                )));
-            }
-            let expected_first = if seq == 1 {
-                1
-            } else {
-                prev_last_frame.saturating_add(1)
-            };
-            if decoded.first_frame != expected_first {
-                return Err(RestoreError::InvalidWalContinuity(format!(
-                    ".bwal seq {seq} expected first_frame {expected_first}, got {}",
-                    decoded.first_frame
-                )));
-            }
-            let salts = (decoded.wal_salt1, decoded.wal_salt2);
-            if let Some(prev_salts) = expected_salts
-                && salts != prev_salts
-            {
-                return Err(RestoreError::InvalidWalContinuity(format!(
-                    ".bwal seq {seq} WAL salt mismatch: expected {prev_salts:?}, got {salts:?}"
-                )));
-            }
+    let prefetch_window = remote.profile().max_hydrates.clamp(1, 8);
+    let (tx, mut rx) = mpsc::channel::<WalApplyMsg>(2);
 
-            let mut db_file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&apply_path)?;
-            let page_size = u64::from(decoded.page_size);
-            for (pgno, page_bytes) in &decoded.pages {
-                let offset = u64::from(pgno - 1).checked_mul(page_size).ok_or_else(|| {
-                    RestoreError::InvalidWalContinuity(format!(
-                        "page offset overflow for pgno {pgno}"
-                    ))
-                })?;
-                db_file.seek(SeekFrom::Start(offset))?;
-                db_file.write_all(page_bytes)?;
+    let apply_path = meta_db_path.to_path_buf();
+    let applier_handle = tokio::task::spawn_blocking(move || -> Result<usize, RestoreError> {
+        let mut db_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&apply_path)?;
+        let mut prev_last_frame: u32 = 0;
+        let mut expected_salts: Option<(u32, u32)> = None;
+        let mut replayed = 0usize;
+        let mut coalesce_buf = Vec::new();
+        let mut finished = false;
+
+        while let Some(msg) = rx.blocking_recv() {
+            match msg {
+                WalApplyMsg::Batch { seq, decoded } => {
+                    if decoded.page_size != db_page_size {
+                        return Err(RestoreError::InvalidWalContinuity(format!(
+                            ".bwal seq {seq} page_size {} != meta.db page_size {db_page_size}",
+                            decoded.page_size
+                        )));
+                    }
+                    if decoded.db_size_after_commit == 0 {
+                        return Err(RestoreError::InvalidWalContinuity(format!(
+                            ".bwal seq {seq} has db_size_after_commit == 0"
+                        )));
+                    }
+                    if decoded.last_frame < decoded.first_frame {
+                        return Err(RestoreError::InvalidWalContinuity(format!(
+                            ".bwal seq {seq} has last_frame {} < first_frame {}",
+                            decoded.last_frame, decoded.first_frame
+                        )));
+                    }
+                    let expected_first = if seq == 1 {
+                        1
+                    } else {
+                        prev_last_frame.saturating_add(1)
+                    };
+                    if decoded.first_frame != expected_first {
+                        return Err(RestoreError::InvalidWalContinuity(format!(
+                            ".bwal seq {seq} expected first_frame {expected_first}, got {}",
+                            decoded.first_frame
+                        )));
+                    }
+                    let salts = (decoded.wal_salt1, decoded.wal_salt2);
+                    if let Some(prev_salts) = expected_salts
+                        && salts != prev_salts
+                    {
+                        return Err(RestoreError::InvalidWalContinuity(format!(
+                            ".bwal seq {seq} WAL salt mismatch: expected {prev_salts:?}, got {salts:?}"
+                        )));
+                    }
+
+                    let page_size = u64::from(decoded.page_size);
+                    write_coalesced_pages(
+                        &mut db_file,
+                        &decoded.pages,
+                        page_size,
+                        &mut coalesce_buf,
+                    )?;
+
+                    let target_len = u64::from(decoded.db_size_after_commit)
+                        .checked_mul(page_size)
+                        .ok_or_else(|| {
+                            RestoreError::InvalidWalContinuity(
+                                "target db_size_after_commit overflow".into(),
+                            )
+                        })?;
+                    db_file.set_len(target_len)?;
+
+                    prev_last_frame = decoded.last_frame;
+                    expected_salts = Some(salts);
+                    replayed += 1;
+                }
+                WalApplyMsg::Finish => {
+                    finished = true;
+                    break;
+                }
             }
-            let target_len = u64::from(decoded.db_size_after_commit)
-                .checked_mul(page_size)
-                .ok_or_else(|| {
-                    RestoreError::InvalidWalContinuity(
-                        "target db_size_after_commit overflow".into(),
-                    )
-                })?;
-            db_file.set_len(target_len)?;
+        }
+
+        if finished && replayed > 0 {
             db_file.sync_data()?;
-            Ok((decoded.last_frame, salts))
-        })
-        .await?;
+        }
+        Ok(replayed)
+    });
 
-        prev_last_frame = last_frame;
-        expected_salts = Some(salts);
-        replayed += 1;
+    // `buffered(prefetch_window)` downloads & decodes up to `prefetch_window` `.bwal`s
+    // concurrently while yielding results strictly in ascending `seq` order.
+    let mut stream = futures::stream::iter(contiguous)
+        .map(|(seq, path)| async move {
+            let ciphertext = with_remote_lane(RemoteLane::Foreground, remote.get(&path)).await?;
+            let decode_keys = keys.clone();
+            let decoded = spawn_blocking_restore(move || {
+                decode_bwal(
+                    &decode_keys,
+                    &volume_id,
+                    source_epoch,
+                    &source_holder_id,
+                    source_snap_gen,
+                    seq,
+                    &ciphertext,
+                )
+                .map_err(RestoreError::from)
+            })
+            .await?;
+            Ok::<(u64, DecodedBwal), RestoreError>((seq, decoded))
+        })
+        .buffered(prefetch_window);
+
+    let mut stream_err: Option<RestoreError> = None;
+    while let Some(item) = stream.next().await {
+        match item {
+            Ok((seq, decoded)) => {
+                if tx.send(WalApplyMsg::Batch { seq, decoded }).await.is_err() {
+                    break;
+                }
+            }
+            Err(err) => {
+                stream_err = Some(err);
+                break;
+            }
+        }
+    }
+    drop(stream);
+    if stream_err.is_none() {
+        let _ = tx.send(WalApplyMsg::Finish).await;
+    }
+    drop(tx);
+
+    let applier_res = applier_handle.await.map_err(|e| {
+        RestoreError::Io(io::Error::other(format!(
+            "blocking restore task failed: {e}"
+        )))
+    })?;
+    let replayed = applier_res?;
+    if let Some(err) = stream_err {
+        return Err(err);
     }
 
     Ok((replayed, wal_gap_stopped_at))
+}
+
+fn write_coalesced_pages(
+    db_file: &mut File,
+    pages: &[(u32, Vec<u8>)],
+    page_size: u64,
+    coalesce_buf: &mut Vec<u8>,
+) -> Result<(), RestoreError> {
+    let page_size_usize = page_size as usize;
+    let mut idx = 0usize;
+    while idx < pages.len() {
+        let start_pgno = pages[idx].0;
+        let page_idx = start_pgno.checked_sub(1).ok_or_else(|| {
+            RestoreError::InvalidWalContinuity("invalid pgno 0 in .bwal payload".into())
+        })?;
+        let mut end_idx = idx + 1;
+        let mut prev_pgno = start_pgno;
+        while end_idx < pages.len()
+            && prev_pgno.checked_add(1) == Some(pages[end_idx].0)
+            && (end_idx - idx + 1).saturating_mul(page_size_usize) <= MAX_COALESCE_WRITE_BYTES
+        {
+            prev_pgno = pages[end_idx].0;
+            end_idx += 1;
+        }
+
+        let offset = u64::from(page_idx).checked_mul(page_size).ok_or_else(|| {
+            RestoreError::InvalidWalContinuity(format!(
+                "page offset overflow for pgno {start_pgno}"
+            ))
+        })?;
+
+        if end_idx == idx + 1 {
+            let page_bytes = &pages[idx].1;
+            if page_bytes.len() != page_size_usize {
+                return Err(RestoreError::InvalidWalContinuity(format!(
+                    "page {start_pgno} byte length {} != page_size {page_size_usize}",
+                    page_bytes.len()
+                )));
+            }
+            db_file.seek(SeekFrom::Start(offset))?;
+            db_file.write_all(page_bytes)?;
+        } else {
+            coalesce_buf.clear();
+            let run_bytes = (end_idx - idx).saturating_mul(page_size_usize);
+            if coalesce_buf.capacity() < run_bytes {
+                coalesce_buf.reserve(run_bytes - coalesce_buf.len());
+            }
+            for (pgno, page_bytes) in &pages[idx..end_idx] {
+                if page_bytes.len() != page_size_usize {
+                    return Err(RestoreError::InvalidWalContinuity(format!(
+                        "page {pgno} byte length {} != page_size {page_size_usize}",
+                        page_bytes.len()
+                    )));
+                }
+                coalesce_buf.extend_from_slice(page_bytes);
+            }
+            db_file.seek(SeekFrom::Start(offset))?;
+            db_file.write_all(coalesce_buf)?;
+        }
+
+        idx = end_idx;
+    }
+    Ok(())
 }
 
 async fn upload_foreground_with_retries(

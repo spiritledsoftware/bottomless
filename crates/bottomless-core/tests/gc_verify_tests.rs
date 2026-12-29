@@ -1308,3 +1308,276 @@ async fn backward_clock_step_after_snapshot_reopen_preserves_step6_barrier() {
         "P_old must be deleted once S1 is pruned"
     );
 }
+
+struct PackListModeStore {
+    inner: Arc<FaultInjectingRemoteStore>,
+    unsupported_packs_list: bool,
+    fail_packs_list_backend: bool,
+    fail_get_pack_path: Option<String>,
+    prefix_leading_slash: bool,
+}
+
+#[async_trait::async_trait]
+impl RemoteStore for PackListModeStore {
+    fn profile(&self) -> BackendProfile {
+        self.inner.profile()
+    }
+
+    async fn create_dir(&self, path: &str) -> Result<(), RemoteError> {
+        self.inner.create_dir(path).await
+    }
+
+    async fn put(&self, path: &str, data: Vec<u8>) -> Result<(), RemoteError> {
+        self.inner.put(path, data).await
+    }
+
+    async fn put_if_not_exists(&self, path: &str, data: Vec<u8>) -> Result<bool, RemoteError> {
+        self.inner.put_if_not_exists(path, data).await
+    }
+
+    async fn get(&self, path: &str) -> Result<Vec<u8>, RemoteError> {
+        if self.fail_get_pack_path.as_deref() == Some(path) {
+            return Err(RemoteError::Backend(
+                "injected transient get failure".into(),
+            ));
+        }
+        self.inner.get(path).await
+    }
+
+    async fn get_range(
+        &self,
+        path: &str,
+        range: std::ops::Range<u64>,
+    ) -> Result<Vec<u8>, RemoteError> {
+        self.inner.get_range(path, range).await
+    }
+
+    async fn exists(&self, path: &str) -> Result<bool, RemoteError> {
+        self.inner.exists(path).await
+    }
+
+    async fn list(&self, prefix: &str) -> Result<Vec<String>, RemoteError> {
+        if prefix == "packs/" && self.unsupported_packs_list {
+            return Err(RemoteError::Unsupported("packs list unsupported".into()));
+        }
+        if prefix == "packs/" && self.fail_packs_list_backend {
+            return Err(RemoteError::Backend(
+                "injected transient packs list failure".into(),
+            ));
+        }
+        let mut paths = self.inner.list(prefix).await?;
+        if prefix == "packs/" && self.prefix_leading_slash {
+            for p in &mut paths {
+                if !p.starts_with('/') {
+                    p.insert(0, '/');
+                }
+            }
+        }
+        Ok(paths)
+    }
+
+    async fn delete(&self, path: &str) -> Result<(), RemoteError> {
+        self.inner.delete(path).await
+    }
+}
+
+#[tokio::test]
+async fn verify_volume_single_list_metadata_and_concurrent_full_missing_corrupt_packs() {
+    let env = setup_env("verify-single-list-full").await;
+    let (vfs, _lm, packer, _rep, _gc) = open_services(&env);
+
+    // Create 5 distinct Packs (> 2 threshold for single-list metadata verify).
+    let mut total_bytes = 0u64;
+    for i in 0..5u8 {
+        let data = write_chunked_file(&vfs, &format!("pack_{i}.bin"), 100 + i, 64 * 1024);
+        total_bytes += data.len() as u64;
+        packer.flush().await.unwrap();
+    }
+
+    let mut packs = vfs.meta_store().list_packs().unwrap();
+    packs.sort_by_key(|p| p.pack_id);
+    assert_eq!(packs.len(), 5);
+
+    // 1. Metadata verify with > 2 Packs uses a single `list("packs/")` and ZERO `exists()` calls,
+    //    even when the backend returns leading-slash `/packs/...` paths.
+    let leading_slash_store = PackListModeStore {
+        inner: env.remote.clone(),
+        unsupported_packs_list: false,
+        fail_packs_list_backend: false,
+        fail_get_pack_path: None,
+        prefix_leading_slash: true,
+    };
+    let counts_before = env.remote.counts();
+    let r_meta = verify_volume(
+        &env.data_dir,
+        &leading_slash_store,
+        env.volume_id,
+        &env.keys,
+        false,
+    )
+    .await
+    .unwrap();
+    let counts_after = env.remote.counts();
+    assert!(r_meta.ok, "metadata verify failed: {:?}", r_meta.errors);
+    assert_eq!(r_meta.packs_checked, 5);
+    assert_eq!(
+        counts_after.exists - counts_before.exists,
+        0,
+        "metadata verify with > 2 Packs must not call exists()"
+    );
+    assert_eq!(
+        counts_after.list - counts_before.list,
+        2,
+        "metadata verify must issue 1 lease list + 1 packs/ list"
+    );
+
+    // 2. When `list("packs/")` returns Unsupported, metadata verify falls back to `exists()`.
+    let unsupported_store = PackListModeStore {
+        inner: env.remote.clone(),
+        unsupported_packs_list: true,
+        fail_packs_list_backend: false,
+        fail_get_pack_path: None,
+        prefix_leading_slash: false,
+    };
+    let exists_before_fb = env.remote.counts().exists;
+    let r_fb = verify_volume(
+        &env.data_dir,
+        &unsupported_store,
+        env.volume_id,
+        &env.keys,
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(r_fb.ok, "fallback verify failed: {:?}", r_fb.errors);
+    assert_eq!(r_fb.packs_checked, 5);
+    assert_eq!(env.remote.counts().exists - exists_before_fb, 5);
+
+    // 3. Transient `RemoteError::Backend` on `list("packs/")` (metadata mode) and `get()`
+    //    (`--full` mode) must record only in `errors` without polluting `missing_packs`,
+    //    `corrupt_packs`, or `packs_checked`.
+    let list_backend_err_store = PackListModeStore {
+        inner: env.remote.clone(),
+        unsupported_packs_list: false,
+        fail_packs_list_backend: true,
+        fail_get_pack_path: None,
+        prefix_leading_slash: false,
+    };
+    let r_list_err = verify_volume(
+        &env.data_dir,
+        &list_backend_err_store,
+        env.volume_id,
+        &env.keys,
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(!r_list_err.ok);
+    assert!(!r_list_err.errors.is_empty());
+    assert!(r_list_err.missing_packs.is_empty());
+    assert!(r_list_err.corrupt_packs.is_empty());
+    assert_eq!(r_list_err.packs_checked, 0);
+
+    let failed_get_path = pack_remote_path(packs[2].created_epoch, packs[2].pack_id);
+    let get_backend_err_store = PackListModeStore {
+        inner: env.remote.clone(),
+        unsupported_packs_list: false,
+        fail_packs_list_backend: false,
+        fail_get_pack_path: Some(failed_get_path),
+        prefix_leading_slash: false,
+    };
+    let r_get_err = verify_volume(
+        &env.data_dir,
+        &get_backend_err_store,
+        env.volume_id,
+        &env.keys,
+        true,
+    )
+    .await
+    .unwrap();
+    assert!(!r_get_err.ok);
+    assert!(!r_get_err.errors.is_empty());
+    assert!(r_get_err.missing_packs.is_empty());
+    assert!(r_get_err.corrupt_packs.is_empty());
+    assert_eq!(r_get_err.packs_checked, 4);
+    assert_eq!(r_get_err.chunks_verified, 4);
+
+    // 4. Full verify on clean Packs skips `exists()` and verifies all 5 Packs concurrently.
+    let exists_before_full = env.remote.counts().exists;
+    let r_full_ok = verify_volume(
+        &env.data_dir,
+        env.remote.as_ref(),
+        env.volume_id,
+        &env.keys,
+        true,
+    )
+    .await
+    .unwrap();
+    assert!(r_full_ok.ok, "full verify failed: {:?}", r_full_ok.errors);
+    assert_eq!(r_full_ok.packs_checked, 5);
+    assert_eq!(r_full_ok.chunks_verified, 5);
+    assert_eq!(r_full_ok.bytes_verified, total_bytes);
+    assert_eq!(
+        env.remote.counts().exists - exists_before_full,
+        0,
+        "--full verify must skip exists()"
+    );
+
+    // 5. Delete Pack #1 remotely, corrupt a Chunk byte in Pack #3, and corrupt Pack #4's
+    //    `.bpack` header/footer:
+    //    - metadata verify detects the missing Pack via single `list("packs/")`
+    //    - `--full` verify skips `exists()`, classifies Pack #1 as missing (`NotFound`),
+    //      detects Pack #3's corrupt Chunk, populates `corrupt_packs` for Pack #4, and verifies
+    //      the 2 intact Packs.
+    let missing_path = pack_remote_path(packs[1].created_epoch, packs[1].pack_id);
+    env.remote.delete(&missing_path).await.unwrap();
+
+    let corrupt_chunk_path = pack_remote_path(packs[3].created_epoch, packs[3].pack_id);
+    let mut tampered_chunk = env.remote.get(&corrupt_chunk_path).await.unwrap();
+    tampered_chunk[70] ^= 0xFF;
+    env.remote
+        .put(&corrupt_chunk_path, tampered_chunk)
+        .await
+        .unwrap();
+
+    let corrupt_header_path = pack_remote_path(packs[4].created_epoch, packs[4].pack_id);
+    let mut tampered_header = env.remote.get(&corrupt_header_path).await.unwrap();
+    tampered_header[0] ^= 0xFF;
+    env.remote
+        .put(&corrupt_header_path, tampered_header)
+        .await
+        .unwrap();
+
+    let exists_before_meta_err = env.remote.counts().exists;
+    let r_meta_err = verify_volume(
+        &env.data_dir,
+        env.remote.as_ref(),
+        env.volume_id,
+        &env.keys,
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(!r_meta_err.ok);
+    assert_eq!(r_meta_err.packs_checked, 5);
+    assert_eq!(r_meta_err.missing_packs, vec![missing_path.clone()]);
+    assert_eq!(env.remote.counts().exists - exists_before_meta_err, 0);
+
+    let exists_before_full_err = env.remote.counts().exists;
+    let r_full_err = verify_volume(
+        &env.data_dir,
+        env.remote.as_ref(),
+        env.volume_id,
+        &env.keys,
+        true,
+    )
+    .await
+    .unwrap();
+    assert!(!r_full_err.ok);
+    assert_eq!(r_full_err.packs_checked, 5);
+    assert_eq!(r_full_err.missing_packs, vec![missing_path]);
+    assert_eq!(r_full_err.corrupt_packs, vec![corrupt_header_path]);
+    assert_eq!(r_full_err.corrupt_chunks.len(), 1);
+    assert_eq!(r_full_err.chunks_verified, 2);
+    assert_eq!(env.remote.counts().exists - exists_before_full_err, 0);
+}
