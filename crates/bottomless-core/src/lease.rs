@@ -6,6 +6,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
+use futures::StreamExt;
+use futures::stream::FuturesUnordered;
 use parking_lot::{Mutex, RwLock};
 use rusqlite::{Connection, ErrorCode, OpenFlags as SqliteOpenFlags, TransactionBehavior, params};
 use thiserror::Error;
@@ -17,7 +19,9 @@ use crate::crypto::{VolumeId, VolumeKeys};
 use crate::db::{DbError, open_local_db};
 use crate::local_cache::LocalCache;
 use crate::manifest::{LeaseRecord, ManifestError, lease_path};
-use crate::remote::{RemoteError, RemoteLane, RemoteStore, with_remote_lane};
+use crate::remote::{
+    DEFAULT_DELETE_BATCH_CONCURRENCY, RemoteError, RemoteLane, RemoteStore, with_remote_lane,
+};
 
 pub use crate::manifest::{epoch_prefix, lease_claim_path};
 
@@ -35,6 +39,10 @@ pub const DEFAULT_LEASE_VERIFY_CACHE_TTL_NS: i64 = 30 * 1_000_000_000;
 /// `lease_verified_at_ns` to `local.db` (`5s`). The first verification after startup and any
 /// fencing transition always persist immediately.
 pub const DEFAULT_LEASE_PERSIST_DEBOUNCE_NS: i64 = 5 * 1_000_000_000;
+
+/// Maximum number of remote paths deleted per [`LeaseManager::delete_batch_checked`] stride
+/// before re-running live uncached `Lease` verification (`ADR-0001`/`0007`).
+pub const DEFAULT_DELETE_VERIFY_STRIDE: usize = 64;
 
 /// Errors returned by [`LeaseManager`] and [`acquire_next_epoch`].
 #[derive(Debug, Error)]
@@ -594,17 +602,62 @@ impl LeaseManager {
         self.run_live_verify_locked(check_gen).await.map(|_| ())
     }
 
-    /// Run an uncached Lease verification immediately before deleting a batch of remote objects
-    /// (GC, orphan sweep, snapshot prune), enforcing the DESIGN.md §7 delete invariant.
+    /// Run an uncached `Lease` verification strictly before every bounded remote `DELETE` stride
+    /// (up to [`DEFAULT_DELETE_VERIFY_STRIDE`] = `64` paths per stride, dispatching up to
+    /// [`DEFAULT_DELETE_BATCH_CONCURRENCY`] = `8` concurrent `DELETE`s, checking [`Self::is_fenced`]
+    /// before launching each delete future and before returning `Ok` per `ADR-0001`/`0007`).
     pub async fn delete_batch_checked(&self, paths: &[&str]) -> Result<usize, LeaseError> {
-        self.verify_lease_uncached().await?;
-        let mut deleted = 0usize;
-        for path in paths {
-            match self.remote.delete(path).await {
-                Ok(()) => deleted += 1,
-                Err(RemoteError::NotFound(_)) => {}
-                Err(e) => return Err(LeaseError::Remote(e)),
+        if paths.is_empty() {
+            self.verify_lease_uncached().await?;
+            if self.is_fenced() {
+                return Err(self.fenced_error());
             }
+            return Ok(0);
+        }
+
+        let mut deleted = 0usize;
+        for stride in paths.chunks(DEFAULT_DELETE_VERIFY_STRIDE) {
+            self.verify_lease_uncached().await?;
+            let mut iter = stride.iter();
+            let mut in_flight = FuturesUnordered::new();
+
+            loop {
+                while in_flight.len() < DEFAULT_DELETE_BATCH_CONCURRENCY {
+                    if self.is_fenced() {
+                        return Err(self.fenced_error());
+                    }
+                    let Some(&path) = iter.next() else {
+                        break;
+                    };
+                    let remote = self.remote.as_ref();
+                    in_flight.push(with_remote_lane(RemoteLane::Background, async move {
+                        match remote.delete(path).await {
+                            Ok(()) => Ok(1usize),
+                            Err(RemoteError::NotFound(_)) => Ok(0usize),
+                            Err(e) => Err(e),
+                        }
+                    }));
+                }
+
+                let Some(res) = in_flight.next().await else {
+                    break;
+                };
+                match res {
+                    Ok(n) => deleted += n,
+                    Err(e) => {
+                        if e.is_transport_or_availability() {
+                            self.invalidate_verify_cache();
+                        }
+                        return Err(LeaseError::Remote(e));
+                    }
+                }
+                if self.is_fenced() {
+                    return Err(self.fenced_error());
+                }
+            }
+        }
+        if self.is_fenced() {
+            return Err(self.fenced_error());
         }
         Ok(deleted)
     }

@@ -6,6 +6,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
@@ -1510,6 +1511,13 @@ pub struct Replicator {
     /// Serializes all replication/checkpoint/snapshot passes so `meta.db` is never
     /// checkpointed while a `.bsnap` stream is being read.
     run_lock: AsyncMutex<()>,
+    /// Serializes obsolete snapshot/WAL pruning AFTER `run_lock` is released so concurrent
+    /// `flush()`, WAL shipping, and unmount never stall behind pruning hundreds of `.bwal`s.
+    prune_lock: AsyncMutex<()>,
+    /// Latch set whenever a snapshot completes (including inside `flush()`) or a transient prune
+    /// error occurs, so the active `prune_lock` holder rescans before releasing `prune_lock` and
+    /// subsequent ticks drain any deferred prune without leaving `> retain_snapshots` remotely.
+    prune_pending: AtomicBool,
     runtime: Mutex<ReplicatorRuntimeState>,
     pack_commit_notify: Arc<Notify>,
 }
@@ -1645,6 +1653,8 @@ impl Replicator {
             lease_manager,
             config,
             run_lock: AsyncMutex::new(()),
+            prune_lock: AsyncMutex::new(()),
+            prune_pending: AtomicBool::new(false),
             runtime: Mutex::new(ReplicatorRuntimeState {
                 last_ship_ns: None,
                 last_snapshot_ns: Some(init_now_ns),
@@ -1697,34 +1707,116 @@ impl Replicator {
     /// - Otherwise, if `5s` elapsed or WAL grew by `>= 2 MiB` -> `fdatasync(meta.db-wal)`,
     ///   parse/verify WAL, and ship deduplicated `.bwal` batch.
     pub async fn tick(&self) -> Result<ReplicatorRunSummary, ReplicatorError> {
-        let _guard = self.run_lock.lock().await;
-        self.run_pass(false, false, true).await
+        let (mut summary, prune_target) = self.run_pass_locked(false, false, true).await?;
+        if let Some((epoch, holder_id)) = prune_target {
+            self.run_prune_unlocked(epoch, holder_id, &mut summary)
+                .await?;
+        } else if self.prune_pending.load(Ordering::Acquire) {
+            let epoch = self.lease_manager.local_epoch();
+            let holder_id = self.lease_manager.local_holder_id();
+            self.run_prune_unlocked(epoch, holder_id, &mut summary)
+                .await?;
+        }
+        Ok(summary)
     }
 
     /// Trigger immediate metadata replication after a `Pack` commit (`DESIGN.md` §8).
     pub async fn on_pack_commit(&self) -> Result<ReplicatorRunSummary, ReplicatorError> {
-        let _guard = self.run_lock.lock().await;
-        self.run_pass(true, false, false).await
+        let (mut summary, prune_target) = self.run_pass_locked(true, false, false).await?;
+        if let Some((epoch, holder_id)) = prune_target {
+            self.run_prune_unlocked(epoch, holder_id, &mut summary)
+                .await?;
+        } else if self.prune_pending.load(Ordering::Acquire) {
+            let epoch = self.lease_manager.local_epoch();
+            let holder_id = self.lease_manager.local_holder_id();
+            self.run_prune_unlocked(epoch, holder_id, &mut summary)
+                .await?;
+        }
+        Ok(summary)
     }
 
     /// Explicit flush/unmount replication: uncached Lease verification + ships any pending
     /// `.bwal` (or full snapshot if `needs_full_snapshot == 1` or `active_snap_gen == 0`).
     /// Always returns `Err` on remote failure (never silently succeeds via offline checkpoint).
+    ///
+    /// Releases `run_lock` immediately after durability completes and never blocks behind
+    /// obsolete snapshot/WAL pruning (`prune_old_snapshots`); if a snapshot completed,
+    /// `prune_pending` is latched so any active or subsequent prune drains obsolete generations.
     pub async fn flush(&self) -> Result<ReplicatorRunSummary, ReplicatorError> {
-        let _guard = self.run_lock.lock().await;
-        self.run_pass(true, true, false).await
+        let (summary, _prune_target) = self.run_pass_locked(true, true, false).await?;
+        Ok(summary)
     }
 
     /// Force an immediate online quiesced checkpoint + full `.bsnap` snapshot upload.
     pub async fn force_snapshot(&self) -> Result<ReplicatorRunSummary, ReplicatorError> {
-        let _guard = self.run_lock.lock().await;
-        self.ensure_not_fenced().await?;
-        let mut summary = ReplicatorRunSummary::default();
-        let mut checkpointed = false;
-        let mut completed = false;
-        self.run_online_checkpoint_and_snapshot(&mut summary, &mut checkpointed, &mut completed)
+        let (mut summary, (epoch, holder_id)) = {
+            let _guard = self.run_lock.lock().await;
+            self.ensure_not_fenced().await?;
+            let mut summary = ReplicatorRunSummary::default();
+            let mut checkpointed = false;
+            let mut completed = false;
+            let target = self
+                .run_online_checkpoint_and_snapshot(&mut summary, &mut checkpointed, &mut completed)
+                .await?;
+            (summary, target)
+        };
+        self.run_prune_unlocked(epoch, holder_id, &mut summary)
             .await?;
         Ok(summary)
+    }
+
+    async fn run_pass_locked(
+        &self,
+        force_ship: bool,
+        uncached_lease: bool,
+        allow_offline_checkpoint: bool,
+    ) -> Result<(ReplicatorRunSummary, Option<(u64, Uuid)>), ReplicatorError> {
+        let _guard = self.run_lock.lock().await;
+        self.run_pass(force_ship, uncached_lease, allow_offline_checkpoint)
+            .await
+    }
+
+    /// Run `prune_old_snapshots` AFTER `run_lock` has been released, guarded by `try_lock` on
+    /// `prune_lock` so concurrent ticks never pile up duplicate prune scans.
+    ///
+    /// Loops on `self.prune_pending.swap(false, Ordering::AcqRel)` before releasing `prune_lock`
+    /// (and re-checks after drop to close lost-wakeup races) so snapshots completed while pruning
+    /// was busy — or inside `flush()` — are never left unpruned on remote storage.
+    ///
+    /// Non-fenced transient prune errors re-arm `prune_pending` and return `Ok(())` because the
+    /// new snapshot is already durably committed remotely.
+    async fn run_prune_unlocked(
+        &self,
+        epoch: u64,
+        holder_id: Uuid,
+        summary: &mut ReplicatorRunSummary,
+    ) -> Result<(), ReplicatorError> {
+        let mut total_pruned = 0usize;
+        loop {
+            let Ok(prune_guard) = self.prune_lock.try_lock() else {
+                summary.snapshots_pruned = total_pruned;
+                return Ok(());
+            };
+            while self.prune_pending.swap(false, Ordering::AcqRel) {
+                match self.prune_old_snapshots(epoch, holder_id).await {
+                    Ok(pruned) => {
+                        total_pruned += pruned;
+                    }
+                    Err(ReplicatorError::LeaseFenced) => return Err(ReplicatorError::LeaseFenced),
+                    Err(_) => {
+                        self.prune_pending.store(true, Ordering::Release);
+                        summary.snapshots_pruned = total_pruned;
+                        return Ok(());
+                    }
+                }
+            }
+            drop(prune_guard);
+            if !self.prune_pending.load(Ordering::Acquire) {
+                break;
+            }
+        }
+        summary.snapshots_pruned = total_pruned;
+        Ok(())
     }
 
     /// Spawn a background Tokio task periodically invoking [`Self::tick`] until shutdown,
@@ -1733,6 +1825,9 @@ impl Replicator {
     /// Rapid bursts on [`Self::pack_commit_notifier`] are coalesced using a bounded trailing
     /// debounce ([`Self::effective_pack_commit_debounce`]), bypassing debounce immediately when
     /// WAL growth reaches `wal_ship_growth_bytes` (`2 MiB`) or `online_checkpoint_wal_bytes`.
+    ///
+    /// Obsolete snapshot/WAL pruning runs asynchronously under `prune_lock` AFTER `run_lock` is
+    /// released, so ongoing pruning never blocks WAL shipping, `flush()`, or clean shutdown.
     pub fn spawn_background(self: Arc<Self>) -> ReplicatorHandle {
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let poll_interval = self.config.poll_interval;
@@ -1741,6 +1836,23 @@ impl Replicator {
             let mut consecutive_errors: u32 = 0;
             let mut pack_debounce_deadline: Option<tokio::time::Instant> = None;
             let mut pack_debounce_first_at: Option<tokio::time::Instant> = None;
+            let mut active_prune: Option<JoinHandle<()>> = None;
+
+            let maybe_spawn_prune = |rep: &Arc<Self>,
+                                     active_prune: &mut Option<JoinHandle<()>>,
+                                     target: (u64, Uuid)| {
+                if active_prune.as_ref().is_some_and(|h| !h.is_finished()) {
+                    return;
+                }
+                let rep_bg = Arc::clone(rep);
+                let (epoch, holder_id) = target;
+                *active_prune = Some(tokio::spawn(async move {
+                    let mut dummy = ReplicatorRunSummary::default();
+                    let _ = rep_bg
+                        .run_prune_unlocked(epoch, holder_id, &mut dummy)
+                        .await;
+                }));
+            };
 
             loop {
                 let debounce_sleep = async {
@@ -1770,8 +1882,20 @@ impl Replicator {
                         if immediate {
                             pack_debounce_deadline = None;
                             pack_debounce_first_at = None;
-                            match self.on_pack_commit().await {
-                                Ok(_) => {
+                            match self.run_pass_locked(true, false, false).await {
+                                Ok((_, prune_target)) => {
+                                    if let Some(target) = prune_target {
+                                        maybe_spawn_prune(&self, &mut active_prune, target);
+                                    } else if self.prune_pending.load(Ordering::Acquire) {
+                                        maybe_spawn_prune(
+                                            &self,
+                                            &mut active_prune,
+                                            (
+                                                self.lease_manager.local_epoch(),
+                                                self.lease_manager.local_holder_id(),
+                                            ),
+                                        );
+                                    }
                                     consecutive_errors = 0;
                                     next_delay = poll_interval;
                                 }
@@ -1797,8 +1921,20 @@ impl Replicator {
                     _ = debounce_sleep, if pack_debounce_deadline.is_some() => {
                         pack_debounce_deadline = None;
                         pack_debounce_first_at = None;
-                        match self.on_pack_commit().await {
-                            Ok(_) => {
+                        match self.run_pass_locked(true, false, false).await {
+                            Ok((_, prune_target)) => {
+                                if let Some(target) = prune_target {
+                                    maybe_spawn_prune(&self, &mut active_prune, target);
+                                } else if self.prune_pending.load(Ordering::Acquire) {
+                                    maybe_spawn_prune(
+                                        &self,
+                                        &mut active_prune,
+                                        (
+                                            self.lease_manager.local_epoch(),
+                                            self.lease_manager.local_holder_id(),
+                                        ),
+                                    );
+                                }
                                 consecutive_errors = 0;
                                 next_delay = poll_interval;
                             }
@@ -1817,8 +1953,20 @@ impl Replicator {
                         }
                     }
                     _ = tokio::time::sleep(next_delay), if pack_debounce_deadline.is_none() => {
-                        match self.tick().await {
-                            Ok(_) => {
+                        match self.run_pass_locked(false, false, true).await {
+                            Ok((_, prune_target)) => {
+                                if let Some(target) = prune_target {
+                                    maybe_spawn_prune(&self, &mut active_prune, target);
+                                } else if self.prune_pending.load(Ordering::Acquire) {
+                                    maybe_spawn_prune(
+                                        &self,
+                                        &mut active_prune,
+                                        (
+                                            self.lease_manager.local_epoch(),
+                                            self.lease_manager.local_holder_id(),
+                                        ),
+                                    );
+                                }
                                 consecutive_errors = 0;
                                 next_delay = poll_interval;
                             }
@@ -1837,6 +1985,11 @@ impl Replicator {
                         }
                     }
                 }
+            }
+
+            if let Some(handle) = active_prune {
+                handle.abort();
+                let _ = handle.await;
             }
         });
         ReplicatorHandle {
@@ -1954,7 +2107,7 @@ impl Replicator {
         force_ship: bool,
         uncached_lease: bool,
         allow_offline_checkpoint: bool,
-    ) -> Result<ReplicatorRunSummary, ReplicatorError> {
+    ) -> Result<(ReplicatorRunSummary, Option<(u64, Uuid)>), ReplicatorError> {
         self.ensure_not_fenced().await?;
         let mut summary = ReplicatorRunSummary::default();
         let now_ns = self.vfs.clock().now_ns();
@@ -2018,7 +2171,7 @@ impl Replicator {
                 .run_online_checkpoint_and_snapshot(&mut summary, &mut checkpointed, &mut completed)
                 .await
             {
-                Ok(()) => return Ok(summary),
+                Ok(prune_target) => return Ok((summary, Some(prune_target))),
                 Err(ReplicatorError::Remote(err))
                     if allow_offline_checkpoint
                         && !completed
@@ -2034,14 +2187,14 @@ impl Replicator {
                         rt.last_idle_header_check_ns = None;
                         rt.wal_cursor = None;
                         summary.offline_checkpoint_performed = true;
-                        return Ok(summary);
+                        return Ok((summary, None));
                     }
                     // Offline `>= 64 MiB` local checkpoint fallback (DESIGN.md §8):
                     // persist `needs_full_snapshot = 1` BEFORE touching `meta.db-wal`,
                     // run quiesced `wal_checkpoint(TRUNCATE)`, and leave `needs_full_snapshot = 1`
                     // so reconnect verifies Lease and ships a fresh full snapshot.
                     self.run_offline_local_checkpoint(&mut summary).await?;
-                    return Ok(summary);
+                    return Ok((summary, None));
                 }
                 Err(err) => return Err(err),
             }
@@ -2057,7 +2210,7 @@ impl Replicator {
             wal_size.saturating_sub(last_shipped_wal_size) >= self.config.wal_ship_growth_bytes;
 
         if !force_ship && !interval_due && !growth_due {
-            return Ok(summary);
+            return Ok((summary, None));
         }
 
         // Idle fast-path (ordinary periodic `tick()` only): when `commit_batches()`, WAL byte
@@ -2075,7 +2228,7 @@ impl Replicator {
                     .unwrap_or(true);
                 if !header_check_due {
                     self.runtime.lock().stats.wal_idle_skips += 1;
-                    return Ok(summary);
+                    return Ok((summary, None));
                 }
 
                 let wal_path = self.vfs.meta_store().wal_path();
@@ -2090,7 +2243,7 @@ impl Replicator {
                 if header_ok {
                     rt.stats.wal_idle_skips += 1;
                     rt.last_idle_header_check_ns = Some(now_ns);
-                    return Ok(summary);
+                    return Ok((summary, None));
                 }
                 // Header mismatch/corruption/missing file: fall through to full path so existing
                 // divergence handling runs unchanged.
@@ -2135,13 +2288,14 @@ impl Replicator {
                 self.persist_needs_full_snapshot(true).await?;
                 let mut checkpointed = false;
                 let mut completed = false;
-                self.run_online_checkpoint_and_snapshot(
-                    &mut summary,
-                    &mut checkpointed,
-                    &mut completed,
-                )
-                .await?;
-                return Ok(summary);
+                let prune_target = self
+                    .run_online_checkpoint_and_snapshot(
+                        &mut summary,
+                        &mut checkpointed,
+                        &mut completed,
+                    )
+                    .await?;
+                return Ok((summary, Some(prune_target)));
             }
             Err(e) => return Err(e),
         };
@@ -2154,13 +2308,14 @@ impl Replicator {
                 self.persist_needs_full_snapshot(true).await?;
                 let mut checkpointed = false;
                 let mut completed = false;
-                self.run_online_checkpoint_and_snapshot(
-                    &mut summary,
-                    &mut checkpointed,
-                    &mut completed,
-                )
-                .await?;
-                return Ok(summary);
+                let prune_target = self
+                    .run_online_checkpoint_and_snapshot(
+                        &mut summary,
+                        &mut checkpointed,
+                        &mut completed,
+                    )
+                    .await?;
+                return Ok((summary, Some(prune_target)));
             }
             let mut rt = self.runtime.lock();
             rt.last_ship_ns = Some(now_ns);
@@ -2176,7 +2331,7 @@ impl Replicator {
                 wal_header_identity: None,
             });
             rt.last_idle_header_check_ns = Some(now_ns);
-            return Ok(summary);
+            return Ok((summary, None));
         };
 
         // Detect unexpected `(wal_salt1, wal_salt2)` mismatch or `mxFrame < last_shipped_frame`.
@@ -2190,13 +2345,10 @@ impl Replicator {
             self.persist_needs_full_snapshot(true).await?;
             let mut checkpointed = false;
             let mut completed = false;
-            self.run_online_checkpoint_and_snapshot(
-                &mut summary,
-                &mut checkpointed,
-                &mut completed,
-            )
-            .await?;
-            return Ok(summary);
+            let prune_target = self
+                .run_online_checkpoint_and_snapshot(&mut summary, &mut checkpointed, &mut completed)
+                .await?;
+            return Ok((summary, Some(prune_target)));
         }
 
         let header_identity = Some((
@@ -2221,7 +2373,7 @@ impl Replicator {
                 wal_header_identity: header_identity,
             });
             rt.last_idle_header_check_ns = Some(now_ns);
-            return Ok(summary);
+            return Ok((summary, None));
         }
 
         // Verify Lease BEFORE shipping `.bwal`.
@@ -2348,7 +2500,7 @@ impl Replicator {
             rt.last_idle_header_check_ns = Some(now_ns);
         }
 
-        Ok(summary)
+        Ok((summary, None))
     }
 
     /// Strict crash-safe online checkpoint + 1 MiB AEAD-framed `.bsnap` upload sequence (DESIGN.md §8):
@@ -2360,13 +2512,15 @@ impl Replicator {
     /// 6. Stream frozen `meta.db` in 1 MiB AEAD frames -> upload `.db.zst.enc`.
     /// 7. Upload AEAD-encrypted `.manifest.json.enc` ONLY AFTER `.db.zst.enc` lands.
     /// 8. Clear `needs_full_snapshot = 0` & advance `active_snap_gen` ONLY AFTER manifest lands.
-    /// 9. Prune older snapshot generations beyond `retain_snapshots` (`2`) via `delete_batch_checked`.
+    ///
+    /// Returns `(epoch, holder_id)` so the caller can release `run_lock` before pruning older
+    /// snapshot generations under `prune_lock` via [`Self::run_prune_unlocked`].
     async fn run_online_checkpoint_and_snapshot(
         &self,
         summary: &mut ReplicatorRunSummary,
         checkpointed: &mut bool,
         completed: &mut bool,
-    ) -> Result<(), ReplicatorError> {
+    ) -> Result<(u64, Uuid), ReplicatorError> {
         self.verify_lease(true).await?;
 
         let epoch = self.lease_manager.local_epoch();
@@ -2456,20 +2610,17 @@ impl Replicator {
             rt.last_idle_header_check_ns = Some(now_ns);
         }
 
-        summary.snapshot_uploaded = Some(next_snap_gen);
-
-        // Step 8: Retain the latest `retain_snapshots` (`2`) complete generations; prune older ones
-        // and their obsolete `.bwal`s via `LeaseManager::delete_batch_checked` (uncached Lease verify).
-        // Non-fenced transient prune failures are non-fatal because the new snapshot is already durable.
-        match self.prune_old_snapshots(epoch, holder_id).await {
-            Ok(pruned) => {
-                summary.snapshots_pruned = pruned;
-            }
-            Err(ReplicatorError::LeaseFenced) => return Err(ReplicatorError::LeaseFenced),
-            Err(_) => {}
+        // Arm the prune latch whenever obsolete generations or superseded older-epoch snapshots
+        // can exist (`next_snap_gen > retain` or `epoch > 1 && next_snap_gen >= retain`), so any
+        // active `prune_lock` holder rescans before releasing `prune_lock` and `flush()`-triggered
+        // snapshots are drained on the next tick without blocking `flush()` or adding wasted LISTs
+        // on initial baseline snapshots.
+        let retain = self.config.retain_snapshots.max(1) as u64;
+        if next_snap_gen > retain || (epoch > 1 && next_snap_gen >= retain) {
+            self.prune_pending.store(true, Ordering::Release);
         }
-
-        Ok(())
+        summary.snapshot_uploaded = Some(next_snap_gen);
+        Ok((epoch, holder_id))
     }
 
     async fn max_remote_snap_gen(
@@ -2552,17 +2703,31 @@ impl Replicator {
             return Ok(0);
         }
 
-        let mut delete_paths: Vec<String> = Vec::new();
+        let mut manifest_deletes: Vec<String> = Vec::new();
+        let mut bwal_deletes: Vec<String> = Vec::new();
+        let mut data_deletes: Vec<String> = Vec::new();
         let mut pruned_complete_count = 0usize;
+
+        // Read the committed local `active_snap_gen` so unlocked pruning can NEVER delete the
+        // currently active snapshot generation or anything newer than what is committed locally.
+        let active_snap_gen = self.read_replication_state().await?.active_snap_gen;
 
         if complete_gens.len() > retain {
             let complete_vec: Vec<u64> = complete_gens.iter().copied().collect();
             let cutoff_idx = complete_vec.len() - retain;
-            let oldest_retained = complete_vec[cutoff_idx];
-            let old_complete: Vec<u64> = complete_vec[..cutoff_idx].to_vec();
+            let oldest_retained = if active_snap_gen > 0 {
+                complete_vec[cutoff_idx].min(active_snap_gen)
+            } else {
+                complete_vec[cutoff_idx]
+            };
+            let old_complete: Vec<u64> = complete_vec
+                .iter()
+                .copied()
+                .filter(|&g| g < oldest_retained)
+                .collect();
             pruned_complete_count += old_complete.len();
 
-            let mut gens_to_delete: BTreeSet<u64> = old_complete.iter().copied().collect();
+            let mut gens_to_delete: BTreeSet<u64> = old_complete.into_iter().collect();
             // Also sweep any incomplete `.db.zst.enc` or orphaned `.manifest.json.enc` older than the
             // oldest retained complete generation.
             for snap_gen in all_data_gens.union(&manifest_gens) {
@@ -2571,9 +2736,15 @@ impl Replicator {
                 }
             }
 
+            // Partition deletes into three strict sequential phases:
+            //   1) `.manifest.json.enc` completes first (so `restore`/`gc` treat obsolete gens as incomplete),
+            //   2) all `.bwal` files complete second,
+            //   3) `.db.zst.enc` completes last (so interruption during phase 2 leaves `.db.zst.enc`
+            //      discoverable under `snapshots/` to sweep any remaining `.bwal`s on retry).
             for &snap_gen in &gens_to_delete {
-                delete_paths.push(snapshot_manifest_path(epoch, holder_id, snap_gen));
-                delete_paths.push(snapshot_data_path(epoch, holder_id, snap_gen));
+                if manifest_gens.contains(&snap_gen) {
+                    manifest_deletes.push(snapshot_manifest_path(epoch, holder_id, snap_gen));
+                }
 
                 let wal_prefix = bwal_dir_prefix(epoch, holder_id, snap_gen);
                 match with_remote_lane(RemoteLane::Background, self.remote.list(&wal_prefix)).await
@@ -2581,13 +2752,17 @@ impl Replicator {
                     Ok(bwal_paths) => {
                         for p in bwal_paths {
                             if let Some(seq) = parse_bwal_seq(epoch, holder_id, snap_gen, &p) {
-                                delete_paths
+                                bwal_deletes
                                     .push(bwal_remote_path(epoch, holder_id, snap_gen, seq));
                             }
                         }
                     }
                     Err(RemoteError::NotFound(_)) => {}
                     Err(e) => return Err(ReplicatorError::Remote(e)),
+                }
+
+                if all_data_gens.contains(&snap_gen) {
+                    data_deletes.push(snapshot_data_path(epoch, holder_id, snap_gen));
                 }
             }
         }
@@ -2627,14 +2802,7 @@ impl Replicator {
                 old_manifest_gens.union(&old_data_gens).copied().collect();
             for snap_gen in old_all_gens {
                 if old_manifest_gens.contains(&snap_gen) {
-                    delete_paths.push(snapshot_manifest_path(
-                        old_lease.epoch,
-                        old_lease.holder_id,
-                        snap_gen,
-                    ));
-                }
-                if old_data_gens.contains(&snap_gen) {
-                    delete_paths.push(snapshot_data_path(
+                    manifest_deletes.push(snapshot_manifest_path(
                         old_lease.epoch,
                         old_lease.holder_id,
                         snap_gen,
@@ -2648,7 +2816,7 @@ impl Replicator {
                             if let Some(seq) =
                                 parse_bwal_seq(old_lease.epoch, old_lease.holder_id, snap_gen, &p)
                             {
-                                delete_paths.push(bwal_remote_path(
+                                bwal_deletes.push(bwal_remote_path(
                                     old_lease.epoch,
                                     old_lease.holder_id,
                                     snap_gen,
@@ -2660,18 +2828,30 @@ impl Replicator {
                     Err(RemoteError::NotFound(_)) => {}
                     Err(e) => return Err(ReplicatorError::Remote(e)),
                 }
+                if old_data_gens.contains(&snap_gen) {
+                    data_deletes.push(snapshot_data_path(
+                        old_lease.epoch,
+                        old_lease.holder_id,
+                        snap_gen,
+                    ));
+                }
             }
         }
 
-        if delete_paths.is_empty() {
+        if manifest_deletes.is_empty() && bwal_deletes.is_empty() && data_deletes.is_empty() {
             return Ok(0);
         }
 
-        let refs: Vec<&str> = delete_paths.iter().map(String::as_str).collect();
-        self.lease_manager
-            .delete_batch_checked(&refs)
-            .await
-            .map_err(map_lease_error)?;
+        for phase in [&manifest_deletes, &bwal_deletes, &data_deletes] {
+            if phase.is_empty() {
+                continue;
+            }
+            let refs: Vec<&str> = phase.iter().map(String::as_str).collect();
+            self.lease_manager
+                .delete_batch_checked(&refs)
+                .await
+                .map_err(map_lease_error)?;
+        }
         Ok(pruned_complete_count)
     }
 

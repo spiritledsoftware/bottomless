@@ -1888,3 +1888,454 @@ async fn gdrive_resumable_negative_409_strict_2xx_308_no_range_401_refresh_and_s
         assert_eq!(s.init_ids_seen[2], None);
     }
 }
+
+// ---------------------------------------------------------------------------
+// 7. Cached Google Drive ID deletion (duplicate IDs, 404, miss/ambiguity fallback, Lease bypass)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn gdrive_list_caches_duplicate_ids_delete_consumes_without_list_and_bypasses_lease_cache() {
+    #[derive(Default)]
+    struct DriveDeleteState {
+        deleted_ids: Vec<String>,
+        list_queries: Vec<String>,
+    }
+
+    let state = Arc::new(Mutex::new(DriveDeleteState::default()));
+    let state_cb = Arc::clone(&state);
+
+    let transport = ScriptedHttpTransport::new(move |req| {
+        let method = req.method().clone();
+        let uri = req.uri().to_string();
+
+        if uri.contains("oauth2.googleapis.com/token") {
+            return Ok(json_response(
+                StatusCode::OK,
+                r#"{"access_token":"tok-del","expires_in":3600}"#,
+                None,
+            ));
+        }
+
+        if method == Method::DELETE {
+            let path = req.uri().path();
+            let id = path.rsplit('/').next().unwrap_or_default().to_string();
+            state_cb.lock().deleted_ids.push(id.clone());
+            if id == "gone-404-id" {
+                return Ok(json_response(
+                    StatusCode::NOT_FOUND,
+                    r#"{"error":{"code":404,"message":"File not found"}}"#,
+                    None,
+                ));
+            }
+            return Ok(bytes_response(StatusCode::NO_CONTENT, Vec::new()));
+        }
+
+        if method == Method::POST && uri.contains("upload/drive/v3/files") {
+            return Ok(json_response(
+                StatusCode::OK,
+                r#"{"id":"put-only-id-2"}"#,
+                None,
+            ));
+        }
+
+        if method == Method::GET && uri.contains("drive/v3/files?") {
+            let query = req.uri().query().unwrap_or("");
+            let mut q_param = String::new();
+            let mut page_token = String::new();
+            for (k, v) in url::form_urlencoded::parse(query.as_bytes()) {
+                if k == "q" {
+                    q_param = v.into_owned();
+                } else if k == "pageToken" {
+                    page_token = v.into_owned();
+                }
+            }
+            state_cb.lock().list_queries.push(q_param.clone());
+
+            // Folder lookups
+            if q_param.contains("name = 'wal'")
+                && q_param.contains("mimeType = 'application/vnd.google-apps.folder'")
+            {
+                return Ok(json_response(
+                    StatusCode::OK,
+                    r#"{"files":[{"id":"folder-wal","name":"wal","mimeType":"application/vnd.google-apps.folder"}]}"#,
+                    None,
+                ));
+            }
+            if q_param.contains("name = 'meta'")
+                && q_param.contains("mimeType = 'application/vnd.google-apps.folder'")
+            {
+                return Ok(json_response(
+                    StatusCode::OK,
+                    r#"{"files":[{"id":"folder-meta","name":"meta","mimeType":"application/vnd.google-apps.folder"}]}"#,
+                    None,
+                ));
+            }
+            if q_param.contains("name = 'leases'") && q_param.contains("'folder-meta' in parents") {
+                return Ok(json_response(
+                    StatusCode::OK,
+                    r#"{"files":[{"id":"folder-leases","name":"leases","mimeType":"application/vnd.google-apps.folder"}]}"#,
+                    None,
+                ));
+            }
+
+            // Paginated listing of `wal/` with duplicate IDs across pages + folder/file ambiguity.
+            if q_param == "'folder-wal' in parents and trashed = false" {
+                if page_token.is_empty() {
+                    return Ok(json_response(
+                        StatusCode::OK,
+                        r#"{
+                            "nextPageToken": "page-2",
+                            "files": [
+                                {"id":"dup-id-1","name":"0000000001.bwal","mimeType":"application/octet-stream"},
+                                {"id":"gone-404-id","name":"0000000002.bwal","mimeType":"application/octet-stream"},
+                                {"id":"ambig-folder-id","name":"ambig.bwal","mimeType":"application/vnd.google-apps.folder"}
+                            ]
+                        }"#,
+                        None,
+                    ));
+                }
+                return Ok(json_response(
+                    StatusCode::OK,
+                    r#"{
+                        "files": [
+                            {"id":"dup-id-2","name":"0000000001.bwal","mimeType":"application/octet-stream"},
+                            {"id":"ambig-file-id","name":"ambig.bwal","mimeType":"application/octet-stream"}
+                        ]
+                    }"#,
+                    None,
+                ));
+            }
+
+            if q_param.contains("name = 'packs'")
+                && q_param.contains("mimeType = 'application/vnd.google-apps.folder'")
+            {
+                return Ok(json_response(
+                    StatusCode::OK,
+                    r#"{"files":[{"id":"folder-packs","name":"packs","mimeType":"application/vnd.google-apps.folder"}]}"#,
+                    None,
+                ));
+            }
+            if q_param.contains("name = 'put_only.bpack'")
+                && q_param.contains("'folder-packs' in parents")
+            {
+                // Drive holds both an earlier retry duplicate and the newly uploaded ID.
+                return Ok(json_response(
+                    StatusCode::OK,
+                    r#"{"files":[{"id":"put-only-id-1","name":"put_only.bpack","mimeType":"application/octet-stream"},{"id":"put-only-id-2","name":"put_only.bpack","mimeType":"application/octet-stream"}]}"#,
+                    None,
+                ));
+            }
+
+            // Listing of `meta/leases/`
+            if q_param == "'folder-leases' in parents and trashed = false" {
+                return Ok(json_response(
+                    StatusCode::OK,
+                    r#"{"files":[{"id":"lease-id-1","name":"000001_test.json.enc","mimeType":"application/octet-stream"}]}"#,
+                    None,
+                ));
+            }
+
+            // Cache-miss / ambiguity / lease live lookups
+            if q_param.contains("name = '0000000001.bwal'")
+                && q_param.contains("'folder-wal' in parents")
+            {
+                // Already deleted on the first cached pass -> 0 matches.
+                return Ok(json_response(StatusCode::OK, r#"{"files":[]}"#, None));
+            }
+            if q_param.contains("name = 'uncached.bwal'")
+                && q_param.contains("'folder-wal' in parents")
+            {
+                return Ok(json_response(
+                    StatusCode::OK,
+                    r#"{"files":[{"id":"uncached-id-1","name":"uncached.bwal","mimeType":"application/octet-stream"}]}"#,
+                    None,
+                ));
+            }
+            if q_param.contains("name = 'ambig.bwal'")
+                && q_param.contains("'folder-wal' in parents")
+            {
+                return Ok(json_response(
+                    StatusCode::OK,
+                    r#"{"files":[{"id":"ambig-file-id","name":"ambig.bwal","mimeType":"application/octet-stream"}]}"#,
+                    None,
+                ));
+            }
+            if q_param.contains("name = '000001_test.json.enc'")
+                && q_param.contains("'folder-leases' in parents")
+            {
+                return Ok(json_response(
+                    StatusCode::OK,
+                    r#"{"files":[{"id":"lease-id-1","name":"000001_test.json.enc","mimeType":"application/octet-stream"}]}"#,
+                    None,
+                ));
+            }
+
+            return Ok(json_response(StatusCode::OK, r#"{"files":[]}"#, None));
+        }
+
+        panic!("unexpected Drive request: {method} {uri}");
+    });
+
+    let store = OpenDalRemoteStore::from_gdrive_config(GdriveStoreConfig {
+        root: "/".to_string(),
+        credentials: test_gdrive_credentials(),
+        limiter: PriorityLimiterConfig::GDRIVE_DEFAULT,
+        tls_policy: TlsPolicy::PreferPq,
+        custom_transport: Some(HttpTransporter::new(transport.clone())),
+    })
+    .unwrap();
+
+    // 1. `list("wal/")` populates both duplicate IDs for `0000000001.bwal` across pages.
+    let listed = store.list("wal/").await.unwrap();
+    assert_eq!(listed.len(), 3);
+    assert!(listed.contains(&"wal/0000000001.bwal".to_string()));
+    assert!(listed.contains(&"wal/0000000002.bwal".to_string()));
+    assert!(listed.contains(&"wal/ambig.bwal".to_string()));
+
+    // 2. Deleting `wal/0000000001.bwal` consumes BOTH cached duplicate IDs with ZERO `files.list` calls.
+    state.lock().list_queries.clear();
+    state.lock().deleted_ids.clear();
+    store.delete("wal/0000000001.bwal").await.unwrap();
+    {
+        let st = state.lock();
+        assert!(
+            st.list_queries.is_empty(),
+            "cached delete must issue 0 files.list calls, got {:?}",
+            st.list_queries
+        );
+        assert_eq!(
+            st.deleted_ids,
+            vec!["dup-id-1".to_string(), "dup-id-2".to_string()],
+            "cached delete must delete all duplicate Drive file IDs sharing the path"
+        );
+    }
+
+    // 3. Deleting `wal/0000000002.bwal` consumes cached ID and treats HTTP 404 as idempotent success.
+    state.lock().list_queries.clear();
+    state.lock().deleted_ids.clear();
+    store.delete("wal/0000000002.bwal").await.unwrap();
+    {
+        let st = state.lock();
+        assert!(st.list_queries.is_empty());
+        assert_eq!(st.deleted_ids, vec!["gone-404-id".to_string()]);
+    }
+
+    // 4. Re-deleting `wal/0000000001.bwal` proves the entry was evicted (falls back to live lookup).
+    state.lock().list_queries.clear();
+    state.lock().deleted_ids.clear();
+    store.delete("wal/0000000001.bwal").await.unwrap();
+    {
+        let st = state.lock();
+        assert_eq!(
+            st.list_queries.len(),
+            1,
+            "evicted path must fall back to live Drive lookup on subsequent delete"
+        );
+        assert!(st.deleted_ids.is_empty());
+    }
+
+    // 5. Cache miss (`wal/uncached.bwal`) and folder+file ambiguity (`wal/ambig.bwal`) fall back to
+    //    live lookup and delete ONLY the file (never the folder!).
+    state.lock().list_queries.clear();
+    state.lock().deleted_ids.clear();
+    store.delete("wal/uncached.bwal").await.unwrap();
+    store.delete("wal/ambig.bwal").await.unwrap();
+    {
+        let st = state.lock();
+        assert_eq!(st.list_queries.len(), 2);
+        assert_eq!(
+            st.deleted_ids,
+            vec!["uncached-id-1".to_string(), "ambig-file-id".to_string()]
+        );
+    }
+
+    // 6. ADR-0001/0007 guardrail: `meta/leases/` MUST NEVER use `path_cache`.
+    let leases = store.list("meta/leases/").await.unwrap();
+    assert_eq!(leases, vec!["meta/leases/000001_test.json.enc".to_string()]);
+    state.lock().list_queries.clear();
+    state.lock().deleted_ids.clear();
+    store
+        .delete("meta/leases/000001_test.json.enc")
+        .await
+        .unwrap();
+    {
+        let st = state.lock();
+        assert!(
+            st.list_queries
+                .iter()
+                .any(|q| q.contains("name = '000001_test.json.enc'")),
+            "meta/leases/ delete must bypass path_cache and query Drive live; queries={:?}",
+            st.list_queries
+        );
+        assert!(
+            st.list_queries
+                .iter()
+                .any(|q| q.contains("name = 'leases'")),
+            "meta/leases folder must also bypass path_cache; queries={:?}",
+            st.list_queries
+        );
+        assert_eq!(st.deleted_ids, vec!["lease-id-1".to_string()]);
+    }
+
+    // 7. Single-ID `put_bytes()` onto a cache miss MUST set `complete_for_delete = false` so
+    //    subsequent `delete()` (e.g. PackGc Step 6 without a preceding `list()`) runs a live
+    //    `files.list` lookup and deletes any hidden earlier retry duplicate too!
+    store
+        .put_bytes("packs/put_only.bpack", Bytes::from_static(b"pack-bytes"))
+        .await
+        .unwrap();
+    state.lock().list_queries.clear();
+    state.lock().deleted_ids.clear();
+    store.delete("packs/put_only.bpack").await.unwrap();
+    {
+        let st = state.lock();
+        assert!(
+            st.list_queries
+                .iter()
+                .any(|q| q.contains("name = 'put_only.bpack'")),
+            "put_bytes-only cache entry must fall back to live files.list on delete; queries={:?}",
+            st.list_queries
+        );
+        assert_eq!(
+            st.deleted_ids,
+            vec!["put-only-id-1".to_string(), "put-only-id-2".to_string()],
+            "live fallback must delete both hidden retry duplicate and newly uploaded ID"
+        );
+    }
+
+    // 8. Concurrent `list()` overlapping with `put_bytes()` MUST detect `put_generation` /
+    //    `in_flight_puts` overlap, union IDs, and set `complete_for_delete = false` so `delete()`
+    //    runs a live `files.list` and deletes both the listed and concurrently uploaded IDs.
+    {
+        use tokio::sync::Notify;
+
+        #[derive(Clone)]
+        struct OverlapTransport {
+            list_entered: Arc<Notify>,
+            list_release: Arc<Notify>,
+            list_queries: Arc<Mutex<Vec<String>>>,
+            deleted_ids: Arc<Mutex<Vec<String>>>,
+        }
+
+        impl std::fmt::Debug for OverlapTransport {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_struct("OverlapTransport").finish_non_exhaustive()
+            }
+        }
+
+        impl HttpTransport for OverlapTransport {
+            async fn fetch(&self, req: Request<Buffer>) -> opendal::Result<Response<HttpBody>> {
+                let method = req.method().clone();
+                let uri = req.uri().to_string();
+                if uri.contains("oauth2.googleapis.com/token") {
+                    return Ok(json_response(
+                        StatusCode::OK,
+                        r#"{"access_token":"tok-ov","expires_in":3600}"#,
+                        None,
+                    ));
+                }
+                if method == Method::POST && uri.contains("upload/drive/v3/files") {
+                    return Ok(json_response(
+                        StatusCode::OK,
+                        r#"{"id":"race-put-id"}"#,
+                        None,
+                    ));
+                }
+                if method == Method::DELETE {
+                    let id = req
+                        .uri()
+                        .path()
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or("")
+                        .to_string();
+                    self.deleted_ids.lock().push(id);
+                    return Ok(bytes_response(StatusCode::NO_CONTENT, Vec::new()));
+                }
+                let query = req.uri().query().unwrap_or("");
+                let mut q_param = String::new();
+                for (k, v) in url::form_urlencoded::parse(query.as_bytes()) {
+                    if k == "q" {
+                        q_param = v.into_owned();
+                    }
+                }
+                self.list_queries.lock().push(q_param.clone());
+                if q_param.contains("name = 'packs'")
+                    && q_param.contains("mimeType = 'application/vnd.google-apps.folder'")
+                {
+                    return Ok(json_response(
+                        StatusCode::OK,
+                        r#"{"files":[{"id":"folder-packs","name":"packs","mimeType":"application/vnd.google-apps.folder"}]}"#,
+                        None,
+                    ));
+                }
+                if q_param == "'folder-packs' in parents and trashed = false" {
+                    // Pause mid-`list()` so `put_bytes()` overlaps completely.
+                    self.list_entered.notify_waiters();
+                    self.list_release.notified().await;
+                    return Ok(json_response(
+                        StatusCode::OK,
+                        r#"{"files":[{"id":"race-list-id","name":"race.bpack","mimeType":"application/octet-stream"}]}"#,
+                        None,
+                    ));
+                }
+                if q_param.contains("name = 'race.bpack'") {
+                    return Ok(json_response(
+                        StatusCode::OK,
+                        r#"{"files":[{"id":"race-list-id","name":"race.bpack","mimeType":"application/octet-stream"},{"id":"race-put-id","name":"race.bpack","mimeType":"application/octet-stream"}]}"#,
+                        None,
+                    ));
+                }
+                Ok(json_response(StatusCode::OK, r#"{"files":[]}"#, None))
+            }
+        }
+
+        let ov = OverlapTransport {
+            list_entered: Arc::new(Notify::new()),
+            list_release: Arc::new(Notify::new()),
+            list_queries: Arc::new(Mutex::new(Vec::new())),
+            deleted_ids: Arc::new(Mutex::new(Vec::new())),
+        };
+        let ov_store = Arc::new(
+            OpenDalRemoteStore::from_gdrive_config(GdriveStoreConfig {
+                root: "/".to_string(),
+                credentials: test_gdrive_credentials(),
+                limiter: PriorityLimiterConfig::GDRIVE_DEFAULT,
+                tls_policy: TlsPolicy::PreferPq,
+                custom_transport: Some(HttpTransporter::new(ov.clone())),
+            })
+            .unwrap(),
+        );
+
+        let list_entered = ov.list_entered.notified();
+        let list_task = {
+            let s = ov_store.clone();
+            tokio::spawn(async move { s.list("packs/").await })
+        };
+        list_entered.await;
+
+        // Upload completes while `list("packs/")` is in flight -> bumps `put_generation`.
+        ov_store
+            .put_bytes("packs/race.bpack", Bytes::from_static(b"raced"))
+            .await
+            .unwrap();
+        ov.list_release.notify_waiters();
+        let listed_race = list_task.await.unwrap().unwrap();
+        assert_eq!(listed_race, vec!["packs/race.bpack".to_string()]);
+
+        ov.list_queries.lock().clear();
+        ov.deleted_ids.lock().clear();
+        ov_store.delete("packs/race.bpack").await.unwrap();
+        assert!(
+            ov.list_queries
+                .lock()
+                .iter()
+                .any(|q| q.contains("name = 'race.bpack'")),
+            "list overlapping put_bytes must set complete_for_delete = false and trigger live lookup"
+        );
+        assert_eq!(
+            *ov.deleted_ids.lock(),
+            vec!["race-list-id".to_string(), "race-put-id".to_string()]
+        );
+    }
+}

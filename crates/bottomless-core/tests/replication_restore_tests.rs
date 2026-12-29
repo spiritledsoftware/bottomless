@@ -2257,3 +2257,334 @@ async fn incremental_wal_parser_parity_across_steady_writes_uncommitted_frames_a
     }
     assert!(restored_vfs.lookup(ROOT_INODE, b"post-reset.txt").is_ok());
 }
+
+#[tokio::test]
+async fn unlocked_snapshot_prune_does_not_block_concurrent_wal_shipping_flush_or_shutdown() {
+    use bottomless_core::remote::RemoteError;
+    use parking_lot::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::sync::Notify;
+
+    struct BlockingDeleteRemote {
+        inner: Arc<FaultInjectingRemoteStore>,
+        arm_block: AtomicBool,
+        delete_entered: Arc<Notify>,
+        delete_release: Arc<Notify>,
+        delete_events: Mutex<Vec<(&'static str, String)>>,
+    }
+
+    #[async_trait::async_trait]
+    impl RemoteStore for BlockingDeleteRemote {
+        fn profile(&self) -> BackendProfile {
+            self.inner.profile()
+        }
+        async fn create_dir(&self, path: &str) -> Result<(), RemoteError> {
+            self.inner.create_dir(path).await
+        }
+        async fn put(&self, path: &str, data: Vec<u8>) -> Result<(), RemoteError> {
+            self.inner.put(path, data).await
+        }
+        async fn put_if_not_exists(&self, path: &str, data: Vec<u8>) -> Result<bool, RemoteError> {
+            self.inner.put_if_not_exists(path, data).await
+        }
+        async fn get(&self, path: &str) -> Result<Vec<u8>, RemoteError> {
+            self.inner.get(path).await
+        }
+        async fn get_range(
+            &self,
+            path: &str,
+            range: std::ops::Range<u64>,
+        ) -> Result<Vec<u8>, RemoteError> {
+            self.inner.get_range(path, range).await
+        }
+        async fn exists(&self, path: &str) -> Result<bool, RemoteError> {
+            self.inner.exists(path).await
+        }
+        async fn list(&self, prefix: &str) -> Result<Vec<String>, RemoteError> {
+            self.inner.list(prefix).await
+        }
+        async fn delete(&self, path: &str) -> Result<(), RemoteError> {
+            self.delete_events.lock().push(("start", path.to_string()));
+            if self.arm_block.swap(false, Ordering::SeqCst) {
+                self.delete_entered.notify_waiters();
+                self.delete_release.notified().await;
+            }
+            let res = self.inner.delete(path).await;
+            self.delete_events.lock().push(("end", path.to_string()));
+            res
+        }
+    }
+
+    let env = setup_volume("unlocked-prune").await;
+    let delete_entered = Arc::new(Notify::new());
+    let delete_release = Arc::new(Notify::new());
+    let remote = Arc::new(BlockingDeleteRemote {
+        inner: env.remote.clone(),
+        arm_block: AtomicBool::new(false),
+        delete_entered: delete_entered.clone(),
+        delete_release: delete_release.clone(),
+        delete_events: Mutex::new(Vec::new()),
+    });
+
+    let vfs = Arc::new(
+        LocalVfs::open_with_config(&env.data_dir, env.keys.clone(), env.clock.clone(), 0).unwrap(),
+    );
+    let lease_manager = Arc::new(
+        LeaseManager::open(
+            &env.data_dir,
+            remote.clone(),
+            env.volume_id,
+            env.keys.clone(),
+            env.clock.clone(),
+        )
+        .unwrap()
+        .with_settle_window(Duration::ZERO),
+    );
+    let replicator = Arc::new(Replicator::new(
+        vfs.clone(),
+        remote.clone(),
+        lease_manager.clone(),
+        ReplicatorConfig {
+            retain_snapshots: 2,
+            retry_base_backoff: Duration::ZERO,
+            poll_interval: Duration::from_millis(20),
+            ..Default::default()
+        },
+    ));
+
+    // Seed snapshot gen 1 + two `.bwal`s on gen 1, then snapshot gen 2 + one `.bwal` on gen 2.
+    create_and_write_file(&vfs, ROOT_INODE, "g1.txt", b"gen1");
+    assert_eq!(
+        replicator.force_snapshot().await.unwrap().snapshot_uploaded,
+        Some(1)
+    );
+    create_and_write_file(&vfs, ROOT_INODE, "g1-wal-1.txt", b"gen1-wal-1");
+    assert_eq!(replicator.flush().await.unwrap().bwal_uploaded, Some(1));
+    create_and_write_file(&vfs, ROOT_INODE, "g1-wal-2.txt", b"gen1-wal-2");
+    assert_eq!(replicator.flush().await.unwrap().bwal_uploaded, Some(2));
+    create_and_write_file(&vfs, ROOT_INODE, "g2.txt", b"gen2");
+    assert_eq!(
+        replicator.force_snapshot().await.unwrap().snapshot_uploaded,
+        Some(2)
+    );
+    create_and_write_file(&vfs, ROOT_INODE, "g2-wal.txt", b"gen2-wal");
+    assert_eq!(replicator.flush().await.unwrap().bwal_uploaded, Some(1));
+
+    // Arm the remote delete barrier so gen 3's unlocked `prune_old_snapshots` stalls mid-delete.
+    remote.delete_events.lock().clear();
+    create_and_write_file(&vfs, ROOT_INODE, "g3.txt", b"gen3");
+    let entered_fut = delete_entered.notified();
+    remote.arm_block.store(true, Ordering::SeqCst);
+
+    let rep_snap = replicator.clone();
+    let prune_task = tokio::spawn(async move { rep_snap.force_snapshot().await });
+    tokio::time::timeout(Duration::from_secs(2), entered_fut)
+        .await
+        .expect("gen 3 prune should reach remote delete barrier");
+
+    // While `prune_old_snapshots` is stalled on the remote delete barrier:
+    // 1. Concurrent `flush()` MUST acquire `run_lock` immediately and ship `.bwal` seq 1 on gen 3.
+    create_and_write_file(
+        &vfs,
+        ROOT_INODE,
+        "during-prune-flush.txt",
+        b"flush-unblocked",
+    );
+    let flush_sum = tokio::time::timeout(Duration::from_secs(2), replicator.flush())
+        .await
+        .expect("flush() must not block behind stalled prune_old_snapshots")
+        .unwrap();
+    assert_eq!(flush_sum.bwal_uploaded, Some(1));
+
+    // 2. Concurrent `tick()` MUST also ship `.bwal` seq 2 immediately without blocking on `run_lock`.
+    create_and_write_file(&vfs, ROOT_INODE, "during-prune-tick.txt", b"tick-unblocked");
+    env.clock.advance_ns(5_000_000_000);
+    let tick_sum = tokio::time::timeout(Duration::from_secs(2), replicator.tick())
+        .await
+        .expect("tick() must not block behind stalled prune_old_snapshots")
+        .unwrap();
+    assert_eq!(tick_sum.bwal_uploaded, Some(2));
+
+    // 3. Concurrent snapshot upload (gen 4) MUST proceed immediately, latch `prune_pending = true`,
+    //    and skip duplicate prune (`snapshots_pruned == 0`) because `prune_lock` is held by Task 1.
+    create_and_write_file(&vfs, ROOT_INODE, "g4.txt", b"gen4");
+    let s4 = tokio::time::timeout(Duration::from_secs(2), replicator.force_snapshot())
+        .await
+        .expect("force_snapshot() must not block behind stalled prune_old_snapshots")
+        .unwrap();
+    assert_eq!(s4.snapshot_uploaded, Some(4));
+    assert_eq!(
+        s4.snapshots_pruned, 0,
+        "concurrent snapshot while prune_lock is held must skip duplicate prune scan"
+    );
+
+    // Release the barrier -> Task 1 finishes gen 1 AND automatically rescans via `prune_pending`
+    // to prune gen 2 as well (leaving strictly `retain_snapshots = 2` generations: gen 3 & gen 4).
+    delete_release.notify_waiters();
+    let s3 = tokio::time::timeout(Duration::from_secs(2), prune_task)
+        .await
+        .expect("stalled prune task should finish once delete barrier releases")
+        .unwrap()
+        .unwrap();
+    assert_eq!(s3.snapshot_uploaded, Some(3));
+    assert_eq!(
+        s3.snapshots_pruned, 2,
+        "prune_pending latch must cause active prune holder to rescan and prune gen 2 after gen 4 landed"
+    );
+
+    // Verify strict 3-phase delete ordering for BOTH gen 1 and gen 2:
+    //   1) `.manifest.json.enc` finishes strictly before any `.bwal` delete starts
+    //   2) all `.bwal` deletes finish strictly before `.db.zst.enc` delete starts
+    {
+        let events = remote.delete_events.lock().clone();
+        for snap_gen in [1u64, 2u64] {
+            let m_path = snapshot_manifest_path(1, env.holder_id, snap_gen);
+            let d_path = snapshot_data_path(1, env.holder_id, snap_gen);
+            let wal_prefix = format!("meta/epochs/000001_{}/wal/{snap_gen:012}/", env.holder_id);
+            let manifest_end = events
+                .iter()
+                .position(|(ev, p)| *ev == "end" && *p == m_path)
+                .unwrap_or_else(|| panic!("missing manifest end event for gen {snap_gen}"));
+            let first_bwal_start = events
+                .iter()
+                .position(|(ev, p)| *ev == "start" && p.starts_with(&wal_prefix))
+                .unwrap_or_else(|| panic!("missing bwal start event for gen {snap_gen}"));
+            let last_bwal_end = events
+                .iter()
+                .rposition(|(ev, p)| *ev == "end" && p.starts_with(&wal_prefix))
+                .unwrap_or_else(|| panic!("missing bwal end event for gen {snap_gen}"));
+            let data_start = events
+                .iter()
+                .position(|(ev, p)| *ev == "start" && *p == d_path)
+                .unwrap_or_else(|| panic!("missing data start event for gen {snap_gen}"));
+            assert!(
+                manifest_end < first_bwal_start,
+                "gen {snap_gen}: .manifest.json.enc must finish before any .bwal delete starts (events={events:?})"
+            );
+            assert!(
+                last_bwal_end < data_start,
+                "gen {snap_gen}: all .bwal deletes must finish before .db.zst.enc delete starts (events={events:?})"
+            );
+        }
+    }
+
+    for pruned_gen in [1u64, 2u64] {
+        assert!(
+            !env.remote
+                .exists(&snapshot_manifest_path(1, env.holder_id, pruned_gen))
+                .await
+                .unwrap()
+        );
+        assert!(
+            !env.remote
+                .exists(&snapshot_data_path(1, env.holder_id, pruned_gen))
+                .await
+                .unwrap()
+        );
+    }
+    assert!(
+        !env.remote
+            .exists(&bwal_remote_path(1, env.holder_id, 1, 1))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !env.remote
+            .exists(&bwal_remote_path(1, env.holder_id, 1, 2))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !env.remote
+            .exists(&bwal_remote_path(1, env.holder_id, 2, 1))
+            .await
+            .unwrap()
+    );
+    assert!(
+        env.remote
+            .exists(&snapshot_manifest_path(1, env.holder_id, 3))
+            .await
+            .unwrap()
+    );
+    assert!(
+        env.remote
+            .exists(&snapshot_manifest_path(1, env.holder_id, 4))
+            .await
+            .unwrap()
+    );
+
+    // 4. `flush()`-triggered snapshot (via `needs_full_snapshot = 1`) MUST return immediately
+    //    without blocking on prune, latch `prune_pending = true`, and let the next `tick()` drain it.
+    vfs.local_cache().set_needs_full_snapshot(true).unwrap();
+    create_and_write_file(&vfs, ROOT_INODE, "g5-flush.txt", b"gen5-via-flush");
+    let flush_snap = replicator.flush().await.unwrap();
+    assert_eq!(flush_snap.snapshot_uploaded, Some(5));
+    assert_eq!(flush_snap.snapshots_pruned, 0);
+    assert!(
+        env.remote
+            .exists(&snapshot_manifest_path(1, env.holder_id, 3))
+            .await
+            .unwrap()
+    );
+    let drain_tick = replicator.tick().await.unwrap();
+    assert_eq!(
+        drain_tick.snapshots_pruned, 1,
+        "tick() must drain prune_pending armed by flush()-triggered snapshot"
+    );
+    assert!(
+        !env.remote
+            .exists(&snapshot_manifest_path(1, env.holder_id, 3))
+            .await
+            .unwrap()
+    );
+
+    // 5. Background task shutdown MUST NOT stall behind an in-flight background prune.
+    let bg_entered = delete_entered.notified();
+    remote.arm_block.store(true, Ordering::SeqCst);
+    create_and_write_file(&vfs, ROOT_INODE, "g6.txt", b"gen6");
+    env.clock.advance_ns(DEFAULT_ONLINE_CHECKPOINT_INTERVAL_NS);
+    let bg_handle = replicator.clone().spawn_background();
+    tokio::time::timeout(Duration::from_secs(2), bg_entered)
+        .await
+        .expect("background snapshot tick should enter prune delete barrier");
+
+    tokio::time::timeout(Duration::from_secs(2), bg_handle.shutdown())
+        .await
+        .expect("ReplicatorHandle::shutdown() must abort active prune and exit immediately");
+
+    // Final unmount `flush()` succeeds immediately and preserves full durability on restore.
+    create_and_write_file(&vfs, ROOT_INODE, "after-shutdown.txt", b"final-durable");
+    assert_eq!(replicator.flush().await.unwrap().bwal_uploaded, Some(1));
+    drop(vfs);
+
+    let restore_tmp = tempdir().unwrap();
+    let mut r_opts = RestoreOptions::new("unlocked-prune-restored", "memory://")
+        .with_recovery_key(env.recovery_key.clone());
+    r_opts.config_dir = Some(restore_tmp.path().join("cfg"));
+    r_opts.data_dir = Some(restore_tmp.path().join("data"));
+    r_opts.settle_window = Duration::ZERO;
+    let report = restore_volume(r_opts, env.remote.as_ref(), None, env.clock.as_ref())
+        .await
+        .unwrap();
+    let restored_vfs =
+        LocalVfs::open_with_keys(&report.data_dir, env.keys.clone(), env.clock.clone()).unwrap();
+    for name in [
+        "g1.txt",
+        "g1-wal-1.txt",
+        "g1-wal-2.txt",
+        "g2.txt",
+        "g2-wal.txt",
+        "g3.txt",
+        "during-prune-flush.txt",
+        "during-prune-tick.txt",
+        "g4.txt",
+        "g5-flush.txt",
+        "g6.txt",
+        "after-shutdown.txt",
+    ] {
+        assert!(
+            restored_vfs.lookup(ROOT_INODE, name.as_bytes()).is_ok(),
+            "restored Volume missing {name}"
+        );
+    }
+}

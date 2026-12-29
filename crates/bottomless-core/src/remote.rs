@@ -17,6 +17,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use futures::StreamExt;
 use http::{Method, Request, Response, StatusCode};
 use lru::LruCache;
 use opendal::{
@@ -1369,6 +1370,20 @@ pub struct GdriveStoreConfig {
     pub custom_transport: Option<HttpTransporter>,
 }
 
+/// Default bounded HTTP/2 concurrency for [`RemoteStore::delete_batch`].
+pub const DEFAULT_DELETE_BATCH_CONCURRENCY: usize = 8;
+
+async fn delete_batch_one<S: RemoteStore + ?Sized>(
+    store: &S,
+    path: &str,
+) -> Result<usize, RemoteError> {
+    match store.delete(path).await {
+        Ok(()) => Ok(1usize),
+        Err(RemoteError::NotFound(_)) => Ok(0usize),
+        Err(e) => Err(e),
+    }
+}
+
 /// Explicit object-storage seam implemented via Apache OpenDAL and the direct Google Drive client.
 #[async_trait]
 pub trait RemoteStore: Send + Sync {
@@ -1385,6 +1400,30 @@ pub trait RemoteStore: Send + Sync {
     async fn exists(&self, path: &str) -> Result<bool, RemoteError>;
     async fn list(&self, prefix: &str) -> Result<Vec<String>, RemoteError>;
     async fn delete(&self, path: &str) -> Result<(), RemoteError>;
+
+    /// Delete a batch of remote paths with bounded HTTP/2 concurrency (`buffer_unordered(8)`),
+    /// treating [`RemoteError::NotFound`] as idempotent success and returning the number of
+    /// deleted objects.
+    ///
+    /// Callers MUST verify `Lease` ownership (`LeaseManager::verify_lease_uncached`) before
+    /// deleting remote objects; prefer [`crate::lease::LeaseManager::delete_batch_checked`].
+    async fn delete_batch(&self, paths: &[String]) -> Result<usize, RemoteError> {
+        if paths.is_empty() {
+            return Ok(0);
+        }
+        let futs: Vec<_> = paths
+            .iter()
+            .map(|p| delete_batch_one(self, p.as_str()))
+            .collect();
+        let mut stream =
+            futures::stream::iter(futs).buffer_unordered(DEFAULT_DELETE_BATCH_CONCURRENCY);
+
+        let mut deleted = 0usize;
+        while let Some(res) = stream.next().await {
+            deleted += res?;
+        }
+        Ok(deleted)
+    }
 
     /// Optional shared [`VolumeMetrics`] handle attached to this remote store.
     fn metrics(&self) -> Option<Arc<VolumeMetrics>> {

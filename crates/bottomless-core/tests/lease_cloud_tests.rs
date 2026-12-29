@@ -1072,3 +1072,396 @@ async fn lease_verify_singleflight_coalescing_invalidation_generation_debounce_a
         "fencing must durably persist lease_fenced = 1 immediately regardless of < 5s debounce"
     );
 }
+
+#[tokio::test]
+async fn delete_batch_checked_runs_bounded_concurrently_and_halts_between_chunks_when_fenced() {
+    use bottomless_core::lease::DEFAULT_DELETE_VERIFY_STRIDE;
+    use bottomless_core::remote::DEFAULT_DELETE_BATCH_CONCURRENCY;
+    use std::sync::atomic::AtomicUsize;
+
+    struct MidBatchFenceRemote {
+        inner: Arc<OpenDalRemoteStore>,
+        lease_list_calls: AtomicUsize,
+        fence_on_list_call: AtomicUsize,
+        fence_payload: Mutex<Option<(String, Vec<u8>)>>,
+        in_flight_deletes: AtomicUsize,
+        max_in_flight_deletes: AtomicUsize,
+        deleted_paths: Mutex<Vec<String>>,
+        delete_delay: Duration,
+    }
+
+    #[async_trait::async_trait]
+    impl RemoteStore for MidBatchFenceRemote {
+        fn profile(&self) -> BackendProfile {
+            self.inner.profile()
+        }
+        async fn create_dir(&self, path: &str) -> Result<(), RemoteError> {
+            self.inner.create_dir(path).await
+        }
+        async fn put(&self, path: &str, data: Vec<u8>) -> Result<(), RemoteError> {
+            self.inner.put(path, data).await
+        }
+        async fn put_if_not_exists(&self, path: &str, data: Vec<u8>) -> Result<bool, RemoteError> {
+            self.inner.put_if_not_exists(path, data).await
+        }
+        async fn get(&self, path: &str) -> Result<Vec<u8>, RemoteError> {
+            self.inner.get(path).await
+        }
+        async fn get_range(
+            &self,
+            path: &str,
+            range: std::ops::Range<u64>,
+        ) -> Result<Vec<u8>, RemoteError> {
+            self.inner.get_range(path, range).await
+        }
+        async fn exists(&self, path: &str) -> Result<bool, RemoteError> {
+            self.inner.exists(path).await
+        }
+        async fn list(&self, prefix: &str) -> Result<Vec<String>, RemoteError> {
+            if prefix.starts_with("meta/leases") {
+                let n = self.lease_list_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                let trigger = self.fence_on_list_call.load(Ordering::SeqCst);
+                if trigger > 0 && n == trigger {
+                    let payload = self.fence_payload.lock().take();
+                    if let Some((lease_path, bytes)) = payload {
+                        self.inner.put(&lease_path, bytes).await?;
+                    }
+                }
+            }
+            self.inner.list(prefix).await
+        }
+        async fn delete(&self, path: &str) -> Result<(), RemoteError> {
+            let cur = self.in_flight_deletes.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_in_flight_deletes.fetch_max(cur, Ordering::SeqCst);
+            if !self.delete_delay.is_zero() {
+                tokio::time::sleep(self.delete_delay).await;
+            }
+            self.deleted_paths.lock().push(path.to_string());
+            let exists = self.inner.exists(path).await?;
+            let res = if exists {
+                self.inner.delete(path).await
+            } else {
+                Err(RemoteError::NotFound(path.to_string()))
+            };
+            self.in_flight_deletes.fetch_sub(1, Ordering::SeqCst);
+            res
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let clock = Arc::new(ManualClock::new(1_700_000_000_000_000_000));
+    let inner = Arc::new(OpenDalRemoteStore::in_memory().unwrap());
+    let ks = InMemoryKeyStore::new();
+    let init = init_volume(
+        InitOptions {
+            name: "batch-del-fence".to_string(),
+            remote_uri: "memory://".to_string(),
+            config_dir: Some(tmp.path().join("cfg")),
+            data_dir: Some(tmp.path().join("data")),
+            case_policy: CasePolicy::Sensitive,
+            allow_spotlight: true,
+            key_store_config: KeyStoreConfig::Env,
+            s3_endpoint: None,
+            s3_region: None,
+            gdrive_account: None,
+            tls_policy: None,
+        },
+        inner.as_ref(),
+        Some(&ks),
+        clock.as_ref(),
+    )
+    .await
+    .unwrap();
+    let keys = VolumeKeys::derive(
+        &ks.load_master_key(&init.volume_id).unwrap(),
+        &init.volume_id,
+    );
+
+    // Part A: Happy path across 2 chunks (70 paths = 68 existing + 2 NotFound) runs concurrently
+    // (bounded <= 8) and verifies Lease strictly before each 64-item chunk (2 listings total).
+    let mut happy_paths = Vec::new();
+    for i in 0..70usize {
+        let p = format!("packs/happy_{i:03}.bpack");
+        if i != 5 && i != 66 {
+            inner.put(&p, vec![i as u8; 16]).await.unwrap();
+        }
+        happy_paths.push(p);
+    }
+
+    let remote_a = Arc::new(MidBatchFenceRemote {
+        inner: inner.clone(),
+        lease_list_calls: AtomicUsize::new(0),
+        fence_on_list_call: AtomicUsize::new(0),
+        fence_payload: Mutex::new(None),
+        in_flight_deletes: AtomicUsize::new(0),
+        max_in_flight_deletes: AtomicUsize::new(0),
+        deleted_paths: Mutex::new(Vec::new()),
+        delete_delay: Duration::from_millis(5),
+    });
+    let mgr_a = LeaseManager::open(
+        &init.data_dir,
+        remote_a.clone(),
+        init.volume_id,
+        keys.clone(),
+        clock.clone(),
+    )
+    .unwrap();
+
+    let happy_refs: Vec<&str> = happy_paths.iter().map(String::as_str).collect();
+    let deleted_a = mgr_a.delete_batch_checked(&happy_refs).await.unwrap();
+    assert_eq!(
+        deleted_a, 68,
+        "NotFound entries must be idempotent and excluded from deleted count"
+    );
+    assert_eq!(
+        remote_a.lease_list_calls.load(Ordering::SeqCst),
+        2,
+        "70-path sweep across 64-path strides must run 2 uncached Lease checks"
+    );
+    let max_conc_a = remote_a.max_in_flight_deletes.load(Ordering::SeqCst);
+    assert!(
+        (2..=DEFAULT_DELETE_BATCH_CONCURRENCY).contains(&max_conc_a),
+        "expected bounded concurrent deletes in 2..={DEFAULT_DELETE_BATCH_CONCURRENCY}, got {max_conc_a}"
+    );
+    for p in &happy_paths {
+        assert!(!inner.exists(p).await.unwrap());
+    }
+
+    // Direct `RemoteStore::delete_batch` smoke check (bounded concurrency + NotFound idempotency).
+    let direct_paths: Vec<String> = (0..12usize)
+        .map(|i| format!("packs/direct_{i:02}.bpack"))
+        .collect();
+    for (i, p) in direct_paths.iter().enumerate() {
+        if i != 3 {
+            inner.put(p, vec![0x11; 8]).await.unwrap();
+        }
+    }
+    assert_eq!(remote_a.delete_batch(&direct_paths).await.unwrap(), 11);
+
+    // Part B: Mid-sweep Lease takeover between stride 1 (0..64) and stride 2 (64..100) MUST halt
+    // immediately with LeaseError::Fenced and issue ZERO deletes for stride 2!
+    let mut fenced_paths = Vec::new();
+    for i in 0..100usize {
+        let p = format!("packs/fence_{i:03}.bpack");
+        inner.put(&p, vec![0xAB; 16]).await.unwrap();
+        fenced_paths.push(p);
+    }
+
+    let holder_b = Uuid::new_v4();
+    let takeover = LeaseRecord {
+        volume_id: init.volume_id,
+        epoch: 2,
+        holder_id: holder_b,
+        acquired_at_ns: clock.now_ns(),
+    };
+    let (takeover_path, takeover_bytes) = takeover.encrypt(&keys).unwrap();
+
+    let remote_b = Arc::new(MidBatchFenceRemote {
+        inner: inner.clone(),
+        lease_list_calls: AtomicUsize::new(0),
+        fence_on_list_call: AtomicUsize::new(2), // fence on chunk 2's pre-delete Lease check
+        fence_payload: Mutex::new(Some((takeover_path, takeover_bytes))),
+        in_flight_deletes: AtomicUsize::new(0),
+        max_in_flight_deletes: AtomicUsize::new(0),
+        deleted_paths: Mutex::new(Vec::new()),
+        delete_delay: Duration::from_millis(5),
+    });
+    let mgr_b = LeaseManager::open(
+        &init.data_dir,
+        remote_b.clone(),
+        init.volume_id,
+        keys.clone(),
+        clock.clone(),
+    )
+    .unwrap();
+
+    let fenced_refs: Vec<&str> = fenced_paths.iter().map(String::as_str).collect();
+    let err = mgr_b.delete_batch_checked(&fenced_refs).await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            LeaseError::Fenced {
+                local_epoch: 1,
+                winner_epoch: 2,
+                winner_holder,
+            } if winner_holder == holder_b
+        ),
+        "expected LeaseError::Fenced between chunks, got {err:?}"
+    );
+    assert_eq!(remote_b.lease_list_calls.load(Ordering::SeqCst), 2);
+    let max_conc_b = remote_b.max_in_flight_deletes.load(Ordering::SeqCst);
+    assert!(
+        (2..=DEFAULT_DELETE_BATCH_CONCURRENCY).contains(&max_conc_b),
+        "chunk 1 deletes must execute with bounded concurrency, got {max_conc_b}"
+    );
+    let issued = remote_b.deleted_paths.lock().clone();
+    assert_eq!(
+        issued.len(),
+        DEFAULT_DELETE_VERIFY_STRIDE,
+        "must stop immediately after stride 1 with zero stride-2 deletes"
+    );
+    for (idx, p) in fenced_paths.iter().enumerate() {
+        if idx < DEFAULT_DELETE_VERIFY_STRIDE {
+            assert!(
+                !inner.exists(p).await.unwrap(),
+                "stride-1 path {p} should be deleted"
+            );
+        } else {
+            assert!(
+                inner.exists(p).await.unwrap(),
+                "stride-2 path {p} must NOT be deleted after mid-batch Lease fencing"
+            );
+        }
+    }
+    assert!(mgr_b.is_fenced());
+    assert!(
+        read_local_lease_state(&init.data_dir.join("local.db"))
+            .unwrap()
+            .lease_fenced
+    );
+
+    // Part C & D: Mid-stride `is_fenced()` check inside a <= 64-path stride:
+    //   - Part C (32 paths): flipping `fenced_flag` while the initial 8 deletes are in flight
+    //     MUST halt immediately without launching the remaining 24 queued deletes.
+    //   - Part D (4 paths, <= 8): flipping `fenced_flag` before the final delete returns MUST
+    //     return `Err(LeaseError::Fenced)` rather than `Ok` (protecting PackGc Step 6).
+    let tmp_mid = TempDir::new().unwrap();
+    let inner_mid = Arc::new(OpenDalRemoteStore::in_memory().unwrap());
+    let ks_mid = InMemoryKeyStore::new();
+    let init_mid = init_volume(
+        InitOptions {
+            name: "mid-stride-fence".to_string(),
+            remote_uri: "memory://".to_string(),
+            config_dir: Some(tmp_mid.path().join("cfg")),
+            data_dir: Some(tmp_mid.path().join("data")),
+            case_policy: CasePolicy::Sensitive,
+            allow_spotlight: true,
+            key_store_config: KeyStoreConfig::Env,
+            s3_endpoint: None,
+            s3_region: None,
+            gdrive_account: None,
+            tls_policy: None,
+        },
+        inner_mid.as_ref(),
+        Some(&ks_mid),
+        clock.as_ref(),
+    )
+    .await
+    .unwrap();
+    let keys_mid = VolumeKeys::derive(
+        &ks_mid.load_master_key(&init_mid.volume_id).unwrap(),
+        &init_mid.volume_id,
+    );
+
+    struct SlotFenceRemote {
+        inner: Arc<OpenDalRemoteStore>,
+        flag_slot: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+        flipped: AtomicBool,
+        deletes_started: AtomicUsize,
+    }
+    #[async_trait::async_trait]
+    impl RemoteStore for SlotFenceRemote {
+        fn profile(&self) -> BackendProfile {
+            self.inner.profile()
+        }
+        async fn create_dir(&self, path: &str) -> Result<(), RemoteError> {
+            self.inner.create_dir(path).await
+        }
+        async fn put(&self, path: &str, data: Vec<u8>) -> Result<(), RemoteError> {
+            self.inner.put(path, data).await
+        }
+        async fn put_if_not_exists(&self, path: &str, data: Vec<u8>) -> Result<bool, RemoteError> {
+            self.inner.put_if_not_exists(path, data).await
+        }
+        async fn get(&self, path: &str) -> Result<Vec<u8>, RemoteError> {
+            self.inner.get(path).await
+        }
+        async fn get_range(
+            &self,
+            path: &str,
+            range: std::ops::Range<u64>,
+        ) -> Result<Vec<u8>, RemoteError> {
+            self.inner.get_range(path, range).await
+        }
+        async fn exists(&self, path: &str) -> Result<bool, RemoteError> {
+            self.inner.exists(path).await
+        }
+        async fn list(&self, prefix: &str) -> Result<Vec<String>, RemoteError> {
+            self.inner.list(prefix).await
+        }
+        async fn delete(&self, path: &str) -> Result<(), RemoteError> {
+            self.deletes_started.fetch_add(1, Ordering::SeqCst);
+            if !self.flipped.swap(true, Ordering::SeqCst) {
+                let flag = self.flag_slot.lock().clone();
+                if let Some(flag) = flag {
+                    flag.store(true, Ordering::Release);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            self.inner.delete(path).await
+        }
+    }
+
+    // Part C: 32 paths inside a single 64-path stride -> halts with <= 8 deletes launched!
+    let mut sub_paths = Vec::new();
+    for i in 0..32usize {
+        let p = format!("packs/sub_{i:02}.bpack");
+        inner_mid.put(&p, vec![0xCD; 8]).await.unwrap();
+        sub_paths.push(p);
+    }
+    let slot_c: Arc<Mutex<Option<Arc<AtomicBool>>>> = Arc::new(Mutex::new(None));
+    let slot_remote_c = Arc::new(SlotFenceRemote {
+        inner: inner_mid.clone(),
+        flag_slot: slot_c.clone(),
+        flipped: AtomicBool::new(false),
+        deletes_started: AtomicUsize::new(0),
+    });
+    let mgr_c = LeaseManager::open(
+        &init_mid.data_dir,
+        slot_remote_c.clone(),
+        init_mid.volume_id,
+        keys_mid.clone(),
+        clock.clone(),
+    )
+    .unwrap();
+    *slot_c.lock() = Some(mgr_c.fenced_flag());
+
+    let sub_refs: Vec<&str> = sub_paths.iter().map(String::as_str).collect();
+    let err_c = mgr_c.delete_batch_checked(&sub_refs).await.unwrap_err();
+    assert!(matches!(err_c, LeaseError::Fenced { .. }));
+    let started_c = slot_remote_c.deletes_started.load(Ordering::SeqCst);
+    assert!(
+        started_c <= DEFAULT_DELETE_BATCH_CONCURRENCY,
+        "mid-stride fencing must halt without launching queued deletes (started {started_c} > {DEFAULT_DELETE_BATCH_CONCURRENCY})"
+    );
+
+    // Part D: Small 4-path batch where fence flips during delete MUST return Err(Fenced), never Ok.
+    let small_paths: Vec<String> = (0..4usize)
+        .map(|i| format!("packs/small_{i:02}.bpack"))
+        .collect();
+    for p in &small_paths {
+        inner_mid.put(p, vec![0xEF; 8]).await.unwrap();
+    }
+    let slot_d: Arc<Mutex<Option<Arc<AtomicBool>>>> = Arc::new(Mutex::new(None));
+    let slot_remote_d = Arc::new(SlotFenceRemote {
+        inner: inner_mid.clone(),
+        flag_slot: slot_d.clone(),
+        flipped: AtomicBool::new(false),
+        deletes_started: AtomicUsize::new(0),
+    });
+    let mgr_d = LeaseManager::open(
+        &init_mid.data_dir,
+        slot_remote_d.clone(),
+        init_mid.volume_id,
+        keys_mid.clone(),
+        clock.clone(),
+    )
+    .unwrap();
+    *slot_d.lock() = Some(mgr_d.fenced_flag());
+    let small_refs: Vec<&str> = small_paths.iter().map(String::as_str).collect();
+    let err_d = mgr_d.delete_batch_checked(&small_refs).await.unwrap_err();
+    assert!(
+        matches!(err_d, LeaseError::Fenced { .. }),
+        "<=64-path batch must re-check is_fenced() before returning Ok, got {err_d:?}"
+    );
+}
