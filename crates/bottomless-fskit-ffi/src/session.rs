@@ -539,7 +539,7 @@ impl BottomlessSession {
                 let clock_for_open = clock.clone();
                 let remote_for_open = remote.clone();
                 let local_vfs_fut = tokio::task::spawn_blocking(move || {
-                    LocalVfs::open_with_runtime(
+                    LocalVfs::open_with_runtime_deferred_recovery(
                         &data_dir_for_open,
                         keys_for_open,
                         clock_for_open,
@@ -599,6 +599,12 @@ impl BottomlessSession {
                         Err(_) => return Err(libc::EIO),
                     }
                 }
+
+                let vfs_for_recovery = local_vfs.clone();
+                tokio::task::spawn_blocking(move || vfs_for_recovery.run_startup_recovery())
+                    .await
+                    .map_err(|_| libc::EIO)?
+                    .map_err(|_| libc::EIO)?;
 
                 Ok((
                     local_vfs,

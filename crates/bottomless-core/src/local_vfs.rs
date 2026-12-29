@@ -350,6 +350,24 @@ impl LocalVfs {
         seal_debounce_ns: i64,
         metrics: Arc<VolumeMetrics>,
     ) -> Result<Self, VfsError> {
+        Self::open_with_config_and_metrics_inner(
+            data_dir,
+            keys,
+            clock,
+            seal_debounce_ns,
+            metrics,
+            true,
+        )
+    }
+
+    fn open_with_config_and_metrics_inner(
+        data_dir: &Path,
+        keys: VolumeKeys,
+        clock: Arc<dyn Clock>,
+        seal_debounce_ns: i64,
+        metrics: Arc<VolumeMetrics>,
+        run_recovery: bool,
+    ) -> Result<Self, VfsError> {
         let now_ns = clock.now_ns();
         let local_cache = Arc::new(LocalCache::open_with_metrics(
             data_dir,
@@ -473,22 +491,24 @@ impl LocalVfs {
         )?);
         let keys = Arc::new(keys);
 
-        // Mount-time crash recovery: seal any surviving live working files in `work/` whose
-        // required base Chunks are locally cached, and restore any that reference Evicted base
-        // Chunks into `StagingTable` so mount stays offline-capable (ADR-0007). Then reconcile
-        // `local.db` + on-disk `chunks/` against `meta.db` so mid-upload/post-commit crashes
-        // self-heal cleanly.
-        let now_ns = clock.now_ns();
-        recover_surviving_work_files(
-            &meta,
-            &local_cache,
-            &keys,
-            &staging,
-            now_ns,
-            seal_debounce_ns,
-        )?;
-        let meta_states = meta.chunk_pack_states()?;
-        let _ = local_cache.reconcile_with_meta(&meta_states, now_ns)?;
+        if run_recovery {
+            // Mount-time crash recovery: seal any surviving live working files in `work/` whose
+            // required base Chunks are locally cached, and restore any that reference Evicted base
+            // Chunks into `StagingTable` so mount stays offline-capable (ADR-0007). Then reconcile
+            // `local.db` + on-disk `chunks/` against `meta.db` so mid-upload/post-commit crashes
+            // self-heal cleanly.
+            let now_ns = clock.now_ns();
+            recover_surviving_work_files(
+                &meta,
+                &local_cache,
+                &keys,
+                &staging,
+                now_ns,
+                seal_debounce_ns,
+            )?;
+            let meta_states = meta.chunk_pack_states()?;
+            let _ = local_cache.reconcile_with_meta(&meta_states, now_ns)?;
+        }
 
         let sealer_shared = Arc::new(SealerShared {
             meta: meta.clone(),
@@ -554,15 +574,63 @@ impl LocalVfs {
         remote: Arc<dyn RemoteStore>,
         space_config: SpaceManagerConfig,
     ) -> Result<Self, VfsError> {
+        Self::open_with_runtime_inner(
+            data_dir,
+            keys,
+            clock,
+            seal_debounce_ns,
+            remote,
+            space_config,
+            true,
+        )
+    }
+
+    /// Open a Volume and wire its runtime components WITHOUT running key-dependent crash recovery
+    /// (`recover_surviving_work_files` + `reconcile_with_meta`).
+    ///
+    /// Used by parallel cold-start paths so opening `local.db`, `meta.db`, `HotCache`, and
+    /// runtime handles can overlap with remote manifest MAC verification without sealing or
+    /// unlinking surviving `work/<inode>.dat` files under unverified [`VolumeKeys`]. Callers MUST
+    /// invoke [`Self::run_startup_recovery`] once manifest verification (or offline fallback)
+    /// succeeds before serving VFS traffic or running `Packer::flush`.
+    pub fn open_with_runtime_deferred_recovery(
+        data_dir: &Path,
+        keys: VolumeKeys,
+        clock: Arc<dyn Clock>,
+        seal_debounce_ns: i64,
+        remote: Arc<dyn RemoteStore>,
+        space_config: SpaceManagerConfig,
+    ) -> Result<Self, VfsError> {
+        Self::open_with_runtime_inner(
+            data_dir,
+            keys,
+            clock,
+            seal_debounce_ns,
+            remote,
+            space_config,
+            false,
+        )
+    }
+
+    fn open_with_runtime_inner(
+        data_dir: &Path,
+        keys: VolumeKeys,
+        clock: Arc<dyn Clock>,
+        seal_debounce_ns: i64,
+        remote: Arc<dyn RemoteStore>,
+        space_config: SpaceManagerConfig,
+        run_recovery: bool,
+    ) -> Result<Self, VfsError> {
         let metrics = remote
             .metrics()
             .unwrap_or_else(|| Arc::new(VolumeMetrics::new()));
-        let vfs = Self::open_with_config_and_metrics(
+        let vfs = Self::open_with_config_and_metrics_inner(
             data_dir,
             keys,
             clock.clone(),
             seal_debounce_ns,
             metrics,
+            run_recovery,
         )?;
         let space_manager = Arc::new(SpaceManager::from_local_cache(
             &vfs.local_cache,
@@ -588,6 +656,29 @@ impl LocalVfs {
         ));
         vfs.attach_runtime(space_manager, evictor, hydrator);
         Ok(vfs)
+    }
+
+    /// Execute deferred mount-time crash recovery (`recover_surviving_work_files` +
+    /// `LocalCache::reconcile_with_meta`) and re-sync [`SpaceManager`] byte counters.
+    ///
+    /// Must be called after [`Self::open_with_runtime_deferred_recovery`] once `VolumeKeys`
+    /// have been verified against the remote manifest (or offline fallback is confirmed).
+    pub fn run_startup_recovery(&self) -> Result<(), VfsError> {
+        let now_ns = self.clock.now_ns();
+        recover_surviving_work_files(
+            &self.meta,
+            &self.local_cache,
+            &self.sealer_shared.keys,
+            &self.staging,
+            now_ns,
+            self.seal_debounce_ns,
+        )?;
+        let meta_states = self.meta.chunk_pack_states()?;
+        let _ = self.local_cache.reconcile_with_meta(&meta_states, now_ns)?;
+        if let Some(sm) = self.space_manager() {
+            sm.refresh_from_local_cache(&self.local_cache)?;
+        }
+        Ok(())
     }
 
     /// Attach [`SpaceManager`], [`Evictor`], and [`Hydrator`] to an already-opened [`LocalVfs`].

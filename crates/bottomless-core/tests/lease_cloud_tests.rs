@@ -1769,6 +1769,25 @@ async fn parallel_cold_start_fencing_persists_durably_immediately() {
     )
     .await
     .unwrap();
+    let matching_winner = LeaseRecord {
+        volume_id: init3.volume_id,
+        epoch: 1,
+        holder_id: init3.holder_id,
+        acquired_at_ns: clock.now_ns(),
+    };
+    assert!(
+        !persist_fence_if_superseded(&init3.data_dir, &matching_winner)
+            .await
+            .unwrap(),
+        "matching winner must not fence local host"
+    );
+    assert!(
+        !read_local_lease_state_readonly(&init3.data_dir.join("local.db"))
+            .unwrap()
+            .lease_fenced,
+        "matching winner must leave lease_fenced == false"
+    );
+
     let superseded_winner = LeaseRecord {
         volume_id: init3.volume_id,
         epoch: 2,
@@ -1785,5 +1804,170 @@ async fn parallel_cold_start_fencing_persists_durably_immediately() {
             .unwrap()
             .lease_fenced,
         "persist_fence_if_superseded MUST durably persist lease_fenced = 1"
+    );
+}
+
+#[tokio::test]
+async fn parallel_cold_start_wrong_key_leaves_surviving_work_file_intact() {
+    let tmp = TempDir::new().unwrap();
+    let remote_dir = tmp.path().join("remote");
+    let remote = Arc::new(OpenDalRemoteStore::from_fs(&remote_dir).unwrap());
+    let keystore = InMemoryKeyStore::new();
+    let clock = Arc::new(ManualClock::new(1_700_300_000_000_000_000));
+
+    let init = init_volume(
+        InitOptions {
+            name: "wrong-key-work".into(),
+            remote_uri: format!("file://{}", remote_dir.display()),
+            config_dir: Some(tmp.path().join("cfg")),
+            data_dir: Some(tmp.path().join("data")),
+            case_policy: CasePolicy::Sensitive,
+            allow_spotlight: true,
+            key_store_config: KeyStoreConfig::Keychain,
+            s3_endpoint: None,
+            s3_region: None,
+            gdrive_account: None,
+            tls_policy: None,
+        },
+        remote.as_ref(),
+        Some(&keystore),
+        clock.as_ref(),
+    )
+    .await
+    .unwrap();
+
+    let right_master = keystore.load_master_key(&init.volume_id).unwrap();
+    let right_keys = VolumeKeys::derive(&right_master, &init.volume_id);
+    let wrong_keys = VolumeKeys::derive(&MasterKey::from_bytes([0xAB; 32]), &init.volume_id);
+
+    // 1. Write a >4 KiB staged file and drop LocalVfs while handle is still open to simulate a
+    //    crash leaving a surviving `work/<inode>.dat` file on disk.
+    let payload: Vec<u8> = (0..(64 * 1024usize)).map(|i| (i % 251) as u8).collect();
+    let staged_inode = {
+        let vfs = LocalVfs::open_with_runtime(
+            &init.data_dir,
+            right_keys.clone(),
+            clock.clone(),
+            DEFAULT_SEAL_DEBOUNCE_NS,
+            remote.clone(),
+            SpaceManagerConfig::for_data_dir(&init.data_dir),
+        )
+        .unwrap();
+        let (attr, open_res) = vfs
+            .create(
+                ROOT_INODE,
+                b"staged.bin",
+                0o644,
+                OpenFlags::WRITE,
+                PrincipalId { uid: 0, gid: 0 },
+            )
+            .unwrap();
+        let written = vfs.write(open_res.fh, 0, &payload).unwrap();
+        assert_eq!(written as usize, payload.len());
+        attr.inode
+    };
+
+    let work_file = init
+        .data_dir
+        .join("work")
+        .join(format!("{}.dat", staged_inode.0));
+    assert!(
+        work_file.exists(),
+        "simulated crash must leave surviving work/<inode>.dat on disk"
+    );
+
+    // 2. Parallel cold-start with WRONG keys: deferred-recovery VFS open overlaps with manifest
+    //    MAC verification; manifest verification fails, so run_startup_recovery() is NOT called.
+    let data_dir_wrong = init.data_dir.clone();
+    let wrong_keys_open = wrong_keys.clone();
+    let clock_wrong = clock.clone();
+    let remote_wrong = remote.clone();
+    let (manifest_err, vfs_wrong_join) = tokio::join!(
+        async {
+            let raw = remote.get(MANIFEST_REMOTE_PATH).await.unwrap();
+            let manifest: VolumeManifest = serde_json::from_slice(&raw).unwrap();
+            manifest.verify(&wrong_keys)
+        },
+        tokio::task::spawn_blocking(move || {
+            LocalVfs::open_with_runtime_deferred_recovery(
+                &data_dir_wrong,
+                wrong_keys_open,
+                clock_wrong,
+                DEFAULT_SEAL_DEBOUNCE_NS,
+                remote_wrong,
+                SpaceManagerConfig::for_data_dir(&data_dir_wrong),
+            )
+        }),
+    );
+    assert!(
+        manifest_err.is_err(),
+        "manifest MAC verification must reject wrong VolumeKeys"
+    );
+    let vfs_wrong = vfs_wrong_join.unwrap().unwrap();
+    drop(vfs_wrong);
+
+    // Surviving work file MUST still be intact on disk (never sealed/unlinked under wrong keys).
+    assert!(
+        work_file.exists(),
+        "wrong-key parallel cold-start must leave work/<inode>.dat intact"
+    );
+
+    // 3. Subsequent cold-start with the RIGHT keys verifies manifest, runs deferred startup
+    //    recovery, reads back the exact payload, and flushes cleanly without ChunkDigestMismatch.
+    let raw = remote.get(MANIFEST_REMOTE_PATH).await.unwrap();
+    let manifest: VolumeManifest = serde_json::from_slice(&raw).unwrap();
+    manifest.verify(&right_keys).unwrap();
+
+    let vfs_right = Arc::new(
+        LocalVfs::open_with_runtime_deferred_recovery(
+            &init.data_dir,
+            right_keys.clone(),
+            clock.clone(),
+            DEFAULT_SEAL_DEBOUNCE_NS,
+            remote.clone(),
+            SpaceManagerConfig::for_data_dir(&init.data_dir),
+        )
+        .unwrap(),
+    );
+    vfs_right.run_startup_recovery().unwrap();
+    assert!(
+        !work_file.exists(),
+        "right-key recovery must seal and clean up surviving work/<inode>.dat"
+    );
+
+    let open_res = vfs_right.open(staged_inode, OpenFlags::READ).unwrap();
+    let mut read_back = Vec::new();
+    let mut offset = 0u64;
+    while (offset as usize) < payload.len() {
+        let bytes = vfs_right.read(open_res.fh, offset, 32 * 1024).unwrap();
+        if bytes.is_empty() {
+            break;
+        }
+        offset += bytes.len() as u64;
+        read_back.extend_from_slice(&bytes);
+    }
+    vfs_right.release(open_res.fh).unwrap();
+    assert_eq!(read_back, payload);
+
+    let lm = Arc::new(
+        LeaseManager::from_local_cache(
+            vfs_right.local_cache(),
+            remote.clone(),
+            init.volume_id,
+            right_keys,
+            clock,
+        )
+        .unwrap(),
+    );
+    let packer = Packer::new(
+        vfs_right,
+        remote,
+        PackerConfig::for_data_dir(&init.data_dir),
+    )
+    .with_lease_manager(lm);
+    let summary = packer.flush().await.unwrap();
+    assert!(
+        summary.packs_uploaded >= 1,
+        "recovered Chunk must pack and upload cleanly under right keys"
     );
 }

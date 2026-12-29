@@ -217,6 +217,20 @@ impl SpaceManager {
         })
     }
 
+    /// Re-synchronize byte counters (`clean_unpinned_bytes`, `clean_pinned_bytes`, `dirty_bytes`)
+    /// from `local.db` + `work/` after deferred startup crash recovery completes.
+    pub fn refresh_from_local_cache(&self, local_cache: &LocalCache) -> Result<(), VfsError> {
+        let (clean_unpinned, clean_pinned, dirty_chunks) = local_cache.local_chunk_byte_totals()?;
+        let work_bytes = compute_work_dir_bytes(local_cache)?;
+        self.clean_unpinned_bytes
+            .store(clean_unpinned, Ordering::Relaxed);
+        self.clean_pinned_bytes
+            .store(clean_pinned, Ordering::Relaxed);
+        self.dirty_bytes
+            .store(dirty_chunks.saturating_add(work_bytes), Ordering::Relaxed);
+        Ok(())
+    }
+
     pub fn config(&self) -> &SpaceManagerConfig {
         &self.config
     }

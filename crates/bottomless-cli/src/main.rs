@@ -1271,7 +1271,7 @@ async fn parallel_cold_start(
     let clock_for_open = clock.clone();
     let remote_for_open = remote.clone();
     let local_vfs_fut = tokio::task::spawn_blocking(move || {
-        LocalVfs::open_with_runtime(
+        LocalVfs::open_with_runtime_deferred_recovery(
             &data_dir_for_open,
             keys_for_open,
             clock_for_open,
@@ -1447,6 +1447,15 @@ async fn run_mount(args: MountArgs) -> Result<(), String> {
             Err(err) => return Err(format!("failed to verify remote Lease: {err}")),
         }
     }
+
+    // Remote manifest MAC verification (or offline fallback) and Lease check have now settled,
+    // so run key-dependent crash recovery (`recover_surviving_work_files` + `reconcile_with_meta`)
+    // safely before mounting.
+    let vfs_for_recovery = local_vfs.clone();
+    tokio::task::spawn_blocking(move || vfs_for_recovery.run_startup_recovery())
+        .await
+        .map_err(|e| format!("startup recovery task failed: {e}"))?
+        .map_err(|e| e.to_string())?;
 
     let vfs: Arc<dyn Vfs> = local_vfs.clone();
 
@@ -2103,6 +2112,11 @@ async fn run_flush(args: FlushArgs) -> Result<(), String> {
             .await
             .map_err(|e| e.to_string())?;
     }
+    let vfs_for_recovery = vfs.clone();
+    tokio::task::spawn_blocking(move || vfs_for_recovery.run_startup_recovery())
+        .await
+        .map_err(|e| format!("startup recovery task failed: {e}"))?
+        .map_err(|e| e.to_string())?;
     vfs.attach_remote_runtime(tokio::runtime::Handle::current());
 
     let packer = Packer::new(

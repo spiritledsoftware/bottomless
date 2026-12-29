@@ -537,18 +537,25 @@ impl LeaseManager {
     /// Also flushes any deferred `lease_verified_at_ns` recorded prior to attach.
     pub fn attach_local_cache(&self, local_cache: &Arc<LocalCache>) {
         if local_cache.data_dir().join("local.db") == self.local_db_path {
-            *self.local_cache.write() = Some(Arc::downgrade(local_cache));
             let pending = {
                 let mut st = self.state.lock();
                 st.pending_verified_at_ns.take()
             };
             if let Some(ts) = pending
                 && !self.is_fenced()
+                && self
+                    .state
+                    .lock()
+                    .last_persisted_verified_ns
+                    .is_none_or(|prev| ts > prev)
                 && local_cache.set_lease_verified_at(ts).is_ok()
             {
                 let mut st = self.state.lock();
-                st.last_persisted_verified_ns = Some(ts);
+                if st.last_persisted_verified_ns.is_none_or(|prev| ts > prev) {
+                    st.last_persisted_verified_ns = Some(ts);
+                }
             }
+            *self.local_cache.write() = Some(Arc::downgrade(local_cache));
         }
     }
 
