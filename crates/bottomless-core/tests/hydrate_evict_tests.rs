@@ -2111,3 +2111,391 @@ fn dirty_overwrite_bypasses_space_reservation_at_budget_limit() {
 
     env.vfs.release(open.fh).unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn prefetch_uses_background_lane_respects_budget_and_yields_to_foreground() {
+    use std::ops::Range;
+    use std::sync::atomic::AtomicUsize;
+
+    use async_trait::async_trait;
+    use bottomless_core::remote::{
+        PriorityHttpTransport, PriorityLimiterConfig, QuotaCostModel, RemoteLane, RemoteStore,
+        current_remote_lane,
+    };
+    use http::{Method, Request, Response, StatusCode};
+    use opendal::{Buffer, HttpBody, HttpTransport, HttpTransporter};
+    use parking_lot::Mutex;
+    use tokio::sync::Notify;
+
+    #[derive(Clone)]
+    struct RecordingHttpTransport {
+        dispatched: Arc<Mutex<Vec<(String, RemoteLane)>>>,
+    }
+
+    impl HttpTransport for RecordingHttpTransport {
+        async fn fetch(&self, req: Request<Buffer>) -> opendal::Result<Response<HttpBody>> {
+            let lane = current_remote_lane(req.method());
+            let path = req.uri().path().to_string();
+            self.dispatched.lock().push((path, lane));
+            let body = HttpBody::new(
+                futures::stream::iter(std::iter::once(Ok(Buffer::new()))),
+                Some(0),
+            );
+            Ok(Response::builder()
+                .status(StatusCode::OK)
+                .body(body)
+                .unwrap())
+        }
+    }
+
+    struct LanePacedRemoteStore {
+        inner: Arc<dyn RemoteStore>,
+        profile: BackendProfile,
+        delay: Mutex<Option<Duration>>,
+        pacing: Mutex<Option<Arc<PriorityHttpTransport>>>,
+        bg_submitted: AtomicUsize,
+        bg_submit_notify: Notify,
+        active_bg_range: AtomicUsize,
+        peak_bg_range: AtomicUsize,
+        range_ops: Mutex<Vec<(String, RemoteLane)>>,
+    }
+
+    impl LanePacedRemoteStore {
+        fn new(inner: Arc<dyn RemoteStore>, profile: BackendProfile) -> Self {
+            Self {
+                inner,
+                profile,
+                delay: Mutex::new(None),
+                pacing: Mutex::new(None),
+                bg_submitted: AtomicUsize::new(0),
+                bg_submit_notify: Notify::new(),
+                active_bg_range: AtomicUsize::new(0),
+                peak_bg_range: AtomicUsize::new(0),
+                range_ops: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl RemoteStore for LanePacedRemoteStore {
+        fn profile(&self) -> BackendProfile {
+            self.profile
+        }
+        async fn create_dir(&self, path: &str) -> Result<(), RemoteError> {
+            self.inner.create_dir(path).await
+        }
+        async fn put(&self, path: &str, data: Vec<u8>) -> Result<(), RemoteError> {
+            self.inner.put(path, data).await
+        }
+        async fn put_if_not_exists(&self, path: &str, data: Vec<u8>) -> Result<bool, RemoteError> {
+            self.inner.put_if_not_exists(path, data).await
+        }
+        async fn get(&self, path: &str) -> Result<Vec<u8>, RemoteError> {
+            self.inner.get(path).await
+        }
+        async fn get_range(&self, path: &str, range: Range<u64>) -> Result<Vec<u8>, RemoteError> {
+            let lane = current_remote_lane(&Method::GET);
+            self.range_ops.lock().push((path.to_string(), lane));
+
+            struct ActiveBgGuard<'a>(&'a AtomicUsize);
+            impl Drop for ActiveBgGuard<'_> {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+
+            let _bg_guard = if lane == RemoteLane::Background {
+                let prev = self.active_bg_range.fetch_add(1, Ordering::SeqCst);
+                self.peak_bg_range.fetch_max(prev + 1, Ordering::SeqCst);
+                self.bg_submitted.fetch_add(1, Ordering::SeqCst);
+                self.bg_submit_notify.notify_waiters();
+                Some(ActiveBgGuard(&self.active_bg_range))
+            } else {
+                None
+            };
+
+            let pacer = self.pacing.lock().clone();
+            if let Some(transport) = pacer {
+                let req = Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("https://mock.local/{path}"))
+                    .body(Buffer::new())
+                    .unwrap();
+                transport.fetch(req).await.unwrap();
+            }
+
+            let d = *self.delay.lock();
+            if let Some(delay) = d {
+                tokio::time::sleep(delay).await;
+            }
+
+            self.inner.get_range(path, range).await
+        }
+        async fn exists(&self, path: &str) -> Result<bool, RemoteError> {
+            self.inner.exists(path).await
+        }
+        async fn list(&self, prefix: &str) -> Result<Vec<String>, RemoteError> {
+            self.inner.list(prefix).await
+        }
+        async fn delete(&self, path: &str) -> Result<(), RemoteError> {
+            self.inner.delete(path).await
+        }
+    }
+
+    let tmp = tempdir().unwrap();
+    let initial_ns = 50_000 * SEC_NS;
+    let vol_id = VolumeId::from_uuid(Uuid::from_bytes([0x95; 16]));
+    let master = MasterKey::from_bytes([0x59; 32]);
+    let keys = VolumeKeys::derive(&master, &vol_id);
+    let clock = Arc::new(ManualClock::new(initial_ns));
+
+    init_meta_db(
+        &tmp.path().join("meta.db"),
+        vol_id,
+        CasePolicy::Sensitive,
+        initial_ns,
+        true,
+    )
+    .unwrap();
+    init_local_db(&tmp.path().join("local.db"), Uuid::new_v4(), initial_ns).unwrap();
+
+    // `max_hydrates = 8` -> prefetch cap = `max(2, 8 / 4) = 2`.
+    let profile = BackendProfile {
+        max_hydrates: 8,
+        ..BackendProfile::S3
+    };
+    let inner = Arc::new(OpenDalRemoteStore::in_memory().unwrap());
+    let remote = Arc::new(LanePacedRemoteStore::new(inner, profile));
+
+    let vfs = Arc::new(
+        LocalVfs::open_with_runtime(
+            tmp.path(),
+            keys,
+            clock.clone(),
+            DEFAULT_SEAL_DEBOUNCE_NS,
+            remote.clone(),
+            default_space_config(64 * 1024 * 1024),
+        )
+        .unwrap(),
+    );
+    let packer = Arc::new(Packer::new(
+        vfs.clone(),
+        remote.clone(),
+        PackerConfig {
+            host_free_bytes_override: Some(Arc::new(|| PLENTY_HOST_FREE_BYTES)),
+            ..PackerConfig::default()
+        },
+    ));
+
+    // Write 6 single-Chunk files into 6 distinct Packs so prefetch produces 6 independent runs.
+    let mut payloads = Vec::new();
+    let mut inodes = Vec::new();
+    let mut cids = Vec::new();
+    let mut pack_paths = Vec::new();
+    for idx in 0..6u64 {
+        let data = deterministic_bytes(900 + idx, 96 * 1024);
+        let name = format!("pf_{idx}.bin");
+        let ino = write_and_seal(&vfs, name.as_bytes(), &data);
+        packer.flush().await.unwrap();
+        let cid = vfs.meta_store().read_extents(ino).unwrap()[0]
+            .chunk_id
+            .unwrap();
+        let loc = vfs.meta_store().get_chunk_location(&cid).unwrap().unwrap();
+        let path = bottomless_core::bpack::pack_remote_path(loc.created_epoch, loc.pack_id);
+        payloads.push(data);
+        inodes.push(ino);
+        cids.push(cid);
+        pack_paths.push(path);
+    }
+
+    let evictor = vfs.evictor().unwrap();
+    let hydrator = vfs.hydrator().unwrap();
+
+    // --- Part 1: Prefetch cap (`<= 2`), background lane, unified singleflight dedup,
+    //             and zero foreground starvation behind `prefetch_sem` ---
+    let _ = evictor.evict_to_target(0).unwrap();
+    for cid in &cids {
+        assert!(!vfs.local_cache().is_chunk_cached(cid));
+    }
+
+    *remote.delay.lock() = Some(Duration::from_millis(60));
+    remote.range_ops.lock().clear();
+    remote.bg_submitted.store(0, Ordering::SeqCst);
+    remote.peak_bg_range.store(0, Ordering::SeqCst);
+
+    let submitted = hydrator.spawn_coalesced_prefetch(cids.clone());
+    assert_eq!(submitted, 6);
+
+    // Wait until both prefetch slots are actively in-flight (deterministically).
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while remote.bg_submitted.load(Ordering::SeqCst) < 2 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for 2 active prefetch runs"
+        );
+        tokio::select! {
+            _ = remote.bg_submit_notify.notified() => {}
+            _ = tokio::time::sleep(Duration::from_millis(5)) => {}
+        }
+    }
+
+    // Identify one currently in-flight chunk and one still-queued chunk (`cids` not yet started).
+    let started_paths: Vec<String> = remote
+        .range_ops
+        .lock()
+        .iter()
+        .map(|(p, _)| p.clone())
+        .collect();
+    let in_flight_idx = pack_paths
+        .iter()
+        .position(|p| started_paths.contains(p))
+        .expect("at least one chunk in flight");
+    let queued_idx = pack_paths
+        .iter()
+        .position(|p| !started_paths.contains(p))
+        .expect("at least one chunk queued behind prefetch budget");
+
+    // Foreground demand reads:
+    // - `in_flight_idx` MUST seamlessly join the active background prefetch singleflight.
+    // - `queued_idx` MUST run immediately on `RemoteLane::Foreground` without blocking on `prefetch_sem`.
+    let (r_join, r_fg) = tokio::join!(
+        hydrator.hydrate_chunk(cids[in_flight_idx]),
+        hydrator.hydrate_chunk(cids[queued_idx]),
+    );
+    r_join.unwrap();
+    r_fg.unwrap();
+
+    // Wait for all 6 chunks to finish hydrating and release in-flight singleflight/write guards.
+    let wait_all = tokio::time::Instant::now() + Duration::from_secs(5);
+    while cids.iter().any(|c| !vfs.local_cache().is_chunk_cached(c))
+        || hydrator.in_flight_count() > 0
+    {
+        assert!(
+            tokio::time::Instant::now() < wait_all,
+            "timed out waiting for background prefetches to complete"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    assert!(
+        remote.peak_bg_range.load(Ordering::SeqCst) <= 2,
+        "speculative prefetch concurrency exceeded max(2, max_hydrates / 4) = 2 (observed {})",
+        remote.peak_bg_range.load(Ordering::SeqCst)
+    );
+    let ops = remote.range_ops.lock().clone();
+    assert_eq!(
+        ops.len(),
+        6,
+        "unified singleflight deduplication must execute exactly 1 Range-GET per Chunk (got {ops:?})"
+    );
+    let fg_ops: Vec<_> = ops
+        .iter()
+        .filter(|(_, lane)| *lane == RemoteLane::Foreground)
+        .collect();
+    assert_eq!(
+        fg_ops.len(),
+        1,
+        "only the non-in-flight foreground demand read should run on Foreground lane (ops: {ops:?})"
+    );
+    assert_eq!(fg_ops[0].0, pack_paths[queued_idx]);
+
+    // --- Part 2: Real `PriorityHttpTransport` foreground preemption over queued prefetch ---
+    *remote.delay.lock() = None;
+    let _ = evictor.evict_to_target(0).unwrap();
+    for cid in &cids {
+        assert!(!vfs.local_cache().is_chunk_cached(cid));
+    }
+
+    let dispatched = Arc::new(Mutex::new(Vec::new()));
+    let limiter = PriorityLimiterConfig {
+        requests_per_sec: 10.0, // 1 token per 100 ms
+        burst_capacity: 1.0,
+        max_retries: 0,
+        base_backoff: Duration::from_millis(10),
+        max_backoff: Duration::from_millis(50),
+        cost_model: QuotaCostModel::Uniform,
+        recovery_rate_per_sec: 0.0,
+    };
+    let priority_transport = Arc::new(PriorityHttpTransport::new(
+        HttpTransporter::new(RecordingHttpTransport {
+            dispatched: dispatched.clone(),
+        }),
+        limiter,
+    ));
+    *remote.pacing.lock() = Some(priority_transport);
+    remote.bg_submitted.store(0, Ordering::SeqCst);
+
+    // Prefetch 4 chunks (`cids[0..4]`): run 0 consumes the 1 initial token; run 1 queues in
+    // `PriorityHttpTransport`'s `bg_waiters` waiting for the next 100 ms token refill.
+    let submitted2 = hydrator.spawn_coalesced_prefetch(cids[..4].to_vec());
+    assert_eq!(submitted2, 4);
+
+    let deadline2 = tokio::time::Instant::now() + Duration::from_secs(5);
+    while remote.bg_submitted.load(Ordering::SeqCst) < 2 {
+        assert!(
+            tokio::time::Instant::now() < deadline2,
+            "timed out waiting for queued background prefetch"
+        );
+        tokio::select! {
+            _ = remote.bg_submit_notify.notified() => {}
+            _ = tokio::time::sleep(Duration::from_millis(5)) => {}
+        }
+    }
+    // Brief yield so run 1 registers in `PriorityHttpTransport`'s `bg_waiters` well before the
+    // 100 ms token refill.
+    tokio::time::sleep(Duration::from_millis(10)).await;
+
+    // Demand-hydrate `cids[5]` on `RemoteLane::Foreground`: MUST preempt queued background runs!
+    hydrator.hydrate_chunk(cids[5]).await.unwrap();
+
+    // Wait for queued background prefetches to finish cleanly.
+    let wait_bg = tokio::time::Instant::now() + Duration::from_secs(5);
+    while cids[..4]
+        .iter()
+        .any(|c| !vfs.local_cache().is_chunk_cached(c))
+        || hydrator.in_flight_count() > 0
+    {
+        assert!(
+            tokio::time::Instant::now() < wait_bg,
+            "timed out waiting for remaining prefetches"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let order = dispatched.lock().clone();
+    assert_eq!(
+        order.len(),
+        5,
+        "expected 4 prefetch + 1 foreground dispatch"
+    );
+    assert_eq!(
+        order[0].1,
+        RemoteLane::Background,
+        "first burst token taken by initial background prefetch"
+    );
+    assert_eq!(
+        order[1],
+        (format!("/{}", pack_paths[5]), RemoteLane::Foreground),
+        "foreground demand Hydrate MUST preempt queued background prefetches (order: {order:?})"
+    );
+    assert!(
+        order[2..]
+            .iter()
+            .all(|(_, lane)| *lane == RemoteLane::Background),
+        "remaining queued dispatches should be background prefetches (order: {order:?})"
+    );
+
+    // Verify all hydrated files read back byte-for-byte identical.
+    for (idx, &ino) in inodes.iter().enumerate() {
+        if idx == 4 {
+            continue;
+        }
+        let open = vfs.open(ino, OpenFlags::READ).unwrap();
+        let read_back = vfs
+            .read_async(open.fh, 0, payloads[idx].len() as u32)
+            .await
+            .unwrap();
+        vfs.release(open.fh).unwrap();
+        assert_eq!(read_back, payloads[idx]);
+    }
+}

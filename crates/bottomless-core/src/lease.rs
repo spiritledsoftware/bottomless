@@ -20,7 +20,8 @@ use crate::db::{DbError, open_local_db};
 use crate::local_cache::LocalCache;
 use crate::manifest::{LeaseRecord, ManifestError, lease_path};
 use crate::remote::{
-    DEFAULT_DELETE_BATCH_CONCURRENCY, RemoteError, RemoteLane, RemoteStore, with_remote_lane,
+    DEFAULT_DELETE_BATCH_CONCURRENCY, RemoteError, RemoteLane, RemoteStore,
+    with_default_remote_lane, with_remote_lane,
 };
 
 pub use crate::manifest::{epoch_prefix, lease_claim_path};
@@ -170,14 +171,19 @@ pub async fn list_verified_leases(
     volume_id: VolumeId,
     keys: &VolumeKeys,
 ) -> Result<Vec<LeaseRecord>, LeaseError> {
-    let paths = with_remote_lane(RemoteLane::Foreground, remote.list(LEASE_REMOTE_PREFIX)).await?;
+    let paths =
+        with_default_remote_lane(RemoteLane::Foreground, remote.list(LEASE_REMOTE_PREFIX)).await?;
     let mut records = Vec::new();
     for path in paths {
         let canonical_path = path.trim_start_matches('/');
         if parse_lease_record_path(canonical_path).is_none() {
             continue;
         }
-        let bytes = match with_remote_lane(RemoteLane::Foreground, remote.get(canonical_path)).await
+        let bytes = match with_default_remote_lane(
+            RemoteLane::Foreground,
+            remote.get(canonical_path),
+        )
+        .await
         {
             Ok(b) => b,
             Err(RemoteError::NotFound(_)) => continue,

@@ -18,6 +18,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use futures::StreamExt;
 use parking_lot::{Mutex, RwLock};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
@@ -27,10 +28,12 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use crate::bpack::{
-    BpackError, PackId, decode_chunk_record, encode_pack, pack_remote_path, parse_pack_remote_path,
+    BpackError, PackId, decode_chunk_records_parallel, encode_pack, pack_remote_path,
+    parse_pack_remote_path,
 };
 use crate::circuit_breaker::{BreakerState, CircuitBreaker};
 use crate::crypto::{ChunkId, VolumeId, VolumeKeys};
+use crate::hydrate::plan_coalesced_runs;
 use crate::lease::{LeaseError, LeaseManager, list_verified_leases};
 use crate::local_vfs::LocalVfs;
 use crate::meta_store::{
@@ -83,6 +86,13 @@ pub const DEFAULT_GC_RETRY_BACKOFF: Duration = Duration::from_millis(100);
 
 const BG_ERROR_BACKOFF_MIN: Duration = Duration::from_secs(5);
 const BG_ERROR_BACKOFF_MAX: Duration = Duration::from_secs(300);
+
+/// Maximum concurrent coalesced Range-GET runs during `Pack` GC in-memory repacking.
+const GC_REPACK_MAX_CONCURRENT_RUNS: usize = 4;
+
+/// Batch size for RAM-cache-bypassing local reads during `Pack` GC repacking so `cancel_flag`
+/// remains responsive without incurring one `spawn_blocking` hop per `Chunk`.
+const GC_LOCAL_READ_BATCH_SIZE: usize = 32;
 
 /// Deterministic fault-injection transition points in the 6-step `Pack` GC state machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -771,8 +781,10 @@ impl PackGc {
     }
 
     /// Step 2: Read live Chunks of `batch_pack_ids` directly into memory WITHOUT touching
-    /// `Local Cache` LRU (`last_access_ns`), `local_chunks`, or `SpaceManager`, encode `P_new`,
-    /// and upload `P_new` with an immutable retry buffer on `RemoteLane::Background`.
+    /// `Local Cache` LRU (`last_access_ns`), hot RAM `Chunk` cache insertion, `local_chunks`, or
+    /// `SpaceManager`; coalesce remote Range-GETs per `(epoch, pack_id)` with bounded background
+    /// concurrency and batch-decode via `CodecPool`; encode `P_new`, and upload `P_new` with an
+    /// immutable retry buffer on `RemoteLane::Background`.
     async fn repack_batch_in_memory(
         &self,
         batch_pack_ids: &[PackId],
@@ -791,72 +803,173 @@ impl PackGc {
             return Ok(None);
         }
 
+        for loc in &live_locs {
+            loc.pack_offset
+                .checked_add(u64::from(loc.pack_enc_len))
+                .ok_or_else(|| {
+                    GcError::Bpack(BpackError::InvalidChunkRecord(
+                        "chunk range overflow".into(),
+                    ))
+                })?;
+        }
+
         let keys = self.vfs.keys().clone();
         let local_cache = self.vfs.local_cache().clone();
         let mut chunk_payloads: Vec<(ChunkId, Vec<u8>)> = Vec::with_capacity(live_locs.len());
+        let mut remote_locs: Vec<ChunkLocation> = Vec::new();
 
-        for loc in live_locs {
+        // Pass 1: Read already-cached local copies via the RAM-cache-bypassing path (single
+        // striped read guard per Chunk, zero RAM-cache insertion/eviction, zero `last_access_ns`
+        // or `ChunkFdCache` pollution).
+        type LocalReadSplit = (Vec<(ChunkId, Vec<u8>)>, Vec<ChunkLocation>);
+        for batch in live_locs.chunks(GC_LOCAL_READ_BATCH_SIZE) {
             if cancel_flag.load(Ordering::Acquire) {
                 return Err(GcError::Cancelled);
             }
-
-            // Try reading an already-cached local copy directly via read-only FD while holding
-            // an eviction read guard, without touching `ChunkFdCache`, `last_access_ns`,
-            // `local_chunks`, or `SpaceManager`.
+            let batch_owned = batch.to_vec();
             let lc = local_cache.clone();
             let k_local = keys.clone();
-            let cid = loc.chunk_id;
-            let local_bytes =
-                tokio::task::spawn_blocking(move || -> Result<Option<Vec<u8>>, VfsError> {
-                    let _read_guard = lc.acquire_chunk_read_guard(cid);
-                    match lc.read_chunk_all(&cid)? {
-                        Some(bytes) if k_local.chunk_id(&bytes) == cid => Ok(Some(bytes)),
-                        _ => Ok(None),
+            let (local_hits, local_misses) =
+                tokio::task::spawn_blocking(move || -> Result<LocalReadSplit, VfsError> {
+                    let mut hits = Vec::new();
+                    let mut misses = Vec::new();
+                    for loc in batch_owned {
+                        match lc.read_chunk_all_bypass_ram_cache(&loc.chunk_id)? {
+                            Some(bytes) if k_local.chunk_id(&bytes) == loc.chunk_id => {
+                                hits.push((loc.chunk_id, bytes));
+                            }
+                            _ => misses.push(loc),
+                        }
                     }
+                    Ok((hits, misses))
                 })
                 .await
                 .map_err(|e| {
-                    GcError::Vfs(VfsError::Io(format!("read_chunk_all join error: {e}")))
+                    GcError::Vfs(VfsError::Io(format!(
+                        "read_chunk_all_bypass_ram_cache join error: {e}"
+                    )))
                 })??;
+            chunk_payloads.extend(local_hits);
+            remote_locs.extend(local_misses);
+        }
 
-            let plaintext = match local_bytes {
-                Some(bytes) => bytes,
-                None => {
-                    // Download directly from remote `P_old` into memory — NEVER insert into Local Cache!
-                    let remote_path = pack_remote_path(loc.created_epoch, loc.pack_id);
-                    let range_end = loc
-                        .pack_offset
-                        .checked_add(u64::from(loc.pack_enc_len))
-                        .ok_or_else(|| {
-                            GcError::Bpack(BpackError::InvalidChunkRecord(
-                                "chunk range overflow".into(),
-                            ))
-                        })?;
-                    let record = with_remote_lane(
+        // Pass 2: Coalesce missing live Chunks per `(epoch, pack_id)`, download directly into
+        // memory on `RemoteLane::Background` with bounded concurrency, and batch-decode via the
+        // persistent `CodecPool` (preserving ADR-0002 AEAD/AAD + keyed BLAKE3 verification).
+        if !remote_locs.is_empty() {
+            if cancel_flag.load(Ordering::Acquire) {
+                return Err(GcError::Cancelled);
+            }
+            let max_gap = self.remote.profile().max_coalesce_gap_bytes;
+            let mut runs = plan_coalesced_runs(&remote_locs, max_gap);
+            runs.sort_by_key(|r| (r.created_epoch, r.pack_id, r.range_start));
+
+            let max_concurrent =
+                (self.remote.profile().max_hydrates / 4).clamp(2, GC_REPACK_MAX_CONCURRENT_RUNS);
+            let remote = self.remote.clone();
+            let auth_error = self.auth_error.clone();
+            let circuit_breaker = self.circuit_breaker.clone();
+
+            let run_futs = runs.into_iter().map(|run| {
+                let remote = remote.clone();
+                let keys = keys.clone();
+                let auth_error = auth_error.clone();
+                let circuit_breaker = circuit_breaker.clone();
+                async move {
+                    if cancel_flag.load(Ordering::Acquire) {
+                        return Err(GcError::Cancelled);
+                    }
+                    let remote_path = pack_remote_path(run.created_epoch, run.pack_id);
+                    let buf = match with_remote_lane(
                         RemoteLane::Background,
-                        self.remote
-                            .get_range(&remote_path, loc.pack_offset..range_end),
+                        remote.get_range(&remote_path, run.range_start..run.range_end),
                     )
-                    .await?;
+                    .await
+                    {
+                        Ok(b) => {
+                            if let Some(ref slot) = auth_error {
+                                *slot.write() = None;
+                            }
+                            if let Some(ref cb) = circuit_breaker {
+                                cb.record_external_success();
+                            }
+                            b
+                        }
+                        Err(err) => {
+                            if let RemoteError::InvalidGrant(ref msg) = err
+                                && let Some(ref slot) = auth_error
+                            {
+                                *slot.write() = Some(format!("invalid_grant: {msg}"));
+                            }
+                            if let Some(ref cb) = circuit_breaker {
+                                cb.record_external_remote_error(&err);
+                            }
+                            return Err(GcError::Remote(err));
+                        }
+                    };
 
-                    let k_dec = keys.clone();
-                    tokio::task::spawn_blocking(move || {
-                        decode_chunk_record(
-                            &k_dec,
-                            loc.pack_id,
-                            loc.chunk_id,
-                            loc.pack_offset,
-                            &record,
-                        )
-                    })
+                    if cancel_flag.load(Ordering::Acquire) {
+                        return Err(GcError::Cancelled);
+                    }
+
+                    let pack_id = run.pack_id;
+                    let run_start = run.range_start;
+                    let run_chunks = run.chunks;
+                    tokio::task::spawn_blocking(
+                        move || -> Result<Vec<(ChunkId, Vec<u8>)>, GcError> {
+                            let mut records: Vec<(ChunkId, u64, &[u8])> =
+                                Vec::with_capacity(run_chunks.len());
+                            for loc in &run_chunks {
+                                let rel_start = loc
+                                    .pack_offset
+                                    .checked_sub(run_start)
+                                    .and_then(|v| usize::try_from(v).ok())
+                                    .ok_or_else(|| {
+                                        GcError::Bpack(BpackError::InvalidChunkRecord(
+                                            "chunk offset precedes coalesced run start".into(),
+                                        ))
+                                    })?;
+                                let rel_end = rel_start
+                                    .checked_add(loc.pack_enc_len as usize)
+                                    .ok_or_else(|| {
+                                        GcError::Bpack(BpackError::InvalidChunkRecord(
+                                            "chunk range overflow in coalesced run".into(),
+                                        ))
+                                    })?;
+                                if rel_end > buf.len() {
+                                    return Err(GcError::Bpack(BpackError::InvalidChunkRecord(
+                                        format!(
+                                            "coalesced Range-GET response truncated (need {rel_end}, got {})",
+                                            buf.len()
+                                        ),
+                                    )));
+                                }
+                                records.push((
+                                    loc.chunk_id,
+                                    loc.pack_offset,
+                                    &buf[rel_start..rel_end],
+                                ));
+                            }
+                            decode_chunk_records_parallel(&keys, pack_id, &records)
+                                .map_err(GcError::Bpack)
+                        },
+                    )
                     .await
                     .map_err(|e| {
-                        GcError::Vfs(VfsError::Io(format!("decode_chunk_record join error: {e}")))
-                    })??
+                        GcError::Vfs(VfsError::Io(format!(
+                            "decode_chunk_records_parallel join error: {e}"
+                        )))
+                    })?
                 }
-            };
+            });
 
-            chunk_payloads.push((loc.chunk_id, plaintext));
+            let mut stream = futures::stream::iter(run_futs).buffer_unordered(max_concurrent);
+            while let Some(res) = stream.next().await {
+                chunk_payloads.extend(res?);
+                if cancel_flag.load(Ordering::Acquire) {
+                    return Err(GcError::Cancelled);
+                }
+            }
         }
 
         if cancel_flag.load(Ordering::Acquire) {
@@ -1123,7 +1236,7 @@ impl PackGc {
         let keys = self.vfs.keys().clone();
 
         let pack_paths =
-            with_remote_lane(RemoteLane::Foreground, self.remote.list("packs/")).await?;
+            with_remote_lane(RemoteLane::Background, self.remote.list("packs/")).await?;
 
         let mut aged_candidates: Vec<(String, PackId)> = Vec::new();
         for raw_path in pack_paths {
@@ -1213,70 +1326,73 @@ impl PackGc {
 }
 
 /// Discover and AEAD-verify all retained complete snapshots across verified Lease epochs
-/// `<= max_epoch`.
+/// `<= max_epoch` on `RemoteLane::Background`.
 async fn list_retained_snapshots(
     remote: &dyn RemoteStore,
     volume_id: VolumeId,
     keys: &VolumeKeys,
     max_epoch: u64,
 ) -> Result<Vec<RetainedSnapshot>, GcError> {
-    let mut leases = list_verified_leases(remote, volume_id, keys).await?;
-    leases.retain(|l| l.epoch <= max_epoch);
+    with_remote_lane(RemoteLane::Background, async {
+        let mut leases = list_verified_leases(remote, volume_id, keys).await?;
+        leases.retain(|l| l.epoch <= max_epoch);
 
-    let mut out = Vec::new();
-    for lease in leases {
-        let prefix = snapshots_prefix(lease.epoch, lease.holder_id);
-        let paths = match with_remote_lane(RemoteLane::Foreground, remote.list(&prefix)).await {
-            Ok(p) => p,
-            Err(RemoteError::NotFound(_)) => continue,
-            Err(e) => return Err(GcError::Remote(e)),
-        };
+        let mut out = Vec::new();
+        for lease in leases {
+            let prefix = snapshots_prefix(lease.epoch, lease.holder_id);
+            let paths = match remote.list(&prefix).await {
+                Ok(p) => p,
+                Err(RemoteError::NotFound(_)) => continue,
+                Err(e) => return Err(GcError::Remote(e)),
+            };
 
-        let mut manifest_gens: BTreeSet<u64> = BTreeSet::new();
-        let mut data_gens: BTreeSet<u64> = BTreeSet::new();
-        for p in &paths {
-            if let Some(g) = parse_snapshot_manifest_gen(lease.epoch, lease.holder_id, p) {
-                manifest_gens.insert(g);
-            } else if let Some(g) = parse_snapshot_data_gen(lease.epoch, lease.holder_id, p) {
-                data_gens.insert(g);
+            let mut manifest_gens: BTreeSet<u64> = BTreeSet::new();
+            let mut data_gens: BTreeSet<u64> = BTreeSet::new();
+            for p in &paths {
+                if let Some(g) = parse_snapshot_manifest_gen(lease.epoch, lease.holder_id, p) {
+                    manifest_gens.insert(g);
+                } else if let Some(g) = parse_snapshot_data_gen(lease.epoch, lease.holder_id, p) {
+                    data_gens.insert(g);
+                }
             }
-        }
 
-        for snap_gen in manifest_gens {
-            if !data_gens.contains(&snap_gen) {
-                continue;
-            }
-            let manifest_path = snapshot_manifest_path(lease.epoch, lease.holder_id, snap_gen);
-            let raw =
-                match with_remote_lane(RemoteLane::Foreground, remote.get(&manifest_path)).await {
+            for snap_gen in manifest_gens {
+                if !data_gens.contains(&snap_gen) {
+                    continue;
+                }
+                let manifest_path = snapshot_manifest_path(lease.epoch, lease.holder_id, snap_gen);
+                let raw = match remote.get(&manifest_path).await {
                     Ok(b) => b,
                     Err(RemoteError::NotFound(_)) => continue,
                     Err(e) => return Err(GcError::Remote(e)),
                 };
-            let manifest = SnapshotManifest::decrypt(&manifest_path, &raw, keys).map_err(|e| {
-                GcError::RetainedSnapshotError(format!(
-                    "failed to decrypt snapshot manifest '{manifest_path}': {e}"
-                ))
-            })?;
-            if manifest.volume_id != volume_id
-                || manifest.epoch != lease.epoch
-                || manifest.holder_id != lease.holder_id
-                || manifest.snap_gen != snap_gen
-            {
-                return Err(GcError::RetainedSnapshotError(format!(
-                    "snapshot manifest '{manifest_path}' metadata mismatch"
-                )));
+                let manifest =
+                    SnapshotManifest::decrypt(&manifest_path, &raw, keys).map_err(|e| {
+                        GcError::RetainedSnapshotError(format!(
+                            "failed to decrypt snapshot manifest '{manifest_path}': {e}"
+                        ))
+                    })?;
+                if manifest.volume_id != volume_id
+                    || manifest.epoch != lease.epoch
+                    || manifest.holder_id != lease.holder_id
+                    || manifest.snap_gen != snap_gen
+                {
+                    return Err(GcError::RetainedSnapshotError(format!(
+                        "snapshot manifest '{manifest_path}' metadata mismatch"
+                    )));
+                }
+                out.push(RetainedSnapshot {
+                    epoch: lease.epoch,
+                    holder_id: lease.holder_id,
+                    snap_gen,
+                    manifest,
+                });
             }
-            out.push(RetainedSnapshot {
-                epoch: lease.epoch,
-                holder_id: lease.holder_id,
-                snap_gen,
-                manifest,
-            });
         }
-    }
 
-    Ok(out)
+        Ok(out)
+    })
+    .await
 }
 
 /// Hydrate a retained `.bsnap` into a `0700` scratch directory under `<data_dir>/tmp/`,
@@ -1312,7 +1428,7 @@ async fn collect_snapshot_referenced_packs_inner(
     scratch_dir: &Path,
 ) -> Result<HashSet<PackId>, GcError> {
     let data_path = snapshot_data_path(snap.epoch, snap.holder_id, snap.snap_gen);
-    let bsnap_bytes = with_remote_lane(RemoteLane::Foreground, remote.get(&data_path))
+    let bsnap_bytes = with_remote_lane(RemoteLane::Background, remote.get(&data_path))
         .await
         .map_err(|e| {
             GcError::RetainedSnapshotError(format!(
@@ -1343,7 +1459,7 @@ async fn collect_snapshot_referenced_packs_inner(
     // Also replay all `.bwal`s under this snapshot generation and union their referenced `Pack`s,
     // strictly aborting on any sequence gap or frame/salt continuity mismatch.
     let wal_prefix = bwal_dir_prefix(snap.epoch, snap.holder_id, snap.snap_gen);
-    let wal_paths = match with_remote_lane(RemoteLane::Foreground, remote.list(&wal_prefix)).await {
+    let wal_paths = match with_remote_lane(RemoteLane::Background, remote.list(&wal_prefix)).await {
         Ok(p) => p,
         Err(RemoteError::NotFound(_)) => return Ok(pack_ids),
         Err(e) => return Err(GcError::Remote(e)),
@@ -1369,7 +1485,7 @@ async fn collect_snapshot_referenced_packs_inner(
                 snap.snap_gen
             )));
         }
-        let ciphertext = with_remote_lane(RemoteLane::Foreground, remote.get(&path))
+        let ciphertext = with_remote_lane(RemoteLane::Background, remote.get(&path))
             .await
             .map_err(|e| {
                 GcError::RetainedSnapshotError(format!(

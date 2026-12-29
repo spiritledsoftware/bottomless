@@ -19,8 +19,8 @@ use crate::evictor::Evictor;
 use crate::local_cache::LocalCache;
 use crate::meta_store::{ChunkLocation, MetaStore};
 use crate::remote::{
-    BackendProfile, RemoteError, RemoteStore, compute_jittered_backoff,
-    with_retry_exhaustion_tracker,
+    BackendProfile, RemoteError, RemoteLane, RemoteStore, compute_jittered_backoff,
+    with_remote_lane, with_retry_exhaustion_tracker,
 };
 use crate::space_manager::SpaceManager;
 use crate::vfs::{FileExtent, InodeId, VfsError};
@@ -398,6 +398,9 @@ pub struct Hydrator {
     evictor: Arc<Evictor>,
     circuit_breaker: Arc<CircuitBreaker>,
     hydrate_sem: Arc<Semaphore>,
+    /// Dedicated concurrency cap (`max(2, max_hydrates / 4)`) acquired ONLY by speculative
+    /// background prefetch tasks so read-ahead never starves foreground demand `Hydrate`s.
+    prefetch_sem: Arc<Semaphore>,
     in_flight: Arc<Mutex<InFlightMap>>,
     read_ahead: ReadAheadTracker,
     /// Persistent Tokio runtime handle (e.g. `BottomlessFs::remote_handle().clone()`)
@@ -431,6 +434,7 @@ impl Hydrator {
     ) -> Self {
         let profile = remote.profile();
         let max_hydrates = profile.max_hydrates.max(1);
+        let max_prefetches = (max_hydrates / 4).max(2);
         Self {
             meta,
             local_cache,
@@ -441,6 +445,7 @@ impl Hydrator {
             evictor,
             circuit_breaker,
             hydrate_sem: Arc::new(Semaphore::new(max_hydrates)),
+            prefetch_sem: Arc::new(Semaphore::new(max_prefetches)),
             in_flight: Arc::new(Mutex::new(HashMap::new())),
             read_ahead: ReadAheadTracker::new(profile),
             runtime_handle: RwLock::new(None),
@@ -556,7 +561,7 @@ impl Hydrator {
                     let auth_error = self.auth_error.clone();
                     let in_flight = self.in_flight.clone();
 
-                    spawn_handle.spawn(async move {
+                    spawn_handle.spawn(with_remote_lane(RemoteLane::Foreground, async move {
                         let outcome = execute_single_hydrate(
                             chunk_id,
                             in_flight,
@@ -578,7 +583,7 @@ impl Hydrator {
                         // clone a stale terminal `watch::Receiver`.
                         cleanup.remove_now();
                         let _ = tx.send(Some(outcome));
-                    });
+                    }));
 
                     (rx, false)
                 }
@@ -765,30 +770,31 @@ impl Hydrator {
                     let created_epoch = run.created_epoch;
                     let is_probe = permit.is_probe();
 
-                    let run_task = spawn_handle.spawn(async move {
-                        execute_coalesced_run(
-                            pack_id,
-                            created_epoch,
-                            run_start,
-                            run_end,
-                            claimed_locs,
-                            senders,
-                            cleanup,
-                            meta,
-                            local_cache,
-                            remote,
-                            keys,
-                            clock,
-                            space_manager,
-                            evictor,
-                            circuit_breaker,
-                            sem,
-                            permit,
-                            auth_error,
-                            budget_mode,
-                        )
-                        .await;
-                    });
+                    let run_task =
+                        spawn_handle.spawn(with_remote_lane(RemoteLane::Foreground, async move {
+                            execute_coalesced_run(
+                                pack_id,
+                                created_epoch,
+                                run_start,
+                                run_end,
+                                claimed_locs,
+                                senders,
+                                cleanup,
+                                meta,
+                                local_cache,
+                                remote,
+                                keys,
+                                clock,
+                                space_manager,
+                                evictor,
+                                circuit_breaker,
+                                sem,
+                                permit,
+                                auth_error,
+                                budget_mode,
+                            )
+                            .await;
+                        }));
 
                     // In `HalfOpen`, only 1 probe permit exists concurrently: await the probe run so
                     // a successful probe transitions the breaker back to `Closed` before acquiring
@@ -976,6 +982,21 @@ impl Hydrator {
         let runs = plan_coalesced_runs(&locs, max_gap);
 
         for run in runs {
+            // Acquire the dedicated prefetch sub-semaphore permit BEFORE claiming `in_flight` so
+            // queued speculative prefetches never block foreground demand `Hydrate`s from running
+            // immediately on `RemoteLane::Foreground` (while active prefetches remain deduplicated
+            // through the unified `in_flight` map).
+            let Ok(prefetch_permit) = self.prefetch_sem.clone().acquire_owned().await else {
+                break;
+            };
+
+            if !matches!(self.circuit_breaker.state(), BreakerState::Closed)
+                || !self.space_manager.should_allow_prefetch()
+            {
+                drop(prefetch_permit);
+                break;
+            }
+
             // Re-check disk outside `in_flight.lock()`.
             let uncached_locs: Vec<ChunkLocation> = run
                 .chunks
@@ -983,12 +1004,14 @@ impl Hydrator {
                 .filter(|l| !self.local_cache.is_chunk_cached(&l.chunk_id))
                 .collect();
             if uncached_locs.is_empty() {
+                drop(prefetch_permit);
                 continue;
             }
 
             // Acquire `Closed`-only breaker permit BEFORE claiming `in_flight` so prefetch never
             // steals a `HalfOpen` probe or inserts entries while offline.
             let Ok(permit) = self.circuit_breaker.acquire_closed_only() else {
+                drop(prefetch_permit);
                 break;
             };
 
@@ -1009,6 +1032,7 @@ impl Hydrator {
             };
 
             if claimed_locs.is_empty() {
+                drop(prefetch_permit);
                 continue;
             }
 
@@ -1040,7 +1064,8 @@ impl Hydrator {
             let pack_id = run.pack_id;
             let created_epoch = run.created_epoch;
 
-            handle.spawn(async move {
+            handle.spawn(with_remote_lane(RemoteLane::Background, async move {
+                let _prefetch_permit = prefetch_permit;
                 execute_coalesced_run(
                     pack_id,
                     created_epoch,
@@ -1063,7 +1088,7 @@ impl Hydrator {
                     HydrateBudgetMode::Standard,
                 )
                 .await;
-            });
+            }));
         }
     }
 }
