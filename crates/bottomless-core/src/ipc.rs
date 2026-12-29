@@ -32,7 +32,7 @@ use tokio::task::JoinHandle;
 
 use crate::circuit_breaker::BreakerState;
 use crate::gc::{GcError, PackGc};
-use crate::lease::{LeaseError, LeaseManager, read_local_lease_state};
+use crate::lease::{LeaseError, LeaseManager};
 use crate::local_vfs::LocalVfs;
 use crate::metrics::VolumeMetricsSnapshot;
 use crate::packer::{Packer, PackerError};
@@ -590,8 +590,7 @@ impl VolumeIpcHandler {
                         }
                     };
 
-                    let local_db_path = vfs.local_cache().data_dir().join("local.db");
-                    let lease = match read_local_lease_state(&local_db_path) {
+                    let lease = match vfs.local_cache().read_local_lease_state() {
                         Ok(st) => LeaseStatus {
                             epoch: lease_manager
                                 .as_ref()

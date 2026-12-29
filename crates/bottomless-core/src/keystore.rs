@@ -30,6 +30,10 @@ pub const ARGON2_M_COST_KIB: u32 = 65_536;
 pub const ARGON2_T_COST: u32 = 3;
 pub const ARGON2_P_COST: u32 = 4;
 
+/// Bounded per-instance KEK cache capacity. Sized so both the primary keyfile salt and
+/// companion `.secrets` salt (plus recent rotations) stay resident without thrashing.
+const KEK_CACHE_CAPACITY: usize = 8;
+
 /// Errors returned by [`KeyStore`] implementations.
 #[derive(Debug, Error)]
 pub enum KeyStoreError {
@@ -173,6 +177,65 @@ struct Argon2ParamsJson {
     p_cost: u32,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct KekCacheKey {
+    m_cost_kib: u32,
+    t_cost: u32,
+    p_cost: u32,
+    salt: Vec<u8>,
+}
+
+/// Bounded LRU cache of zeroized Argon2id KEKs keyed by `(params, salt)`.
+struct KekCache {
+    entries: Mutex<Vec<(KekCacheKey, Zeroizing<[u8; 32]>)>>,
+}
+
+impl KekCache {
+    fn new() -> Self {
+        Self {
+            entries: Mutex::new(Vec::with_capacity(2)),
+        }
+    }
+
+    fn get(&self, key: &KekCacheKey) -> Option<Zeroizing<[u8; 32]>> {
+        let mut entries = self
+            .entries
+            .lock()
+            .expect("KeyfileKeyStore KEK cache mutex poisoned");
+        let idx = entries.iter().position(|(k, _)| k == key)?;
+        let last = entries.len() - 1;
+        if idx != last {
+            let entry = entries.remove(idx);
+            entries.push(entry);
+        }
+        Some(entries[last].1.clone())
+    }
+
+    fn insert(&self, key: KekCacheKey, kek: Zeroizing<[u8; 32]>) {
+        let mut entries = self
+            .entries
+            .lock()
+            .expect("KeyfileKeyStore KEK cache mutex poisoned");
+        if let Some(idx) = entries.iter().position(|(k, _)| k == &key) {
+            entries.remove(idx);
+        } else if entries.len() >= KEK_CACHE_CAPACITY {
+            // Dropping the evicted `Zeroizing<[u8; 32]>` immediately zeroizes its bytes.
+            entries.remove(0);
+        }
+        entries.push((key, kek));
+    }
+}
+
+impl Zeroize for KekCache {
+    fn zeroize(&mut self) {
+        let entries = self
+            .entries
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        entries.clear();
+    }
+}
+
 /// Passphrase-protected JSON keyfile encrypted with Argon2id (`m=64 MiB, t=3, p=4`)
 /// + XChaCha20-Poly1305 (`0600`).
 #[derive(Zeroize, ZeroizeOnDrop)]
@@ -180,8 +243,12 @@ pub struct KeyfileKeyStore {
     #[zeroize(skip)]
     path: PathBuf,
     passphrase: String,
+    kek_cache: KekCache,
     #[zeroize(skip)]
     secrets_lock: Mutex<()>,
+    #[cfg(test)]
+    #[zeroize(skip)]
+    kdf_derivations: std::sync::atomic::AtomicUsize,
 }
 
 impl KeyfileKeyStore {
@@ -190,24 +257,52 @@ impl KeyfileKeyStore {
         Self {
             path,
             passphrase: passphrase.into(),
+            kek_cache: KekCache::new(),
             secrets_lock: Mutex::new(()),
+            #[cfg(test)]
+            kdf_derivations: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
     fn derive_kek(
-        passphrase: &str,
+        &self,
         salt: &[u8],
         m_cost_kib: u32,
         t_cost: u32,
         p_cost: u32,
-    ) -> Result<[u8; 32], KeyStoreError> {
+    ) -> Result<Zeroizing<[u8; 32]>, KeyStoreError> {
+        #[cfg(test)]
+        self.kdf_derivations
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
         let params = Params::new(m_cost_kib, t_cost, p_cost, Some(32))
             .map_err(|e| KeyStoreError::Keyfile(format!("invalid Argon2id params: {e}")))?;
         let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
-        let mut kek = [0u8; 32];
+        let mut kek = Zeroizing::new([0u8; 32]);
         argon2
-            .hash_password_into(passphrase.as_bytes(), salt, &mut kek)
+            .hash_password_into(self.passphrase.as_bytes(), salt, kek.as_mut())
             .map_err(|e| KeyStoreError::Keyfile(format!("Argon2id derivation failed: {e}")))?;
+        Ok(kek)
+    }
+
+    fn derive_or_cached_kek(
+        &self,
+        salt: &[u8],
+        m_cost_kib: u32,
+        t_cost: u32,
+        p_cost: u32,
+    ) -> Result<Zeroizing<[u8; 32]>, KeyStoreError> {
+        let cache_key = KekCacheKey {
+            m_cost_kib,
+            t_cost,
+            p_cost,
+            salt: salt.to_vec(),
+        };
+        if let Some(cached) = self.kek_cache.get(&cache_key) {
+            return Ok(cached);
+        }
+        let kek = self.derive_kek(salt, m_cost_kib, t_cost, p_cost)?;
+        self.kek_cache.insert(cache_key, kek.clone());
         Ok(kek)
     }
 
@@ -282,13 +377,12 @@ impl KeyfileKeyStore {
         let ciphertext =
             hex::decode(&file.ciphertext_hex).map_err(|e| KeyStoreError::Keyfile(e.to_string()))?;
 
-        let kek = Zeroizing::new(Self::derive_kek(
-            &self.passphrase,
+        let kek = self.derive_or_cached_kek(
             &salt,
             file.kdf.m_cost_kib,
             file.kdf.t_cost,
             file.kdf.p_cost,
-        )?);
+        )?;
         let aad = Self::secrets_aad_for(
             file.version,
             file.kdf.m_cost_kib,
@@ -320,13 +414,7 @@ impl KeyfileKeyStore {
         let mut salt = [0u8; 16];
         fill_os_random(&mut salt);
 
-        let kek = Zeroizing::new(Self::derive_kek(
-            &self.passphrase,
-            &salt,
-            ARGON2_M_COST_KIB,
-            ARGON2_T_COST,
-            ARGON2_P_COST,
-        )?);
+        let kek = self.derive_kek(&salt, ARGON2_M_COST_KIB, ARGON2_T_COST, ARGON2_P_COST)?;
         let aad = Self::secrets_aad_for(
             SECRETS_FILE_FORMAT_VERSION,
             ARGON2_M_COST_KIB,
@@ -364,6 +452,15 @@ impl KeyfileKeyStore {
             let _ = fs::remove_file(&tmp_path);
             return Err(err.into());
         }
+        self.kek_cache.insert(
+            KekCacheKey {
+                m_cost_kib: ARGON2_M_COST_KIB,
+                t_cost: ARGON2_T_COST,
+                p_cost: ARGON2_P_COST,
+                salt: salt.to_vec(),
+            },
+            kek,
+        );
         Ok(())
     }
 }
@@ -380,13 +477,7 @@ impl KeyStore for KeyfileKeyStore {
         let mut salt = [0u8; 16];
         fill_os_random(&mut salt);
 
-        let mut kek = Self::derive_kek(
-            &self.passphrase,
-            &salt,
-            ARGON2_M_COST_KIB,
-            ARGON2_T_COST,
-            ARGON2_P_COST,
-        )?;
+        let kek = self.derive_kek(&salt, ARGON2_M_COST_KIB, ARGON2_T_COST, ARGON2_P_COST)?;
         let aad = Self::aad_for(
             KEYFILE_FORMAT_VERSION,
             volume_id,
@@ -395,9 +486,7 @@ impl KeyStore for KeyfileKeyStore {
             ARGON2_P_COST,
             &salt,
         );
-        let ct = encrypt_aead(&kek, &aad, key.as_bytes());
-        kek.zeroize();
-        let ciphertext = ct?;
+        let ciphertext = encrypt_aead(&kek, &aad, key.as_bytes())?;
 
         let payload = EncryptedKeyfile {
             version: KEYFILE_FORMAT_VERSION,
@@ -424,6 +513,15 @@ impl KeyStore for KeyfileKeyStore {
             let _ = fs::remove_file(&tmp_path);
             return Err(err.into());
         }
+        self.kek_cache.insert(
+            KekCacheKey {
+                m_cost_kib: ARGON2_M_COST_KIB,
+                t_cost: ARGON2_T_COST,
+                p_cost: ARGON2_P_COST,
+                salt: salt.to_vec(),
+            },
+            kek,
+        );
         Ok(())
     }
 
@@ -459,8 +557,7 @@ impl KeyStore for KeyfileKeyStore {
         let ciphertext =
             hex::decode(&file.ciphertext_hex).map_err(|e| KeyStoreError::Keyfile(e.to_string()))?;
 
-        let mut kek = Self::derive_kek(
-            &self.passphrase,
+        let kek = self.derive_or_cached_kek(
             &salt,
             file.kdf.m_cost_kib,
             file.kdf.t_cost,
@@ -474,9 +571,7 @@ impl KeyStore for KeyfileKeyStore {
             file.kdf.p_cost,
             &salt,
         );
-        let pt = decrypt_aead(&kek, &aad, &ciphertext);
-        kek.zeroize();
-        let mut plaintext = pt?;
+        let mut plaintext = decrypt_aead(&kek, &aad, &ciphertext)?;
 
         if plaintext.len() != 32 {
             plaintext.zeroize();
@@ -703,5 +798,115 @@ impl KeyStore for InMemoryKeyStore {
             .expect("InMemoryKeyStore mutex poisoned");
         guard.remove(account);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::Ordering;
+
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn keyfile_kek_cache_hits_on_matching_salt_and_rederives_fresh_salt_on_write() {
+        let dir = tempdir().unwrap();
+        let keyfile_path = dir.path().join("volume.key.json");
+        let vid = VolumeId::new_v4();
+        let key1 = MasterKey::generate();
+        let key2 = MasterKey::generate();
+
+        let store = KeyfileKeyStore::new(keyfile_path.clone(), "correct horse battery staple");
+
+        // 1. Initial store derives a fresh KEK with a random salt and populates the cache.
+        store.store_master_key(&vid, &key1).unwrap();
+        assert_eq!(store.kdf_derivations.load(Ordering::Relaxed), 1);
+        let raw1: serde_json::Value =
+            serde_json::from_slice(&fs::read(&keyfile_path).unwrap()).unwrap();
+        let salt1 = raw1["salt_hex"].as_str().unwrap().to_owned();
+
+        // 2. Immediate load hits the cached KEK with zero additional Argon2id passes.
+        assert_eq!(
+            store.load_master_key(&vid).unwrap().as_bytes(),
+            key1.as_bytes()
+        );
+        assert_eq!(store.kdf_derivations.load(Ordering::Relaxed), 1);
+
+        // 3. Fresh KeyfileKeyStore instance misses once on first read, then hits on repeat read.
+        let reader = KeyfileKeyStore::new(keyfile_path.clone(), "correct horse battery staple");
+        assert_eq!(
+            reader.load_master_key(&vid).unwrap().as_bytes(),
+            key1.as_bytes()
+        );
+        assert_eq!(reader.kdf_derivations.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            reader.load_master_key(&vid).unwrap().as_bytes(),
+            key1.as_bytes()
+        );
+        assert_eq!(reader.kdf_derivations.load(Ordering::Relaxed), 1);
+
+        // 4. Subsequent write MUST generate a fresh random salt and re-derive Argon2id.
+        store.store_master_key(&vid, &key2).unwrap();
+        assert_eq!(store.kdf_derivations.load(Ordering::Relaxed), 2);
+        let raw2: serde_json::Value =
+            serde_json::from_slice(&fs::read(&keyfile_path).unwrap()).unwrap();
+        let salt2 = raw2["salt_hex"].as_str().unwrap().to_owned();
+        assert_ne!(
+            salt1, salt2,
+            "every keyfile write must generate a fresh random salt"
+        );
+
+        // 5. Loading the updated keyfile hits the newly cached KEK.
+        assert_eq!(
+            store.load_master_key(&vid).unwrap().as_bytes(),
+            key2.as_bytes()
+        );
+        assert_eq!(store.kdf_derivations.load(Ordering::Relaxed), 2);
+
+        // 6. Companion `.secrets` file caches independently without evicting the master keyfile KEK.
+        store.store_secret("gdrive", "token-1").unwrap();
+        assert_eq!(store.kdf_derivations.load(Ordering::Relaxed), 3);
+        let secrets_path = store.secrets_path();
+        let sec_raw1: serde_json::Value =
+            serde_json::from_slice(&fs::read(&secrets_path).unwrap()).unwrap();
+        let sec_salt1 = sec_raw1["salt_hex"].as_str().unwrap().to_owned();
+
+        assert_eq!(store.load_secret("gdrive").unwrap(), "token-1");
+        assert_eq!(
+            store.load_master_key(&vid).unwrap().as_bytes(),
+            key2.as_bytes()
+        );
+        assert_eq!(store.kdf_derivations.load(Ordering::Relaxed), 3);
+
+        // Updating `.secrets` reuses the cached KEK on read and derives a fresh salt on write.
+        store.store_secret("gdrive", "token-2").unwrap();
+        assert_eq!(store.kdf_derivations.load(Ordering::Relaxed), 4);
+        let sec_raw2: serde_json::Value =
+            serde_json::from_slice(&fs::read(&secrets_path).unwrap()).unwrap();
+        let sec_salt2 = sec_raw2["salt_hex"].as_str().unwrap().to_owned();
+        assert_ne!(
+            sec_salt1, sec_salt2,
+            "every secrets file write must generate a fresh random salt"
+        );
+        assert_eq!(store.load_secret("gdrive").unwrap(), "token-2");
+        assert_eq!(store.kdf_derivations.load(Ordering::Relaxed), 4);
+    }
+
+    #[test]
+    fn keyfile_kek_cache_is_bounded_and_zeroizes_on_clear() {
+        let mut cache = KekCache::new();
+        for i in 0..(KEK_CACHE_CAPACITY + 4) {
+            let key = KekCacheKey {
+                m_cost_kib: ARGON2_M_COST_KIB,
+                t_cost: ARGON2_T_COST,
+                p_cost: ARGON2_P_COST,
+                salt: vec![i as u8; 16],
+            };
+            cache.insert(key, Zeroizing::new([i as u8; 32]));
+        }
+        assert_eq!(cache.entries.lock().unwrap().len(), KEK_CACHE_CAPACITY);
+
+        cache.zeroize();
+        assert!(cache.entries.lock().unwrap().is_empty());
     }
 }

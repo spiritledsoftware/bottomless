@@ -103,7 +103,9 @@ pub fn read_local_lease_state_readonly(
     read_local_lease_state_from_conn(&conn)
 }
 
-fn read_local_lease_state_from_conn(conn: &Connection) -> Result<LocalLeaseState, LeaseError> {
+pub(crate) fn read_local_lease_state_from_conn(
+    conn: &Connection,
+) -> Result<LocalLeaseState, LeaseError> {
     let (epoch_i64, holder_str, verified_at_ns, fenced_i64): (i64, String, i64, i64) = conn
         .query_row(
             "SELECT lease_epoch, lease_holder_id, lease_verified_at_ns, lease_fenced

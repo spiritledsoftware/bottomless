@@ -1762,6 +1762,16 @@ impl LocalCache {
         Ok(Some(buf))
     }
 
+    /// Read the persisted `Lease` metadata (`lease_epoch`, `lease_holder_id`,
+    /// `lease_verified_at_ns`, `lease_fenced`) from `local.db`'s `local_state` via the
+    /// already-open `local_state_db` connection.
+    pub fn read_local_lease_state(
+        &self,
+    ) -> Result<crate::lease::LocalLeaseState, crate::lease::LeaseError> {
+        let conn = self.local_state_db.lock();
+        crate::lease::read_local_lease_state_from_conn(&conn)
+    }
+
     /// Read the current `lease_epoch` from `local.db`'s `local_state` via `local_state_db`.
     pub fn lease_epoch(&self) -> Result<u64, VfsError> {
         let conn = self.local_state_db.lock();

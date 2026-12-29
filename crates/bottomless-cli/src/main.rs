@@ -60,6 +60,11 @@ use bottomless_fuse::{MountConfig, mount_volume};
 use clap::{Parser, Subcommand, ValueEnum};
 use zeroize::Zeroize;
 
+// Install `mimalloc` exclusively in the standalone `bottomless` CLI binary (never in
+// `bottomless-fskit-ffi` staticlib, preserving ADR-0010 `.appex` allocator safety).
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 const DEFAULT_PASSPHRASE_ENV: &str = "BOTTOMLESS_KEYFILE_PASSPHRASE";
 const DAEMON_STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
 const DAEMON_POLL_INTERVAL: Duration = Duration::from_millis(50);
