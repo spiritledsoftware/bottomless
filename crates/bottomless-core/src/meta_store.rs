@@ -418,6 +418,12 @@ pub enum WriteOp {
     DrainPinPropagationBatch {
         max_inodes: usize,
     },
+    /// Reconcile `local_chunks` pack/pin state for `chunk_ids` against `meta.db` on the writer
+    /// thread so aborted-seal cleanup serializes strictly with `CommitPack`/`SealChunks`/`Unlink`/`Pin`.
+    ReconcileLocalChunks {
+        chunk_ids: Vec<ChunkId>,
+        now_ns: i64,
+    },
     FsyncWal,
     CheckpointTruncate,
     ShrinkMemory,
@@ -2933,10 +2939,71 @@ fn execute_write_op(
         WriteOp::DrainPinPropagationBatch { max_inodes } => {
             op_drain_pin_propagation_batch(conn, max_inodes)
         }
+        WriteOp::ReconcileLocalChunks { chunk_ids, now_ns } => {
+            op_reconcile_local_chunks(conn, &chunk_ids, now_ns)
+        }
         WriteOp::FsyncWal | WriteOp::CheckpointTruncate | WriteOp::ShrinkMemory => {
             unreachable!("barrier ops are handled outside batch execution")
         }
     }
+}
+
+fn op_reconcile_local_chunks(
+    conn: &Connection,
+    chunk_ids: &[ChunkId],
+    now_ns: i64,
+) -> ExecOpResult {
+    if chunk_ids.is_empty() {
+        return Ok(OpSuccess {
+            outcome: WriteOutcome::Unit,
+            mutations: Vec::new(),
+            dead_chunks: Vec::new(),
+            state_sync: None,
+            pin_sync: ChunkPinSync::default(),
+            pending_pin_touched: false,
+        });
+    }
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT pack_id IS NOT NULL, pinned_refcount > 0 FROM chunks WHERE chunk_id = ?1",
+        )
+        .map_err(sqlite_err)?;
+    let mut dirty = Vec::new();
+    let mut clean = Vec::new();
+    let mut pin_sync = ChunkPinSync::default();
+    for &cid in chunk_ids {
+        if let Some((is_packed, is_pinned)) = stmt
+            .query_row([cid.as_bytes().as_slice()], |r| {
+                Ok((r.get::<_, bool>(0)?, r.get::<_, bool>(1)?))
+            })
+            .optional()
+            .map_err(sqlite_err)?
+        {
+            if is_packed {
+                clean.push(cid);
+            } else {
+                dirty.push(cid);
+            }
+            if is_pinned {
+                pin_sync.mark_pinned(cid);
+            } else {
+                pin_sync.mark_unpinned(cid);
+            }
+        }
+    }
+    let state_sync = (!dirty.is_empty() || !clean.is_empty()).then_some(ChunkStateSync {
+        dirty,
+        clean,
+        now_ns,
+    });
+    Ok(OpSuccess {
+        outcome: WriteOutcome::Unit,
+        mutations: Vec::new(),
+        dead_chunks: Vec::new(),
+        state_sync,
+        pin_sync,
+        pending_pin_touched: false,
+    })
 }
 
 fn alloc_inode_and_cookie(conn: &Connection) -> Result<(InodeId, u64), VfsError> {
