@@ -594,8 +594,7 @@ impl FuseHandler for BottomlessFs {
             None
         };
 
-        let should_clear_cap = req.dialect == Dialect::Linux
-            && (sa.kill_suid_gid || owner.is_some() || sa.size.is_some());
+        let should_clear_cap = sa.kill_suid_gid || owner.is_some() || sa.size.is_some();
 
         let update = SetAttr {
             mode: effective_mode,
@@ -791,7 +790,7 @@ impl FuseHandler for BottomlessFs {
         let inode = InodeId(ino);
         if kill_suid_gid {
             let _ = self.clear_killpriv_for_dialect(req.dialect, inode);
-        } else if req.dialect == Dialect::Linux && vfs_flags.contains(VfsOpenFlags::TRUNCATE) {
+        } else if vfs_flags.contains(VfsOpenFlags::TRUNCATE) {
             let _ = self.clear_security_capability(req.dialect, inode);
         }
 
@@ -2539,7 +2538,12 @@ mod tests {
             Opcode::Write,
             2,
             attr.inode.0,
-            &make_write_body(opened.fh.0, 0, 1 << 0, b"inline-wb"),
+            &make_write_body(
+                opened.fh.0,
+                0,
+                WriteFlags::FUSE_WRITE_CACHE.bits(),
+                b"inline-wb",
+            ),
         );
         dispatch_message(
             &state,
@@ -2568,7 +2572,7 @@ mod tests {
             Opcode::Write,
             3,
             attr.inode.0,
-            &make_write_body(opened.fh.0, 0, 1 << 0, &big),
+            &make_write_body(opened.fh.0, 0, WriteFlags::FUSE_WRITE_CACHE.bits(), &big),
         );
         dispatch_message(
             &state,
@@ -2729,7 +2733,12 @@ mod tests {
             Opcode::Write,
             4,
             attr.inode.0,
-            &make_write_body(opened.fh.0, 0, 1 << 2, b"hi"),
+            &make_write_body(
+                opened.fh.0,
+                0,
+                WriteFlags::FUSE_WRITE_KILL_SUIDGID.bits(),
+                b"hi",
+            ),
         );
         dispatch_message(
             &darwin_state,
@@ -2828,7 +2837,12 @@ mod tests {
             Opcode::Write,
             12,
             attr.inode.0,
-            &make_write_body(opened.fh.0, 0, 1 << 2, b"ok"),
+            &make_write_body(
+                opened.fh.0,
+                0,
+                WriteFlags::FUSE_WRITE_KILL_SUIDGID.bits(),
+                b"ok",
+            ),
         );
         dispatch_message(
             &linux_state,
@@ -2846,5 +2860,93 @@ mod tests {
         ));
 
         base_fs.vfs.release(opened.fh).unwrap();
+    }
+
+    #[test]
+    fn open_trunc_without_xattrs_submits_zero_meta_ops_on_linux_and_darwin() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config_dir = tmp.path().join("cfg");
+        let data_dir = tmp.path().join("data");
+        let remote = OpenDalRemoteStore::from_uri("memory://").unwrap();
+        let clock = Arc::new(SystemClock::new());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            init_volume(
+                InitOptions {
+                    name: "otrunc-zero".into(),
+                    remote_uri: "memory://".into(),
+                    config_dir: Some(config_dir),
+                    data_dir: Some(data_dir.clone()),
+                    case_policy: CasePolicy::Sensitive,
+                    allow_spotlight: true,
+                    key_store_config: KeyStoreConfig::Env,
+                    s3_endpoint: None,
+                    s3_region: None,
+                    gdrive_account: None,
+                    tls_policy: None,
+                },
+                &remote,
+                None,
+                clock.as_ref(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let local_vfs = Arc::new(LocalVfs::open(&data_dir, clock.clone()).unwrap());
+        let vfs: Arc<dyn Vfs> = local_vfs.clone();
+        let fs = BottomlessFs::new(vfs.clone(), clock, MountConfig::new("otrunc-zero")).unwrap();
+
+        // Create a staged/chunked file (> INLINE_MAX_BYTES) with NO xattrs.
+        let (attr, opened) = vfs
+            .create(
+                ROOT_INODE,
+                b"staged.bin",
+                0o644,
+                VfsOpenFlags::READ.union(VfsOpenFlags::WRITE),
+                PrincipalId { uid: 501, gid: 20 },
+            )
+            .unwrap();
+        let payload = vec![0x42u8; bottomless_core::vfs::INLINE_MAX_BYTES + 1024];
+        vfs.write(opened.fh, 0, &payload).unwrap();
+
+        let sink = MockSink::new();
+        let mut scratch = Vec::new();
+
+        for (unique, dialect, o_trunc) in [
+            (1u64, Dialect::Linux, 0x0200u32),
+            (2u64, Dialect::Darwin, 0x0400u32),
+        ] {
+            let state = SessionState::new(dialect, SessionAcl::All, 501, 1024 * 1024);
+            let ops_before = local_vfs.meta_store().submitted_ops();
+
+            let mut body = Vec::new();
+            body.extend_from_slice(&(0x0002u32 | o_trunc).to_ne_bytes()); // O_RDWR | O_TRUNC
+            body.extend_from_slice(&0u32.to_ne_bytes());
+            let msg = build_msg(Opcode::Open, unique, attr.inode.0, &body);
+            dispatch_message(
+                &state,
+                &fs,
+                ReplySink::Mock(sink.clone()),
+                &msg,
+                None,
+                None,
+                &mut scratch,
+            );
+            let reply = sink.take_all().pop().unwrap();
+            assert_eq!(reply.error, 0);
+            assert_eq!(
+                local_vfs.meta_store().submitted_ops(),
+                ops_before,
+                "O_TRUNC on staged file without xattrs must submit zero metadata writer ops on {dialect:?}"
+            );
+            let fh = u64::from_ne_bytes(reply.payload[0..8].try_into().unwrap());
+            vfs.release(VfsFileHandle(fh)).unwrap();
+        }
+
+        vfs.release(opened.fh).unwrap();
     }
 }

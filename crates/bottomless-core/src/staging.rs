@@ -220,6 +220,26 @@ impl StagedFile {
         initial_inline_bytes: Option<&[u8]>,
         now_ns: i64,
     ) -> Result<Self, VfsError> {
+        Self::create_with_mtime(
+            local_cache,
+            inode,
+            initial_size,
+            base_extents,
+            initial_inline_bytes,
+            now_ns,
+            now_ns,
+        )
+    }
+
+    pub fn create_with_mtime(
+        local_cache: &LocalCache,
+        inode: InodeId,
+        initial_size: u64,
+        base_extents: Vec<FileExtent>,
+        initial_inline_bytes: Option<&[u8]>,
+        now_ns: i64,
+        initial_mtime_ns: i64,
+    ) -> Result<Self, VfsError> {
         let work_path = local_cache.work_file_path(inode);
         let work_rel_path = LocalCache::work_rel_path(inode);
         let file = OpenOptions::new()
@@ -264,7 +284,7 @@ impl StagedFile {
             was_fsynced: false,
             dirty_since_ns: now_ns,
             last_write_ns: now_ns,
-            mtime_ns: now_ns,
+            mtime_ns: initial_mtime_ns,
             ctime_ns: now_ns,
             seal_after_ns: None,
             base_read_guards: Vec::new(),

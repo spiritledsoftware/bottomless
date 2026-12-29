@@ -1170,23 +1170,16 @@ fn removexattr_fast_path_and_vfs_write_with_options() {
         )
         .unwrap();
 
-    // 1. removexattr short-circuits with NoData when !has_xattrs (no ctime change, no WAL growth).
-    let wal_path = vfs
-        .meta_store()
-        .meta_db_path()
-        .with_file_name("meta.db-wal");
-    let wal_len_before = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+    // 1. removexattr short-circuits with NoData when !has_xattrs with zero writer-op submissions.
+    let ops_before = vfs.meta_store().submitted_ops();
     let ctime_before = vfs.getattr(file.inode).unwrap().ctime_ns;
     clock.advance_ns(1_000_000);
     assert!(matches!(
         vfs.removexattr(file.inode, b"security.capability"),
         Err(VfsError::NoData)
     ));
+    assert_eq!(vfs.meta_store().submitted_ops(), ops_before);
     assert_eq!(vfs.getattr(file.inode).unwrap().ctime_ns, ctime_before);
-    assert_eq!(
-        std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0),
-        wal_len_before
-    );
     assert!(matches!(
         vfs.removexattr(
             bottomless_core::vfs::InodeId(999_999),
@@ -1194,6 +1187,7 @@ fn removexattr_fast_path_and_vfs_write_with_options() {
         ),
         Err(VfsError::NotFound)
     ));
+    assert_eq!(vfs.meta_store().submitted_ops(), ops_before);
 
     // Set xattr -> has_xattrs becomes true -> removing missing name returns NoData,
     // removing real name succeeds and flips has_xattrs back to false -> next remove short-circuits.
@@ -1209,20 +1203,17 @@ fn removexattr_fast_path_and_vfs_write_with_options() {
         Err(VfsError::NoData)
     ));
     vfs.removexattr(file.inode, b"security.capability").unwrap();
-    let wal_len_after_remove = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+    let ops_after_remove = vfs.meta_store().submitted_ops();
     let ctime_after_remove = vfs.getattr(file.inode).unwrap().ctime_ns;
     clock.advance_ns(1_000_000);
     assert!(matches!(
         vfs.removexattr(file.inode, b"security.capability"),
         Err(VfsError::NoData)
     ));
+    assert_eq!(vfs.meta_store().submitted_ops(), ops_after_remove);
     assert_eq!(
         vfs.getattr(file.inode).unwrap().ctime_ns,
         ctime_after_remove
-    );
-    assert_eq!(
-        std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0),
-        wal_len_after_remove
     );
 
     // 2. Vfs::write_with_options via `&dyn Vfs` preserves mtime for both inline and staged writes.

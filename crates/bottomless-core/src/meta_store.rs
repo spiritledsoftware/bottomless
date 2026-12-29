@@ -496,6 +496,7 @@ pub struct MetaStore {
     tx: Option<Sender<WriteTask>>,
     writer_handle: Option<JoinHandle<()>>,
     commit_batches: Arc<AtomicU64>,
+    submitted_ops: AtomicU64,
     inode_count: Arc<AtomicU64>,
 }
 
@@ -606,6 +607,7 @@ impl MetaStore {
             tx: Some(tx),
             writer_handle: Some(writer_handle),
             commit_batches,
+            submitted_ops: AtomicU64::new(0),
             inode_count,
         })
     }
@@ -634,12 +636,18 @@ impl MetaStore {
         self.commit_batches.load(Ordering::Acquire)
     }
 
+    /// Total number of [`WriteOp`] requests submitted to the metadata writer thread.
+    pub fn submitted_ops(&self) -> u64 {
+        self.submitted_ops.load(Ordering::Acquire)
+    }
+
     /// Submit a write op to the dedicated writer thread and wait for its durable commit result.
     pub fn submit(&self, op: WriteOp) -> Result<WriteOutcome, VfsError> {
         let tx = self
             .tx
             .as_ref()
             .ok_or_else(|| VfsError::Io("meta writer thread shut down".into()))?;
+        self.submitted_ops.fetch_add(1, Ordering::AcqRel);
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         tx.send(WriteTask {
             op,
@@ -663,6 +671,8 @@ impl MetaStore {
                 .map(|_| Err(VfsError::Io("meta writer thread shut down".into())))
                 .collect();
         };
+        self.submitted_ops
+            .fetch_add(ops.len() as u64, Ordering::AcqRel);
         let mut receivers = Vec::with_capacity(ops.len());
         for op in ops {
             let (reply_tx, reply_rx) = mpsc::sync_channel(1);

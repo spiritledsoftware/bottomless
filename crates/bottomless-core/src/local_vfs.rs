@@ -904,10 +904,12 @@ impl LocalVfs {
         };
         let preserved_mtime_ns = entry.attr.mtime_ns;
         let reservation = self.admit_write_bytes(seed_bytes.saturating_add(data.len() as u64))?;
-        let stage = self.ensure_stage(&mut guard, inode, now_ns)?;
-        if preserve_mtime {
-            stage.mtime_ns = preserved_mtime_ns;
-        }
+        let stage = self.ensure_stage_with_mtime(
+            &mut guard,
+            inode,
+            now_ns,
+            preserve_mtime.then_some(preserved_mtime_ns),
+        )?;
         let staged_off = if append { stage.staged_size } else { offset };
         if let Err(err) = stage.write_at_with_options(staged_off, data, now_ns, preserve_mtime) {
             if let Some(res) = reservation {
@@ -960,29 +962,42 @@ impl LocalVfs {
         inode: InodeId,
         now_ns: i64,
     ) -> Result<&'a mut StagedFile, VfsError> {
+        self.ensure_stage_with_mtime(slot, inode, now_ns, None)
+    }
+
+    fn ensure_stage_with_mtime<'a>(
+        &self,
+        slot: &'a mut crate::staging::InodeStageSlot,
+        inode: InodeId,
+        now_ns: i64,
+        initial_mtime_ns: Option<i64>,
+    ) -> Result<&'a mut StagedFile, VfsError> {
         if slot.stage.is_none() {
             let entry = self.meta.get_inode(inode)?;
+            let mtime_ns = initial_mtime_ns.unwrap_or(now_ns);
             if entry.is_chunked() {
                 let base_extents = self.meta.read_extents(inode)?;
-                let mut stage = StagedFile::create(
+                let mut stage = StagedFile::create_with_mtime(
                     &self.local_cache,
                     inode,
                     entry.attr.size,
                     base_extents,
                     None,
                     now_ns,
+                    mtime_ns,
                 )?;
                 stage.guard_base_chunks(&self.local_cache);
                 slot.stage = Some(stage);
             } else {
                 let inline = self.meta.read_inline_payload(inode)?;
-                let stage = StagedFile::create(
+                let stage = StagedFile::create_with_mtime(
                     &self.local_cache,
                     inode,
                     inline.len() as u64,
                     Vec::new(),
                     Some(&inline),
                     now_ns,
+                    mtime_ns,
                 )?;
                 slot.stage = Some(stage);
             }
