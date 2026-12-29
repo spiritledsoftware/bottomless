@@ -32,7 +32,7 @@ use crate::vfs::{
     ByteRangeLock, CasePolicy, DEFAULT_VIRTUAL_CAPACITY_BYTES, DirEntry, DirEntryPlus, FileAttr,
     FileExtent, FileHandle, FlockOp, INLINE_MAX_BYTES, InodeId, LockOwner, NodeKind, OpenFlags,
     OpenResult, PrincipalId, ReadBuf, ReadIntoOutcome, ReadOutcome, SetAttr, StatFs,
-    VFS_BLOCK_SIZE, VFS_MAX_NAME_LEN, Vfs, VfsError, XattrFlags, fold_filename,
+    VFS_BLOCK_SIZE, VFS_MAX_NAME_LEN, Vfs, VfsError, XattrFlags, fold_filename_cow,
     validate_filename_bytes, validate_xattr_name,
 };
 
@@ -1817,7 +1817,7 @@ impl Vfs for LocalVfs {
             return Err(VfsError::NotDirectory);
         }
 
-        let folded = fold_filename(name_str, self.meta.case_policy());
+        let folded = fold_filename_cow(name_str, self.meta.case_policy());
         let (child_inode, _) = self
             .meta
             .lookup_dentry(parent, &folded)?
@@ -1836,7 +1836,7 @@ impl Vfs for LocalVfs {
             return Err(VfsError::NotDirectory);
         }
 
-        let folded = fold_filename(name_str, self.meta.case_policy());
+        let folded = fold_filename_cow(name_str, self.meta.case_policy());
         let (child_inode, _, canonical_name) = self
             .meta
             .lookup_dentry_with_name(parent, &folded)?

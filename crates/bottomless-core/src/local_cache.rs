@@ -38,6 +38,9 @@ pub const LOCAL_CHUNK_STATE_DIRTY: i64 = 1;
 const _: () = assert!(LOCAL_CHUNK_STATE_CLEAN == 0);
 const _: () = assert!(LOCAL_CHUNK_STATE_DIRTY == 1);
 
+/// SQLite prepared statement cache capacity for `local.db`.
+const LOCAL_DB_STMT_CACHE_CAPACITY: usize = 128;
+
 /// Coalesced `last_access_ns` flush interval (`5s`, DESIGN.md §3.3).
 pub const ACCESS_FLUSH_INTERVAL_NS: i64 = 5_000_000_000;
 
@@ -639,6 +642,7 @@ impl LocalCache {
 
         let local_db = ensure_local_db(&data_dir.join("local.db"), now_ns)
             .map_err(|e| VfsError::Io(format!("open local.db failed: {e}")))?;
+        local_db.set_prepared_statement_cache_capacity(LOCAL_DB_STMT_CACHE_CAPACITY);
         // Cache index tables (`local_chunks`, `active_write_files`) are reconciled from disk and
         // `meta.db` on mount, so run them under `PRAGMA synchronous = NORMAL` while bracketing
         // `local_state` durability mutations with `PRAGMA synchronous = FULL` via `with_full_sync`.

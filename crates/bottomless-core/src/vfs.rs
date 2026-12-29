@@ -1,9 +1,11 @@
 //! Platform-neutral VFS seam, identity types, and filename normalization.
 
+use std::borrow::Cow;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::OnceLock;
 
-use icu_casemap::CaseMapper;
+use icu_casemap::{CaseMapper, CaseMapperBorrowed};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 pub use tokio::io::ReadBuf;
@@ -449,17 +451,44 @@ pub fn validate_xattr_name(raw: &[u8]) -> Result<&str, VfsError> {
     Ok(name)
 }
 
+static CASE_MAPPER: OnceLock<CaseMapperBorrowed<'static>> = OnceLock::new();
+
+/// Compute `dentries.name_folded` as a [`Cow`]: NFC normalization, plus Unicode simple
+/// case-folding (`CaseFolding.txt` status `C` + `S`) when
+/// `case_policy == CasePolicy::Insensitive`, followed by NFC normalization.
+///
+/// Returns [`Cow::Borrowed`] with zero heap allocations for ASCII names on
+/// [`CasePolicy::Sensitive`] Volumes and already-lowercase ASCII names on
+/// [`CasePolicy::Insensitive`] Volumes.
+pub fn fold_filename_cow(name: &str, policy: CasePolicy) -> Cow<'_, str> {
+    match policy {
+        CasePolicy::Sensitive => {
+            if name.is_ascii() {
+                Cow::Borrowed(name)
+            } else {
+                Cow::Owned(name.nfc().collect())
+            }
+        }
+        CasePolicy::Insensitive => {
+            if name.is_ascii() {
+                if name.bytes().any(|b| b.is_ascii_uppercase()) {
+                    Cow::Owned(name.to_ascii_lowercase())
+                } else {
+                    Cow::Borrowed(name)
+                }
+            } else {
+                let mapper = CASE_MAPPER.get_or_init(CaseMapper::new);
+                Cow::Owned(name.nfc().map(|c| mapper.simple_fold(c)).nfc().collect())
+            }
+        }
+    }
+}
+
 /// Compute `dentries.name_folded`: NFC normalization, plus Unicode simple
 /// case-folding (`CaseFolding.txt` status `C` + `S`) when
 /// `case_policy == CasePolicy::Insensitive`, followed by NFC normalization.
 pub fn fold_filename(name: &str, policy: CasePolicy) -> String {
-    match policy {
-        CasePolicy::Sensitive => name.nfc().collect(),
-        CasePolicy::Insensitive => {
-            let mapper = CaseMapper::new();
-            name.nfc().map(|c| mapper.simple_fold(c)).nfc().collect()
-        }
-    }
+    fold_filename_cow(name, policy).into_owned()
 }
 
 /// Outcome of an inline `Local Cache` read attempt on [`Vfs::try_read_inline`].
