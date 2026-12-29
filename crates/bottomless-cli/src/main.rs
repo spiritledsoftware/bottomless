@@ -920,6 +920,7 @@ fn open_configured_remote(
     volume_name: &str,
     keystore: &dyn KeyStore,
     explicit_tls_policy: Option<TlsPolicyArg>,
+    read_only: bool,
 ) -> Result<OpenDalRemoteStore, String> {
     let tls_policy = TlsPolicy::resolve(
         explicit_tls_policy.map(Into::into),
@@ -927,13 +928,22 @@ fn open_configured_remote(
         app_cfg.tls_policy,
     )
     .map_err(|e| e.to_string())?;
-    OpenDalRemoteStore::from_config_with_tls_policy(
-        vol_cfg,
-        volume_name,
-        Some(keystore),
-        tls_policy,
-    )
-    .map_err(|e| e.to_string())
+    let store = if read_only {
+        OpenDalRemoteStore::from_config_read_only_with_tls_policy(
+            vol_cfg,
+            volume_name,
+            Some(keystore),
+            tls_policy,
+        )
+    } else {
+        OpenDalRemoteStore::from_config_with_tls_policy(
+            vol_cfg,
+            volume_name,
+            Some(keystore),
+            tls_policy,
+        )
+    };
+    store.map_err(|e| e.to_string())
 }
 
 fn load_volume_keys(vol_cfg: &VolumeConfig, keystore: &dyn KeyStore) -> Result<VolumeKeys, String> {
@@ -2086,6 +2096,7 @@ async fn run_flush(args: FlushArgs) -> Result<(), String> {
         &args.volume,
         keystore.as_ref(),
         args.tls_policy,
+        false,
     )?);
     let clock = Arc::new(SystemClock::new());
     let (vfs, lease_manager, lease_winner_res) = parallel_cold_start(
@@ -2322,6 +2333,7 @@ async fn run_gc(args: GcArgs) -> Result<(), String> {
         &args.volume,
         keystore.as_ref(),
         args.tls_policy,
+        false,
     )?);
     let clock = Arc::new(SystemClock::new());
     let local_state = read_local_lease_state_readonly(&vol_cfg.data_dir.join("local.db"))
@@ -2435,6 +2447,7 @@ async fn run_verify(args: VerifyArgs) -> Result<(), String> {
         &args.volume,
         keystore.as_ref(),
         args.tls_policy,
+        true,
     )?;
 
     let report = verify_volume(

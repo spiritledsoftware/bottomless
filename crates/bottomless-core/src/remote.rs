@@ -2070,16 +2070,18 @@ impl OpenDalRemoteStore {
 
     /// Construct an [`OpenDalRemoteStore`] from a [`VolumeConfig`], optional [`KeyStore`], and an
     /// already-resolved [`TlsPolicy`].
+    ///
+    /// Only attaches `local.db` persistence when `<data_dir>/local.db` already exists as a file.
+    /// Read-only / non-`VolumeLock` callers (such as `bottomless verify`) MUST use
+    /// [`Self::from_config_read_only_with_tls_policy`] so they never open `local.db` writable.
     pub fn from_config_with_tls_policy(
         vol_cfg: &VolumeConfig,
         volume_name: &str,
         keystore: Option<&dyn KeyStore>,
         tls_policy: TlsPolicy,
     ) -> Result<Self, RemoteError> {
-        let local_db_path = vol_cfg
-            .data_dir
-            .is_dir()
-            .then(|| vol_cfg.data_dir.join("local.db"));
+        let local_db = vol_cfg.data_dir.join("local.db");
+        let local_db_path = local_db.is_file().then_some(local_db);
         Self::from_uri_with_keystore_tls_and_local_db(
             &vol_cfg.remote_uri,
             keystore,
@@ -2089,6 +2091,27 @@ impl OpenDalRemoteStore {
             Some(volume_name),
             tls_policy,
             local_db_path,
+        )
+    }
+
+    /// Construct a read-only [`OpenDalRemoteStore`] from a [`VolumeConfig`], optional
+    /// [`KeyStore`], and resolved [`TlsPolicy`] without opening `local.db` writable (safe for
+    /// non-`VolumeLock` audit commands such as `bottomless verify`).
+    pub fn from_config_read_only_with_tls_policy(
+        vol_cfg: &VolumeConfig,
+        volume_name: &str,
+        keystore: Option<&dyn KeyStore>,
+        tls_policy: TlsPolicy,
+    ) -> Result<Self, RemoteError> {
+        Self::from_uri_with_keystore_tls_and_local_db(
+            &vol_cfg.remote_uri,
+            keystore,
+            vol_cfg.s3_endpoint.as_deref(),
+            vol_cfg.s3_region.as_deref(),
+            vol_cfg.gdrive_account.as_deref(),
+            Some(volume_name),
+            tls_policy,
+            None,
         )
     }
 
@@ -2169,10 +2192,8 @@ impl OpenDalRemoteStore {
 
         let tls_policy = TlsPolicy::resolve(None, vol_cfg.tls_policy, None)
             .map_err(|e| RemoteError::Permanent(e.to_string()))?;
-        let local_db_path = vol_cfg
-            .data_dir
-            .is_dir()
-            .then(|| vol_cfg.data_dir.join("local.db"));
+        let local_db = vol_cfg.data_dir.join("local.db");
+        let local_db_path = local_db.is_file().then_some(local_db);
         Self::from_uri_with_keystore_tls_and_local_db(
             uri,
             keystore,

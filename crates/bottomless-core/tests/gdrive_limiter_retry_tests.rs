@@ -2682,6 +2682,14 @@ async fn gdrive_persistent_path_cache_reopen_changes_sync_and_invalidation() {
 
         let phase = state_cb.lock().phase;
 
+        if method == Method::GET && uri.contains("/drive/v3/files/root?") {
+            return Ok(json_response(
+                StatusCode::OK,
+                r#"{"id":"0AF-mydrive-root"}"#,
+                None,
+            ));
+        }
+
         if method == Method::GET && uri.contains("/drive/v3/changes/startPageToken") {
             let mut st = state_cb.lock();
             st.start_token_calls += 1;
@@ -2701,11 +2709,15 @@ async fn gdrive_persistent_path_cache_reopen_changes_sync_and_invalidation() {
         if method == Method::GET && uri.contains("/drive/v3/changes?") {
             let query = req.uri().query().unwrap_or("");
             let mut page_token = String::new();
+            let mut spaces = String::new();
             for (k, v) in url::form_urlencoded::parse(query.as_bytes()) {
                 if k == "pageToken" {
                     page_token = v.into_owned();
+                } else if k == "spaces" {
+                    spaces = v.into_owned();
                 }
             }
+            assert_eq!(spaces, "drive", "changes.list must include spaces=drive");
             state_cb.lock().changes_queries.push(page_token.clone());
 
             match phase {
@@ -3406,4 +3418,781 @@ async fn gdrive_verify_lease_uncached_bypasses_persistent_cache_and_changes_list
         st.list_queries
     );
     assert_eq!(st.media_ids, vec!["live-lease-b-id".to_string()]);
+}
+
+// ---------------------------------------------------------------------------
+// 13. Opaque My Drive root ID retention & root-level name collision invalidation
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn gdrive_root_mydrive_opaque_id_retention_and_collision_invalidation() {
+    #[derive(Default)]
+    struct State {
+        reopened: bool,
+        list_queries: Vec<String>,
+        media_ids: Vec<String>,
+        root_get_calls: usize,
+    }
+
+    let state = Arc::new(Mutex::new(State::default()));
+    let state_cb = Arc::clone(&state);
+
+    let transport = ScriptedHttpTransport::new(move |req| {
+        let method = req.method().clone();
+        let uri = req.uri().to_string();
+        if uri.contains("oauth2.googleapis.com/token") {
+            return Ok(json_response(
+                StatusCode::OK,
+                r#"{"access_token":"tok-mydrive","expires_in":3600}"#,
+                None,
+            ));
+        }
+        if method == Method::GET && uri.contains("/drive/v3/files/root?") {
+            state_cb.lock().root_get_calls += 1;
+            return Ok(json_response(
+                StatusCode::OK,
+                r#"{"id":"0AF-opaque-mydrive-root"}"#,
+                None,
+            ));
+        }
+        if method == Method::GET && uri.contains("/drive/v3/changes/startPageToken") {
+            return Ok(json_response(
+                StatusCode::OK,
+                r#"{"startPageToken":"tok-md-1"}"#,
+                None,
+            ));
+        }
+        if method == Method::GET && uri.contains("/drive/v3/changes?") {
+            // Google Drive API v3 returns the opaque My Drive root ID in `file.parents`,
+            // NEVER literal `"root"`.
+            // - `folder-packs` is unchanged under `0AF-opaque-mydrive-root` -> MUST BE RETAINED.
+            // - `folder-meta-v2` collides by name `"meta"` under `0AF-opaque-mydrive-root` ->
+            //   MUST INVALIDATE `"meta"` and its child `"meta/volume.json"`.
+            return Ok(json_response(
+                StatusCode::OK,
+                r#"{
+                    "newStartPageToken": "tok-md-2",
+                    "changes": [
+                        {
+                            "fileId": "folder-packs",
+                            "removed": false,
+                            "file": {
+                                "id": "folder-packs",
+                                "name": "packs",
+                                "parents": ["0AF-opaque-mydrive-root"],
+                                "trashed": false,
+                                "mimeType": "application/vnd.google-apps.folder"
+                            }
+                        },
+                        {
+                            "fileId": "folder-meta-v2",
+                            "removed": false,
+                            "file": {
+                                "id": "folder-meta-v2",
+                                "name": "meta",
+                                "parents": ["0AF-opaque-mydrive-root"],
+                                "trashed": false,
+                                "mimeType": "application/vnd.google-apps.folder"
+                            }
+                        }
+                    ]
+                }"#,
+                None,
+            ));
+        }
+        if method == Method::GET && uri.contains("alt=media") {
+            let id = req
+                .uri()
+                .path()
+                .rsplit('/')
+                .next()
+                .unwrap_or("")
+                .to_string();
+            state_cb.lock().media_ids.push(id.clone());
+            return Ok(bytes_response(
+                StatusCode::OK,
+                format!("body:{id}").into_bytes(),
+            ));
+        }
+        if method == Method::GET && uri.contains("/drive/v3/files?") {
+            let query = req.uri().query().unwrap_or("");
+            let mut q_param = String::new();
+            for (k, v) in url::form_urlencoded::parse(query.as_bytes()) {
+                if k == "q" {
+                    q_param = v.into_owned();
+                }
+            }
+            let reopened = state_cb.lock().reopened;
+            state_cb.lock().list_queries.push(q_param.clone());
+
+            if q_param.contains("name = 'packs'")
+                && q_param.contains("mimeType = 'application/vnd.google-apps.folder'")
+            {
+                return Ok(json_response(
+                    StatusCode::OK,
+                    r#"{"files":[{"id":"folder-packs","name":"packs","mimeType":"application/vnd.google-apps.folder"}]}"#,
+                    None,
+                ));
+            }
+            if q_param == "'folder-packs' in parents and trashed = false" {
+                return Ok(json_response(
+                    StatusCode::OK,
+                    r#"{"files":[{"id":"id-p1","name":"p1.bpack","mimeType":"application/octet-stream"}]}"#,
+                    None,
+                ));
+            }
+            if q_param.contains("name = 'meta'")
+                && q_param.contains("mimeType = 'application/vnd.google-apps.folder'")
+            {
+                let folder_id = if reopened {
+                    "folder-meta-v2"
+                } else {
+                    "folder-meta-v1"
+                };
+                return Ok(json_response(
+                    StatusCode::OK,
+                    &format!(
+                        r#"{{"files":[{{"id":"{folder_id}","name":"meta","mimeType":"application/vnd.google-apps.folder"}}]}}"#
+                    ),
+                    None,
+                ));
+            }
+            if q_param == "'folder-meta-v1' in parents and trashed = false" {
+                return Ok(json_response(
+                    StatusCode::OK,
+                    r#"{"files":[{"id":"id-vol-v1","name":"volume.json","mimeType":"application/octet-stream"}]}"#,
+                    None,
+                ));
+            }
+            if q_param.contains("name = 'volume.json'")
+                && q_param.contains("'folder-meta-v2' in parents")
+            {
+                return Ok(json_response(
+                    StatusCode::OK,
+                    r#"{"files":[{"id":"id-vol-v2","name":"volume.json","mimeType":"application/octet-stream"}]}"#,
+                    None,
+                ));
+            }
+            return Ok(json_response(StatusCode::OK, r#"{"files":[]}"#, None));
+        }
+
+        panic!("unexpected Drive request: {method} {uri}");
+    });
+
+    let tmp = tempdir().unwrap();
+    let local_db_path = tmp.path().join("local.db");
+    let _init = init_local_db(&local_db_path, Uuid::new_v4(), 1_000).unwrap();
+    drop(_init);
+
+    // Session 1: populate `packs/p1.bpack` and `meta/volume.json` under `root = "/"`.
+    {
+        let store1 = OpenDalRemoteStore::from_gdrive_config(GdriveStoreConfig {
+            root: "/".to_string(),
+            credentials: test_gdrive_credentials(),
+            limiter: PriorityLimiterConfig::GDRIVE_DEFAULT,
+            tls_policy: TlsPolicy::PreferPq,
+            custom_transport: Some(HttpTransporter::new(transport.clone())),
+            local_db_path: Some(local_db_path.clone()),
+            path_cache_capacity: Some(16),
+        })
+        .unwrap();
+        assert_eq!(store1.list("packs/").await.unwrap(), vec!["packs/p1.bpack"]);
+        assert_eq!(
+            store1.list("meta/").await.unwrap(),
+            vec!["meta/volume.json"]
+        );
+        assert_eq!(
+            state.lock().root_get_calls,
+            1,
+            "initial seed must resolve canonical opaque My Drive root ID once"
+        );
+    }
+
+    // Session 2: reopen — opaque My Drive root ID is persisted (0 extra `/files/root` RTTs),
+    // `packs/p1.bpack` stays cached (0 `files.list`), and colliding `meta` invalidates subtree.
+    {
+        let mut st = state.lock();
+        st.reopened = true;
+        st.list_queries.clear();
+        st.media_ids.clear();
+        st.root_get_calls = 0;
+    }
+    {
+        let store2 = OpenDalRemoteStore::from_gdrive_config(GdriveStoreConfig {
+            root: "/".to_string(),
+            credentials: test_gdrive_credentials(),
+            limiter: PriorityLimiterConfig::GDRIVE_DEFAULT,
+            tls_policy: TlsPolicy::PreferPq,
+            custom_transport: Some(HttpTransporter::new(transport)),
+            local_db_path: Some(local_db_path),
+            path_cache_capacity: Some(16),
+        })
+        .unwrap();
+
+        let p1 = store2.get_range("packs/p1.bpack", 0..16).await.unwrap();
+        assert_eq!(p1, b"body:id-p1");
+        {
+            let st = state.lock();
+            assert_eq!(
+                st.root_get_calls, 0,
+                "reopen must reuse persisted opaque My Drive root ID with 0 /files/root calls"
+            );
+            assert!(
+                st.list_queries.is_empty(),
+                "unchanged top-level folder under opaque My Drive root ID must stay cached; got {:?}",
+                st.list_queries
+            );
+        }
+
+        // Colliding root-level `meta` folder must have invalidated `meta` and `meta/volume.json`.
+        let vol = store2.get("meta/volume.json").await.unwrap();
+        assert_eq!(vol, b"body:id-vol-v2");
+        assert!(
+            state
+                .lock()
+                .list_queries
+                .iter()
+                .any(|q| q.contains("name = 'meta'")),
+            "root-level name collision must invalidate cached meta folder; got {:?}",
+            state.lock().list_queries
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 14. Root ancestor move, rename, and trash invalidation across scopes
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn gdrive_root_ancestor_move_rename_and_trash_wipes_scope() {
+    #[derive(Clone, Copy)]
+    enum Scenario {
+        SeedSingle,
+        MoveSingleRoot,
+        SeedMulti,
+        RenameMultiAncestor,
+        TrashMultiAncestor,
+    }
+
+    struct State {
+        scenario: Scenario,
+        list_queries: Vec<String>,
+        media_ids: Vec<String>,
+    }
+
+    let state = Arc::new(Mutex::new(State {
+        scenario: Scenario::SeedSingle,
+        list_queries: Vec::new(),
+        media_ids: Vec::new(),
+    }));
+    let state_cb = Arc::clone(&state);
+
+    let transport = ScriptedHttpTransport::new(move |req| {
+        let method = req.method().clone();
+        let uri = req.uri().to_string();
+        if uri.contains("oauth2.googleapis.com/token") {
+            return Ok(json_response(
+                StatusCode::OK,
+                r#"{"access_token":"tok-anc","expires_in":3600}"#,
+                None,
+            ));
+        }
+        if method == Method::GET && uri.contains("/drive/v3/files/root?") {
+            return Ok(json_response(
+                StatusCode::OK,
+                r#"{"id":"0AF-mydrive"}"#,
+                None,
+            ));
+        }
+        if method == Method::GET && uri.contains("/drive/v3/changes/startPageToken") {
+            return Ok(json_response(
+                StatusCode::OK,
+                r#"{"startPageToken":"tok-anc-1"}"#,
+                None,
+            ));
+        }
+        let scenario = state_cb.lock().scenario;
+        if method == Method::GET && uri.contains("/drive/v3/changes?") {
+            let body = match scenario {
+                Scenario::MoveSingleRoot => {
+                    // `/vol-a` moved out of My Drive root into `folder-archive`.
+                    r#"{
+                        "newStartPageToken": "tok-anc-2",
+                        "changes": [{
+                            "fileId": "folder-vol-a-v1",
+                            "removed": false,
+                            "file": {
+                                "id": "folder-vol-a-v1",
+                                "name": "vol-a",
+                                "parents": ["folder-archive"],
+                                "trashed": false,
+                                "mimeType": "application/vnd.google-apps.folder"
+                            }
+                        }]
+                    }"#
+                }
+                Scenario::RenameMultiAncestor => {
+                    // Intermediate ancestor `bottomless` renamed to `bottomless_old`.
+                    r#"{
+                        "newStartPageToken": "tok-anc-3",
+                        "changes": [{
+                            "fileId": "folder-bottomless-v1",
+                            "removed": false,
+                            "file": {
+                                "id": "folder-bottomless-v1",
+                                "name": "bottomless_old",
+                                "parents": ["0AF-mydrive"],
+                                "trashed": false,
+                                "mimeType": "application/vnd.google-apps.folder"
+                            }
+                        }]
+                    }"#
+                }
+                Scenario::TrashMultiAncestor => {
+                    // Intermediate ancestor `bottomless` trashed.
+                    r#"{
+                        "newStartPageToken": "tok-anc-4",
+                        "changes": [{
+                            "fileId": "folder-bottomless-v2",
+                            "removed": false,
+                            "file": {
+                                "id": "folder-bottomless-v2",
+                                "name": "bottomless",
+                                "parents": ["0AF-mydrive"],
+                                "trashed": true,
+                                "mimeType": "application/vnd.google-apps.folder"
+                            }
+                        }]
+                    }"#
+                }
+                _ => r#"{"newStartPageToken":"tok-noop","changes":[]}"#,
+            };
+            return Ok(json_response(StatusCode::OK, body, None));
+        }
+        if method == Method::GET && uri.contains("alt=media") {
+            let id = req
+                .uri()
+                .path()
+                .rsplit('/')
+                .next()
+                .unwrap_or("")
+                .to_string();
+            state_cb.lock().media_ids.push(id.clone());
+            return Ok(bytes_response(
+                StatusCode::PARTIAL_CONTENT,
+                format!("pack:{id}").into_bytes(),
+            ));
+        }
+        if method == Method::GET && uri.contains("/drive/v3/files?") {
+            let query = req.uri().query().unwrap_or("");
+            let mut q_param = String::new();
+            for (k, v) in url::form_urlencoded::parse(query.as_bytes()) {
+                if k == "q" {
+                    q_param = v.into_owned();
+                }
+            }
+            state_cb.lock().list_queries.push(q_param.clone());
+
+            // Single-segment root `/vol-a`
+            if q_param.contains("name = 'vol-a'") && q_param.contains("'root' in parents") {
+                let id = match scenario {
+                    Scenario::SeedSingle => "folder-vol-a-v1",
+                    _ => "folder-vol-a-v2",
+                };
+                return Ok(json_response(
+                    StatusCode::OK,
+                    &format!(
+                        r#"{{"files":[{{"id":"{id}","name":"vol-a","mimeType":"application/vnd.google-apps.folder"}}]}}"#
+                    ),
+                    None,
+                ));
+            }
+            if q_param.contains("name = 'packs'")
+                && q_param.contains("'folder-vol-a-v1' in parents")
+            {
+                return Ok(json_response(
+                    StatusCode::OK,
+                    r#"{"files":[{"id":"folder-packs-s1","name":"packs","mimeType":"application/vnd.google-apps.folder"}]}"#,
+                    None,
+                ));
+            }
+            if q_param == "'folder-packs-s1' in parents and trashed = false" {
+                return Ok(json_response(
+                    StatusCode::OK,
+                    r#"{"files":[{"id":"id-single-v1","name":"p1.bpack","mimeType":"application/octet-stream"}]}"#,
+                    None,
+                ));
+            }
+            if q_param.contains("name = 'packs'")
+                && q_param.contains("'folder-vol-a-v2' in parents")
+            {
+                return Ok(json_response(
+                    StatusCode::OK,
+                    r#"{"files":[{"id":"folder-packs-s2","name":"packs","mimeType":"application/vnd.google-apps.folder"}]}"#,
+                    None,
+                ));
+            }
+            if q_param.contains("name = 'p1.bpack'")
+                && q_param.contains("'folder-packs-s2' in parents")
+            {
+                return Ok(json_response(
+                    StatusCode::OK,
+                    r#"{"files":[{"id":"id-single-v2","name":"p1.bpack","mimeType":"application/octet-stream"}]}"#,
+                    None,
+                ));
+            }
+
+            // Multi-segment root `/bottomless/vol-a`
+            if q_param.contains("name = 'bottomless'") && q_param.contains("'root' in parents") {
+                let id = match scenario {
+                    Scenario::SeedMulti => "folder-bottomless-v1",
+                    Scenario::RenameMultiAncestor => "folder-bottomless-v2",
+                    Scenario::TrashMultiAncestor => "folder-bottomless-v3",
+                    _ => "folder-bottomless-v1",
+                };
+                return Ok(json_response(
+                    StatusCode::OK,
+                    &format!(
+                        r#"{{"files":[{{"id":"{id}","name":"bottomless","mimeType":"application/vnd.google-apps.folder"}}]}}"#
+                    ),
+                    None,
+                ));
+            }
+            for (ver, b_id, v_id, p_id, f_id) in [
+                (
+                    1,
+                    "folder-bottomless-v1",
+                    "folder-mvol-v1",
+                    "folder-mpacks-v1",
+                    "id-multi-v1",
+                ),
+                (
+                    2,
+                    "folder-bottomless-v2",
+                    "folder-mvol-v2",
+                    "folder-mpacks-v2",
+                    "id-multi-v2",
+                ),
+                (
+                    3,
+                    "folder-bottomless-v3",
+                    "folder-mvol-v3",
+                    "folder-mpacks-v3",
+                    "id-multi-v3",
+                ),
+            ] {
+                let _ = ver;
+                if q_param.contains("name = 'vol-a'")
+                    && q_param.contains(&format!("'{b_id}' in parents"))
+                {
+                    return Ok(json_response(
+                        StatusCode::OK,
+                        &format!(
+                            r#"{{"files":[{{"id":"{v_id}","name":"vol-a","mimeType":"application/vnd.google-apps.folder"}}]}}"#
+                        ),
+                        None,
+                    ));
+                }
+                if q_param.contains("name = 'packs'")
+                    && q_param.contains(&format!("'{v_id}' in parents"))
+                {
+                    return Ok(json_response(
+                        StatusCode::OK,
+                        &format!(
+                            r#"{{"files":[{{"id":"{p_id}","name":"packs","mimeType":"application/vnd.google-apps.folder"}}]}}"#
+                        ),
+                        None,
+                    ));
+                }
+                if q_param == format!("'{p_id}' in parents and trashed = false")
+                    || (q_param.contains("name = 'p1.bpack'")
+                        && q_param.contains(&format!("'{p_id}' in parents")))
+                {
+                    return Ok(json_response(
+                        StatusCode::OK,
+                        &format!(
+                            r#"{{"files":[{{"id":"{f_id}","name":"p1.bpack","mimeType":"application/octet-stream"}}]}}"#
+                        ),
+                        None,
+                    ));
+                }
+            }
+
+            return Ok(json_response(StatusCode::OK, r#"{"files":[]}"#, None));
+        }
+
+        panic!("unexpected Drive request: {method} {uri}");
+    });
+
+    let tmp = tempdir().unwrap();
+    let local_db_path = tmp.path().join("local.db");
+    let _init = init_local_db(&local_db_path, Uuid::new_v4(), 1_000).unwrap();
+    drop(_init);
+
+    // 1. Single-segment `/vol-a` moved to `/archive/vol-a` -> entire scope wiped & re-resolved.
+    {
+        let s1 = OpenDalRemoteStore::from_gdrive_config(GdriveStoreConfig {
+            root: "/vol-a".to_string(),
+            credentials: test_gdrive_credentials(),
+            limiter: PriorityLimiterConfig::GDRIVE_DEFAULT,
+            tls_policy: TlsPolicy::PreferPq,
+            custom_transport: Some(HttpTransporter::new(transport.clone())),
+            local_db_path: Some(local_db_path.clone()),
+            path_cache_capacity: Some(16),
+        })
+        .unwrap();
+        assert_eq!(s1.list("packs/").await.unwrap(), vec!["packs/p1.bpack"]);
+    }
+    state.lock().scenario = Scenario::MoveSingleRoot;
+    state.lock().list_queries.clear();
+    {
+        let s2 = OpenDalRemoteStore::from_gdrive_config(GdriveStoreConfig {
+            root: "/vol-a".to_string(),
+            credentials: test_gdrive_credentials(),
+            limiter: PriorityLimiterConfig::GDRIVE_DEFAULT,
+            tls_policy: TlsPolicy::PreferPq,
+            custom_transport: Some(HttpTransporter::new(transport.clone())),
+            local_db_path: Some(local_db_path.clone()),
+            path_cache_capacity: Some(16),
+        })
+        .unwrap();
+        let bytes = s2.get_range("packs/p1.bpack", 0..32).await.unwrap();
+        assert_eq!(
+            bytes, b"pack:id-single-v2",
+            "moving /vol-a out of My Drive root must wipe scope and re-resolve live"
+        );
+    }
+
+    // 2. Multi-segment `/bottomless/vol-a`: rename intermediate ancestor `bottomless` -> wipe.
+    state.lock().scenario = Scenario::SeedMulti;
+    {
+        let m1 = OpenDalRemoteStore::from_gdrive_config(GdriveStoreConfig {
+            root: "/bottomless/vol-a".to_string(),
+            credentials: test_gdrive_credentials(),
+            limiter: PriorityLimiterConfig::GDRIVE_DEFAULT,
+            tls_policy: TlsPolicy::PreferPq,
+            custom_transport: Some(HttpTransporter::new(transport.clone())),
+            local_db_path: Some(local_db_path.clone()),
+            path_cache_capacity: Some(16),
+        })
+        .unwrap();
+        assert_eq!(m1.list("packs/").await.unwrap(), vec!["packs/p1.bpack"]);
+    }
+    state.lock().scenario = Scenario::RenameMultiAncestor;
+    {
+        let m2 = OpenDalRemoteStore::from_gdrive_config(GdriveStoreConfig {
+            root: "/bottomless/vol-a".to_string(),
+            credentials: test_gdrive_credentials(),
+            limiter: PriorityLimiterConfig::GDRIVE_DEFAULT,
+            tls_policy: TlsPolicy::PreferPq,
+            custom_transport: Some(HttpTransporter::new(transport.clone())),
+            local_db_path: Some(local_db_path.clone()),
+            path_cache_capacity: Some(16),
+        })
+        .unwrap();
+        let bytes = m2.get_range("packs/p1.bpack", 0..32).await.unwrap();
+        assert_eq!(
+            bytes, b"pack:id-multi-v2",
+            "renaming intermediate ancestor 'bottomless' must wipe scope and re-resolve live"
+        );
+    }
+
+    // 3. Multi-segment `/bottomless/vol-a`: trash intermediate ancestor `bottomless` -> wipe.
+    state.lock().scenario = Scenario::TrashMultiAncestor;
+    {
+        let m3 = OpenDalRemoteStore::from_gdrive_config(GdriveStoreConfig {
+            root: "/bottomless/vol-a".to_string(),
+            credentials: test_gdrive_credentials(),
+            limiter: PriorityLimiterConfig::GDRIVE_DEFAULT,
+            tls_policy: TlsPolicy::PreferPq,
+            custom_transport: Some(HttpTransporter::new(transport)),
+            local_db_path: Some(local_db_path),
+            path_cache_capacity: Some(16),
+        })
+        .unwrap();
+        let bytes = m3.get_range("packs/p1.bpack", 0..32).await.unwrap();
+        assert_eq!(
+            bytes, b"pack:id-multi-v3",
+            "trashing intermediate ancestor 'bottomless' must wipe scope and re-resolve live"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 15. RAM LRU eviction falls back to L2 local.db (0-RTT Range-GET) while
+//     delete() still forces live files.list (`complete_for_delete = false`)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn gdrive_ram_lru_eviction_l2_local_db_hit_and_delete_live_fallback() {
+    #[derive(Default)]
+    struct State {
+        list_queries: Vec<String>,
+        media_ids: Vec<String>,
+        deleted_ids: Vec<String>,
+    }
+
+    let state = Arc::new(Mutex::new(State::default()));
+    let state_cb = Arc::clone(&state);
+
+    let transport = ScriptedHttpTransport::new(move |req| {
+        let method = req.method().clone();
+        let uri = req.uri().to_string();
+        if uri.contains("oauth2.googleapis.com/token") {
+            return Ok(json_response(
+                StatusCode::OK,
+                r#"{"access_token":"tok-l2","expires_in":3600}"#,
+                None,
+            ));
+        }
+        if method == Method::GET && uri.contains("/drive/v3/files/root?") {
+            return Ok(json_response(
+                StatusCode::OK,
+                r#"{"id":"0AF-l2-root"}"#,
+                None,
+            ));
+        }
+        if method == Method::GET && uri.contains("/drive/v3/changes/startPageToken") {
+            return Ok(json_response(
+                StatusCode::OK,
+                r#"{"startPageToken":"tok-l2-1"}"#,
+                None,
+            ));
+        }
+        if method == Method::GET && uri.contains("/drive/v3/changes?") {
+            return Ok(json_response(
+                StatusCode::OK,
+                r#"{"newStartPageToken":"tok-l2-2","changes":[]}"#,
+                None,
+            ));
+        }
+        if method == Method::DELETE {
+            let id = req
+                .uri()
+                .path()
+                .rsplit('/')
+                .next()
+                .unwrap_or("")
+                .to_string();
+            state_cb.lock().deleted_ids.push(id);
+            return Ok(bytes_response(StatusCode::NO_CONTENT, Vec::new()));
+        }
+        if method == Method::GET && uri.contains("alt=media") {
+            let id = req
+                .uri()
+                .path()
+                .rsplit('/')
+                .next()
+                .unwrap_or("")
+                .to_string();
+            state_cb.lock().media_ids.push(id.clone());
+            return Ok(bytes_response(
+                StatusCode::PARTIAL_CONTENT,
+                format!("l2:{id}").into_bytes(),
+            ));
+        }
+        if method == Method::GET && uri.contains("/drive/v3/files?") {
+            let query = req.uri().query().unwrap_or("");
+            let mut q_param = String::new();
+            for (k, v) in url::form_urlencoded::parse(query.as_bytes()) {
+                if k == "q" {
+                    q_param = v.into_owned();
+                }
+            }
+            state_cb.lock().list_queries.push(q_param.clone());
+            if q_param.contains("name = 'packs'")
+                && q_param.contains("mimeType = 'application/vnd.google-apps.folder'")
+            {
+                return Ok(json_response(
+                    StatusCode::OK,
+                    r#"{"files":[{"id":"folder-packs","name":"packs","mimeType":"application/vnd.google-apps.folder"}]}"#,
+                    None,
+                ));
+            }
+            if q_param == "'folder-packs' in parents and trashed = false" {
+                return Ok(json_response(
+                    StatusCode::OK,
+                    r#"{"files":[
+                        {"id":"id-p1","name":"p1.bpack","mimeType":"application/octet-stream"},
+                        {"id":"id-p2","name":"p2.bpack","mimeType":"application/octet-stream"},
+                        {"id":"id-p3","name":"p3.bpack","mimeType":"application/octet-stream"},
+                        {"id":"id-p4","name":"p4.bpack","mimeType":"application/octet-stream"}
+                    ]}"#,
+                    None,
+                ));
+            }
+            if q_param.contains("name = 'p1.bpack'") {
+                return Ok(json_response(
+                    StatusCode::OK,
+                    r#"{"files":[
+                        {"id":"id-p1","name":"p1.bpack","mimeType":"application/octet-stream"},
+                        {"id":"id-p1-ext-dup","name":"p1.bpack","mimeType":"application/octet-stream"}
+                    ]}"#,
+                    None,
+                ));
+            }
+            return Ok(json_response(StatusCode::OK, r#"{"files":[]}"#, None));
+        }
+        panic!("unexpected Drive request: {method} {uri}");
+    });
+
+    let tmp = tempdir().unwrap();
+    let local_db_path = tmp.path().join("local.db");
+    let _init = init_local_db(&local_db_path, Uuid::new_v4(), 1_000).unwrap();
+    drop(_init);
+
+    // Populate 4 Packs into a capacity-2 RAM LRU + `local.db`.
+    // RAM LRU can hold at most 2 entries; all 4 persist in `local.db`.
+    let store = OpenDalRemoteStore::from_gdrive_config(GdriveStoreConfig {
+        root: "/".to_string(),
+        credentials: test_gdrive_credentials(),
+        limiter: PriorityLimiterConfig::GDRIVE_DEFAULT,
+        tls_policy: TlsPolicy::PreferPq,
+        custom_transport: Some(HttpTransporter::new(transport)),
+        local_db_path: Some(local_db_path),
+        path_cache_capacity: Some(2),
+    })
+    .unwrap();
+
+    let listed = store.list("packs/").await.unwrap();
+    assert_eq!(listed.len(), 4);
+
+    // Read all 4 Packs (at least 2 were evicted from the capacity-2 RAM LRU):
+    // EVERY read MUST hit L1 RAM or L2 `local.db` with ZERO `files.list` RTTs!
+    state.lock().list_queries.clear();
+    state.lock().media_ids.clear();
+    for (name, expected_id) in [
+        ("packs/p1.bpack", "id-p1"),
+        ("packs/p2.bpack", "id-p2"),
+        ("packs/p3.bpack", "id-p3"),
+        ("packs/p4.bpack", "id-p4"),
+        // Re-read p1 after p3/p4 evicted p1 from RAM LRU again -> L2 `local.db` hit!
+        ("packs/p1.bpack", "id-p1"),
+    ] {
+        let got = store.get_range(name, 0..16).await.unwrap();
+        assert_eq!(got, format!("l2:{expected_id}").into_bytes());
+    }
+    assert!(
+        state.lock().list_queries.is_empty(),
+        "RAM-evicted entries must fall back to L2 local.db with 0 files.list RTTs; got {:?}",
+        state.lock().list_queries
+    );
+
+    // Deleting `packs/p1.bpack` (just promoted from L2 `local.db`, so `complete_for_delete = false`)
+    // MUST still fall back to live `files.list` and delete both `id-p1` and `id-p1-ext-dup`.
+    state.lock().list_queries.clear();
+    state.lock().deleted_ids.clear();
+    store.delete("packs/p1.bpack").await.unwrap();
+    let st = state.lock();
+    assert!(
+        st.list_queries
+            .iter()
+            .any(|q| q.contains("name = 'p1.bpack'")),
+        "L2-promoted entry must have complete_for_delete=false and run live files.list on delete; got {:?}",
+        st.list_queries
+    );
+    assert_eq!(
+        st.deleted_ids,
+        vec!["id-p1".to_string(), "id-p1-ext-dup".to_string()]
+    );
 }

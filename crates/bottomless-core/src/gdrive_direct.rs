@@ -54,6 +54,16 @@ pub const DEFAULT_GDRIVE_PATH_CACHE_CAPACITY: usize = 32_768;
 /// cache so file churn never evicts hot Volume directory IDs (`""`, `"packs"`, `"meta"`).
 const DEFAULT_GDRIVE_FOLDER_CACHE_CAPACITY: usize = 1_024;
 
+/// Minimum upper bound on persisted `is_folder = 0` file rows per scope in `local.db` (`CS-03`).
+const MIN_PERSISTED_FILE_ROWS: usize = 131_072;
+
+/// Amortized write interval before checking/pruning excess `is_folder = 0` rows in `local.db`.
+const PERSISTED_PRUNE_WRITE_INTERVAL: usize = 256;
+
+/// Upper bound on `changes.list` pages consumed during startup delta sync before falling back
+/// cleanly to a full scope wipe + 1-RTT `startPageToken` re-seed.
+const MAX_CHANGES_LIST_PAGES: usize = 32;
+
 /// Cooldown before retrying startup `changes.list` / `startPageToken` after a transient failure.
 const DELTA_SYNC_RETRY_COOLDOWN: Duration = Duration::from_secs(5);
 
@@ -249,111 +259,485 @@ fn subtree_bounds(dir: &str) -> (String, String) {
     (format!("{dir}/"), format!("{dir}0"))
 }
 
-struct PathCacheInner {
-    scope: String,
-    root_is_mydrive: bool,
-    file_capacity: usize,
-    folder_capacity: usize,
-    /// Bounded RAM LRU for file entries (`rel_path -> CachedFileEntry`).
-    files: LruCache<String, CachedFileEntry>,
-    /// Bounded RAM LRU for folder entries (`rel_path -> folder_id`), kept separate from files so
-    /// high-churn `.bpack`/`.bwal` lookups never evict core Volume folder IDs.
-    folders: LruCache<String, String>,
-    /// Optional dedicated `PRAGMA synchronous = NORMAL` SQLite connection to `local.db` for
-    /// rebuildable persistence across Volume reopens (never contends with `local_state`'s `FULL`).
-    local_db: Option<Connection>,
-    /// `true` once startup `changes.list` delta sync (or fresh `startPageToken` seed) has
-    /// succeeded. While `false`, persisted `local.db` rows are NEVER read or mutated so transient
-    /// startup errors cannot serve unverified stale Drive IDs.
-    db_synced: bool,
-    /// Persisted `changes.list` page token loaded from `local.db` on open, awaiting delta sync.
-    pending_page_token: Option<String>,
-    /// Timestamp of the last failed startup sync attempt (for transient retry cooldown).
-    last_sync_failure: Option<Instant>,
+struct PersistedSyncMeta {
+    page_token: Option<String>,
+    mydrive_root_id: Option<String>,
+    root_ancestors: Vec<(String, String)>,
 }
 
-impl PathCacheInner {
-    fn new(
-        scope: String,
-        root_is_mydrive: bool,
-        file_capacity: usize,
-        local_db_path: Option<PathBuf>,
-    ) -> Self {
-        let file_cap = file_capacity.max(1);
-        let folder_cap = DEFAULT_GDRIVE_FOLDER_CACHE_CAPACITY;
-        let mut folders = LruCache::new(NonZeroUsize::new(folder_cap).expect("folder_cap >= 1"));
-        if root_is_mydrive {
-            folders.put(String::new(), "root".to_string());
-        }
+#[derive(Default)]
+struct CooldownOverlay {
+    removed_paths: HashSet<String>,
+    removed_subtrees: HashSet<String>,
+    live_folders: HashMap<String, String>,
+    live_files: HashMap<String, SmallVec<[String; 1]>>,
+    root_ancestors: Vec<(String, String)>,
+}
 
-        let (local_db, pending_page_token) = match local_db_path {
-            Some(path) => match open_local_db_normal(&path) {
-                Ok(conn) => {
-                    let token: Option<String> = conn
-                        .query_row(
-                            "SELECT page_token FROM gdrive_change_state WHERE scope = ?1",
-                            params![&scope],
-                            |r| r.get::<_, String>(0),
-                        )
-                        .optional()
-                        .ok()
-                        .flatten()
-                        .filter(|t| !t.is_empty());
-                    if token.is_none() {
-                        // Without a saved change token we cannot delta-sync leftover rows; wipe them.
-                        let _ = conn.execute(
-                            "DELETE FROM gdrive_path_cache WHERE scope = ?1",
-                            params![&scope],
-                        );
+struct InvalidatedEntry {
+    rel_path: String,
+    file_ids: SmallVec<[String; 1]>,
+    is_folder: bool,
+}
+
+struct DeltaApplyOutcome {
+    wiped_scope: bool,
+    invalidated: Vec<InvalidatedEntry>,
+    preload_folders: Vec<(String, String)>,
+    preload_files: Vec<(String, SmallVec<[String; 1]>)>,
+    effective_root_ancestors: Vec<(String, String)>,
+}
+
+fn matches_mydrive_root(parent_id: &str, mydrive_root_id: Option<&str>) -> bool {
+    parent_id == "root" || mydrive_root_id.is_some_and(|id| id == parent_id)
+}
+
+fn delete_db_subtree(conn: &Connection, scope: &str, rel_dir: &str) -> Result<(), rusqlite::Error> {
+    if rel_dir.is_empty() {
+        conn.execute(
+            "DELETE FROM gdrive_path_cache WHERE scope = ?1",
+            params![scope],
+        )?;
+    } else {
+        let (lo, hi) = subtree_bounds(rel_dir);
+        conn.execute(
+            "DELETE FROM gdrive_path_cache
+             WHERE scope = ?1 AND (rel_path = ?2 OR (rel_path >= ?3 AND rel_path < ?4))",
+            params![scope, rel_dir, &lo, &hi],
+        )?;
+    }
+    Ok(())
+}
+
+fn change_invalidates_root_ancestors(
+    root_segments: &[String],
+    root_ancestors: &[(String, String)],
+    mydrive_root_id: Option<&str>,
+    change: &DriveChange,
+    file_id: &str,
+) -> bool {
+    if root_segments.is_empty() {
+        return false;
+    }
+    let alive_file = if !change.removed {
+        change.file.as_ref().filter(|f| !f.trashed)
+    } else {
+        None
+    };
+
+    for (depth, (seg_name, seg_id)) in root_ancestors.iter().enumerate() {
+        if file_id == seg_id {
+            let Some(file) = alive_file else {
+                return true;
+            };
+            if file.mime_type != FOLDER_MIME_TYPE || file.name != *seg_name {
+                return true;
+            }
+            let parent_matches = if depth == 0 {
+                file.parents
+                    .iter()
+                    .any(|p| matches_mydrive_root(p, mydrive_root_id))
+            } else {
+                let expected_parent = &root_ancestors[depth - 1].1;
+                file.parents.iter().any(|p| p == expected_parent)
+            };
+            if !parent_matches {
+                return true;
+            }
+        } else if let Some(file) = alive_file
+            && file.name == *seg_name
+        {
+            let parent_matches = if depth == 0 {
+                file.parents
+                    .iter()
+                    .any(|p| matches_mydrive_root(p, mydrive_root_id))
+            } else {
+                let expected_parent = &root_ancestors[depth - 1].1;
+                file.parents.iter().any(|p| p == expected_parent)
+            };
+            if parent_matches {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_single_change(
+    tx: &rusqlite::Transaction<'_>,
+    scope: &str,
+    root_segments: &[String],
+    root_ancestors_complete: bool,
+    root_is_mydrive: bool,
+    mydrive_root_id: Option<&str>,
+    change: &DriveChange,
+    file_id: &str,
+    invalidated: &mut Vec<InvalidatedEntry>,
+) -> Result<(), rusqlite::Error> {
+    let matched_rows: Vec<(String, bool)> = {
+        let mut stmt = tx.prepare_cached(
+            "SELECT rel_path, is_folder FROM gdrive_path_cache
+             WHERE scope = ?1 AND file_id = ?2",
+        )?;
+        stmt.query_map(params![scope, file_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0))
+        })?
+        .collect::<Result<Vec<_>, _>>()?
+    };
+
+    let alive_file = if !change.removed {
+        change.file.as_ref().filter(|f| !f.trashed)
+    } else {
+        None
+    };
+
+    match alive_file {
+        None => {
+            // Removed, trashed, or missing metadata: invalidate every matching entry
+            // (and entire subtree if it was a cached folder).
+            for (rel_path, is_folder) in matched_rows {
+                if is_folder {
+                    delete_db_subtree(tx, scope, &rel_path)?;
+                } else {
+                    tx.execute(
+                        "DELETE FROM gdrive_path_cache WHERE scope = ?1 AND rel_path = ?2",
+                        params![scope, &rel_path],
+                    )?;
+                }
+                let mut ids = SmallVec::new();
+                ids.push(file_id.to_string());
+                invalidated.push(InvalidatedEntry {
+                    rel_path,
+                    file_ids: ids,
+                    is_folder,
+                });
+            }
+        }
+        Some(file) => {
+            let is_folder = file.mime_type == FOLDER_MIME_TYPE;
+
+            // 1. Verify any cached path(s) currently pointing to `file_id`.
+            //    Keep entries whose kind, name, and parent still match (so own-session uploads
+            //    are retained on reopen), and invalidate renamed/moved/kind-changed entries.
+            for (rel_path, cached_is_folder) in matched_rows {
+                let still_matches = if cached_is_folder != is_folder {
+                    false
+                } else if rel_path.is_empty() {
+                    if root_is_mydrive {
+                        false
+                    } else if root_segments.len() == 1 {
+                        is_folder
+                            && root_segments[0] == file.name
+                            && file
+                                .parents
+                                .iter()
+                                .any(|p| matches_mydrive_root(p, mydrive_root_id))
+                    } else {
+                        // Multi-segment root: keep only when the full ancestor chain was already
+                        // validated by `change_invalidates_root_ancestors` (fail-closed otherwise).
+                        root_ancestors_complete
+                            && is_folder
+                            && root_segments
+                                .last()
+                                .is_some_and(|expected| expected == &file.name)
+                            && !file.parents.is_empty()
                     }
-                    (Some(conn), token)
+                } else {
+                    let (parent_rel, cached_name) = split_parent_name(&rel_path);
+                    if file.name != cached_name {
+                        false
+                    } else if parent_rel.is_empty() && root_is_mydrive {
+                        file.parents
+                            .iter()
+                            .any(|p| matches_mydrive_root(p, mydrive_root_id))
+                    } else {
+                        let expected_parent_id: Option<String> = tx
+                            .query_row(
+                                "SELECT file_id FROM gdrive_path_cache
+                                 WHERE scope = ?1 AND rel_path = ?2 AND is_folder = 1
+                                 LIMIT 1",
+                                params![scope, parent_rel],
+                                |r| r.get(0),
+                            )
+                            .optional()?;
+                        expected_parent_id.is_some_and(|pid| file.parents.iter().any(|p| p == &pid))
+                    }
+                };
+
+                if !still_matches {
+                    if cached_is_folder {
+                        delete_db_subtree(tx, scope, &rel_path)?;
+                    } else {
+                        tx.execute(
+                            "DELETE FROM gdrive_path_cache WHERE scope = ?1 AND rel_path = ?2",
+                            params![scope, &rel_path],
+                        )?;
+                    }
+                    let mut ids = SmallVec::new();
+                    ids.push(file_id.to_string());
+                    invalidated.push(InvalidatedEntry {
+                        rel_path,
+                        file_ids: ids,
+                        is_folder: cached_is_folder,
+                    });
                 }
-                Err(e) => {
-                    tracing::warn!(
-                        path = %path.display(),
-                        error = %e,
-                        "failed to open local.db for Google Drive path cache; falling back to RAM-only LRU"
-                    );
-                    (None, None)
+            }
+
+            // 2. Check for name collisions inside any cached parent folder (including My Drive
+            //    root when `root_is_mydrive`), invalidating colliding cached paths.
+            if !file.name.is_empty() {
+                for parent_id in &file.parents {
+                    let mut parent_rels: Vec<String> = {
+                        let mut stmt = tx.prepare_cached(
+                            "SELECT rel_path FROM gdrive_path_cache
+                             WHERE scope = ?1 AND file_id = ?2 AND is_folder = 1",
+                        )?;
+                        stmt.query_map(params![scope, parent_id], |r| r.get::<_, String>(0))?
+                            .collect::<Result<Vec<_>, _>>()?
+                    };
+                    if root_is_mydrive
+                        && matches_mydrive_root(parent_id, mydrive_root_id)
+                        && !parent_rels.iter().any(|p| p.is_empty())
+                    {
+                        parent_rels.push(String::new());
+                    }
+                    for parent_rel in parent_rels {
+                        let child_rel = if parent_rel.is_empty() {
+                            file.name.clone()
+                        } else {
+                            format!("{parent_rel}/{}", file.name)
+                        };
+                        if is_lease_path(&child_rel) {
+                            continue;
+                        }
+                        let existing: Vec<(String, bool)> = {
+                            let mut stmt = tx.prepare_cached(
+                                "SELECT file_id, is_folder FROM gdrive_path_cache
+                                 WHERE scope = ?1 AND rel_path = ?2",
+                            )?;
+                            stmt.query_map(params![scope, &child_rel], |r| {
+                                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0))
+                            })?
+                            .collect::<Result<Vec<_>, _>>()?
+                        };
+                        if existing.is_empty() {
+                            continue;
+                        }
+                        let exact_match = existing
+                            .iter()
+                            .any(|(eid, e_is_folder)| eid == file_id && *e_is_folder == is_folder);
+                        if !exact_match {
+                            let was_folder = existing.iter().any(|(_, e_is_folder)| *e_is_folder);
+                            if was_folder {
+                                delete_db_subtree(tx, scope, &child_rel)?;
+                            } else {
+                                tx.execute(
+                                    "DELETE FROM gdrive_path_cache
+                                     WHERE scope = ?1 AND rel_path = ?2",
+                                    params![scope, &child_rel],
+                                )?;
+                            }
+                            let existing_ids: SmallVec<[String; 1]> =
+                                existing.into_iter().map(|(id, _)| id).collect();
+                            invalidated.push(InvalidatedEntry {
+                                rel_path: child_rel,
+                                file_ids: existing_ids,
+                                is_folder: was_folder,
+                            });
+                        }
+                    }
                 }
-            },
-            None => (None, None),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn flush_cooldown_overlay_tx(
+    tx: &rusqlite::Transaction<'_>,
+    scope: &str,
+    overlay: &CooldownOverlay,
+    invalidated_file_ids: &HashSet<String>,
+    now: i64,
+) -> Result<(), rusqlite::Error> {
+    for rel_dir in &overlay.removed_subtrees {
+        delete_db_subtree(tx, scope, rel_dir)?;
+    }
+    for rel in &overlay.removed_paths {
+        tx.execute(
+            "DELETE FROM gdrive_path_cache WHERE scope = ?1 AND rel_path = ?2",
+            params![scope, rel],
+        )?;
+    }
+    for (rel, id) in &overlay.live_folders {
+        if is_lease_path(rel) || invalidated_file_ids.contains(id) {
+            continue;
+        }
+        tx.execute(
+            "DELETE FROM gdrive_path_cache WHERE scope = ?1 AND rel_path = ?2",
+            params![scope, rel],
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO gdrive_path_cache
+             (scope, rel_path, file_id, is_folder, updated_at_ns)
+             VALUES (?1, ?2, ?3, 1, ?4)",
+            params![scope, rel, id, now],
+        )?;
+    }
+    for (rel, ids) in &overlay.live_files {
+        if is_lease_path(rel) {
+            continue;
+        }
+        let valid_ids: SmallVec<[&str; 1]> = ids
+            .iter()
+            .map(String::as_str)
+            .filter(|id| !invalidated_file_ids.contains(*id))
+            .collect();
+        if valid_ids.is_empty() {
+            continue;
+        }
+        tx.execute(
+            "DELETE FROM gdrive_path_cache
+             WHERE scope = ?1 AND rel_path = ?2 AND is_folder = 1",
+            params![scope, rel],
+        )?;
+        let mut ins = tx.prepare_cached(
+            "INSERT OR REPLACE INTO gdrive_path_cache
+             (scope, rel_path, file_id, is_folder, updated_at_ns)
+             VALUES (?1, ?2, ?3, 0, ?4)",
+        )?;
+        for id in valid_ids {
+            ins.execute(params![scope, rel, id, now])?;
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::type_complexity)]
+fn load_preload_rows_tx(
+    tx: &rusqlite::Transaction<'_>,
+    scope: &str,
+    file_capacity: usize,
+    folder_capacity: usize,
+) -> Result<(Vec<(String, String)>, Vec<(String, SmallVec<[String; 1]>)>), rusqlite::Error> {
+    let mut preload_folders = Vec::new();
+    {
+        let mut stmt = tx.prepare_cached(
+            "SELECT rel_path, file_id FROM gdrive_path_cache
+             WHERE scope = ?1 AND is_folder = 1
+             ORDER BY updated_at_ns DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![scope, folder_capacity as i64], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (rel, id) = row?;
+            if !is_lease_path(&rel) && !id.is_empty() {
+                preload_folders.push((rel, id));
+            }
+        }
+    }
+
+    let mut preload_files: Vec<(String, SmallVec<[String; 1]>)> = Vec::new();
+    {
+        let mut stmt = tx.prepare_cached(
+            "SELECT rel_path, file_id FROM gdrive_path_cache
+             WHERE scope = ?1 AND is_folder = 0
+             ORDER BY updated_at_ns DESC",
+        )?;
+        let rows = stmt.query_map(params![scope], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let mut index_by_path: HashMap<String, usize> = HashMap::new();
+        for row in rows {
+            let (rel, id) = row?;
+            if is_lease_path(&rel) || id.is_empty() {
+                continue;
+            }
+            if let Some(&idx) = index_by_path.get(&rel) {
+                let ids = &mut preload_files[idx].1;
+                if !ids.iter().any(|existing| existing == &id) {
+                    ids.push(id);
+                }
+            } else if preload_files.len() < file_capacity {
+                let idx = preload_files.len();
+                let mut ids = SmallVec::new();
+                ids.push(id);
+                preload_files.push((rel.clone(), ids));
+                index_by_path.insert(rel, idx);
+            } else {
+                break;
+            }
+        }
+    }
+
+    Ok((preload_folders, preload_files))
+}
+
+/// Dedicated `PRAGMA synchronous = NORMAL` SQLite persistence layer for `gdrive_path_cache` and
+/// `gdrive_change_state`. Always accessed exclusively inside `tokio::task::spawn_blocking` and
+/// NEVER while holding [`RamPathCache`]'s mutex.
+struct LocalCacheDb {
+    conn: Connection,
+    scope: String,
+    max_persisted_file_rows: usize,
+    writes_since_prune: usize,
+}
+
+impl LocalCacheDb {
+    fn open(
+        path: &std::path::Path,
+        scope: String,
+        max_persisted_file_rows: usize,
+    ) -> Result<(Self, PersistedSyncMeta), crate::db::DbError> {
+        let conn = open_local_db_normal(path)?;
+        let row: Option<(String, String, String)> = conn
+            .query_row(
+                "SELECT page_token, mydrive_root_id, root_ancestors_json
+                 FROM gdrive_change_state
+                 WHERE scope = ?1",
+                params![&scope],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+
+        let (page_token, mydrive_root_id, root_ancestors) = match row {
+            Some((tok, root_id, anc_json)) if !tok.is_empty() => {
+                let root_id_opt = (!root_id.is_empty()).then_some(root_id);
+                let ancestors: Vec<(String, String)> =
+                    serde_json::from_str(&anc_json).unwrap_or_default();
+                (Some(tok), root_id_opt, ancestors)
+            }
+            _ => {
+                // Without a saved change token we cannot delta-sync leftover rows; wipe them
+                // cleanly or fall back to RAM-only if the wipe fails.
+                conn.execute(
+                    "DELETE FROM gdrive_path_cache WHERE scope = ?1",
+                    params![&scope],
+                )?;
+                (None, None, Vec::new())
+            }
         };
 
-        Self {
-            scope,
-            root_is_mydrive,
-            file_capacity: file_cap,
-            folder_capacity: folder_cap,
-            files: LruCache::new(NonZeroUsize::new(file_cap).expect("file_cap >= 1")),
-            folders,
-            local_db,
-            db_synced: false,
-            pending_page_token,
-            last_sync_failure: None,
-        }
+        Ok((
+            Self {
+                conn,
+                scope,
+                max_persisted_file_rows,
+                writes_since_prune: 0,
+            },
+            PersistedSyncMeta {
+                page_token,
+                mydrive_root_id,
+                root_ancestors,
+            },
+        ))
     }
 
-    fn reset_ram(&mut self) {
-        self.files.clear();
-        self.folders.clear();
-        if self.root_is_mydrive {
-            self.folders.put(String::new(), "root".to_string());
-        }
-    }
-
-    fn get_folder(&mut self, rel: &str) -> Option<String> {
-        if is_lease_path(rel) {
-            return None;
-        }
-        if let Some(id) = self.folders.get(rel) {
-            return Some(id.clone());
-        }
-        if !self.db_synced {
-            return None;
-        }
-        let db = self.local_db.as_ref()?;
-        let found: Option<String> = db
+    fn get_folder(&self, rel: &str) -> Result<Option<String>, rusqlite::Error> {
+        self.conn
             .query_row(
                 "SELECT file_id FROM gdrive_path_cache
                  WHERE scope = ?1 AND rel_path = ?2 AND is_folder = 1
@@ -362,131 +746,571 @@ impl PathCacheInner {
                 |r| r.get(0),
             )
             .optional()
-            .ok()
-            .flatten();
-        if let Some(id) = found {
-            self.folders.put(rel.to_string(), id.clone());
-            return Some(id);
-        }
-        None
     }
 
-    fn get_file(&mut self, rel: &str) -> Option<String> {
-        if is_lease_path(rel) {
-            return None;
-        }
-        if let Some(entry) = self.files.get(rel) {
-            return entry.ids.first().cloned();
-        }
-        if !self.db_synced {
-            return None;
-        }
-        let db = self.local_db.as_ref()?;
-        let Ok(mut stmt) = db.prepare_cached(
+    fn get_file(&self, rel: &str) -> Result<SmallVec<[String; 1]>, rusqlite::Error> {
+        let mut stmt = self.conn.prepare_cached(
             "SELECT file_id FROM gdrive_path_cache
              WHERE scope = ?1 AND rel_path = ?2 AND is_folder = 0",
-        ) else {
-            return None;
-        };
-        let Ok(rows) = stmt.query_map(params![&self.scope, rel], |r| r.get::<_, String>(0)) else {
-            return None;
-        };
+        )?;
+        let rows = stmt.query_map(params![&self.scope, rel], |r| r.get::<_, String>(0))?;
         let mut ids: SmallVec<[String; 1]> = SmallVec::new();
         for id in rows.flatten() {
             if !id.is_empty() && !ids.iter().any(|existing| existing == &id) {
                 ids.push(id);
             }
         }
-        if ids.is_empty() {
-            return None;
-        }
-        let first = ids[0].clone();
-        self.files.put(
-            rel.to_string(),
-            CachedFileEntry {
-                ids,
-                complete_for_delete: false,
-            },
-        );
-        Some(first)
+        Ok(ids)
     }
 
-    fn put_folder(&mut self, rel: String, id: String) {
-        if is_lease_path(&rel) {
-            return;
+    fn maybe_prune_file_rows(&mut self, force_check: bool) -> Result<(), rusqlite::Error> {
+        self.writes_since_prune = self.writes_since_prune.saturating_add(1);
+        if !force_check && self.writes_since_prune < PERSISTED_PRUNE_WRITE_INTERVAL {
+            return Ok(());
         }
-        self.files.pop(&rel);
-        self.folders.put(rel.clone(), id.clone());
-        if self.db_synced
-            && let Some(ref mut db) = self.local_db
+        self.writes_since_prune = 0;
+        let has_excess: bool = self.conn.query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM gdrive_path_cache
+                 WHERE scope = ?1 AND is_folder = 0
+                 ORDER BY updated_at_ns DESC
+                 LIMIT 1 OFFSET ?2
+             )",
+            params![&self.scope, self.max_persisted_file_rows as i64],
+            |r| r.get(0),
+        )?;
+        if has_excess {
+            self.conn.execute(
+                "DELETE FROM gdrive_path_cache
+                 WHERE scope = ?1 AND is_folder = 0
+                   AND (rel_path, file_id) IN (
+                       SELECT rel_path, file_id FROM gdrive_path_cache
+                       WHERE scope = ?1 AND is_folder = 0
+                       ORDER BY updated_at_ns DESC
+                       LIMIT -1 OFFSET ?2
+                   )",
+                params![&self.scope, self.max_persisted_file_rows as i64],
+            )?;
+        }
+        Ok(())
+    }
+
+    fn put_folder(
+        &mut self,
+        rel: &str,
+        id: &str,
+        root_ancestors: Option<&[(String, String)]>,
+    ) -> Result<(), rusqlite::Error> {
+        let now = now_unix_ns();
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "DELETE FROM gdrive_path_cache WHERE scope = ?1 AND rel_path = ?2",
+            params![&self.scope, rel],
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO gdrive_path_cache
+             (scope, rel_path, file_id, is_folder, updated_at_ns)
+             VALUES (?1, ?2, ?3, 1, ?4)",
+            params![&self.scope, rel, id, now],
+        )?;
+        if let Some(ancestors) = root_ancestors
+            && let Ok(anc_json) = serde_json::to_string(ancestors)
         {
-            let now = now_unix_ns();
-            let res: Result<(), rusqlite::Error> = (|| {
-                let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute(
+                "UPDATE gdrive_change_state
+                 SET root_ancestors_json = ?2, updated_at_ns = ?3
+                 WHERE scope = ?1",
+                params![&self.scope, &anc_json, now],
+            )?;
+        }
+        tx.commit()
+    }
+
+    fn append_file(&mut self, rel: &str, id: &str) -> Result<(), rusqlite::Error> {
+        let now = now_unix_ns();
+        {
+            let tx = self
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute(
+                "DELETE FROM gdrive_path_cache
+                 WHERE scope = ?1 AND rel_path = ?2 AND is_folder = 1",
+                params![&self.scope, rel],
+            )?;
+            tx.execute(
+                "INSERT OR REPLACE INTO gdrive_path_cache
+                 (scope, rel_path, file_id, is_folder, updated_at_ns)
+                 VALUES (?1, ?2, ?3, 0, ?4)",
+                params![&self.scope, rel, id, now],
+            )?;
+            tx.commit()?;
+        }
+        self.maybe_prune_file_rows(false)
+    }
+
+    fn merge_scanned_file_ids(
+        &mut self,
+        rel: &str,
+        scanned_ids: &[String],
+        scan_is_complete: bool,
+    ) -> Result<(), rusqlite::Error> {
+        let now = now_unix_ns();
+        {
+            let tx = self
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if scan_is_complete {
                 tx.execute(
                     "DELETE FROM gdrive_path_cache WHERE scope = ?1 AND rel_path = ?2",
-                    params![&self.scope, &rel],
+                    params![&self.scope, rel],
                 )?;
+            } else {
                 tx.execute(
-                    "INSERT OR REPLACE INTO gdrive_path_cache
-                     (scope, rel_path, file_id, is_folder, updated_at_ns)
-                     VALUES (?1, ?2, ?3, 1, ?4)",
-                    params![&self.scope, &rel, &id, now],
+                    "DELETE FROM gdrive_path_cache
+                     WHERE scope = ?1 AND rel_path = ?2 AND is_folder = 1",
+                    params![&self.scope, rel],
                 )?;
-                tx.commit()
-            })();
-            if let Err(e) = res {
-                tracing::warn!(error = %e, "failed to persist Drive folder ID in local.db");
             }
+            let mut ins = tx.prepare_cached(
+                "INSERT OR REPLACE INTO gdrive_path_cache
+                 (scope, rel_path, file_id, is_folder, updated_at_ns)
+                 VALUES (?1, ?2, ?3, 0, ?4)",
+            )?;
+            for id in scanned_ids {
+                ins.execute(params![&self.scope, rel, id, now])?;
+            }
+            drop(ins);
+            tx.commit()?;
         }
+        self.maybe_prune_file_rows(false)
+    }
+
+    fn apply_listed_batch(
+        &mut self,
+        listed_entries: &HashMap<String, ListedChild>,
+        scan_is_complete: bool,
+    ) -> Result<(), rusqlite::Error> {
+        let now = now_unix_ns();
+        let force_prune = listed_entries.len() >= 64;
+        {
+            let tx = self
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let mut del_all = tx.prepare_cached(
+                "DELETE FROM gdrive_path_cache WHERE scope = ?1 AND rel_path = ?2",
+            )?;
+            let mut del_folders = tx.prepare_cached(
+                "DELETE FROM gdrive_path_cache
+                 WHERE scope = ?1 AND rel_path = ?2 AND is_folder = 1",
+            )?;
+            let mut ins = tx.prepare_cached(
+                "INSERT OR REPLACE INTO gdrive_path_cache
+                 (scope, rel_path, file_id, is_folder, updated_at_ns)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for (child_rel, entry) in listed_entries {
+                if is_lease_path(child_rel) {
+                    continue;
+                }
+                match entry {
+                    ListedChild::Folder(id) => {
+                        del_all.execute(params![&self.scope, child_rel])?;
+                        ins.execute(params![&self.scope, child_rel, id, 1i64, now])?;
+                    }
+                    ListedChild::Files(ids) => {
+                        if scan_is_complete {
+                            del_all.execute(params![&self.scope, child_rel])?;
+                        } else {
+                            del_folders.execute(params![&self.scope, child_rel])?;
+                        }
+                        for id in ids {
+                            ins.execute(params![&self.scope, child_rel, id, 0i64, now])?;
+                        }
+                    }
+                    ListedChild::Ambiguous => {
+                        del_all.execute(params![&self.scope, child_rel])?;
+                    }
+                }
+            }
+            drop(del_all);
+            drop(del_folders);
+            drop(ins);
+            tx.commit()?;
+        }
+        self.maybe_prune_file_rows(force_prune)
+    }
+
+    fn remove_path(&mut self, rel: &str) -> Result<(), rusqlite::Error> {
+        self.conn.execute(
+            "DELETE FROM gdrive_path_cache WHERE scope = ?1 AND rel_path = ?2",
+            params![&self.scope, rel],
+        )?;
+        Ok(())
+    }
+
+    fn remove_subtree(&mut self, rel_dir: &str) -> Result<(), rusqlite::Error> {
+        delete_db_subtree(&self.conn, &self.scope, rel_dir)
+    }
+
+    fn remove_tombstones(
+        &mut self,
+        paths: &HashSet<String>,
+        subtrees: &HashSet<String>,
+    ) -> Result<(), rusqlite::Error> {
+        if paths.is_empty() && subtrees.is_empty() {
+            return Ok(());
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for rel_dir in subtrees {
+            delete_db_subtree(&tx, &self.scope, rel_dir)?;
+        }
+        for rel in paths {
+            tx.execute(
+                "DELETE FROM gdrive_path_cache WHERE scope = ?1 AND rel_path = ?2",
+                params![&self.scope, rel],
+            )?;
+        }
+        tx.commit()
+    }
+
+    fn clear_persisted_scope(&mut self) -> Result<(), rusqlite::Error> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "DELETE FROM gdrive_path_cache WHERE scope = ?1",
+            params![&self.scope],
+        )?;
+        tx.execute(
+            "DELETE FROM gdrive_change_state WHERE scope = ?1",
+            params![&self.scope],
+        )?;
+        tx.commit()
+    }
+
+    fn seed_fresh_token(
+        &mut self,
+        token: &str,
+        mydrive_root_id: Option<&str>,
+        overlay: &CooldownOverlay,
+    ) -> Result<(), rusqlite::Error> {
+        let now = now_unix_ns();
+        let anc_json =
+            serde_json::to_string(&overlay.root_ancestors).unwrap_or_else(|_| "[]".to_string());
+        {
+            let tx = self
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute(
+                "INSERT OR REPLACE INTO gdrive_change_state
+                 (scope, page_token, mydrive_root_id, root_ancestors_json, updated_at_ns)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    &self.scope,
+                    token,
+                    mydrive_root_id.unwrap_or(""),
+                    &anc_json,
+                    now
+                ],
+            )?;
+            let empty_inv = HashSet::new();
+            flush_cooldown_overlay_tx(&tx, &self.scope, overlay, &empty_inv, now)?;
+            tx.commit()?;
+        }
+        self.maybe_prune_file_rows(false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_changes_and_preload(
+        &mut self,
+        root_segments: &[String],
+        root_is_mydrive: bool,
+        mydrive_root_id: Option<&str>,
+        persisted_root_ancestors: &[(String, String)],
+        changes: &[DriveChange],
+        new_start_page_token: &str,
+        overlay: &CooldownOverlay,
+        file_capacity: usize,
+        folder_capacity: usize,
+    ) -> Result<DeltaApplyOutcome, rusqlite::Error> {
+        let now = now_unix_ns();
+        let mut wiped_scope = false;
+        let mut invalidated: Vec<InvalidatedEntry> = Vec::new();
+        let mut effective_root_ancestors = persisted_root_ancestors.to_vec();
+
+        let (preload_folders, preload_files) = {
+            let tx = self
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+            for change in changes {
+                let effective_id =
+                    change
+                        .file_id
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            change
+                                .file
+                                .as_ref()
+                                .map(|f| f.id.as_str())
+                                .filter(|s| !s.is_empty())
+                        });
+                let Some(file_id) = effective_id else {
+                    continue;
+                };
+
+                if !wiped_scope
+                    && change_invalidates_root_ancestors(
+                        root_segments,
+                        &effective_root_ancestors,
+                        mydrive_root_id,
+                        change,
+                        file_id,
+                    )
+                {
+                    delete_db_subtree(&tx, &self.scope, "")?;
+                    effective_root_ancestors.clear();
+                    wiped_scope = true;
+                    break;
+                }
+
+                let root_ancestors_complete = !root_segments.is_empty()
+                    && effective_root_ancestors.len() == root_segments.len();
+                apply_single_change(
+                    &tx,
+                    &self.scope,
+                    root_segments,
+                    root_ancestors_complete,
+                    root_is_mydrive,
+                    mydrive_root_id,
+                    change,
+                    file_id,
+                    &mut invalidated,
+                )?;
+            }
+
+            // Flush any own-session tombstones and live RAM entries written during `!db_synced`.
+            let invalidated_ids: HashSet<String> = invalidated
+                .iter()
+                .flat_map(|e| e.file_ids.iter().cloned())
+                .collect();
+            if !wiped_scope {
+                flush_cooldown_overlay_tx(&tx, &self.scope, overlay, &invalidated_ids, now)?;
+                if !overlay.root_ancestors.is_empty() {
+                    effective_root_ancestors = overlay.root_ancestors.clone();
+                }
+            }
+
+            // Defense in depth: remove any Lease paths if externally injected into `local.db`.
+            tx.execute(
+                "DELETE FROM gdrive_path_cache
+                 WHERE scope = ?1 AND (rel_path = 'meta/leases' OR rel_path LIKE 'meta/leases/%')",
+                params![&self.scope],
+            )?;
+
+            let anc_json = serde_json::to_string(&effective_root_ancestors)
+                .unwrap_or_else(|_| "[]".to_string());
+            tx.execute(
+                "INSERT OR REPLACE INTO gdrive_change_state
+                 (scope, page_token, mydrive_root_id, root_ancestors_json, updated_at_ns)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    &self.scope,
+                    new_start_page_token,
+                    mydrive_root_id.unwrap_or(""),
+                    &anc_json,
+                    now
+                ],
+            )?;
+
+            let preloaded = load_preload_rows_tx(&tx, &self.scope, file_capacity, folder_capacity)?;
+            tx.commit()?;
+            preloaded
+        };
+
+        let _ = self.maybe_prune_file_rows(true);
+
+        Ok(DeltaApplyOutcome {
+            wiped_scope,
+            invalidated,
+            preload_folders,
+            preload_files,
+            effective_root_ancestors,
+        })
+    }
+}
+
+/// Fast in-memory bounded RAM LRU cache (NEVER holds SQLite connection or blocks on disk I/O).
+struct RamPathCache {
+    root_is_mydrive: bool,
+    file_capacity: usize,
+    folder_capacity: usize,
+    /// Bounded RAM LRU for file entries (`rel_path -> CachedFileEntry`).
+    files: LruCache<String, CachedFileEntry>,
+    /// Bounded RAM LRU for folder entries (`rel_path -> folder_id`), kept separate from files so
+    /// high-churn `.bpack`/`.bwal` lookups never evict core Volume folder IDs.
+    folders: LruCache<String, String>,
+    /// Canonical opaque My Drive root folder ID (`GET /drive/v3/files/root?fields=id`).
+    mydrive_root_id: Option<String>,
+    /// Ordered `(segment_name, folder_id)` chain for all `root_segments`.
+    root_ancestors: Vec<(String, String)>,
+    /// `true` once startup `changes.list` delta sync (or fresh `startPageToken` seed) has
+    /// succeeded. While `false`, persisted `local.db` rows are NEVER read or mutated so transient
+    /// startup errors cannot serve unverified stale Drive IDs.
+    db_synced: bool,
+    /// Persisted `changes.list` page token loaded from `local.db` on open, awaiting delta sync.
+    pending_page_token: Option<String>,
+    /// Timestamp of the last failed startup sync attempt (for transient retry cooldown).
+    last_sync_failure: Option<Instant>,
+    /// Monotonic counter bumped on every RAM mutation/removal so concurrent L2 reads never
+    /// promote stale rows after a concurrent invalidation.
+    mutation_gen: u64,
+    /// Paths removed/written while `!db_synced` so startup sync does not resurrect deleted paths
+    /// or lose own-session live writes.
+    unsynced_removed_paths: HashSet<String>,
+    unsynced_removed_subtrees: HashSet<String>,
+    unsynced_live_folders: HashMap<String, String>,
+    unsynced_live_files: HashMap<String, SmallVec<[String; 1]>>,
+}
+
+impl RamPathCache {
+    fn new(root_is_mydrive: bool, file_capacity: usize, sync_meta: PersistedSyncMeta) -> Self {
+        let file_cap = file_capacity.max(1);
+        let folder_cap = DEFAULT_GDRIVE_FOLDER_CACHE_CAPACITY;
+        let mut folders = LruCache::new(NonZeroUsize::new(folder_cap).expect("folder_cap >= 1"));
+        if root_is_mydrive {
+            folders.put(String::new(), "root".to_string());
+        }
+        Self {
+            root_is_mydrive,
+            file_capacity: file_cap,
+            folder_capacity: folder_cap,
+            files: LruCache::new(NonZeroUsize::new(file_cap).expect("file_cap >= 1")),
+            folders,
+            mydrive_root_id: sync_meta.mydrive_root_id,
+            root_ancestors: sync_meta.root_ancestors,
+            db_synced: false,
+            pending_page_token: sync_meta.page_token,
+            last_sync_failure: None,
+            mutation_gen: 0,
+            unsynced_removed_paths: HashSet::new(),
+            unsynced_removed_subtrees: HashSet::new(),
+            unsynced_live_folders: HashMap::new(),
+            unsynced_live_files: HashMap::new(),
+        }
+    }
+
+    fn reset_ram(&mut self) {
+        self.mutation_gen = self.mutation_gen.wrapping_add(1);
+        self.files.clear();
+        self.folders.clear();
+        self.root_ancestors.clear();
+        if self.root_is_mydrive {
+            self.folders.put(String::new(), "root".to_string());
+        }
+    }
+
+    fn get_folder_l1(&mut self, rel: &str) -> (Option<String>, bool, u64) {
+        if is_lease_path(rel) {
+            return (None, false, self.mutation_gen);
+        }
+        if let Some(id) = self.folders.get(rel) {
+            return (Some(id.clone()), false, self.mutation_gen);
+        }
+        (None, self.db_synced, self.mutation_gen)
+    }
+
+    fn get_file_l1(&mut self, rel: &str) -> (Option<String>, bool, u64) {
+        if is_lease_path(rel) {
+            return (None, false, self.mutation_gen);
+        }
+        if let Some(entry) = self.files.get(rel) {
+            return (entry.ids.first().cloned(), false, self.mutation_gen);
+        }
+        (None, self.db_synced, self.mutation_gen)
+    }
+
+    fn promote_folder_from_l2(&mut self, rel: String, id: String, expected_gen: u64) {
+        if self.db_synced && self.mutation_gen == expected_gen && !is_lease_path(&rel) {
+            self.folders.put(rel, id);
+        }
+    }
+
+    fn promote_file_from_l2(&mut self, rel: String, ids: SmallVec<[String; 1]>, expected_gen: u64) {
+        if self.db_synced && self.mutation_gen == expected_gen && !is_lease_path(&rel) {
+            self.files.put(
+                rel,
+                CachedFileEntry {
+                    ids,
+                    complete_for_delete: false,
+                },
+            );
+        }
+    }
+
+    fn put_folder(
+        &mut self,
+        rel: String,
+        id: String,
+        root_ancestors: Option<Vec<(String, String)>>,
+    ) -> bool {
+        if is_lease_path(&rel) {
+            return false;
+        }
+        self.mutation_gen = self.mutation_gen.wrapping_add(1);
+        self.files.pop(&rel);
+        self.folders.put(rel.clone(), id.clone());
+        if let Some(ancestors) = root_ancestors {
+            self.root_ancestors = ancestors;
+        }
+        if !self.db_synced {
+            self.unsynced_removed_paths.remove(&rel);
+            self.unsynced_live_files.remove(&rel);
+            self.unsynced_live_folders.insert(rel, id);
+            return false;
+        }
+        true
     }
 
     fn downgrade_for_put(&mut self, rel: &str) {
+        self.mutation_gen = self.mutation_gen.wrapping_add(1);
         if let Some(entry) = self.files.peek_mut(rel) {
             entry.complete_for_delete = false;
         }
     }
 
-    fn append_file_from_put(&mut self, rel: String, id: String) {
+    fn append_file_from_put(&mut self, rel: String, id: String) -> bool {
         if is_lease_path(&rel) {
-            return;
+            return false;
         }
+        self.mutation_gen = self.mutation_gen.wrapping_add(1);
         self.folders.pop(&rel);
-        if let Some(entry) = self.files.get_mut(&rel) {
+        let merged_ids = if let Some(entry) = self.files.get_mut(&rel) {
             if !entry.ids.iter().any(|existing| existing == &id) {
                 entry.ids.push(id.clone());
             }
             // A `put_bytes()` cannot prove no earlier failed/retried upload left another
             // duplicate ID on Drive; require a full listing before skipping `files.list`.
             entry.complete_for_delete = false;
+            entry.ids.clone()
         } else {
-            self.files
-                .put(rel.clone(), CachedFileEntry::from_put(id.clone()));
+            let entry = CachedFileEntry::from_put(id.clone());
+            let ids = entry.ids.clone();
+            self.files.put(rel.clone(), entry);
+            ids
+        };
+        if !self.db_synced {
+            self.unsynced_removed_paths.remove(&rel);
+            self.unsynced_live_folders.remove(&rel);
+            self.unsynced_live_files.insert(rel, merged_ids);
+            return false;
         }
-
-        if self.db_synced
-            && let Some(ref mut db) = self.local_db
-        {
-            let now = now_unix_ns();
-            let res: Result<(), rusqlite::Error> = (|| {
-                let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                tx.execute(
-                    "DELETE FROM gdrive_path_cache
-                     WHERE scope = ?1 AND rel_path = ?2 AND is_folder = 1",
-                    params![&self.scope, &rel],
-                )?;
-                tx.execute(
-                    "INSERT OR REPLACE INTO gdrive_path_cache
-                     (scope, rel_path, file_id, is_folder, updated_at_ns)
-                     VALUES (?1, ?2, ?3, 0, ?4)",
-                    params![&self.scope, &rel, &id, now],
-                )?;
-                tx.commit()
-            })();
-            if let Err(e) = res {
-                tracing::warn!(error = %e, "failed to persist Drive file ID in local.db");
-            }
-        }
+        true
     }
 
     fn merge_scanned_file_ids_ram(
@@ -494,9 +1318,11 @@ impl PathCacheInner {
         rel: &str,
         scanned_ids: SmallVec<[String; 1]>,
         scan_is_complete: bool,
-    ) {
+    ) -> SmallVec<[String; 1]> {
+        self.mutation_gen = self.mutation_gen.wrapping_add(1);
         self.folders.pop(rel);
         if scan_is_complete {
+            let ids = scanned_ids.clone();
             self.files.put(
                 rel.to_string(),
                 CachedFileEntry {
@@ -504,7 +1330,7 @@ impl PathCacheInner {
                     complete_for_delete: true,
                 },
             );
-            return;
+            return ids;
         }
         // Overlapping `put_bytes()` may have appended newer ID(s): union scanned IDs with any
         // existing cached file IDs and force `complete_for_delete = false` so `delete()` runs a
@@ -516,7 +1342,9 @@ impl PathCacheInner {
                 }
             }
             entry.complete_for_delete = false;
+            entry.ids.clone()
         } else {
+            let ids = scanned_ids.clone();
             self.files.put(
                 rel.to_string(),
                 CachedFileEntry {
@@ -524,6 +1352,7 @@ impl PathCacheInner {
                     complete_for_delete: false,
                 },
             );
+            ids
         }
     }
 
@@ -532,146 +1361,83 @@ impl PathCacheInner {
         rel: String,
         scanned_ids: SmallVec<[String; 1]>,
         scan_is_complete: bool,
-    ) {
+    ) -> bool {
         if is_lease_path(&rel) {
-            return;
+            return false;
         }
-        self.merge_scanned_file_ids_ram(&rel, scanned_ids.clone(), scan_is_complete);
-        if self.db_synced
-            && let Some(ref mut db) = self.local_db
-        {
-            let now = now_unix_ns();
-            let res: Result<(), rusqlite::Error> = (|| {
-                let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                if scan_is_complete {
-                    tx.execute(
-                        "DELETE FROM gdrive_path_cache WHERE scope = ?1 AND rel_path = ?2",
-                        params![&self.scope, &rel],
-                    )?;
-                } else {
-                    tx.execute(
-                        "DELETE FROM gdrive_path_cache
-                         WHERE scope = ?1 AND rel_path = ?2 AND is_folder = 1",
-                        params![&self.scope, &rel],
-                    )?;
-                }
-                let mut ins = tx.prepare_cached(
-                    "INSERT OR REPLACE INTO gdrive_path_cache
-                     (scope, rel_path, file_id, is_folder, updated_at_ns)
-                     VALUES (?1, ?2, ?3, 0, ?4)",
-                )?;
-                for id in &scanned_ids {
-                    ins.execute(params![&self.scope, &rel, id, now])?;
-                }
-                drop(ins);
-                tx.commit()
-            })();
-            if let Err(e) = res {
-                tracing::warn!(error = %e, "failed to persist scanned Drive file IDs in local.db");
-            }
+        let merged = self.merge_scanned_file_ids_ram(&rel, scanned_ids, scan_is_complete);
+        if !self.db_synced {
+            self.unsynced_removed_paths.remove(&rel);
+            self.unsynced_live_folders.remove(&rel);
+            self.unsynced_live_files.insert(rel, merged);
+            return false;
         }
+        true
     }
 
     fn apply_listed_batch(
         &mut self,
-        listed_entries: HashMap<String, ListedChild>,
+        listed_entries: &HashMap<String, ListedChild>,
         scan_is_complete: bool,
-    ) {
+    ) -> bool {
         if listed_entries.is_empty() {
-            return;
+            return false;
         }
-        for (child_rel, entry) in &listed_entries {
+        for (child_rel, entry) in listed_entries {
             if is_lease_path(child_rel) {
                 continue;
             }
             match entry {
                 ListedChild::Folder(id) => {
+                    self.mutation_gen = self.mutation_gen.wrapping_add(1);
                     self.files.pop(child_rel);
                     self.folders.put(child_rel.clone(), id.clone());
+                    if !self.db_synced {
+                        self.unsynced_removed_paths.remove(child_rel);
+                        self.unsynced_live_files.remove(child_rel);
+                        self.unsynced_live_folders
+                            .insert(child_rel.clone(), id.clone());
+                    }
                 }
                 ListedChild::Files(ids) => {
-                    self.merge_scanned_file_ids_ram(child_rel, ids.clone(), scan_is_complete);
+                    let merged =
+                        self.merge_scanned_file_ids_ram(child_rel, ids.clone(), scan_is_complete);
+                    if !self.db_synced {
+                        self.unsynced_removed_paths.remove(child_rel);
+                        self.unsynced_live_folders.remove(child_rel);
+                        self.unsynced_live_files.insert(child_rel.clone(), merged);
+                    }
                 }
                 ListedChild::Ambiguous => {
+                    self.mutation_gen = self.mutation_gen.wrapping_add(1);
                     self.files.pop(child_rel);
                     self.folders.pop(child_rel);
+                    if !self.db_synced {
+                        self.unsynced_live_files.remove(child_rel);
+                        self.unsynced_live_folders.remove(child_rel);
+                        self.unsynced_removed_paths.insert(child_rel.clone());
+                    }
                 }
             }
         }
-
-        if self.db_synced
-            && let Some(ref mut db) = self.local_db
-        {
-            let now = now_unix_ns();
-            let res: Result<(), rusqlite::Error> = (|| {
-                let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                let mut del_all = tx.prepare_cached(
-                    "DELETE FROM gdrive_path_cache WHERE scope = ?1 AND rel_path = ?2",
-                )?;
-                let mut del_folders = tx.prepare_cached(
-                    "DELETE FROM gdrive_path_cache
-                     WHERE scope = ?1 AND rel_path = ?2 AND is_folder = 1",
-                )?;
-                let mut ins = tx.prepare_cached(
-                    "INSERT OR REPLACE INTO gdrive_path_cache
-                     (scope, rel_path, file_id, is_folder, updated_at_ns)
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
-                )?;
-                for (child_rel, entry) in &listed_entries {
-                    if is_lease_path(child_rel) {
-                        continue;
-                    }
-                    match entry {
-                        ListedChild::Folder(id) => {
-                            del_all.execute(params![&self.scope, child_rel])?;
-                            ins.execute(params![&self.scope, child_rel, id, 1i64, now])?;
-                        }
-                        ListedChild::Files(ids) => {
-                            if scan_is_complete {
-                                del_all.execute(params![&self.scope, child_rel])?;
-                            } else {
-                                del_folders.execute(params![&self.scope, child_rel])?;
-                            }
-                            for id in ids {
-                                ins.execute(params![&self.scope, child_rel, id, 0i64, now])?;
-                            }
-                        }
-                        ListedChild::Ambiguous => {
-                            del_all.execute(params![&self.scope, child_rel])?;
-                        }
-                    }
-                }
-                drop(del_all);
-                drop(del_folders);
-                drop(ins);
-                tx.commit()
-            })();
-            if let Err(e) = res {
-                tracing::warn!(error = %e, "failed to persist listed Drive entries in local.db");
-            }
-        }
+        self.db_synced
     }
 
-    fn remove_path(&mut self, rel: &str) -> Option<CachedFileEntry> {
+    fn remove_path(&mut self, rel: &str) -> (Option<CachedFileEntry>, bool) {
+        self.mutation_gen = self.mutation_gen.wrapping_add(1);
         self.folders.pop(rel);
         let removed_file = self.files.pop(rel);
-        if self.db_synced
-            && let Some(ref db) = self.local_db
-            && let Err(e) = db.execute(
-                "DELETE FROM gdrive_path_cache WHERE scope = ?1 AND rel_path = ?2",
-                params![&self.scope, rel],
-            )
-        {
-            tracing::warn!(
-                error = %e,
-                "failed to invalidate Drive path in local.db; disabling local.db cache reads"
-            );
-            self.db_synced = false;
+        if !self.db_synced {
+            self.unsynced_live_files.remove(rel);
+            self.unsynced_live_folders.remove(rel);
+            self.unsynced_removed_paths.insert(rel.to_string());
+            return (removed_file, false);
         }
-        removed_file
+        (removed_file, true)
     }
 
     fn remove_subtree_ram(&mut self, rel_dir: &str) {
+        self.mutation_gen = self.mutation_gen.wrapping_add(1);
         if rel_dir.is_empty() {
             self.reset_ram();
             return;
@@ -696,381 +1462,81 @@ impl PathCacheInner {
         }
     }
 
-    fn remove_subtree(&mut self, rel_dir: &str) {
+    fn remove_subtree(&mut self, rel_dir: &str) -> bool {
         self.remove_subtree_ram(rel_dir);
-        if self.db_synced
-            && let Some(ref db) = self.local_db
-        {
-            let res = if rel_dir.is_empty() {
-                db.execute(
-                    "DELETE FROM gdrive_path_cache WHERE scope = ?1",
-                    params![&self.scope],
-                )
-            } else {
-                let (lo, hi) = subtree_bounds(rel_dir);
-                db.execute(
-                    "DELETE FROM gdrive_path_cache
-                     WHERE scope = ?1 AND (rel_path = ?2 OR (rel_path >= ?3 AND rel_path < ?4))",
-                    params![&self.scope, rel_dir, &lo, &hi],
-                )
-            };
-            if let Err(e) = res {
-                tracing::warn!(
-                    error = %e,
-                    "failed to invalidate Drive subtree in local.db; disabling local.db cache reads"
-                );
-                self.db_synced = false;
-            }
-        }
-    }
-
-    fn clear_persisted_scope_and_ram(&mut self) {
-        self.reset_ram();
-        self.pending_page_token = None;
-        self.db_synced = false;
-        if let Some(ref mut db) = self.local_db {
-            let res: Result<(), rusqlite::Error> = (|| {
-                let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                tx.execute(
-                    "DELETE FROM gdrive_path_cache WHERE scope = ?1",
-                    params![&self.scope],
-                )?;
-                tx.execute(
-                    "DELETE FROM gdrive_change_state WHERE scope = ?1",
-                    params![&self.scope],
-                )?;
-                tx.commit()
-            })();
-            if let Err(e) = res {
-                tracing::warn!(error = %e, "failed to clear expired Drive cache scope in local.db");
-            }
-        }
-    }
-
-    fn seed_fresh_token(&mut self, token: &str) -> bool {
-        let Some(ref db) = self.local_db else {
+        if !self.db_synced {
+            self.unsynced_live_files
+                .retain(|k, _| !is_path_in_subtree(k, rel_dir));
+            self.unsynced_live_folders
+                .retain(|k, _| !is_path_in_subtree(k, rel_dir));
+            self.unsynced_removed_subtrees.insert(rel_dir.to_string());
             return false;
-        };
-        let now = now_unix_ns();
-        match db.execute(
-            "INSERT OR REPLACE INTO gdrive_change_state (scope, page_token, updated_at_ns)
-             VALUES (?1, ?2, ?3)",
-            params![&self.scope, token, now],
-        ) {
-            Ok(_) => {
-                self.pending_page_token = None;
-                self.db_synced = true;
-                self.last_sync_failure = None;
-                true
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "failed to persist Drive startPageToken in local.db");
-                false
-            }
+        }
+        true
+    }
+
+    fn take_cooldown_overlay(&mut self) -> CooldownOverlay {
+        CooldownOverlay {
+            removed_paths: std::mem::take(&mut self.unsynced_removed_paths),
+            removed_subtrees: std::mem::take(&mut self.unsynced_removed_subtrees),
+            live_folders: std::mem::take(&mut self.unsynced_live_folders),
+            live_files: std::mem::take(&mut self.unsynced_live_files),
+            root_ancestors: self.root_ancestors.clone(),
         }
     }
 
-    fn delete_db_subtree(
-        tx: &rusqlite::Transaction<'_>,
-        scope: &str,
-        rel_dir: &str,
-    ) -> Result<(), rusqlite::Error> {
-        if rel_dir.is_empty() {
-            tx.execute(
-                "DELETE FROM gdrive_path_cache WHERE scope = ?1",
-                params![scope],
-            )?;
+    fn is_removed_during_sync(&self, rel: &str) -> bool {
+        self.unsynced_removed_paths.contains(rel)
+            || self
+                .unsynced_removed_subtrees
+                .iter()
+                .any(|dir| is_path_in_subtree(rel, dir))
+    }
+
+    fn finish_delta_sync(&mut self, outcome: DeltaApplyOutcome, mydrive_root_id: Option<String>) {
+        self.mutation_gen = self.mutation_gen.wrapping_add(1);
+        if let Some(id) = mydrive_root_id {
+            self.mydrive_root_id = Some(id);
+        }
+
+        if outcome.wiped_scope {
+            self.reset_ram();
         } else {
-            let (lo, hi) = subtree_bounds(rel_dir);
-            tx.execute(
-                "DELETE FROM gdrive_path_cache
-                 WHERE scope = ?1 AND (rel_path = ?2 OR (rel_path >= ?3 AND rel_path < ?4))",
-                params![scope, rel_dir, &lo, &hi],
-            )?;
-        }
-        Ok(())
-    }
-
-    fn apply_changes_and_preload(
-        &mut self,
-        root_segments: &[String],
-        changes: &[DriveChange],
-        new_start_page_token: &str,
-    ) -> Result<(), rusqlite::Error> {
-        let Some(ref mut db) = self.local_db else {
-            return Ok(());
-        };
-        let scope = self.scope.clone();
-        let root_is_mydrive = self.root_is_mydrive;
-        let file_capacity = self.file_capacity;
-        let folder_capacity = self.folder_capacity;
-        let now = now_unix_ns();
-
-        let mut invalidated_paths: Vec<(String, bool)> = Vec::new();
-        let mut preload_folders: Vec<(String, String)> = Vec::new();
-        let mut preload_files: Vec<(String, SmallVec<[String; 1]>)> = Vec::new();
-
-        {
-            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-
-            for change in changes {
-                let effective_id =
-                    change
-                        .file_id
-                        .as_deref()
-                        .filter(|s| !s.is_empty())
-                        .or_else(|| {
-                            change
-                                .file
-                                .as_ref()
-                                .map(|f| f.id.as_str())
-                                .filter(|s| !s.is_empty())
-                        });
-                let Some(file_id) = effective_id else {
-                    continue;
-                };
-
-                let matched_rows: Vec<(String, bool)> = {
-                    let mut stmt = tx.prepare_cached(
-                        "SELECT rel_path, is_folder FROM gdrive_path_cache
-                         WHERE scope = ?1 AND file_id = ?2",
-                    )?;
-                    stmt.query_map(params![&scope, file_id], |r| {
-                        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0))
-                    })?
-                    .collect::<Result<Vec<_>, _>>()?
-                };
-
-                let alive_file = if !change.removed {
-                    change.file.as_ref().filter(|f| !f.trashed)
+            // Only pop RAM entries whose `file_id` actually matches the invalidated ID (so a
+            // fresh own-session replacement uploaded during cooldown is not mistakenly evicted).
+            for inv in outcome.invalidated {
+                if inv.is_folder {
+                    let should_remove = self.folders.peek(&inv.rel_path).is_some_and(|cur_id| {
+                        inv.file_ids.is_empty() || inv.file_ids.iter().any(|id| id == cur_id)
+                    });
+                    if should_remove {
+                        self.remove_subtree_ram(&inv.rel_path);
+                    }
                 } else {
-                    None
-                };
-
-                match alive_file {
-                    None => {
-                        // Removed, trashed, or missing metadata: invalidate every matching entry
-                        // (and entire subtree if it was a cached folder).
-                        for (rel_path, is_folder) in matched_rows {
-                            if is_folder {
-                                Self::delete_db_subtree(&tx, &scope, &rel_path)?;
-                            } else {
-                                tx.execute(
-                                    "DELETE FROM gdrive_path_cache
-                                     WHERE scope = ?1 AND rel_path = ?2",
-                                    params![&scope, &rel_path],
-                                )?;
-                            }
-                            invalidated_paths.push((rel_path, is_folder));
-                        }
-                    }
-                    Some(file) => {
-                        let is_folder = file.mime_type == FOLDER_MIME_TYPE;
-
-                        // 1. Verify any cached path(s) currently pointing to `file_id`.
-                        //    Keep entries whose kind, name, and parent still match (so our own
-                        //    uploads from the previous session are NOT needlessly wiped on reopen),
-                        //    and invalidate anything renamed, moved, or changed in kind.
-                        for (rel_path, cached_is_folder) in matched_rows {
-                            let still_matches = if cached_is_folder != is_folder {
-                                false
-                            } else if rel_path.is_empty() {
-                                is_folder
-                                    && !root_is_mydrive
-                                    && root_segments
-                                        .last()
-                                        .is_some_and(|expected| expected == &file.name)
-                                    && !file.parents.is_empty()
-                            } else {
-                                let (parent_rel, cached_name) = split_parent_name(&rel_path);
-                                if file.name != cached_name {
-                                    false
-                                } else {
-                                    let expected_parent_id: Option<String> = if parent_rel
-                                        .is_empty()
-                                        && root_is_mydrive
-                                    {
-                                        Some("root".to_string())
-                                    } else {
-                                        tx.query_row(
-                                                "SELECT file_id FROM gdrive_path_cache
-                                                 WHERE scope = ?1 AND rel_path = ?2 AND is_folder = 1
-                                                 LIMIT 1",
-                                                params![&scope, parent_rel],
-                                                |r| r.get(0),
-                                            )
-                                            .optional()?
-                                    };
-                                    expected_parent_id
-                                        .is_some_and(|pid| file.parents.iter().any(|p| p == &pid))
-                                }
-                            };
-
-                            if !still_matches {
-                                if cached_is_folder {
-                                    Self::delete_db_subtree(&tx, &scope, &rel_path)?;
-                                } else {
-                                    tx.execute(
-                                        "DELETE FROM gdrive_path_cache
-                                         WHERE scope = ?1 AND rel_path = ?2",
-                                        params![&scope, &rel_path],
-                                    )?;
-                                }
-                                invalidated_paths.push((rel_path, cached_is_folder));
-                            }
-                        }
-
-                        // 2. Check for name collisions inside any cached parent folder (e.g. a
-                        //    replacement or duplicate file/folder created with a new `fileId`).
-                        if !file.name.is_empty() {
-                            for parent_id in &file.parents {
-                                let mut parent_rels: Vec<String> = {
-                                    let mut stmt = tx.prepare_cached(
-                                        "SELECT rel_path FROM gdrive_path_cache
-                                         WHERE scope = ?1 AND file_id = ?2 AND is_folder = 1",
-                                    )?;
-                                    stmt.query_map(params![&scope, parent_id], |r| {
-                                        r.get::<_, String>(0)
-                                    })?
-                                    .collect::<Result<Vec<_>, _>>()?
-                                };
-                                if root_is_mydrive
-                                    && parent_id == "root"
-                                    && !parent_rels.iter().any(|p| p.is_empty())
-                                {
-                                    parent_rels.push(String::new());
-                                }
-                                for parent_rel in parent_rels {
-                                    let child_rel = if parent_rel.is_empty() {
-                                        file.name.clone()
-                                    } else {
-                                        format!("{parent_rel}/{}", file.name)
-                                    };
-                                    if is_lease_path(&child_rel) {
-                                        continue;
-                                    }
-                                    let existing: Vec<(String, bool)> = {
-                                        let mut stmt = tx.prepare_cached(
-                                            "SELECT file_id, is_folder FROM gdrive_path_cache
-                                             WHERE scope = ?1 AND rel_path = ?2",
-                                        )?;
-                                        stmt.query_map(params![&scope, &child_rel], |r| {
-                                            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0))
-                                        })?
-                                        .collect::<Result<Vec<_>, _>>()?
-                                    };
-                                    if existing.is_empty() {
-                                        continue;
-                                    }
-                                    let exact_match = existing.iter().any(|(eid, e_is_folder)| {
-                                        eid == file_id && *e_is_folder == is_folder
-                                    });
-                                    if !exact_match {
-                                        let was_folder =
-                                            existing.iter().any(|(_, e_is_folder)| *e_is_folder);
-                                        if was_folder {
-                                            Self::delete_db_subtree(&tx, &scope, &child_rel)?;
-                                        } else {
-                                            tx.execute(
-                                                "DELETE FROM gdrive_path_cache
-                                                 WHERE scope = ?1 AND rel_path = ?2",
-                                                params![&scope, &child_rel],
-                                            )?;
-                                        }
-                                        invalidated_paths.push((child_rel, was_folder));
-                                    }
-                                }
-                            }
-                        }
+                    let should_remove = self.files.peek(&inv.rel_path).is_some_and(|entry| {
+                        inv.file_ids.is_empty()
+                            || entry
+                                .ids
+                                .iter()
+                                .any(|cur_id| inv.file_ids.iter().any(|id| id == cur_id))
+                    });
+                    if should_remove {
+                        self.files.pop(&inv.rel_path);
                     }
                 }
             }
-
-            // Defense in depth: remove any Lease paths if externally injected into `local.db`.
-            tx.execute(
-                "DELETE FROM gdrive_path_cache
-                 WHERE scope = ?1 AND (rel_path = 'meta/leases' OR rel_path LIKE 'meta/leases/%')",
-                params![&scope],
-            )?;
-
-            tx.execute(
-                "INSERT OR REPLACE INTO gdrive_change_state (scope, page_token, updated_at_ns)
-                 VALUES (?1, ?2, ?3)",
-                params![&scope, new_start_page_token, now],
-            )?;
-
-            // Preload bounded folders and hottest files ordered by recency.
-            {
-                let mut stmt = tx.prepare_cached(
-                    "SELECT rel_path, file_id FROM gdrive_path_cache
-                     WHERE scope = ?1 AND is_folder = 1
-                     ORDER BY updated_at_ns DESC
-                     LIMIT ?2",
-                )?;
-                let rows = stmt.query_map(params![&scope, folder_capacity as i64], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                })?;
-                for row in rows {
-                    let (rel, id) = row?;
-                    if !is_lease_path(&rel) && !id.is_empty() {
-                        preload_folders.push((rel, id));
-                    }
-                }
-            }
-
-            {
-                let mut stmt = tx.prepare_cached(
-                    "SELECT rel_path, file_id FROM gdrive_path_cache
-                     WHERE scope = ?1 AND is_folder = 0
-                     ORDER BY updated_at_ns DESC",
-                )?;
-                let rows = stmt.query_map(params![&scope], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                })?;
-                let mut index_by_path: HashMap<String, usize> = HashMap::new();
-                for row in rows {
-                    let (rel, id) = row?;
-                    if is_lease_path(&rel) || id.is_empty() {
-                        continue;
-                    }
-                    if let Some(&idx) = index_by_path.get(&rel) {
-                        let ids = &mut preload_files[idx].1;
-                        if !ids.iter().any(|existing| existing == &id) {
-                            ids.push(id);
-                        }
-                    } else if preload_files.len() < file_capacity {
-                        let idx = preload_files.len();
-                        let mut ids = SmallVec::new();
-                        ids.push(id);
-                        preload_files.push((rel.clone(), ids));
-                        index_by_path.insert(rel, idx);
-                    } else {
-                        break;
-                    }
-                }
-            }
-
-            tx.commit()?;
+            self.root_ancestors = outcome.effective_root_ancestors;
         }
 
-        // Apply invalidations to any pre-existing RAM entries (e.g. after transient cooldown).
-        for (rel_path, is_folder) in invalidated_paths {
-            if is_folder {
-                self.remove_subtree_ram(&rel_path);
-            } else {
-                self.files.pop(&rel_path);
-                self.folders.pop(&rel_path);
-            }
-        }
-
-        // Insert oldest-first so the most recently updated rows land at the MRU head.
-        for (rel, id) in preload_folders.into_iter().rev() {
-            if !self.folders.contains(&rel) {
+        // Insert oldest-first so the most recently updated rows land at the MRU head, never
+        // resurrecting paths deleted concurrently while `spawn_blocking` was running.
+        for (rel, id) in outcome.preload_folders.into_iter().rev() {
+            if !self.folders.contains(&rel) && !self.is_removed_during_sync(&rel) {
                 self.folders.put(rel, id);
             }
         }
-        for (rel, ids) in preload_files.into_iter().rev() {
-            if !self.files.contains(&rel) {
+        for (rel, ids) in outcome.preload_files.into_iter().rev() {
+            if !self.files.contains(&rel) && !self.is_removed_during_sync(&rel) {
                 self.files.put(
                     rel,
                     CachedFileEntry {
@@ -1084,7 +1550,6 @@ impl PathCacheInner {
         self.pending_page_token = None;
         self.db_synced = true;
         self.last_sync_failure = None;
-        Ok(())
     }
 }
 
@@ -1120,10 +1585,13 @@ pub(crate) struct DirectGdriveClient {
     transport: HttpTransporter,
     limiter_config: PriorityLimiterConfig,
     token: AsyncMutex<Option<(String, Instant)>>,
-    /// Bounded RAM LRU + optional `local.db` (`synchronous = NORMAL`) relative-path -> Google Drive
-    /// file/folder ID(s) cache, preserving duplicate file IDs (`SmallVec<[String; 1]>`).
+    /// Bounded RAM LRU relative-path -> Google Drive file/folder ID(s) cache, preserving
+    /// duplicate file IDs (`SmallVec<[String; 1]>`). Never holds SQLite I/O locks.
     /// `meta/leases` and `meta/leases/*` are strictly excluded (`ADR-0001`/`0007`).
-    path_cache: Mutex<PathCacheInner>,
+    path_cache: Mutex<RamPathCache>,
+    /// Optional dedicated `PRAGMA synchronous = NORMAL` SQLite persistence handle for `local.db`,
+    /// always executed inside `tokio::task::spawn_blocking` off Tokio async worker threads.
+    local_db: Option<Arc<Mutex<LocalCacheDb>>>,
     /// Fast-path atomic flag set once startup `changes.list` delta sync (or `startPageToken`
     /// seeding) has completed (or immediately `true` when `local_db_path` is `None`).
     delta_synced: AtomicBool,
@@ -1311,13 +1779,41 @@ impl DirectGdriveClient {
         let capacity = path_cache_capacity
             .unwrap_or(DEFAULT_GDRIVE_PATH_CACHE_CAPACITY)
             .max(1);
-        let cache_inner = PathCacheInner::new(
-            root_display.clone(),
-            root_segments.is_empty(),
-            capacity,
-            local_db_path,
-        );
-        let delta_synced = cache_inner.local_db.is_none();
+        let max_persisted_file_rows = capacity.saturating_mul(4).max(MIN_PERSISTED_FILE_ROWS);
+
+        let (local_db, sync_meta) = match local_db_path {
+            Some(path) => {
+                match LocalCacheDb::open(&path, root_display.clone(), max_persisted_file_rows) {
+                    Ok((db, meta)) => (Some(Arc::new(Mutex::new(db))), meta),
+                    Err(e) => {
+                        tracing::warn!(
+                            path = %path.display(),
+                            error = %e,
+                            "failed to open local.db for Google Drive path cache; falling back to RAM-only LRU"
+                        );
+                        (
+                            None,
+                            PersistedSyncMeta {
+                                page_token: None,
+                                mydrive_root_id: None,
+                                root_ancestors: Vec::new(),
+                            },
+                        )
+                    }
+                }
+            }
+            None => (
+                None,
+                PersistedSyncMeta {
+                    page_token: None,
+                    mydrive_root_id: None,
+                    root_ancestors: Vec::new(),
+                },
+            ),
+        };
+
+        let delta_synced = local_db.is_none();
+        let ram_cache = RamPathCache::new(root_segments.is_empty(), capacity, sync_meta);
         Self {
             root_display,
             root_segments,
@@ -1325,7 +1821,8 @@ impl DirectGdriveClient {
             transport,
             limiter_config,
             token: AsyncMutex::new(None),
-            path_cache: Mutex::new(cache_inner),
+            path_cache: Mutex::new(ram_cache),
+            local_db,
             delta_synced: AtomicBool::new(delta_synced),
             sync_lock: AsyncMutex::new(()),
             put_generation: AtomicU64::new(0),
@@ -1346,6 +1843,23 @@ impl DirectGdriveClient {
     /// during Volume cold startup.
     pub(crate) async fn prime_auth(&self) -> Result<(), RemoteError> {
         self.access_token(None).await.map(|_| ())
+    }
+
+    async fn fetch_mydrive_root_id(&self) -> Result<Option<String>, RemoteError> {
+        let uri = format!("{DRIVE_FILES_API}/root?fields=id&supportsAllDrives=true");
+        let (status, headers, bytes) = self
+            .send_authed(Method::GET, &uri, &[], Buffer::new())
+            .await?;
+        if !status.is_success() {
+            let err = Self::map_http_error(status, &headers, &bytes, "drive files.get root");
+            if matches!(err, RemoteError::InvalidGrant(_)) || err.is_transport_or_availability() {
+                return Err(err);
+            }
+            return Ok(None);
+        }
+        let parsed: DriveIdOnly = serde_json::from_slice(&bytes)
+            .map_err(|e| RemoteError::Backend(format!("parse drive files.get root failed: {e}")))?;
+        Ok((!parsed.id.is_empty()).then_some(parsed.id))
     }
 
     async fn fetch_start_page_token(&self) -> Result<String, RemoteError> {
@@ -1378,12 +1892,14 @@ impl DirectGdriveClient {
     ) -> Result<ChangesListOutcome, RemoteError> {
         let mut all_changes = Vec::new();
         let mut page_token = start_token.to_string();
+        let mut pages_fetched = 0usize;
 
         loop {
             let uri = {
                 let mut ser = form_urlencoded::Serializer::new(String::new());
                 ser.append_pair("pageToken", &page_token)
                     .append_pair("pageSize", "1000")
+                    .append_pair("spaces", "drive")
                     .append_pair("includeItemsFromAllDrives", "true")
                     .append_pair("supportsAllDrives", "true")
                     .append_pair(
@@ -1414,8 +1930,17 @@ impl DirectGdriveClient {
                 RemoteError::Backend(format!("parse drive changes.list failed: {e}"))
             })?;
             all_changes.extend(parsed.changes);
+            pages_fetched += 1;
 
             if let Some(next) = parsed.next_page_token.filter(|t| !t.is_empty()) {
+                if pages_fetched >= MAX_CHANGES_LIST_PAGES {
+                    tracing::info!(
+                        root = %self.root_display,
+                        pages_fetched,
+                        "Google Drive changes.list exceeded page cap; resetting persisted path cache"
+                    );
+                    return Ok(ChangesListOutcome::TokenExpired);
+                }
                 page_token = next;
                 continue;
             }
@@ -1432,12 +1957,40 @@ impl DirectGdriveClient {
         }
     }
 
+    async fn flush_post_sync_tombstones(&self, db: &Arc<Mutex<LocalCacheDb>>) {
+        let (paths, subtrees) = {
+            let mut cache = self.path_cache.lock();
+            (
+                std::mem::take(&mut cache.unsynced_removed_paths),
+                std::mem::take(&mut cache.unsynced_removed_subtrees),
+            )
+        };
+        if paths.is_empty() && subtrees.is_empty() {
+            return;
+        }
+        let db_clone = Arc::clone(db);
+        let res = tokio::task::spawn_blocking(move || {
+            db_clone.lock().remove_tombstones(&paths, &subtrees)
+        })
+        .await;
+        if !matches!(res, Ok(Ok(()))) {
+            tracing::warn!(
+                "failed to flush concurrent Drive tombstones to local.db; disabling local.db cache reads"
+            );
+            self.path_cache.lock().db_synced = false;
+        }
+    }
+
     /// Singleflight startup sync applying Google Drive `changes.list` deltas to persisted
-    /// `local.db` path entries (or seeding an initial `startPageToken` on first open).
+    /// `local.db` path entries (or seeding an initial `startPageToken` + canonical My Drive root
+    /// ID on first open).
     ///
     /// - NEVER invoked for `meta/leases` or `meta/leases/*` (`ADR-0001`/`0007`).
-    /// - On HTTP `410`/`400`/`404` invalid token: wipes persisted scope + stale token, re-seeds
-    ///   `startPageToken`, and falls back cleanly to on-demand `files.list`.
+    /// - All `rusqlite` I/O runs inside `tokio::task::spawn_blocking` off Tokio async workers and
+    ///   never while holding `path_cache.lock()`.
+    /// - On HTTP `410`/`400`/`404` invalid token or excessive pagination drift: wipes persisted
+    ///   scope + stale token, re-seeds `startPageToken`, and falls back cleanly to on-demand
+    ///   `files.list`. If SQLite wipe fails, `db_synced` stays `false` so stale rows are never served.
     /// - On transient network/5xx/429 failure: leaves `db_synced = false` so unverified persisted
     ///   entries in `local.db` are NEVER served, preserving `local.db` for retry once online.
     async fn ensure_delta_synced(&self) -> Result<(), RemoteError> {
@@ -1449,21 +2002,32 @@ impl DirectGdriveClient {
             return Ok(());
         }
 
-        let (has_db, pending_token, in_cooldown) = {
+        let Some(ref db_arc) = self.local_db else {
+            self.delta_synced.store(true, Ordering::Release);
+            return Ok(());
+        };
+
+        let (
+            pending_token,
+            mut mydrive_root_id,
+            persisted_ancestors,
+            file_cap,
+            folder_cap,
+            in_cooldown,
+        ) = {
             let cache = self.path_cache.lock();
             let in_cooldown = cache
                 .last_sync_failure
                 .is_some_and(|t| t.elapsed() < DELTA_SYNC_RETRY_COOLDOWN);
             (
-                cache.local_db.is_some(),
                 cache.pending_page_token.clone(),
+                cache.mydrive_root_id.clone(),
+                cache.root_ancestors.clone(),
+                cache.file_capacity,
+                cache.folder_capacity,
                 in_cooldown,
             )
         };
-        if !has_db {
-            self.delta_synced.store(true, Ordering::Release);
-            return Ok(());
-        }
         if in_cooldown {
             return Ok(());
         }
@@ -1473,28 +2037,59 @@ impl DirectGdriveClient {
         let (sync_res, _) = with_retry_exhaustion_tracker(with_default_remote_lane(
             RemoteLane::Foreground,
             async {
+                if mydrive_root_id.is_none() {
+                    mydrive_root_id = self.fetch_mydrive_root_id().await?;
+                }
+
                 if let Some(ref token) = pending_token {
                     match self.fetch_changes_since(token).await? {
                         ChangesListOutcome::Synced {
                             changes,
                             new_start_page_token,
                         } => {
-                            let mut cache = self.path_cache.lock();
-                            match cache.apply_changes_and_preload(
-                                &self.root_segments,
-                                &changes,
-                                &new_start_page_token,
-                            ) {
-                                Ok(()) => {
+                            let overlay = self.path_cache.lock().take_cooldown_overlay();
+                            let db_clone = Arc::clone(db_arc);
+                            let root_segments = self.root_segments.clone();
+                            let root_is_mydrive = root_segments.is_empty();
+                            let mydrive_id_clone = mydrive_root_id.clone();
+                            let outcome_res = tokio::task::spawn_blocking(move || {
+                                db_clone.lock().apply_changes_and_preload(
+                                    &root_segments,
+                                    root_is_mydrive,
+                                    mydrive_id_clone.as_deref(),
+                                    &persisted_ancestors,
+                                    &changes,
+                                    &new_start_page_token,
+                                    &overlay,
+                                    file_cap,
+                                    folder_cap,
+                                )
+                            })
+                            .await;
+
+                            match outcome_res {
+                                Ok(Ok(outcome)) => {
+                                    self.path_cache
+                                        .lock()
+                                        .finish_delta_sync(outcome, mydrive_root_id);
+                                    self.flush_post_sync_tombstones(db_arc).await;
                                     self.delta_synced.store(true, Ordering::Release);
+                                    return Ok(());
+                                }
+                                Ok(Err(e)) => {
+                                    tracing::warn!(
+                                        error = %e,
+                                        "failed to apply Drive changes to local.db; bypassing persisted cache"
+                                    );
+                                    self.path_cache.lock().last_sync_failure = Some(Instant::now());
                                     return Ok(());
                                 }
                                 Err(e) => {
                                     tracing::warn!(
                                         error = %e,
-                                        "failed to apply Drive changes to local.db; bypassing persisted cache"
+                                        "Drive delta sync blocking task panicked/cancelled; bypassing persisted cache"
                                     );
-                                    cache.last_sync_failure = Some(Instant::now());
+                                    self.path_cache.lock().last_sync_failure = Some(Instant::now());
                                     return Ok(());
                                 }
                             }
@@ -1504,18 +2099,81 @@ impl DirectGdriveClient {
                                 root = %self.root_display,
                                 "Google Drive changes.list pageToken expired/invalid; clearing persisted path cache and re-seeding"
                             );
-                            self.path_cache.lock().clear_persisted_scope_and_ram();
+                            let db_clone = Arc::clone(db_arc);
+                            let clear_res = tokio::task::spawn_blocking(move || {
+                                db_clone.lock().clear_persisted_scope()
+                            })
+                            .await;
+                            match clear_res {
+                                Ok(Ok(())) => {
+                                    let mut cache = self.path_cache.lock();
+                                    cache.reset_ram();
+                                    cache.pending_page_token = None;
+                                    cache.db_synced = false;
+                                }
+                                Ok(Err(e)) => {
+                                    tracing::warn!(
+                                        error = %e,
+                                        "failed to clear expired Drive cache scope in local.db; keeping local.db bypassed"
+                                    );
+                                    let mut cache = self.path_cache.lock();
+                                    cache.reset_ram();
+                                    cache.db_synced = false;
+                                    cache.last_sync_failure = Some(Instant::now());
+                                    return Ok(());
+                                }
+                                Err(e) => {
+                                    tracing::warn!(
+                                        error = %e,
+                                        "Drive cache clear blocking task failed; keeping local.db bypassed"
+                                    );
+                                    let mut cache = self.path_cache.lock();
+                                    cache.reset_ram();
+                                    cache.db_synced = false;
+                                    cache.last_sync_failure = Some(Instant::now());
+                                    return Ok(());
+                                }
+                            }
                         }
                     }
                 }
 
                 // Fresh open or post-410 reset: fetch and persist a new `startPageToken`.
                 let fresh_token = self.fetch_start_page_token().await?;
-                let mut cache = self.path_cache.lock();
-                if cache.seed_fresh_token(&fresh_token) {
-                    self.delta_synced.store(true, Ordering::Release);
-                } else {
-                    cache.last_sync_failure = Some(Instant::now());
+                let overlay = self.path_cache.lock().take_cooldown_overlay();
+                let db_clone = Arc::clone(db_arc);
+                let mydrive_id_clone = mydrive_root_id.clone();
+                let seed_res = tokio::task::spawn_blocking(move || {
+                    db_clone.lock().seed_fresh_token(
+                        &fresh_token,
+                        mydrive_id_clone.as_deref(),
+                        &overlay,
+                    )
+                })
+                .await;
+
+                match seed_res {
+                    Ok(Ok(())) => {
+                        {
+                            let mut cache = self.path_cache.lock();
+                            if let Some(id) = mydrive_root_id {
+                                cache.mydrive_root_id = Some(id);
+                            }
+                            cache.pending_page_token = None;
+                            cache.db_synced = true;
+                            cache.last_sync_failure = None;
+                        }
+                        self.flush_post_sync_tombstones(db_arc).await;
+                        self.delta_synced.store(true, Ordering::Release);
+                    }
+                    Ok(Err(e)) => {
+                        tracing::warn!(error = %e, "failed to persist Drive startPageToken in local.db");
+                        self.path_cache.lock().last_sync_failure = Some(Instant::now());
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "Drive startPageToken blocking task failed");
+                        self.path_cache.lock().last_sync_failure = Some(Instant::now());
+                    }
                 }
                 Ok::<(), RemoteError>(())
             },
@@ -1780,9 +2438,8 @@ impl DirectGdriveClient {
         Ok(parsed.id)
     }
 
-    #[inline]
-    fn lookup_folder_cache(&self, rel: &str) -> Option<String> {
-        let hit = self.cached_folder_id(rel);
+    async fn lookup_folder_cache(&self, rel: &str) -> Option<String> {
+        let hit = self.cached_folder_id(rel).await;
         if hit.is_some() {
             self.metrics.record_path_cache_hit();
         } else {
@@ -1791,9 +2448,8 @@ impl DirectGdriveClient {
         hit
     }
 
-    #[inline]
-    fn lookup_file_cache(&self, rel: &str) -> Option<String> {
-        let hit = self.cached_file_id(rel);
+    async fn lookup_file_cache(&self, rel: &str) -> Option<String> {
+        let hit = self.cached_file_id(rel).await;
         if hit.is_some() {
             self.metrics.record_path_cache_hit();
         } else {
@@ -1802,32 +2458,125 @@ impl DirectGdriveClient {
         hit
     }
 
-    fn cached_folder_id(&self, rel: &str) -> Option<String> {
+    async fn cached_folder_id(&self, rel: &str) -> Option<String> {
         if is_lease_path(rel) {
             return None;
         }
-        self.path_cache.lock().get_folder(rel)
+        let (l1_hit, can_query_l2, gen_before) = self.path_cache.lock().get_folder_l1(rel);
+        if l1_hit.is_some() || !can_query_l2 {
+            return l1_hit;
+        }
+        let db = self.local_db.as_ref()?.clone();
+        let rel_owned = rel.to_string();
+        let found = tokio::task::spawn_blocking(move || db.lock().get_folder(&rel_owned))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .flatten()?;
+        self.path_cache
+            .lock()
+            .promote_folder_from_l2(rel.to_string(), found.clone(), gen_before);
+        Some(found)
     }
 
-    fn cached_file_id(&self, rel: &str) -> Option<String> {
+    async fn cached_file_id(&self, rel: &str) -> Option<String> {
         if is_lease_path(rel) {
             return None;
         }
-        self.path_cache.lock().get_file(rel)
+        let (l1_hit, can_query_l2, gen_before) = self.path_cache.lock().get_file_l1(rel);
+        if l1_hit.is_some() || !can_query_l2 {
+            return l1_hit;
+        }
+        let db = self.local_db.as_ref()?.clone();
+        let rel_owned = rel.to_string();
+        let ids = tokio::task::spawn_blocking(move || db.lock().get_file(&rel_owned))
+            .await
+            .ok()
+            .and_then(Result::ok)?;
+        let first = ids.first().cloned()?;
+        self.path_cache
+            .lock()
+            .promote_file_from_l2(rel.to_string(), ids, gen_before);
+        Some(first)
     }
 
-    fn cache_folder_id(&self, rel: String, id: String) {
+    async fn cache_folder_id(
+        &self,
+        rel: String,
+        id: String,
+        root_ancestors: Option<Vec<(String, String)>>,
+    ) {
         if is_lease_path(&rel) {
             return;
         }
-        self.path_cache.lock().put_folder(rel, id);
+        let should_persist =
+            self.path_cache
+                .lock()
+                .put_folder(rel.clone(), id.clone(), root_ancestors.clone());
+        if should_persist && let Some(ref db) = self.local_db {
+            let db_clone = Arc::clone(db);
+            let res = tokio::task::spawn_blocking(move || {
+                db_clone
+                    .lock()
+                    .put_folder(&rel, &id, root_ancestors.as_deref())
+            })
+            .await;
+            if let Ok(Err(e)) = res {
+                tracing::warn!(error = %e, "failed to persist Drive folder ID in local.db");
+            }
+        }
     }
 
-    fn cache_append_file_id_from_put(&self, rel: String, id: String) {
+    async fn cache_append_file_id_from_put(&self, rel: String, id: String) {
         if is_lease_path(&rel) {
             return;
         }
-        self.path_cache.lock().append_file_from_put(rel, id);
+        let should_persist = self
+            .path_cache
+            .lock()
+            .append_file_from_put(rel.clone(), id.clone());
+        if should_persist && let Some(ref db) = self.local_db {
+            let db_clone = Arc::clone(db);
+            let res =
+                tokio::task::spawn_blocking(move || db_clone.lock().append_file(&rel, &id)).await;
+            if let Ok(Err(e)) = res {
+                tracing::warn!(error = %e, "failed to persist Drive file ID in local.db");
+            }
+        }
+    }
+
+    async fn cache_remove_path(&self, rel: &str) -> Option<CachedFileEntry> {
+        let (removed, should_persist) = self.path_cache.lock().remove_path(rel);
+        if should_persist && let Some(ref db) = self.local_db {
+            let db_clone = Arc::clone(db);
+            let rel_owned = rel.to_string();
+            let res =
+                tokio::task::spawn_blocking(move || db_clone.lock().remove_path(&rel_owned)).await;
+            if !matches!(res, Ok(Ok(()))) {
+                tracing::warn!(
+                    "failed to invalidate Drive path in local.db; disabling local.db cache reads"
+                );
+                self.path_cache.lock().db_synced = false;
+            }
+        }
+        removed
+    }
+
+    async fn cache_remove_subtree(&self, rel_dir: &str) {
+        let should_persist = self.path_cache.lock().remove_subtree(rel_dir);
+        if should_persist && let Some(ref db) = self.local_db {
+            let db_clone = Arc::clone(db);
+            let dir_owned = rel_dir.to_string();
+            let res =
+                tokio::task::spawn_blocking(move || db_clone.lock().remove_subtree(&dir_owned))
+                    .await;
+            if !matches!(res, Ok(Ok(()))) {
+                tracing::warn!(
+                    "failed to invalidate Drive subtree in local.db; disabling local.db cache reads"
+                );
+                self.path_cache.lock().db_synced = false;
+            }
+        }
     }
 
     fn snapshot_put_state(&self) -> (u64, usize) {
@@ -1845,29 +2594,44 @@ impl DirectGdriveClient {
     async fn resolve_existing_root(
         &self,
         bypass_cache: bool,
+        is_lease: bool,
     ) -> Result<Option<String>, RemoteError> {
-        if !bypass_cache && let Some(id) = self.lookup_folder_cache("") {
+        let bypass = bypass_cache || is_lease;
+        if !bypass && let Some(id) = self.lookup_folder_cache("").await {
             return Ok(Some(id));
         }
         let mut cur_id = "root".to_string();
+        let mut ancestors: Vec<(String, String)> = Vec::with_capacity(self.root_segments.len());
         for seg in &self.root_segments {
             let found = self.find_child_in_parent(&cur_id, seg, Some(true)).await?;
             let Some(item) = found.into_iter().next() else {
+                if !is_lease {
+                    self.cache_remove_subtree("").await;
+                }
                 return Ok(None);
             };
             cur_id = item.id;
+            ancestors.push((seg.clone(), cur_id.clone()));
         }
-        if !bypass_cache {
-            self.cache_folder_id(String::new(), cur_id.clone());
+        if !is_lease {
+            let anc_opt = (!ancestors.is_empty()).then_some(ancestors);
+            self.cache_folder_id(String::new(), cur_id.clone(), anc_opt)
+                .await;
         }
         Ok(Some(cur_id))
     }
 
-    async fn ensure_root_locked(&self, bypass_cache: bool) -> Result<String, RemoteError> {
-        if !bypass_cache && let Some(id) = self.lookup_folder_cache("") {
+    async fn ensure_root_locked(
+        &self,
+        bypass_cache: bool,
+        is_lease: bool,
+    ) -> Result<String, RemoteError> {
+        let bypass = bypass_cache || is_lease;
+        if !bypass && let Some(id) = self.lookup_folder_cache("").await {
             return Ok(id);
         }
         let mut cur_id = "root".to_string();
+        let mut ancestors: Vec<(String, String)> = Vec::with_capacity(self.root_segments.len());
         for seg in &self.root_segments {
             let found = self.find_child_in_parent(&cur_id, seg, Some(true)).await?;
             cur_id = if let Some(item) = found.into_iter().next() {
@@ -1875,9 +2639,12 @@ impl DirectGdriveClient {
             } else {
                 self.create_folder_in_parent(&cur_id, seg).await?
             };
+            ancestors.push((seg.clone(), cur_id.clone()));
         }
-        if !bypass_cache {
-            self.cache_folder_id(String::new(), cur_id.clone());
+        if !is_lease {
+            let anc_opt = (!ancestors.is_empty()).then_some(ancestors);
+            self.cache_folder_id(String::new(), cur_id.clone(), anc_opt)
+                .await;
         }
         Ok(cur_id)
     }
@@ -1886,13 +2653,15 @@ impl DirectGdriveClient {
         &self,
         rel_dir: &str,
         bypass_cache: bool,
+        is_lease: bool,
     ) -> Result<Option<String>, RemoteError> {
         let rel = normalize_rel_path(rel_dir);
-        let bypass = bypass_cache || is_lease_path(&rel);
-        if !bypass && let Some(id) = self.lookup_folder_cache(&rel) {
+        let lease = is_lease || is_lease_path(&rel);
+        let bypass = bypass_cache || lease;
+        if !bypass && let Some(id) = self.lookup_folder_cache(&rel).await {
             return Ok(Some(id));
         }
-        let Some(mut cur_id) = self.resolve_existing_root(bypass).await? else {
+        let Some(mut cur_id) = self.resolve_existing_root(bypass, lease).await? else {
             return Ok(None);
         };
         if rel.is_empty() {
@@ -1905,17 +2674,21 @@ impl DirectGdriveClient {
                 prefix.push('/');
             }
             prefix.push_str(seg);
-            if !bypass && let Some(cached) = self.cached_folder_id(&prefix) {
+            if !bypass && let Some(cached) = self.cached_folder_id(&prefix).await {
                 cur_id = cached;
                 continue;
             }
             let found = self.find_child_in_parent(&cur_id, seg, Some(true)).await?;
             let Some(item) = found.into_iter().next() else {
+                if !lease {
+                    self.cache_remove_subtree(&prefix).await;
+                }
                 return Ok(None);
             };
             cur_id = item.id;
-            if !bypass {
-                self.cache_folder_id(prefix.clone(), cur_id.clone());
+            if !lease {
+                self.cache_folder_id(prefix.clone(), cur_id.clone(), None)
+                    .await;
             }
         }
         Ok(Some(cur_id))
@@ -1924,18 +2697,18 @@ impl DirectGdriveClient {
     async fn ensure_folder_inner(
         &self,
         rel_dir: &str,
-        bypass_cache: bool,
+        is_lease: bool,
     ) -> Result<String, RemoteError> {
         let rel = normalize_rel_path(rel_dir);
-        let bypass = bypass_cache || is_lease_path(&rel);
-        if !bypass && let Some(id) = self.lookup_folder_cache(&rel) {
+        let lease = is_lease || is_lease_path(&rel);
+        if !lease && let Some(id) = self.lookup_folder_cache(&rel).await {
             return Ok(id);
         }
         let _guard = self.dir_lock.lock().await;
-        if !bypass && let Some(id) = self.cached_folder_id(&rel) {
+        if !lease && let Some(id) = self.cached_folder_id(&rel).await {
             return Ok(id);
         }
-        let mut cur_id = self.ensure_root_locked(bypass).await?;
+        let mut cur_id = self.ensure_root_locked(lease, lease).await?;
         if rel.is_empty() {
             return Ok(cur_id);
         }
@@ -1946,7 +2719,7 @@ impl DirectGdriveClient {
                 prefix.push('/');
             }
             prefix.push_str(seg);
-            if !bypass && let Some(cached) = self.cached_folder_id(&prefix) {
+            if !lease && let Some(cached) = self.cached_folder_id(&prefix).await {
                 cur_id = cached;
                 continue;
             }
@@ -1956,8 +2729,9 @@ impl DirectGdriveClient {
             } else {
                 self.create_folder_in_parent(&cur_id, seg).await?
             };
-            if !bypass {
-                self.cache_folder_id(prefix.clone(), cur_id.clone());
+            if !lease {
+                self.cache_folder_id(prefix.clone(), cur_id.clone(), None)
+                    .await;
             }
         }
         Ok(cur_id)
@@ -1970,14 +2744,19 @@ impl DirectGdriveClient {
     ) -> Result<Option<String>, RemoteError> {
         let lease = is_lease_path(rel_path);
         let bypass = bypass_cache || lease;
-        if !bypass && let Some(id) = self.lookup_file_cache(rel_path) {
+        if !bypass && let Some(id) = self.lookup_file_cache(rel_path).await {
             return Ok(Some(id));
         }
         let (parent, name) = split_parent_name(rel_path);
         if name.is_empty() {
             return Ok(None);
         }
-        let Some(parent_id) = self.resolve_existing_folder_inner(parent, lease).await? else {
+        // Pass `bypass` (not just `lease`) so 404 retries and `exists()` self-heal stale parent
+        // folders rather than querying `files.list` against a deleted parent folder ID.
+        let Some(parent_id) = self
+            .resolve_existing_folder_inner(parent, bypass, lease)
+            .await?
+        else {
             return Ok(None);
         };
         let put_before = self.snapshot_put_state();
@@ -1985,11 +2764,8 @@ impl DirectGdriveClient {
             .find_child_in_parent(&parent_id, name, Some(false))
             .await?;
         if found.is_empty() {
-            if !lease {
-                let mut cache = self.path_cache.lock();
-                if self.scan_had_no_overlapping_puts(put_before) {
-                    cache.remove_path(rel_path);
-                }
+            if !lease && self.scan_had_no_overlapping_puts(put_before) {
+                let _ = self.cache_remove_path(rel_path).await;
             }
             return Ok(None);
         }
@@ -2001,9 +2777,29 @@ impl DirectGdriveClient {
         }
         let first_id = ids[0].clone();
         if !lease {
-            let mut cache = self.path_cache.lock();
             let scan_is_complete = self.scan_had_no_overlapping_puts(put_before);
-            cache.merge_scanned_file_ids(rel_path.to_string(), ids, scan_is_complete);
+            let should_persist = self.path_cache.lock().merge_scanned_file_ids(
+                rel_path.to_string(),
+                ids.clone(),
+                scan_is_complete,
+            );
+            if should_persist && let Some(ref db) = self.local_db {
+                let db_clone = Arc::clone(db);
+                let rel_owned = rel_path.to_string();
+                let ids_vec: Vec<String> = ids.into_iter().collect();
+                let res = tokio::task::spawn_blocking(move || {
+                    db_clone
+                        .lock()
+                        .merge_scanned_file_ids(&rel_owned, &ids_vec, scan_is_complete)
+                })
+                .await;
+                if let Ok(Err(e)) = res {
+                    tracing::warn!(
+                        error = %e,
+                        "failed to persist scanned Drive file IDs in local.db"
+                    );
+                }
+            }
         }
         Ok(Some(first_id))
     }
@@ -2098,7 +2894,7 @@ impl DirectGdriveClient {
                         None => return Ok(()),
                         Some(StatusCode::NOT_FOUND) => {
                             if !lease {
-                                self.path_cache.lock().remove_path(&rel);
+                                let _ = self.cache_remove_path(&rel).await;
                             }
                             if attempt == 0 && !bypass_cache {
                                 bypass_cache = true;
@@ -2117,7 +2913,7 @@ impl DirectGdriveClient {
                 self.upload_resumable_single_put(&parent_id, name, data)
                     .await?
             };
-            self.cache_append_file_id_from_put(rel, file_id);
+            self.cache_append_file_id_from_put(rel, file_id).await;
             Ok(())
         })
         .await
@@ -2887,7 +3683,7 @@ impl DirectGdriveClient {
                 .send_authed(Method::GET, &uri, &headers, Buffer::new())
                 .await?;
             if status == StatusCode::NOT_FOUND && attempt == 0 && !bypass_cache {
-                self.path_cache.lock().remove_path(&rel);
+                let _ = self.cache_remove_path(&rel).await;
                 bypass_cache = true;
                 continue;
             }
@@ -2930,7 +3726,7 @@ impl DirectGdriveClient {
             let cached_id = if lease {
                 None
             } else {
-                self.lookup_file_cache(&rel)
+                self.lookup_file_cache(&rel).await
             };
             if let Some(cached_id) = cached_id {
                 let uri = format!(
@@ -2945,9 +3741,9 @@ impl DirectGdriveClient {
                     {
                         return Ok(true);
                     }
-                    self.path_cache.lock().remove_path(&rel);
+                    let _ = self.cache_remove_path(&rel).await;
                 } else if status == StatusCode::NOT_FOUND {
-                    self.path_cache.lock().remove_path(&rel);
+                    let _ = self.cache_remove_path(&rel).await;
                 } else {
                     return Err(Self::map_http_error(
                         status,
@@ -2972,7 +3768,10 @@ impl DirectGdriveClient {
             let mut attempt = 0usize;
 
             loop {
-                let Some(folder_id) = self.resolve_existing_folder_inner(&rel_dir, lease).await?
+                let bypass_folder = lease || attempt > 0;
+                let Some(folder_id) = self
+                    .resolve_existing_folder_inner(&rel_dir, bypass_folder, lease)
+                    .await?
                 else {
                     return Ok(Vec::new());
                 };
@@ -3007,7 +3806,7 @@ impl DirectGdriveClient {
                         .await?;
                     if status == StatusCode::NOT_FOUND {
                         if !lease {
-                            self.path_cache.lock().remove_subtree(&rel_dir);
+                            self.cache_remove_subtree(&rel_dir).await;
                         }
                         if attempt == 0 {
                             retry_stale_folder = true;
@@ -3072,9 +3871,26 @@ impl DirectGdriveClient {
                 }
 
                 if !listed_entries.is_empty() {
-                    let mut cache = self.path_cache.lock();
                     let scan_is_complete = self.scan_had_no_overlapping_puts(put_before);
-                    cache.apply_listed_batch(listed_entries, scan_is_complete);
+                    let should_persist = self
+                        .path_cache
+                        .lock()
+                        .apply_listed_batch(&listed_entries, scan_is_complete);
+                    if should_persist && let Some(ref db) = self.local_db {
+                        let db_clone = Arc::clone(db);
+                        let res = tokio::task::spawn_blocking(move || {
+                            db_clone
+                                .lock()
+                                .apply_listed_batch(&listed_entries, scan_is_complete)
+                        })
+                        .await;
+                        if let Ok(Err(e)) = res {
+                            tracing::warn!(
+                                error = %e,
+                                "failed to persist listed Drive entries in local.db"
+                            );
+                        }
+                    }
                 }
                 return Ok(out);
             }
@@ -3108,7 +3924,7 @@ impl DirectGdriveClient {
             let cached_entry = if lease {
                 None
             } else {
-                self.path_cache.lock().remove_path(&rel)
+                self.cache_remove_path(&rel).await
             };
             let (parent, name) = split_parent_name(&rel);
             if name.is_empty() {
@@ -3135,7 +3951,10 @@ impl DirectGdriveClient {
 
             // Cache miss, reloaded/incomplete entry, ambiguity, or `meta/leases/` path:
             // fall back to live Drive lookup so all duplicate IDs are discovered and deleted.
-            let Some(parent_id) = self.resolve_existing_folder_inner(parent, lease).await? else {
+            let Some(parent_id) = self
+                .resolve_existing_folder_inner(parent, lease, lease)
+                .await?
+            else {
                 return Ok(());
             };
             let matches = self
