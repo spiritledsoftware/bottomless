@@ -171,34 +171,25 @@ private func bottomlessSyncCallback(_ ctxPtr: UnsafeMutableRawPointer?, _ errnoC
 
 @available(macOS 27.0, *)
 private final class ColdReadCallbackContext: @unchecked Sendable {
-    let session: OpaquePointer
-    let inode: UInt64
     let mountUid: UInt32
     let mountGid: UInt32
     let pinnedHandle: UInt64?
     let coordinator: WriteBackCoordinator<BottomlessFSItem>?
-    let transientHandleToRelease: UInt64?
     let buffer: FSMutableFileDataBuffer
     let reply: OnceResultReply<FSReadFileResult>
 
     init(
-        session: OpaquePointer,
-        inode: UInt64,
         mountUid: UInt32,
         mountGid: UInt32,
         pinnedHandle: UInt64?,
         coordinator: WriteBackCoordinator<BottomlessFSItem>?,
-        transientHandleToRelease: UInt64?,
         buffer: FSMutableFileDataBuffer,
         reply: OnceResultReply<FSReadFileResult>
     ) {
-        self.session = session
-        self.inode = inode
         self.mountUid = mountUid
         self.mountGid = mountGid
         self.pinnedHandle = pinnedHandle
         self.coordinator = coordinator
-        self.transientHandleToRelease = transientHandleToRelease
         self.buffer = buffer
         self.reply = reply
     }
@@ -209,20 +200,23 @@ private func bottomlessColdReadCallback(
     _ ctxPtr: UnsafeMutableRawPointer?,
     _ errnoCode: Int32,
     _ dataPtr: UnsafePointer<UInt8>?,
-    _ len: Int
+    _ len: Int,
+    _ attrPtr: UnsafePointer<BottomlessFileAttr>?
 ) {
     guard let ctxPtr else { return }
     let box = Unmanaged<ColdReadCallbackContext>.fromOpaque(ctxPtr).takeRetainedValue()
     defer {
         if let pinned = box.pinnedHandle, let coord = box.coordinator {
             coord.releaseReadHandle(fh: pinned)
-        } else if let fh = box.transientHandleToRelease {
-            _ = bottomless_vfs_release(box.session, fh)
         }
     }
 
     if errnoCode != 0 {
         box.reply.fail(PosixErrno(errnoCode).nsError)
+        return
+    }
+    guard let attrPtr else {
+        box.reply.fail(PosixErrno(EIO).nsError)
         return
     }
 
@@ -234,14 +228,8 @@ private func bottomlessColdReadCallback(
         return count
     }
 
-    var rawAttr = BottomlessFileAttr()
-    let attrRc = bottomless_vfs_getattr(box.session, box.inode, &rawAttr)
-    if attrRc != 0 {
-        box.reply.fail(PosixErrno(attrRc).nsError)
-        return
-    }
     let attrs = makeFSAttributes(
-        from: rawAttr,
+        from: attrPtr.pointee,
         mountUid: box.mountUid,
         mountGid: box.mountGid
     )
@@ -918,14 +906,35 @@ final class BottomlessVolume: FSVolume,
             : UInt32(clamping: context.effectiveGroupID)
 
         var rawAttr = BottomlessFileAttr()
+        var dirRawAttr = BottomlessFileAttr()
         let nameData = name.data
         let rc: Int32 = nameData.withUnsafeBytes { raw in
             let ptr = raw.bindMemory(to: UInt8.self).baseAddress
             switch type {
             case .file:
-                return bottomless_vfs_create(active.session, dirItem.inode, ptr, raw.count, mode, uid, gid, &rawAttr)
+                return bottomless_vfs_create(
+                    active.session,
+                    dirItem.inode,
+                    ptr,
+                    raw.count,
+                    mode,
+                    uid,
+                    gid,
+                    &rawAttr,
+                    &dirRawAttr
+                )
             case .directory:
-                return bottomless_vfs_mkdir(active.session, dirItem.inode, ptr, raw.count, mode, uid, gid, &rawAttr)
+                return bottomless_vfs_mkdir(
+                    active.session,
+                    dirItem.inode,
+                    ptr,
+                    raw.count,
+                    mode,
+                    uid,
+                    gid,
+                    &rawAttr,
+                    &dirRawAttr
+                )
             default:
                 return ENOTSUP
             }
@@ -968,13 +977,6 @@ final class BottomlessVolume: FSVolume,
             mountGid: mountGid,
             parentCoreInode: dirItem.inode
         )
-
-        var dirRawAttr = BottomlessFileAttr()
-        let dirAttrRc = bottomless_vfs_getattr(active.session, dirItem.inode, &dirRawAttr)
-        if dirAttrRc != 0 {
-            onceReply.fail(PosixErrno(dirAttrRc).nsError)
-            return
-        }
         let dirAttrs = makeFSAttributes(from: dirRawAttr, mountUid: mountUid, mountGid: mountGid)
 
         guard let result = FSCreateItemResult(
@@ -1016,6 +1018,7 @@ final class BottomlessVolume: FSVolume,
             : UInt32(clamping: context.effectiveGroupID)
 
         var rawAttr = BottomlessFileAttr()
+        var dirRawAttr = BottomlessFileAttr()
         let nameData = name.data
         let targetData = contents.data
         let rc: Int32 = nameData.withUnsafeBytes { nameRaw in
@@ -1029,7 +1032,8 @@ final class BottomlessVolume: FSVolume,
                     targetRaw.count,
                     uid,
                     gid,
-                    &rawAttr
+                    &rawAttr,
+                    &dirRawAttr
                 )
             }
         }
@@ -1053,13 +1057,6 @@ final class BottomlessVolume: FSVolume,
             mountGid: mountGid,
             parentCoreInode: dirItem.inode
         )
-
-        var dirRawAttr = BottomlessFileAttr()
-        let dirAttrRc = bottomless_vfs_getattr(active.session, dirItem.inode, &dirRawAttr)
-        if dirAttrRc != 0 {
-            onceReply.fail(PosixErrno(dirAttrRc).nsError)
-            return
-        }
         let dirAttrs = makeFSAttributes(from: dirRawAttr, mountUid: mountUid, mountGid: mountGid)
 
         guard let result = FSCreateSymlinkResult(
@@ -1094,6 +1091,7 @@ final class BottomlessVolume: FSVolume,
         }
 
         var rawAttr = BottomlessFileAttr()
+        var dirRawAttr = BottomlessFileAttr()
         let nameData = name.data
         let rc: Int32 = nameData.withUnsafeBytes { raw in
             bottomless_vfs_link(
@@ -1102,18 +1100,12 @@ final class BottomlessVolume: FSVolume,
                 dirItem.inode,
                 raw.bindMemory(to: UInt8.self).baseAddress,
                 raw.count,
-                &rawAttr
+                &rawAttr,
+                &dirRawAttr
             )
         }
         if rc != 0 {
             onceReply.fail(PosixErrno(rc).nsError)
-            return
-        }
-
-        var dirRawAttr = BottomlessFileAttr()
-        let dirAttrRc = bottomless_vfs_getattr(active.session, dirItem.inode, &dirRawAttr)
-        if dirAttrRc != 0 {
-            onceReply.fail(PosixErrno(dirAttrRc).nsError)
             return
         }
 
@@ -1198,11 +1190,17 @@ final class BottomlessVolume: FSVolume,
             onceReply.fail(PosixErrno(srcDirRc).nsError)
             return
         }
-        var dstDirRaw = BottomlessFileAttr()
-        let dstDirRc = bottomless_vfs_getattr(active.session, dstDir.inode, &dstDirRaw)
-        if dstDirRc != 0 {
-            onceReply.fail(PosixErrno(dstDirRc).nsError)
-            return
+        let dstDirRaw: BottomlessFileAttr
+        if dstDir.inode == srcDir.inode {
+            dstDirRaw = srcDirRaw
+        } else {
+            var tmpDstDirRaw = BottomlessFileAttr()
+            let dstDirRc = bottomless_vfs_getattr(active.session, dstDir.inode, &tmpDstDirRaw)
+            if dstDirRc != 0 {
+                onceReply.fail(PosixErrno(dstDirRc).nsError)
+                return
+            }
+            dstDirRaw = tmpDstDirRaw
         }
 
         var overAttrs: FSItem.Attributes? = nil
@@ -1555,7 +1553,8 @@ final class BottomlessVolume: FSVolume,
         }
 
         var targetBuf = BottomlessByteBuf(ptr: nil, len: 0, cap: 0)
-        let rc = bottomless_vfs_readlink(active.session, fsItem.inode, &targetBuf)
+        var rawAttr = BottomlessFileAttr()
+        let rc = bottomless_vfs_readlink(active.session, fsItem.inode, &targetBuf, &rawAttr)
         defer {
             bottomless_byte_buf_free(targetBuf)
         }
@@ -1569,13 +1568,6 @@ final class BottomlessVolume: FSVolume,
             targetData = Data(bytes: ptr, count: targetBuf.len)
         } else {
             targetData = Data()
-        }
-
-        var rawAttr = BottomlessFileAttr()
-        let attrRc = bottomless_vfs_getattr(active.session, fsItem.inode, &rawAttr)
-        if attrRc != 0 {
-            onceReply.fail(PosixErrno(attrRc).nsError)
-            return
         }
 
         guard let result = FSReadSymlinkResult(
@@ -1607,82 +1599,97 @@ final class BottomlessVolume: FSVolume,
             return
         }
 
-        var pinnedHandle: UInt64? = nil
-        var transientHandle: UInt64? = nil
-        let fh: UInt64
-        if let pinned = active.coordinator.acquireReadHandle(for: fsItem.inode) {
-            fh = pinned
-            pinnedHandle = pinned
-        } else {
-            var openedFh: UInt64 = 0
-            var gen: UInt64 = 0
-            let openRc = bottomless_vfs_open(active.session, fsItem.inode, BOTTOMLESS_OPEN_READ, &openedFh, &gen)
-            if openRc != 0 {
-                onceReply.fail(PosixErrno(openRc).nsError)
-                return
-            }
-            fh = openedFh
-            transientHandle = openedFh
-        }
-
         let requestedLen = min(length, buffer.length)
         var bytesRead: Int = 0
-        let inlineRc: Int32 = buffer.withUnsafeMutableBytes { rawBuf in
-            let copyLen = min(requestedLen, rawBuf.count)
-            let basePtr = rawBuf.bindMemory(to: UInt8.self).baseAddress
-            return bottomless_vfs_try_read_inline_into(
-                active.session,
-                fh,
-                UInt64(offset),
-                basePtr,
-                copyLen,
-                &bytesRead
-            )
-        }
-
-        if inlineRc == BOTTOMLESS_READ_NEEDS_HYDRATE {
-            // Buffer pointer did NOT escape withUnsafeMutableBytes; Hydrate asynchronously.
-            // Ownership of pinnedHandle / transientHandle transfers to ColdReadCallbackContext.
-            let coldCtx = ColdReadCallbackContext(
-                session: active.session,
-                inode: fsItem.inode,
-                mountUid: mountUid,
-                mountGid: mountGid,
-                pinnedHandle: pinnedHandle,
-                coordinator: pinnedHandle != nil ? active.coordinator : nil,
-                transientHandleToRelease: transientHandle,
-                buffer: buffer,
-                reply: onceReply
-            )
-            let ctxPtr = Unmanaged.passRetained(coldCtx).toOpaque()
-            let readSize = UInt32(clamping: requestedLen)
-            bottomless_vfs_read_cold_async(
-                active.session,
-                fh,
-                UInt64(offset),
-                readSize,
-                ctxPtr,
-                bottomlessColdReadCallback
-            )
-            return
-        }
-
-        if let pinned = pinnedHandle {
-            active.coordinator.releaseReadHandle(fh: pinned)
-        } else if let tempFh = transientHandle {
-            _ = bottomless_vfs_release(active.session, tempFh)
-        }
-
-        if inlineRc != 0 {
-            onceReply.fail(PosixErrno(inlineRc).nsError)
-            return
-        }
-
         var rawAttr = BottomlessFileAttr()
-        let attrRc = bottomless_vfs_getattr(active.session, fsItem.inode, &rawAttr)
-        if attrRc != 0 {
-            onceReply.fail(PosixErrno(attrRc).nsError)
-            return
+
+        if let pinned = active.coordinator.acquireReadHandle(for: fsItem.inode) {
+            let inlineRc: Int32 = buffer.withUnsafeMutableBytes { rawBuf in
+                let copyLen = min(requestedLen, rawBuf.count)
+                let basePtr = rawBuf.bindMemory(to: UInt8.self).baseAddress
+                return bottomless_vfs_try_read_inline_into(
+                    active.session,
+                    pinned,
+                    UInt64(offset),
+                    basePtr,
+                    copyLen,
+                    &bytesRead,
+                    &rawAttr
+                )
+            }
+
+            if inlineRc == BOTTOMLESS_READ_NEEDS_HYDRATE {
+                // Buffer pointer did NOT escape withUnsafeMutableBytes; Hydrate asynchronously.
+                // Ownership of pinned handle transfers to ColdReadCallbackContext.
+                let coldCtx = ColdReadCallbackContext(
+                    mountUid: mountUid,
+                    mountGid: mountGid,
+                    pinnedHandle: pinned,
+                    coordinator: active.coordinator,
+                    buffer: buffer,
+                    reply: onceReply
+                )
+                let ctxPtr = Unmanaged.passRetained(coldCtx).toOpaque()
+                let readSize = UInt32(clamping: requestedLen)
+                bottomless_vfs_read_cold_async(
+                    active.session,
+                    pinned,
+                    UInt64(offset),
+                    readSize,
+                    ctxPtr,
+                    bottomlessColdReadCallback
+                )
+                return
+            }
+
+            active.coordinator.releaseReadHandle(fh: pinned)
+            if inlineRc != 0 {
+                onceReply.fail(PosixErrno(inlineRc).nsError)
+                return
+            }
+        } else {
+            // Unopened stateless read fast path (CS-06): single handle-less FFI crossing
+            // returning bytes + inline attributes without open/release or LockManager churn.
+            let inlineRc: Int32 = buffer.withUnsafeMutableBytes { rawBuf in
+                let copyLen = min(requestedLen, rawBuf.count)
+                let basePtr = rawBuf.bindMemory(to: UInt8.self).baseAddress
+                return bottomless_vfs_try_read_inode_into(
+                    active.session,
+                    fsItem.inode,
+                    UInt64(offset),
+                    basePtr,
+                    copyLen,
+                    &bytesRead,
+                    &rawAttr
+                )
+            }
+
+            if inlineRc == BOTTOMLESS_READ_NEEDS_HYDRATE {
+                let coldCtx = ColdReadCallbackContext(
+                    mountUid: mountUid,
+                    mountGid: mountGid,
+                    pinnedHandle: nil,
+                    coordinator: nil,
+                    buffer: buffer,
+                    reply: onceReply
+                )
+                let ctxPtr = Unmanaged.passRetained(coldCtx).toOpaque()
+                let readSize = UInt32(clamping: requestedLen)
+                bottomless_vfs_read_inode_cold_async(
+                    active.session,
+                    fsItem.inode,
+                    UInt64(offset),
+                    readSize,
+                    ctxPtr,
+                    bottomlessColdReadCallback
+                )
+                return
+            }
+
+            if inlineRc != 0 {
+                onceReply.fail(PosixErrno(inlineRc).nsError)
+                return
+            }
         }
 
         guard let result = FSReadFileResult(

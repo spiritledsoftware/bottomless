@@ -10,7 +10,8 @@ use crate::types::{FopenFlags, FuseErrno, FuseFileAttr, FuseFileType};
 use crate::wire::{
     Dialect, DirEntryList, DirEntryPlusList, FUSE_OUT_HEADER_SIZE, FUSE_REPLY_BUF_OUT_SIZE,
     encode_attr_out, encode_create_out, encode_entry_out, encode_getxattr_out, encode_lk_out,
-    encode_open_out, encode_out_header, encode_reply_buf_out, encode_statfs_out, encode_write_out,
+    encode_negative_entry_out, encode_open_out, encode_out_header, encode_reply_buf_out,
+    encode_statfs_out, encode_write_out,
 };
 
 /// Closed transport sink for sending serialized FUSE replies.
@@ -342,6 +343,11 @@ impl ReplyEntry {
         generation: u64,
     ) {
         let buf = encode_entry_out(self.0.dialect(), attr_ttl, entry_ttl, attr, generation);
+        self.0.send_ok_payload(&buf);
+    }
+
+    pub(crate) fn negative_entry(self, entry_ttl: Duration) {
+        let buf = encode_negative_entry_out(self.0.dialect(), entry_ttl);
         self.0.send_ok_payload(&buf);
     }
 

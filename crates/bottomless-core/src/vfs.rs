@@ -512,6 +512,10 @@ pub enum ReadIntoOutcome {
 /// Explicit platform-neutral VFS seam implemented by `bottomless-core` and
 /// consumed by mount adapters (`bottomless-fuse`, future FSKit / WinFsp).
 pub trait Vfs: Send + Sync {
+    /// Volume filename case-sensitivity policy (defaults to [`CasePolicy::Sensitive`]).
+    fn case_policy(&self) -> CasePolicy {
+        CasePolicy::Sensitive
+    }
     fn statfs(&self) -> Result<StatFs, VfsError>;
     fn lookup(&self, parent: InodeId, name: &[u8]) -> Result<FileAttr, VfsError>;
     /// Look up `(parent, name)` and return both its [`FileAttr`] and canonical stored UTF-8 name.
@@ -599,6 +603,24 @@ pub trait Vfs: Send + Sync {
             }
             ReadOutcome::NeedsHydrate(missing) => Ok(ReadIntoOutcome::NeedsHydrate(missing)),
         }
+    }
+
+    /// Attempt a handle-less inline `Local Cache` read for `inode` directly into `buf`,
+    /// returning both the [`ReadIntoOutcome`] and the inode's current [`FileAttr`] on hits.
+    fn try_read_inode_into(
+        &self,
+        inode: InodeId,
+        offset: u64,
+        buf: &mut ReadBuf<'_>,
+    ) -> Result<(ReadIntoOutcome, Option<FileAttr>), VfsError> {
+        let opened = self.open(inode, OpenFlags::READ)?;
+        let res = self.try_read_inline_into(opened.fh, offset, buf);
+        let attr = match &res {
+            Ok(ReadIntoOutcome::Ready(_)) => self.getattr(inode).map(Some),
+            _ => Ok(None),
+        };
+        let _ = self.release(opened.fh);
+        Ok((res?, attr?))
     }
 
     /// Asynchronously `Hydrate` any missing `Chunks` for `(fh, offset, size)` and read the bytes.

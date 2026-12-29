@@ -1369,6 +1369,15 @@ pub fn encode_entry_out(
     buf
 }
 
+/// Encode a negative `struct fuse_entry_out` (`nodeid = 0`, `generation = 0`, `attr_valid = 0`,
+/// zeroed `fuse_attr`) with a bounded `entry_ttl` for Linux kernel negative dentry caching.
+pub fn encode_negative_entry_out(dialect: Dialect, entry_ttl: Duration) -> Vec<u8> {
+    let mut buf = vec![0u8; entry_out_wire_size(dialect)];
+    buf[16..24].copy_from_slice(&entry_ttl.as_secs().to_ne_bytes());
+    buf[32..36].copy_from_slice(&entry_ttl.subsec_nanos().to_ne_bytes());
+    buf
+}
+
 pub fn encode_attr_out(dialect: Dialect, attr_ttl: Duration, attr: &FuseFileAttr) -> Vec<u8> {
     let mut buf = Vec::with_capacity(attr_out_wire_size(dialect));
     buf.extend_from_slice(&attr_ttl.as_secs().to_ne_bytes());

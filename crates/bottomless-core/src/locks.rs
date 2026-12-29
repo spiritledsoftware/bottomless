@@ -1,6 +1,7 @@
 //! Local advisory lock tables (`flock` and POSIX byte-range `fcntl` locks).
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use parking_lot::{Condvar, Mutex};
 
@@ -38,6 +39,8 @@ struct LockState {
     flocks: HashMap<InodeId, Vec<FlockEntry>>,
     /// Reverse index from `FileHandle` -> `InodeId` for O(1) cleanup on `release(fh)`.
     flock_handles: HashMap<FileHandle, InodeId>,
+    /// Number of threads currently blocked waiting on a BSD `flock` acquisition.
+    flock_waiters: usize,
     posix: HashMap<InodeId, Vec<PosixLockEntry>>,
     /// Monotonic ID for active POSIX `setlk` waiters (avoids clobbering across threads sharing a `LockOwner`).
     next_waiter_id: u64,
@@ -50,6 +53,9 @@ struct LockState {
 pub struct LockManager {
     state: Mutex<LockState>,
     cvar: Condvar,
+    /// Number of inodes currently holding at least one POSIX byte-range lock.
+    /// Allows `release_posix_locks` / `getlk` to short-circuit lock-free on unlocked Volumes.
+    active_posix_inodes: AtomicUsize,
 }
 
 impl std::fmt::Debug for LockManager {
@@ -69,6 +75,7 @@ impl LockManager {
         Self {
             state: Mutex::new(LockState::default()),
             cvar: Condvar::new(),
+            active_posix_inodes: AtomicUsize::new(0),
         }
     }
 
@@ -128,12 +135,24 @@ impl LockManager {
             if Self::remove_flock_locked(&mut state, inode, fh) {
                 self.cvar.notify_all();
             }
+            state.flock_waiters += 1;
             self.cvar.wait(&mut state);
+            state.flock_waiters -= 1;
         }
     }
 
+    /// Fast-path release hook called when `fh` closes: short-circuits without acquiring
+    /// the global lock table or waking waiters when the handle never acquired locks (`CS-06`).
+    #[inline]
+    pub fn on_release(&self, fh: FileHandle, has_locks: bool) {
+        if !has_locks {
+            return;
+        }
+        self.release_flock_handle(fh);
+    }
+
     /// Unregister `fh`, release any `flock` held by it, and wake blocked waiters.
-    pub fn release_flock_handle(&self, fh: FileHandle) {
+    fn release_flock_handle(&self, fh: FileHandle) {
         let mut state = self.state.lock();
         let was_open = state.open_handles.remove(&fh);
         let removed_lock = if let Some(inode) = state.flock_handles.get(&fh).copied() {
@@ -141,7 +160,7 @@ impl LockManager {
         } else {
             false
         };
-        if was_open || removed_lock {
+        if removed_lock || (was_open && state.flock_waiters > 0) {
             self.cvar.notify_all();
         }
     }
@@ -159,6 +178,9 @@ impl LockManager {
             ));
         }
         if lock.kind == ByteRangeLockKind::Unlock {
+            return Ok(None);
+        }
+        if self.active_posix_inodes.load(Ordering::Acquire) == 0 {
             return Ok(None);
         }
 
@@ -189,6 +211,8 @@ impl LockManager {
                 let changed = Self::subtract_range(entries, owner, lock.start, lock.end);
                 if entries.is_empty() {
                     state.posix.remove(&inode);
+                    self.active_posix_inodes
+                        .store(state.posix.len(), Ordering::Release);
                 }
                 if changed {
                     self.cvar.notify_all();
@@ -215,6 +239,8 @@ impl LockManager {
                     pid: lock.pid,
                 });
                 Self::coalesce_owner_locks(entries, owner);
+                self.active_posix_inodes
+                    .store(state.posix.len(), Ordering::Release);
                 // Notify waiters in case an exclusive range was downgraded to shared.
                 self.cvar.notify_all();
                 return Ok(());
@@ -238,6 +264,9 @@ impl LockManager {
 
     /// Release all POSIX byte-range locks held by `owner` on `inode`.
     pub fn release_posix_locks(&self, inode: InodeId, owner: LockOwner) {
+        if self.active_posix_inodes.load(Ordering::Acquire) == 0 {
+            return;
+        }
         let mut state = self.state.lock();
         if let Some(entries) = state.posix.get_mut(&inode) {
             let before = entries.len();
@@ -245,6 +274,8 @@ impl LockManager {
             let changed = entries.len() != before;
             if entries.is_empty() {
                 state.posix.remove(&inode);
+                self.active_posix_inodes
+                    .store(state.posix.len(), Ordering::Release);
             }
             if changed {
                 self.cvar.notify_all();

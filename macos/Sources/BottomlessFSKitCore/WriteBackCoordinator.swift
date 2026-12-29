@@ -139,19 +139,31 @@ public struct ItemRecord<ItemRef: Sendable>: Sendable {
 /// lookup exclusion, in-flight read handle pinning, and lock-free kernel cache
 /// push/invalidation/fencing sweeps.
 ///
-/// Lock ordering: `opShardLocks[inode % 64]` -> `tableLock`.
-/// Neither lock is ever held across `KernelCacheController.setCacheState(...)`.
+/// Strict lock hierarchy (at most one shard per sharded table held at a time):
+/// `opShardLocks[inode]` -> `tableShards[inode]` -> `writableInodesLock` -> `readerShards[fh]`.
+/// No internal lock is ever held across `KernelCacheController.setCacheState(...)` or
+/// `VolumeBackend` I/O calls.
 public final class WriteBackCoordinator<ItemRef: Sendable>: @unchecked Sendable {
     private static var shardCount: Int { 64 }
 
-    private struct TableState: Sendable {
+    @inline(__always)
+    private static func shardIndex(_ key: UInt64) -> Int {
+        Int((key &* 0x9E37_79B9_7F4A_7C15) >> 58)
+    }
+
+    private struct TableShardState: Sendable {
         var table: [UInt64: ItemRecord<ItemRef>] = [:]
+    }
+
+    private struct ReaderShardState: Sendable {
         var activeReaders: [UInt64: Int] = [:]
         var deferredReleases: Set<UInt64> = []
     }
 
     private let opShardLocks: [NSLock]
-    private let tableLock: OSAllocatedUnfairLock<TableState>
+    private let tableShards: [OSAllocatedUnfairLock<TableShardState>]
+    private let writableInodesLock: OSAllocatedUnfairLock<Set<UInt64>>
+    private let readerShards: [OSAllocatedUnfairLock<ReaderShardState>]
     private let backend: any VolumeBackend
     private weak var cacheController: (any KernelCacheController)?
 
@@ -160,7 +172,13 @@ public final class WriteBackCoordinator<ItemRef: Sendable>: @unchecked Sendable 
         cacheController: (any KernelCacheController)? = nil
     ) {
         self.opShardLocks = (0..<Self.shardCount).map { _ in NSLock() }
-        self.tableLock = OSAllocatedUnfairLock(initialState: TableState())
+        self.tableShards = (0..<Self.shardCount).map { _ in
+            OSAllocatedUnfairLock(initialState: TableShardState())
+        }
+        self.writableInodesLock = OSAllocatedUnfairLock(initialState: Set<UInt64>())
+        self.readerShards = (0..<Self.shardCount).map { _ in
+            OSAllocatedUnfairLock(initialState: ReaderShardState())
+        }
         self.backend = backend
         self.cacheController = cacheController
     }
@@ -170,10 +188,23 @@ public final class WriteBackCoordinator<ItemRef: Sendable>: @unchecked Sendable 
         self.cacheController = controller
     }
 
-    /// Returns `true` if the internal item-table lock is currently held.
-    /// Used in tests to assert `setCacheState` and `downgradeReadonly` are never invoked while holding locks.
-    public var isTableLockHeld: Bool {
-        tableLock.withLockIfAvailable { _ in false } ?? true
+    /// Returns `true` if any internal item-table, writable-set, or reader-pin lock is currently held.
+    /// Internal test helper for pre-existing lock-free callback assertions.
+    var isTableLockHeld: Bool {
+        for shard in tableShards {
+            if (shard.withLockIfAvailable { _ in false } ?? true) {
+                return true
+            }
+        }
+        if (writableInodesLock.withLockIfAvailable { _ in false } ?? true) {
+            return true
+        }
+        for shard in readerShards {
+            if (shard.withLockIfAvailable { _ in false } ?? true) {
+                return true
+            }
+        }
+        return false
     }
 
     /// Inserts a new item or returns the already-tracked item for `inode`.
@@ -181,7 +212,7 @@ public final class WriteBackCoordinator<ItemRef: Sendable>: @unchecked Sendable 
         inode: UInt64,
         makeItem: () -> ItemRef
     ) -> ItemRef {
-        tableLock.withLockUnchecked { state in
+        tableShards[Self.shardIndex(inode)].withLockUnchecked { state in
             if let existing = state.table[inode] {
                 return existing.item
             }
@@ -193,36 +224,33 @@ public final class WriteBackCoordinator<ItemRef: Sendable>: @unchecked Sendable 
 
     /// Returns the currently tracked item for `inode`, if any.
     public func item(for inode: UInt64) -> ItemRef? {
-        tableLock.withLock { $0.table[inode]?.item }
+        tableShards[Self.shardIndex(inode)].withLock { $0.table[inode]?.item }
     }
 
     /// Returns the current handle state for `inode`, or `nil` if not tracked.
-    public func state(for inode: UInt64) -> FSItemHandleState? {
-        tableLock.withLock { $0.table[inode]?.state }
-    }
-
-    /// Returns the currently open file handle for `inode`, if any.
-    public func activeHandle(for inode: UInt64) -> UInt64? {
-        tableLock.withLock { $0.table[inode]?.state.fileHandle }
+    func state(for inode: UInt64) -> FSItemHandleState? {
+        tableShards[Self.shardIndex(inode)].withLock { $0.table[inode]?.state }
     }
 
     /// Pins the currently open handle for `inode` for an in-flight read (inline or async cold `Hydrate`).
     /// Every non-nil handle returned MUST be paired with exactly one call to `releaseReadHandle(fh:)`.
     public func acquireReadHandle(for inode: UInt64) -> UInt64? {
-        tableLock.withLock { state in
+        tableShards[Self.shardIndex(inode)].withLock { state in
             guard let fh = state.table[inode]?.state.fileHandle else {
                 return nil
             }
-            state.activeReaders[fh, default: 0] += 1
+            readerShards[Self.shardIndex(fh)].withLock { readerState in
+                readerState.activeReaders[fh, default: 0] += 1
+            }
             return fh
         }
     }
 
     /// Releases a previously pinned read handle. If `upgradeItem`, `closeItem`, or `reclaim`
     /// superseded `fh` while readers were in flight, the last reader releases `fh` in `backend`
-    /// strictly outside `tableLock`.
+    /// strictly outside all internal locks.
     public func releaseReadHandle(fh: UInt64) {
-        let shouldRelease: Bool = tableLock.withLock { state in
+        let shouldRelease: Bool = readerShards[Self.shardIndex(fh)].withLock { state in
             guard let count = state.activeReaders[fh], count > 0 else {
                 return false
             }
@@ -239,26 +267,29 @@ public final class WriteBackCoordinator<ItemRef: Sendable>: @unchecked Sendable 
         }
     }
 
-    /// Atomically runs `tryReclaim` under the item-table lock so concurrent `getOrInsertItem`
+    /// Atomically runs `tryReclaim` under the inode's shard lock so concurrent `getOrInsertItem`
     /// lookups cannot return an item that is being reclaimed (ADR-0010).
     ///
     /// If `tryReclaim` returns `false`, the item remains intact in the table.
     /// If `tryReclaim` returns `true`, the item is removed and any lingering handle is released
-    /// outside the table lock (or deferred until active readers finish).
+    /// outside all internal locks (or deferred until active readers finish).
     @discardableResult
     public func reclaim(
         inode: UInt64,
         tryReclaim: (ItemRef) -> Bool
     ) -> Bool {
         var lingeringHandle: UInt64? = nil
-        let reclaimed: Bool = tableLock.withLockUnchecked { state in
+        let reclaimed: Bool = tableShards[Self.shardIndex(inode)].withLockUnchecked { state in
             guard let record = state.table[inode] else {
                 return false
             }
             let didReclaim = tryReclaim(record.item)
             if didReclaim {
+                if case .openReadWrite = record.state {
+                    writableInodesLock.withLock { _ = $0.remove(inode) }
+                }
                 if let fh = record.state.fileHandle {
-                    lingeringHandle = Self.scheduleReleaseUnderLock(fh, state: &state)
+                    lingeringHandle = scheduleRelease(fh: fh)
                 }
                 state.table.removeValue(forKey: inode)
             }
@@ -288,11 +319,12 @@ public final class WriteBackCoordinator<ItemRef: Sendable>: @unchecked Sendable 
             return .failure(PosixErrno(EROFS))
         }
 
-        let shardLock = opShardLocks[Int(inode % UInt64(Self.shardCount))]
+        let shardIdx = Self.shardIndex(inode)
+        let shardLock = opShardLocks[shardIdx]
         shardLock.lock()
         defer { shardLock.unlock() }
 
-        let currentState: FSItemHandleState? = tableLock.withLock { $0.table[inode]?.state }
+        let currentState: FSItemHandleState? = tableShards[shardIdx].withLock { $0.table[inode]?.state }
         guard let state = currentState else {
             return .failure(PosixErrno(ENOENT))
         }
@@ -306,7 +338,7 @@ public final class WriteBackCoordinator<ItemRef: Sendable>: @unchecked Sendable 
             case .failure(let errno):
                 return .failure(errno)
             case .success(let opened):
-                let (outcome, handleToRelease): (Result<CacheCoherencyType, PosixErrno>, UInt64?) = tableLock.withLock { tableState in
+                let (outcome, handleToRelease): (Result<CacheCoherencyType, PosixErrno>, UInt64?) = tableShards[shardIdx].withLock { tableState in
                     guard var record = tableState.table[inode] else {
                         // Item was reclaimed while backend.open was running; release and report ENOENT.
                         return (.failure(PosixErrno(ENOENT)), opened.fh)
@@ -317,6 +349,9 @@ public final class WriteBackCoordinator<ItemRef: Sendable>: @unchecked Sendable 
                             : .openRead(fh: opened.fh)
                         record.writeGeneration = opened.writeGeneration
                         tableState.table[inode] = record
+                        if wantWrite {
+                            writableInodesLock.withLock { _ = $0.insert(inode) }
+                        }
                         return (
                             .success(
                                 grantedCoherency(
@@ -392,6 +427,7 @@ public final class WriteBackCoordinator<ItemRef: Sendable>: @unchecked Sendable 
             }
             return promoteReadToReadWriteLocked(
                 inode: inode,
+                shardIdx: shardIdx,
                 expectedOldFh: oldFh,
                 requestedCacheMode: requestedCacheMode,
                 isFenced: isFenced
@@ -440,22 +476,26 @@ public final class WriteBackCoordinator<ItemRef: Sendable>: @unchecked Sendable 
     }
 
     /// Closes an item once after deferred kernel closing completes, transitioning any open state
-    /// to `.closed` and releasing its single handle outside the table lock (or deferring release
+    /// to `.closed` and releasing its single handle outside all internal locks (or deferring release
     /// until in-flight readers finish).
     public func closeItem(inode: UInt64) {
-        let shardLock = opShardLocks[Int(inode % UInt64(Self.shardCount))]
+        let shardIdx = Self.shardIndex(inode)
+        let shardLock = opShardLocks[shardIdx]
         shardLock.lock()
         defer { shardLock.unlock() }
 
-        let handleToRelease: UInt64? = tableLock.withLock { state in
+        let handleToRelease: UInt64? = tableShards[shardIdx].withLock { state in
             guard var record = state.table[inode] else {
                 return nil
+            }
+            if case .openReadWrite = record.state {
+                writableInodesLock.withLock { _ = $0.remove(inode) }
             }
             let fh = record.state.fileHandle
             record.state = .closed
             state.table[inode] = record
             if let fh {
-                return Self.scheduleReleaseUnderLock(fh, state: &state)
+                return scheduleRelease(fh: fh)
             }
             return nil
         }
@@ -473,7 +513,7 @@ public final class WriteBackCoordinator<ItemRef: Sendable>: @unchecked Sendable 
         offset: UInt64,
         data: Data
     ) -> Result<WriteResult, PosixErrno> {
-        let fhOrErr: Result<UInt64, PosixErrno> = tableLock.withLock { state in
+        let fhOrErr: Result<UInt64, PosixErrno> = tableShards[Self.shardIndex(inode)].withLock { state in
             guard let record = state.table[inode] else {
                 return .failure(PosixErrno(EROFS))
             }
@@ -495,18 +535,12 @@ public final class WriteBackCoordinator<ItemRef: Sendable>: @unchecked Sendable 
         }
     }
 
-    /// Snapshots all `.openReadWrite` items under lock, releases the lock, and pushes dirty pages
-    /// to storage via `setCacheState(..., .readWriteWithCache, .writeBack, .push)` outside all locks.
+    /// Snapshots the active writable-inode set (O(active writable items), zero 64-shard scan),
+    /// releases the lock, and pushes dirty pages to storage via
+    /// `setCacheState(..., .readWriteWithCache, .writeBack, .push)` outside all locks.
     @discardableResult
     public func pushAllDirtyCaches() -> Int32 {
-        let writableInodes: [UInt64] = tableLock.withLock { state in
-            state.table.values.compactMap { record in
-                if case .openReadWrite = record.state {
-                    return record.inode
-                }
-                return nil
-            }
-        }
+        let writableInodes: [UInt64] = writableInodesLock.withLock { Array($0) }
         guard let controller = cacheController else {
             return 0
         }
@@ -529,17 +563,23 @@ public final class WriteBackCoordinator<ItemRef: Sendable>: @unchecked Sendable 
     /// strictly outside all locks (never `.invalidate` on writable items).
     @discardableResult
     public func invalidateEvictedInodes(_ inodes: [UInt64]) -> Int32 {
-        let targets: [(inode: UInt64, mode: DataCacheMode, coherency: CacheCoherencyType)] = tableLock.withLock { state in
-            inodes.compactMap { inode in
-                guard let record = state.table[inode] else {
-                    return nil
+        var targets: [(inode: UInt64, mode: DataCacheMode, coherency: CacheCoherencyType)] = []
+        targets.reserveCapacity(inodes.count)
+        for inode in inodes {
+            let entry: (inode: UInt64, mode: DataCacheMode, coherency: CacheCoherencyType)? =
+                tableShards[Self.shardIndex(inode)].withLock { state in
+                    guard let record = state.table[inode] else {
+                        return nil
+                    }
+                    switch record.state {
+                    case .openReadWrite:
+                        return (inode, .readWriteWithCache, .writeBack)
+                    case .openRead, .drainingFence, .closed:
+                        return (inode, .readWithCache, .readCache)
+                    }
                 }
-                switch record.state {
-                case .openReadWrite:
-                    return (inode, .readWriteWithCache, .writeBack)
-                case .openRead, .drainingFence, .closed:
-                    return (inode, .readWithCache, .readCache)
-                }
+            if let entry {
+                targets.append(entry)
             }
         }
         guard let controller = cacheController else {
@@ -561,24 +601,31 @@ public final class WriteBackCoordinator<ItemRef: Sendable>: @unchecked Sendable 
     }
 
     /// Handles `Lease` fencing (ADR-0010):
-    /// 1. Under `tableLock`, snapshots all `.openReadWrite(fh)` items and atomically transitions each to `.drainingFence(fh)`.
-    /// 2. Releases all locks and calls `setCacheState(inode, .readWithCache, .readCache, .pushInvalidate)`
+    /// 1. Snapshots the active writable-inode set, then for each inode acquires its shard lock,
+    ///    atomically transitions `.openReadWrite(fh) -> .drainingFence(fh)`, and removes it from `writableInodes`.
+    /// 2. Outside all locks, calls `setCacheState(inode, .readWithCache, .readCache, .pushInvalidate)`
     ///    so the kernel flushes dirty pages and downgrades coherency without revoking local readability.
     /// 3. For each entry where `setCacheState` returned `0` or `ENOENT` (leaving entries with other flush
-    ///    errors in `.drainingFence(fh)`), collects still-draining `(inode, fh)` under `tableLock`, calls
-    ///    `backend.downgradeReadonly(fh:)` strictly OUTSIDE `tableLock`, then re-acquires `tableLock`
-    ///    to transition `.drainingFence(fh) -> .openRead(fh)`.
+    ///    errors in `.drainingFence(fh)`), verifies it is still draining, calls `backend.downgradeReadonly(fh:)`
+    ///    strictly OUTSIDE all locks, then transitions `.drainingFence(fh) -> .openRead(fh)`.
     public func handleLeaseFenced() {
-        let draining: [(inode: UInt64, fh: UInt64)] = tableLock.withLock { state in
-            var result: [(UInt64, UInt64)] = []
-            for (inode, var record) in state.table {
-                if case .openReadWrite(let fh) = record.state {
-                    record.state = .drainingFence(fh: fh)
-                    state.table[inode] = record
-                    result.append((inode, fh))
+        let candidates: [UInt64] = writableInodesLock.withLock { Array($0) }
+        var draining: [(inode: UInt64, fh: UInt64)] = []
+        draining.reserveCapacity(candidates.count)
+        for inode in candidates {
+            let maybeFh: UInt64? = tableShards[Self.shardIndex(inode)].withLock { state in
+                guard var record = state.table[inode],
+                      case .openReadWrite(let fh) = record.state else {
+                    return nil
                 }
+                record.state = .drainingFence(fh: fh)
+                state.table[inode] = record
+                writableInodesLock.withLock { _ = $0.remove(inode) }
+                return fh
             }
-            return result
+            if let fh = maybeFh {
+                draining.append((inode, fh))
+            }
         }
 
         var flushed: [(inode: UInt64, fh: UInt64)] = []
@@ -598,9 +645,8 @@ public final class WriteBackCoordinator<ItemRef: Sendable>: @unchecked Sendable 
             flushed = draining
         }
 
-        let flushedSnapshot = flushed
-        let toDowngrade: [(inode: UInt64, fh: UInt64)] = tableLock.withLock { state in
-            flushedSnapshot.filter { entry in
+        let toDowngrade: [(inode: UInt64, fh: UInt64)] = flushed.filter { entry in
+            tableShards[Self.shardIndex(entry.inode)].withLock { state in
                 state.table[entry.inode]?.state == .drainingFence(fh: entry.fh)
             }
         }
@@ -613,12 +659,11 @@ public final class WriteBackCoordinator<ItemRef: Sendable>: @unchecked Sendable 
             }
         }
 
-        let downgradedSnapshot = downgraded
-        tableLock.withLock { state in
-            for entry in downgradedSnapshot {
+        for entry in downgraded {
+            tableShards[Self.shardIndex(entry.inode)].withLock { state in
                 guard var record = state.table[entry.inode],
                       record.state == .drainingFence(fh: entry.fh) else {
-                    continue
+                    return
                 }
                 record.state = .openRead(fh: entry.fh)
                 state.table[entry.inode] = record
@@ -628,17 +673,20 @@ public final class WriteBackCoordinator<ItemRef: Sendable>: @unchecked Sendable 
 
     // MARK: - Private helpers
 
-    private static func scheduleReleaseUnderLock(_ fh: UInt64, state: inout TableState) -> UInt64? {
-        if state.activeReaders[fh, default: 0] > 0 {
-            state.deferredReleases.insert(fh)
-            return nil
+    private func scheduleRelease(fh: UInt64) -> UInt64? {
+        readerShards[Self.shardIndex(fh)].withLock { state in
+            if state.activeReaders[fh, default: 0] > 0 {
+                state.deferredReleases.insert(fh)
+                return nil
+            }
+            return fh
         }
-        return fh
     }
 
-    /// Caller MUST hold `opShardLocks[inode % shardCount]`.
+    /// Caller MUST hold `opShardLocks[shardIdx]`.
     private func promoteReadToReadWriteLocked(
         inode: UInt64,
+        shardIdx: Int,
         expectedOldFh: UInt64,
         requestedCacheMode: DataCacheMode,
         isFenced: Bool
@@ -648,7 +696,7 @@ public final class WriteBackCoordinator<ItemRef: Sendable>: @unchecked Sendable 
         case .failure(let errno):
             return .failure(errno)
         case .success(let opened):
-            let (outcome, handleToRelease): (Result<CacheCoherencyType, PosixErrno>, UInt64?) = tableLock.withLock { state in
+            let (outcome, handleToRelease): (Result<CacheCoherencyType, PosixErrno>, UInt64?) = tableShards[shardIdx].withLock { state in
                 guard var record = state.table[inode] else {
                     return (.failure(PosixErrno(ENOENT)), opened.fh)
                 }
@@ -656,7 +704,8 @@ public final class WriteBackCoordinator<ItemRef: Sendable>: @unchecked Sendable 
                     record.state = .openReadWrite(fh: opened.fh)
                     record.writeGeneration = opened.writeGeneration
                     state.table[inode] = record
-                    let releaseFh = Self.scheduleReleaseUnderLock(expectedOldFh, state: &state)
+                    writableInodesLock.withLock { _ = $0.insert(inode) }
+                    let releaseFh = scheduleRelease(fh: expectedOldFh)
                     return (
                         .success(
                             grantedCoherency(

@@ -41,7 +41,7 @@ extern "C" {
 #define BOTTOMLESS_CASE_SENSITIVE   0u
 #define BOTTOMLESS_CASE_INSENSITIVE 1u
 
-/* Special return code from bottomless_vfs_try_read_inline_into */
+/* Special return code from bottomless_vfs_try_read_inline_into / try_read_inode_into */
 #define BOTTOMLESS_READ_NEEDS_HYDRATE (-1)
 
 typedef struct BottomlessSession BottomlessSession;
@@ -125,7 +125,13 @@ typedef struct BottomlessCacheHooks {
 
 typedef void (*BottomlessStatusCallback)(void *ctx, int32_t errno_code);
 typedef void (*BottomlessSessionCallback)(void *ctx, int32_t errno_code, BottomlessSession *session);
-typedef void (*BottomlessReadCallback)(void *ctx, int32_t errno_code, const uint8_t *data, size_t len);
+typedef void (*BottomlessReadCallback)(
+    void *ctx,
+    int32_t errno_code,
+    const uint8_t *data,
+    size_t len,
+    const BottomlessFileAttr *attr
+);
 
 /* Buffer lifecycle */
 void bottomless_byte_buf_free(BottomlessByteBuf buf);
@@ -204,11 +210,29 @@ int32_t bottomless_vfs_try_read_inline_into(
     uint64_t offset,
     uint8_t *buf,
     size_t buf_len,
-    size_t *out_bytes_read
+    size_t *out_bytes_read,
+    BottomlessFileAttr *out_attr
+);
+int32_t bottomless_vfs_try_read_inode_into(
+    const BottomlessSession *session,
+    uint64_t inode,
+    uint64_t offset,
+    uint8_t *buf,
+    size_t buf_len,
+    size_t *out_bytes_read,
+    BottomlessFileAttr *out_attr
 );
 void bottomless_vfs_read_cold_async(
     const BottomlessSession *session,
     uint64_t fh,
+    uint64_t offset,
+    uint32_t size,
+    void *ctx,
+    BottomlessReadCallback cb
+);
+void bottomless_vfs_read_inode_cold_async(
+    const BottomlessSession *session,
+    uint64_t inode,
     uint64_t offset,
     uint32_t size,
     void *ctx,
@@ -232,7 +256,8 @@ int32_t bottomless_vfs_create(
     uint32_t mode,
     uint32_t uid,
     uint32_t gid,
-    BottomlessFileAttr *out_attr
+    BottomlessFileAttr *out_attr,
+    BottomlessFileAttr *out_dir_attr
 );
 int32_t bottomless_vfs_mkdir(
     const BottomlessSession *session,
@@ -242,7 +267,8 @@ int32_t bottomless_vfs_mkdir(
     uint32_t mode,
     uint32_t uid,
     uint32_t gid,
-    BottomlessFileAttr *out_attr
+    BottomlessFileAttr *out_attr,
+    BottomlessFileAttr *out_dir_attr
 );
 int32_t bottomless_vfs_unlink(
     const BottomlessSession *session,
@@ -272,7 +298,8 @@ int32_t bottomless_vfs_link(
     uint64_t new_parent_inode,
     const uint8_t *new_name,
     size_t new_name_len,
-    BottomlessFileAttr *out_attr
+    BottomlessFileAttr *out_attr,
+    BottomlessFileAttr *out_dir_attr
 );
 int32_t bottomless_vfs_symlink(
     const BottomlessSession *session,
@@ -283,12 +310,14 @@ int32_t bottomless_vfs_symlink(
     size_t target_len,
     uint32_t uid,
     uint32_t gid,
-    BottomlessFileAttr *out_attr
+    BottomlessFileAttr *out_attr,
+    BottomlessFileAttr *out_dir_attr
 );
 int32_t bottomless_vfs_readlink(
     const BottomlessSession *session,
     uint64_t inode,
-    BottomlessByteBuf *out_target
+    BottomlessByteBuf *out_target,
+    BottomlessFileAttr *out_attr
 );
 int32_t bottomless_vfs_getxattr(
     const BottomlessSession *session,

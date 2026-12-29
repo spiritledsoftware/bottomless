@@ -1251,3 +1251,127 @@ fn removexattr_fast_path_and_vfs_write_with_options() {
 
     vfs.release(opened.fh).unwrap();
 }
+
+#[test]
+fn handleless_try_read_inode_into_and_lazy_flock_release_invariants() {
+    use std::mem::MaybeUninit;
+
+    use bottomless_core::vfs::{ReadBuf, ReadIntoOutcome};
+
+    let (_dir, clock, vfs) = setup_vfs(CasePolicy::Sensitive);
+    let owner = PrincipalId { uid: 501, gid: 20 };
+
+    // 1. Inline file: handle-less read returns exact bytes + inline FileAttr without open/release.
+    let (inline_attr, h_inl) = vfs
+        .create(
+            ROOT_INODE,
+            b"inline.txt",
+            0o644,
+            OpenFlags::READ.union(OpenFlags::WRITE),
+            owner,
+        )
+        .unwrap();
+    vfs.write(h_inl.fh, 0, b"hello handleless").unwrap();
+    vfs.release(h_inl.fh).unwrap();
+
+    let mut uninit = [MaybeUninit::new(0xAAu8); 32];
+    let mut rb = ReadBuf::uninit(&mut uninit);
+    let (outcome, attr_opt) = vfs
+        .try_read_inode_into(inline_attr.inode, 0, &mut rb)
+        .unwrap();
+    assert_eq!(outcome, ReadIntoOutcome::Ready(16));
+    assert_eq!(rb.filled(), b"hello handleless");
+    let got_attr = attr_opt.expect("inline attr must be returned on Ready");
+    assert_eq!(got_attr.inode, inline_attr.inode);
+    assert_eq!(got_attr.size, 16);
+
+    // 2. Staged file (> INLINE_MAX_BYTES): handle-less read observes staged size/mtime + bytes.
+    let (staged_attr, h_stg) = vfs
+        .create(
+            ROOT_INODE,
+            b"staged.bin",
+            0o644,
+            OpenFlags::READ.union(OpenFlags::WRITE),
+            owner,
+        )
+        .unwrap();
+    let payload: Vec<u8> = (0..(INLINE_MAX_BYTES + 2048))
+        .map(|i| (i % 251) as u8)
+        .collect();
+    clock.advance_ns(2_000_000);
+    let write_ts = clock.now_ns();
+    vfs.write(h_stg.fh, 0, &payload).unwrap();
+
+    let mut stg_uninit = vec![MaybeUninit::new(0xBBu8); payload.len()];
+    let mut stg_rb = ReadBuf::uninit(&mut stg_uninit);
+    let (stg_outcome, stg_attr_opt) = vfs
+        .try_read_inode_into(staged_attr.inode, 0, &mut stg_rb)
+        .unwrap();
+    assert_eq!(stg_outcome, ReadIntoOutcome::Ready(payload.len()));
+    assert_eq!(stg_rb.filled(), payload.as_slice());
+    let got_stg_attr = stg_attr_opt.expect("staged attr must be returned");
+    assert_eq!(got_stg_attr.size, payload.len() as u64);
+    assert_eq!(got_stg_attr.mtime_ns, write_ts);
+
+    // Seal into chunked storage, close handle, and verify handle-less chunked read + EOF.
+    vfs.release(h_stg.fh).unwrap();
+    vfs.seal_all_now().unwrap();
+    let mut chk_uninit = vec![MaybeUninit::new(0xCCu8); payload.len()];
+    let mut chk_rb = ReadBuf::uninit(&mut chk_uninit);
+    let (chk_outcome, chk_attr_opt) = vfs
+        .try_read_inode_into(staged_attr.inode, 0, &mut chk_rb)
+        .unwrap();
+    assert_eq!(chk_outcome, ReadIntoOutcome::Ready(payload.len()));
+    assert_eq!(chk_rb.filled(), payload.as_slice());
+    assert_eq!(chk_attr_opt.unwrap().size, payload.len() as u64);
+
+    let mut eof_uninit = [MaybeUninit::new(0xDDu8); 16];
+    let mut eof_rb = ReadBuf::uninit(&mut eof_uninit);
+    let (eof_outcome, eof_attr_opt) = vfs
+        .try_read_inode_into(staged_attr.inode, payload.len() as u64, &mut eof_rb)
+        .unwrap();
+    assert_eq!(eof_outcome, ReadIntoOutcome::Ready(0));
+    assert!(eof_rb.filled().is_empty());
+    assert_eq!(eof_attr_opt.unwrap().size, payload.len() as u64);
+
+    // 3. Error semantics: missing inode, directory, and symlink.
+    let mut err_buf = [MaybeUninit::new(0u8); 16];
+    assert!(matches!(
+        vfs.try_read_inode_into(
+            bottomless_core::vfs::InodeId(999_999),
+            0,
+            &mut ReadBuf::uninit(&mut err_buf)
+        ),
+        Err(VfsError::NotFound)
+    ));
+    assert!(matches!(
+        vfs.try_read_inode_into(ROOT_INODE, 0, &mut ReadBuf::uninit(&mut err_buf)),
+        Err(VfsError::IsDirectory)
+    ));
+    let sym = vfs
+        .symlink(ROOT_INODE, b"sym", b"inline.txt", owner)
+        .unwrap();
+    assert!(matches!(
+        vfs.try_read_inode_into(sym.inode, 0, &mut ReadBuf::uninit(&mut err_buf)),
+        Err(VfsError::InvalidArgument(_))
+    ));
+
+    // 4. Lazy LockManager registration (`has_locks` fast-path):
+    //    - Unlocking an unlocked handle is a no-op and does not break another handle's lock.
+    //    - Releasing an unlocked handle does not disturb an active exclusive flock on another handle.
+    let h_locked = vfs.open(inline_attr.inode, OpenFlags::READ).unwrap();
+    let h_unlocked = vfs.open(inline_attr.inode, OpenFlags::READ).unwrap();
+    let h_probe = vfs.open(inline_attr.inode, OpenFlags::READ).unwrap();
+
+    vfs.flock(h_locked.fh, FlockOp::exclusive(true)).unwrap();
+    vfs.flock(h_unlocked.fh, FlockOp::unlock()).unwrap();
+    vfs.release(h_unlocked.fh).unwrap();
+
+    assert!(matches!(
+        vfs.flock(h_probe.fh, FlockOp::exclusive(true)),
+        Err(VfsError::WouldBlock)
+    ));
+    vfs.release(h_locked.fh).unwrap();
+    vfs.flock(h_probe.fh, FlockOp::exclusive(true)).unwrap();
+    vfs.release(h_probe.fh).unwrap();
+}

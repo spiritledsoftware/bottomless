@@ -3,8 +3,9 @@
 //!
 //! Every `extern "C"` entrypoint is wrapped in `std::panic::catch_unwind` and returns a POSIX
 //! `errno` (`0` on success, positive `E*` on error, `EIO` on panic), except
-//! [`bottomless_vfs_try_read_inline_into`] which returns `-1` (`BOTTOMLESS_READ_NEEDS_HYDRATE`)
-//! when evicted `Chunks` require asynchronous `Hydrate`.
+//! [`bottomless_vfs_try_read_inline_into`] and [`bottomless_vfs_try_read_inode_into`] which
+//! return `-1` (`BOTTOMLESS_READ_NEEDS_HYDRATE`) when evicted `Chunks` require asynchronous
+//! `Hydrate`.
 
 #![allow(clippy::missing_safety_doc)]
 
@@ -230,8 +231,13 @@ pub struct BottomlessCacheHooks {
 pub type BottomlessStatusCallback = extern "C" fn(ctx: *mut c_void, errno_code: i32);
 pub type BottomlessSessionCallback =
     extern "C" fn(ctx: *mut c_void, errno_code: i32, session: *mut BottomlessSession);
-pub type BottomlessReadCallback =
-    extern "C" fn(ctx: *mut c_void, errno_code: i32, data: *const u8, len: usize);
+pub type BottomlessReadCallback = extern "C" fn(
+    ctx: *mut c_void,
+    errno_code: i32,
+    data: *const u8,
+    len: usize,
+    attr: *const BottomlessFileAttr,
+);
 
 #[derive(Clone, Copy)]
 struct SendPtr(*mut c_void);
@@ -255,9 +261,9 @@ impl ReadCbGuard {
         }
     }
 
-    fn finish(mut self, errno: i32, data: *const u8, len: usize) {
+    fn finish(mut self, errno: i32, data: *const u8, len: usize, attr: *const BottomlessFileAttr) {
         self.fired = true;
-        (self.cb)(self.ctx.0, errno, data, len);
+        (self.cb)(self.ctx.0, errno, data, len, attr);
     }
 }
 
@@ -265,7 +271,7 @@ impl Drop for ReadCbGuard {
     fn drop(&mut self) {
         if !self.fired {
             self.fired = true;
-            (self.cb)(self.ctx.0, libc::EIO, ptr::null(), 0);
+            (self.cb)(self.ctx.0, libc::EIO, ptr::null(), 0, ptr::null());
         }
     }
 }
@@ -833,6 +839,59 @@ pub unsafe extern "C" fn bottomless_vfs_downgrade_readonly(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+unsafe fn try_read_into_common(
+    session: *const BottomlessSession,
+    buf: *mut u8,
+    buf_len: usize,
+    out_bytes_read: *mut usize,
+    out_attr: *mut BottomlessFileAttr,
+    read_fn: impl FnOnce(
+        &BottomlessSession,
+        &mut ReadBuf<'_>,
+    ) -> Result<(ReadIntoOutcome, Option<FileAttr>), VfsError>,
+) -> i32 {
+    if let Some(read_out) = unsafe { out_bytes_read.as_mut() } {
+        *read_out = 0;
+    }
+    if let Some(attr_out) = unsafe { out_attr.as_mut() } {
+        *attr_out = BottomlessFileAttr::default();
+    }
+    let (Some(s), Some(read_out)) = (unsafe { session.as_ref() }, unsafe {
+        out_bytes_read.as_mut()
+    }) else {
+        return libc::EINVAL;
+    };
+    let mut read_buf = if buf_len == 0 {
+        ReadBuf::uninit(&mut [])
+    } else if buf.is_null() || buf_len > isize::MAX as usize {
+        return libc::EINVAL;
+    } else {
+        // SAFETY: Caller provides a writable buffer of length `buf_len <= isize::MAX`
+        // (which need not be initialized prior to this call).
+        let uninit =
+            unsafe { std::slice::from_raw_parts_mut(buf.cast::<MaybeUninit<u8>>(), buf_len) };
+        ReadBuf::uninit(uninit)
+    };
+    match read_fn(s, &mut read_buf) {
+        Ok((ReadIntoOutcome::Ready(n), attr)) => {
+            if n > read_buf.filled().len() {
+                return libc::EIO;
+            }
+            if let Some(attr_out) = unsafe { out_attr.as_mut() } {
+                let Some(file_attr) = attr else {
+                    return libc::EIO;
+                };
+                *attr_out = BottomlessFileAttr::from(&file_attr);
+            }
+            *read_out = n;
+            0
+        }
+        Ok((ReadIntoOutcome::NeedsHydrate(_), _)) => BOTTOMLESS_READ_NEEDS_HYDRATE,
+        Err(e) => vfs_err_to_errno(&e),
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bottomless_vfs_try_read_inline_into(
     session: *const BottomlessSession,
@@ -841,46 +900,85 @@ pub unsafe extern "C" fn bottomless_vfs_try_read_inline_into(
     buf: *mut u8,
     buf_len: usize,
     out_bytes_read: *mut usize,
+    out_attr: *mut BottomlessFileAttr,
 ) -> i32 {
-    ffi_guard(|| {
-        let (Some(s), Some(read_out)) = (unsafe { session.as_ref() }, unsafe {
-            out_bytes_read.as_mut()
-        }) else {
-            return libc::EINVAL;
-        };
-        let mut read_buf = if buf_len == 0 {
-            ReadBuf::uninit(&mut [])
-        } else if buf.is_null() || buf_len > isize::MAX as usize {
-            return libc::EINVAL;
-        } else {
-            // SAFETY: Caller provides a writable buffer of length `buf_len <= isize::MAX`
-            // (which need not be initialized prior to this call).
-            let uninit =
-                unsafe { std::slice::from_raw_parts_mut(buf.cast::<MaybeUninit<u8>>(), buf_len) };
-            ReadBuf::uninit(uninit)
-        };
-        match s
-            .vfs
-            .try_read_inline_into(FileHandle(fh), offset, &mut read_buf)
-        {
-            Ok(ReadIntoOutcome::Ready(n)) => {
-                if n > read_buf.filled().len() {
-                    *read_out = 0;
-                    return libc::EIO;
-                }
-                *read_out = n;
-                0
-            }
-            Ok(ReadIntoOutcome::NeedsHydrate(_)) => {
-                *read_out = 0;
-                BOTTOMLESS_READ_NEEDS_HYDRATE
-            }
-            Err(e) => {
-                *read_out = 0;
-                vfs_err_to_errno(&e)
-            }
-        }
+    ffi_guard(|| unsafe {
+        try_read_into_common(session, buf, buf_len, out_bytes_read, out_attr, |s, rb| {
+            s.vfs
+                .try_read_inline_into_with_attr(FileHandle(fh), offset, rb)
+        })
     })
+}
+
+/// Handle-less inline `Local Cache` read by inode returning inline [`BottomlessFileAttr`]
+/// without opening/releasing a transient handle or touching `LockManager` (`CS-06`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bottomless_vfs_try_read_inode_into(
+    session: *const BottomlessSession,
+    inode: u64,
+    offset: u64,
+    buf: *mut u8,
+    buf_len: usize,
+    out_bytes_read: *mut usize,
+    out_attr: *mut BottomlessFileAttr,
+) -> i32 {
+    ffi_guard(|| unsafe {
+        try_read_into_common(session, buf, buf_len, out_bytes_read, out_attr, |s, rb| {
+            s.vfs.try_read_inode_into(InodeId(inode), offset, rb)
+        })
+    })
+}
+
+#[derive(Clone, Copy)]
+enum ColdReadTarget {
+    Handle(FileHandle),
+    Inode(InodeId),
+}
+
+unsafe fn spawn_cold_read_common(
+    session: *const BottomlessSession,
+    target: ColdReadTarget,
+    offset: u64,
+    size: u32,
+    ctx: *mut c_void,
+    cb: BottomlessReadCallback,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let guard = ReadCbGuard::new(SendPtr(ctx), cb);
+        // SAFETY: Caller guarantees `session` is live for the duration of this call; cloning the
+        // `Arc` keeps `BottomlessSession` allocated until the async task finishes.
+        let Some(sess) = (unsafe { BottomlessSession::clone_arc_from_raw(session) }) else {
+            guard.finish(libc::EINVAL, ptr::null(), 0, ptr::null());
+            return;
+        };
+        let in_flight = sess.track_in_flight();
+        let rt_handle = sess.remote_rt_handle.clone();
+        rt_handle.spawn(async move {
+            // Bind in LIFO drop order so `guard` fires `cb` before `_in_flight` wakes `close()`
+            // and before `_sess` releases the `Arc` even on panic or cancellation.
+            let _sess = sess;
+            let _in_flight = in_flight;
+            let guard = guard;
+            let res = match target {
+                ColdReadTarget::Handle(fh) => {
+                    _sess.vfs.read_async_with_attr(fh, offset, size).await
+                }
+                ColdReadTarget::Inode(inode) => {
+                    _sess
+                        .vfs
+                        .read_inode_async_with_attr(inode, offset, size)
+                        .await
+                }
+            };
+            match res {
+                Ok((data, attr)) => {
+                    let raw_attr = BottomlessFileAttr::from(&attr);
+                    guard.finish(0, data.as_ptr(), data.len(), &raw const raw_attr);
+                }
+                Err(e) => guard.finish(vfs_err_to_errno(&e), ptr::null(), 0, ptr::null()),
+            }
+        });
+    }));
 }
 
 #[unsafe(no_mangle)]
@@ -892,29 +990,39 @@ pub unsafe extern "C" fn bottomless_vfs_read_cold_async(
     ctx: *mut c_void,
     cb: BottomlessReadCallback,
 ) {
-    let _ = catch_unwind(AssertUnwindSafe(|| {
-        let guard = ReadCbGuard::new(SendPtr(ctx), cb);
-        // SAFETY: Caller guarantees `session` is live for the duration of this call; cloning the
-        // `Arc` keeps `BottomlessSession` allocated until the async task finishes.
-        let Some(sess) = (unsafe { BottomlessSession::clone_arc_from_raw(session) }) else {
-            guard.finish(libc::EINVAL, ptr::null(), 0);
-            return;
-        };
-        let in_flight = sess.track_in_flight();
-        let rt_handle = sess.remote_rt_handle.clone();
-        rt_handle.spawn(async move {
-            // Bind in LIFO drop order so `guard` fires `cb` before `_in_flight` wakes `close()`
-            // and before `_sess` releases the `Arc` even on panic or cancellation.
-            let _sess = sess;
-            let _in_flight = in_flight;
-            let guard = guard;
-            let res = _sess.vfs.read_async(FileHandle(fh), offset, size).await;
-            match res {
-                Ok(data) => guard.finish(0, data.as_ptr(), data.len()),
-                Err(e) => guard.finish(vfs_err_to_errno(&e), ptr::null(), 0),
-            }
-        });
-    }));
+    unsafe {
+        spawn_cold_read_common(
+            session,
+            ColdReadTarget::Handle(FileHandle(fh)),
+            offset,
+            size,
+            ctx,
+            cb,
+        );
+    }
+}
+
+/// Handle-less asynchronous cold `Hydrate` read by inode returning inline [`BottomlessFileAttr`]
+/// without opening or releasing a transient handle (`CS-06`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bottomless_vfs_read_inode_cold_async(
+    session: *const BottomlessSession,
+    inode: u64,
+    offset: u64,
+    size: u32,
+    ctx: *mut c_void,
+    cb: BottomlessReadCallback,
+) {
+    unsafe {
+        spawn_cold_read_common(
+            session,
+            ColdReadTarget::Inode(InodeId(inode)),
+            offset,
+            size,
+            ctx,
+            cb,
+        );
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -965,6 +1073,31 @@ pub unsafe extern "C" fn bottomless_vfs_write(
     })
 }
 
+unsafe fn zero_optional_attr(ptr: *mut BottomlessFileAttr) {
+    if let Some(out) = unsafe { ptr.as_mut() } {
+        *out = BottomlessFileAttr::default();
+    }
+}
+
+unsafe fn write_item_and_dir_attrs(
+    s: &BottomlessSession,
+    parent_inode: InodeId,
+    attr: &FileAttr,
+    out_attr: *mut BottomlessFileAttr,
+    out_dir_attr: *mut BottomlessFileAttr,
+) -> i32 {
+    if let Some(out) = unsafe { out_attr.as_mut() } {
+        *out = BottomlessFileAttr::from(attr);
+    }
+    if let Some(dir_out) = unsafe { out_dir_attr.as_mut() } {
+        match s.vfs.getattr(parent_inode) {
+            Ok(dir_attr) => *dir_out = BottomlessFileAttr::from(&dir_attr),
+            Err(e) => return vfs_err_to_errno(&e),
+        }
+    }
+    0
+}
+
 /// Create a regular file and immediately release its initial [`FileHandle`] so FSKit opens
 /// the item cleanly via `openItem:` without leaking a handle reference (ADR-0010).
 #[unsafe(no_mangle)]
@@ -977,8 +1110,13 @@ pub unsafe extern "C" fn bottomless_vfs_create(
     uid: u32,
     gid: u32,
     out_attr: *mut BottomlessFileAttr,
+    out_dir_attr: *mut BottomlessFileAttr,
 ) -> i32 {
     ffi_guard(|| {
+        unsafe {
+            zero_optional_attr(out_attr);
+            zero_optional_attr(out_dir_attr);
+        }
         let Some(s) = (unsafe { session.as_ref() }) else {
             return libc::EINVAL;
         };
@@ -1001,10 +1139,15 @@ pub unsafe extern "C" fn bottomless_vfs_create(
         ) {
             Ok((attr, open_res)) => {
                 let _ = s.vfs.release(open_res.fh);
-                if let Some(out) = unsafe { out_attr.as_mut() } {
-                    *out = BottomlessFileAttr::from(&attr);
+                unsafe {
+                    write_item_and_dir_attrs(
+                        s,
+                        InodeId(parent_inode),
+                        &attr,
+                        out_attr,
+                        out_dir_attr,
+                    )
                 }
-                0
             }
             Err(e) => vfs_err_to_errno(&e),
         }
@@ -1021,8 +1164,13 @@ pub unsafe extern "C" fn bottomless_vfs_mkdir(
     uid: u32,
     gid: u32,
     out_attr: *mut BottomlessFileAttr,
+    out_dir_attr: *mut BottomlessFileAttr,
 ) -> i32 {
     ffi_guard(|| {
+        unsafe {
+            zero_optional_attr(out_attr);
+            zero_optional_attr(out_dir_attr);
+        }
         let Some(s) = (unsafe { session.as_ref() }) else {
             return libc::EINVAL;
         };
@@ -1038,12 +1186,9 @@ pub unsafe extern "C" fn bottomless_vfs_mkdir(
             mode,
             PrincipalId { uid, gid },
         ) {
-            Ok(attr) => {
-                if let Some(out) = unsafe { out_attr.as_mut() } {
-                    *out = BottomlessFileAttr::from(&attr);
-                }
-                0
-            }
+            Ok(attr) => unsafe {
+                write_item_and_dir_attrs(s, InodeId(parent_inode), &attr, out_attr, out_dir_attr)
+            },
             Err(e) => vfs_err_to_errno(&e),
         }
     })
@@ -1151,8 +1296,13 @@ pub unsafe extern "C" fn bottomless_vfs_link(
     new_name: *const u8,
     new_name_len: usize,
     out_attr: *mut BottomlessFileAttr,
+    out_dir_attr: *mut BottomlessFileAttr,
 ) -> i32 {
     ffi_guard(|| {
+        unsafe {
+            zero_optional_attr(out_attr);
+            zero_optional_attr(out_dir_attr);
+        }
         let Some(s) = (unsafe { session.as_ref() }) else {
             return libc::EINVAL;
         };
@@ -1166,12 +1316,15 @@ pub unsafe extern "C" fn bottomless_vfs_link(
             .vfs
             .link(InodeId(inode), InodeId(new_parent_inode), new_name_bytes)
         {
-            Ok(attr) => {
-                if let Some(out) = unsafe { out_attr.as_mut() } {
-                    *out = BottomlessFileAttr::from(&attr);
-                }
-                0
-            }
+            Ok(attr) => unsafe {
+                write_item_and_dir_attrs(
+                    s,
+                    InodeId(new_parent_inode),
+                    &attr,
+                    out_attr,
+                    out_dir_attr,
+                )
+            },
             Err(e) => vfs_err_to_errno(&e),
         }
     })
@@ -1188,8 +1341,13 @@ pub unsafe extern "C" fn bottomless_vfs_symlink(
     uid: u32,
     gid: u32,
     out_attr: *mut BottomlessFileAttr,
+    out_dir_attr: *mut BottomlessFileAttr,
 ) -> i32 {
     ffi_guard(|| {
+        unsafe {
+            zero_optional_attr(out_attr);
+            zero_optional_attr(out_dir_attr);
+        }
         let Some(s) = (unsafe { session.as_ref() }) else {
             return libc::EINVAL;
         };
@@ -1208,12 +1366,9 @@ pub unsafe extern "C" fn bottomless_vfs_symlink(
             target_bytes,
             PrincipalId { uid, gid },
         ) {
-            Ok(attr) => {
-                if let Some(out) = unsafe { out_attr.as_mut() } {
-                    *out = BottomlessFileAttr::from(&attr);
-                }
-                0
-            }
+            Ok(attr) => unsafe {
+                write_item_and_dir_attrs(s, InodeId(parent_inode), &attr, out_attr, out_dir_attr)
+            },
             Err(e) => vfs_err_to_errno(&e),
         }
     })
@@ -1224,15 +1379,22 @@ pub unsafe extern "C" fn bottomless_vfs_readlink(
     session: *const BottomlessSession,
     inode: u64,
     out_target: *mut BottomlessByteBuf,
+    out_attr: *mut BottomlessFileAttr,
 ) -> i32 {
     ffi_guard(|| {
+        if let Some(attr_out) = unsafe { out_attr.as_mut() } {
+            *attr_out = BottomlessFileAttr::default();
+        }
         let (Some(s), Some(out)) = (unsafe { session.as_ref() }, unsafe { out_target.as_mut() })
         else {
             return libc::EINVAL;
         };
-        match s.vfs.readlink(InodeId(inode)) {
-            Ok(target) => {
+        match s.vfs.readlink_with_attr(InodeId(inode)) {
+            Ok((target, attr)) => {
                 *out = BottomlessByteBuf::from_vec(target);
+                if let Some(attr_out) = unsafe { out_attr.as_mut() } {
+                    *attr_out = BottomlessFileAttr::from(&attr);
+                }
                 0
             }
             Err(e) => vfs_err_to_errno(&e),
