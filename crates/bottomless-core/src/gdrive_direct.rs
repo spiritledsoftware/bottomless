@@ -9,7 +9,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -21,6 +21,7 @@ use opendal::{Buffer, HttpTransporter};
 use parking_lot::{Mutex, RwLock};
 use serde::Deserialize;
 use serde_json::json;
+use smallvec::SmallVec;
 use tokio::sync::Mutex as AsyncMutex;
 use url::form_urlencoded;
 
@@ -134,6 +135,61 @@ enum ResumableAction {
     Next(ResumableStep),
 }
 
+#[derive(Debug, Clone)]
+struct CachedDriveEntry {
+    ids: SmallVec<[String; 1]>,
+    is_folder: bool,
+    /// `true` ONLY when populated by a full Drive `list()` / `resolve_file_id()` scan across
+    /// which no `put_bytes()` overlapped (`in_flight_puts == 0` before & after and `put_generation`
+    /// unchanged). Only `complete_for_delete == true` entries may skip live `files.list` in `delete()`.
+    complete_for_delete: bool,
+}
+
+impl CachedDriveEntry {
+    fn folder(id: String) -> Self {
+        let mut ids = SmallVec::new();
+        ids.push(id);
+        Self {
+            ids,
+            is_folder: true,
+            complete_for_delete: false,
+        }
+    }
+
+    fn file_from_put(id: String) -> Self {
+        let mut ids = SmallVec::new();
+        ids.push(id);
+        Self {
+            ids,
+            is_folder: false,
+            complete_for_delete: false,
+        }
+    }
+}
+
+struct PutGenerationGuard<'a> {
+    in_flight_puts: &'a AtomicUsize,
+    put_generation: &'a AtomicU64,
+}
+
+impl<'a> PutGenerationGuard<'a> {
+    fn enter(in_flight_puts: &'a AtomicUsize, put_generation: &'a AtomicU64) -> Self {
+        in_flight_puts.fetch_add(1, Ordering::SeqCst);
+        put_generation.fetch_add(1, Ordering::SeqCst);
+        Self {
+            in_flight_puts,
+            put_generation,
+        }
+    }
+}
+
+impl Drop for PutGenerationGuard<'_> {
+    fn drop(&mut self) {
+        self.put_generation.fetch_add(1, Ordering::SeqCst);
+        self.in_flight_puts.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Direct Google Drive v3 client routed through a caller-supplied [`HttpTransporter`]
 /// (typically wrapped in [`crate::remote::PriorityHttpTransport`]).
 pub(crate) struct DirectGdriveClient {
@@ -143,8 +199,16 @@ pub(crate) struct DirectGdriveClient {
     transport: HttpTransporter,
     limiter_config: PriorityLimiterConfig,
     token: AsyncMutex<Option<(String, Instant)>>,
-    /// Persistent relative-path (`""`, `"packs"`, `"packs/000001_....bpack"`) -> Google Drive file ID.
-    path_cache: RwLock<HashMap<String, String>>,
+    /// Persistent relative-path (`""`, `"packs"`, `"packs/000001_....bpack"`) -> Google Drive
+    /// file/folder ID(s), preserving duplicate file IDs on the same path (`SmallVec<[String; 1]>`).
+    /// `meta/leases` and `meta/leases/*` are strictly excluded (`ADR-0001`/`0007`).
+    path_cache: RwLock<HashMap<String, CachedDriveEntry>>,
+    /// Monotonic counter bumped on every `put_bytes()` entry and exit so concurrent `list()` /
+    /// `resolve_file_id()` scans detect overlapping uploads and fall back to union + `complete_for_delete = false`.
+    put_generation: AtomicU64,
+    /// Active concurrent `put_bytes()` count, paired with `put_generation` to detect scans
+    /// completely enclosed inside a single long-running upload.
+    in_flight_puts: AtomicUsize,
     /// Serializes folder-creation walks so concurrent uploads never create duplicate folders.
     dir_lock: AsyncMutex<()>,
     /// Pool of pre-generated Google Drive file IDs (`files.generateIds`) for duplicate-free
@@ -199,6 +263,11 @@ fn escape_drive_query(s: &str) -> String {
         out.push(ch);
     }
     out
+}
+
+/// `Lease` paths (`meta/leases` and `meta/leases/*`) MUST NEVER use `path_cache` (`ADR-0001`/`0007`).
+fn is_lease_path(rel_path: &str) -> bool {
+    rel_path == "meta/leases" || rel_path.starts_with("meta/leases/")
 }
 
 /// Immutable write-once Bottomless object paths that never overwrite an existing file,
@@ -313,7 +382,7 @@ impl DirectGdriveClient {
         let (root_display, root_segments) = normalize_root(root);
         let mut initial_cache = HashMap::new();
         if root_segments.is_empty() {
-            initial_cache.insert(String::new(), "root".to_string());
+            initial_cache.insert(String::new(), CachedDriveEntry::folder("root".to_string()));
         }
         Self {
             root_display,
@@ -323,23 +392,14 @@ impl DirectGdriveClient {
             limiter_config,
             token: AsyncMutex::new(None),
             path_cache: RwLock::new(initial_cache),
+            put_generation: AtomicU64::new(0),
+            in_flight_puts: AtomicUsize::new(0),
             dir_lock: AsyncMutex::new(()),
             id_pool: Mutex::new(VecDeque::new()),
             id_refill_lock: AsyncMutex::new(()),
             generate_ids_supported: AtomicBool::new(true),
             metrics,
         }
-    }
-
-    #[inline]
-    fn lookup_path_cache(&self, key: &str) -> Option<String> {
-        let hit = self.path_cache.read().get(key).cloned();
-        if hit.is_some() {
-            self.metrics.record_path_cache_hit();
-        } else {
-            self.metrics.record_path_cache_miss();
-        }
-        hit
     }
 
     pub(crate) fn root(&self) -> &str {
@@ -589,8 +649,139 @@ impl DirectGdriveClient {
         Ok(parsed.id)
     }
 
+    #[inline]
+    fn lookup_folder_cache(&self, rel: &str) -> Option<String> {
+        let hit = self.cached_folder_id(rel);
+        if hit.is_some() {
+            self.metrics.record_path_cache_hit();
+        } else {
+            self.metrics.record_path_cache_miss();
+        }
+        hit
+    }
+
+    #[inline]
+    fn lookup_file_cache(&self, rel: &str) -> Option<String> {
+        let hit = self.cached_file_id(rel);
+        if hit.is_some() {
+            self.metrics.record_path_cache_hit();
+        } else {
+            self.metrics.record_path_cache_miss();
+        }
+        hit
+    }
+
+    fn cached_folder_id(&self, rel: &str) -> Option<String> {
+        if is_lease_path(rel) {
+            return None;
+        }
+        let cache = self.path_cache.read();
+        let entry = cache.get(rel)?;
+        if entry.is_folder {
+            entry.ids.first().cloned()
+        } else {
+            None
+        }
+    }
+
+    fn cached_file_id(&self, rel: &str) -> Option<String> {
+        if is_lease_path(rel) {
+            return None;
+        }
+        let cache = self.path_cache.read();
+        let entry = cache.get(rel)?;
+        if !entry.is_folder {
+            entry.ids.first().cloned()
+        } else {
+            None
+        }
+    }
+
+    fn cache_folder_id(&self, rel: String, id: String) {
+        if is_lease_path(&rel) {
+            return;
+        }
+        self.path_cache
+            .write()
+            .insert(rel, CachedDriveEntry::folder(id));
+    }
+
+    fn merge_scanned_file_ids_locked(
+        cache: &mut HashMap<String, CachedDriveEntry>,
+        rel: String,
+        scanned_ids: SmallVec<[String; 1]>,
+        scan_is_complete: bool,
+    ) {
+        if scan_is_complete {
+            cache.insert(
+                rel,
+                CachedDriveEntry {
+                    ids: scanned_ids,
+                    is_folder: false,
+                    complete_for_delete: true,
+                },
+            );
+            return;
+        }
+        // Overlapping `put_bytes()` may have appended newer ID(s): union scanned IDs with any
+        // existing cached file IDs and force `complete_for_delete = false` so `delete()` runs a
+        // live `files.list` lookup rather than missing an unenumerated duplicate.
+        match cache.get_mut(&rel) {
+            Some(entry) if !entry.is_folder => {
+                for id in scanned_ids {
+                    if !entry.ids.iter().any(|existing| existing == &id) {
+                        entry.ids.push(id);
+                    }
+                }
+                entry.complete_for_delete = false;
+            }
+            _ => {
+                cache.insert(
+                    rel,
+                    CachedDriveEntry {
+                        ids: scanned_ids,
+                        is_folder: false,
+                        complete_for_delete: false,
+                    },
+                );
+            }
+        }
+    }
+
+    fn cache_append_file_id_from_put(&self, rel: String, id: String) {
+        if is_lease_path(&rel) {
+            return;
+        }
+        let mut cache = self.path_cache.write();
+        match cache.get_mut(&rel) {
+            Some(entry) if !entry.is_folder => {
+                if !entry.ids.iter().any(|existing| existing == &id) {
+                    entry.ids.push(id);
+                }
+                // A `put_bytes()` cannot prove no earlier failed/retried upload left another
+                // duplicate ID on Drive; require a full listing before skipping `files.list`.
+                entry.complete_for_delete = false;
+            }
+            _ => {
+                cache.insert(rel, CachedDriveEntry::file_from_put(id));
+            }
+        }
+    }
+
+    fn snapshot_put_state(&self) -> (u64, usize) {
+        let put_gen = self.put_generation.load(Ordering::SeqCst);
+        let in_flight = self.in_flight_puts.load(Ordering::SeqCst);
+        (put_gen, in_flight)
+    }
+
+    fn scan_had_no_overlapping_puts(&self, before: (u64, usize)) -> bool {
+        let in_flight_after = self.in_flight_puts.load(Ordering::SeqCst);
+        let gen_after = self.put_generation.load(Ordering::SeqCst);
+        before.1 == 0 && in_flight_after == 0 && before.0 == gen_after
+    }
+
     async fn resolve_existing_root(&self) -> Result<Option<String>, RemoteError> {
-        if let Some(id) = self.lookup_path_cache("") {
+        if let Some(id) = self.lookup_folder_cache("") {
             return Ok(Some(id));
         }
         let mut cur_id = "root".to_string();
@@ -601,14 +792,12 @@ impl DirectGdriveClient {
             };
             cur_id = item.id;
         }
-        self.path_cache
-            .write()
-            .insert(String::new(), cur_id.clone());
+        self.cache_folder_id(String::new(), cur_id.clone());
         Ok(Some(cur_id))
     }
 
     async fn ensure_root_locked(&self) -> Result<String, RemoteError> {
-        if let Some(id) = self.lookup_path_cache("") {
+        if let Some(id) = self.lookup_folder_cache("") {
             return Ok(id);
         }
         let mut cur_id = "root".to_string();
@@ -620,15 +809,13 @@ impl DirectGdriveClient {
                 self.create_folder_in_parent(&cur_id, seg).await?
             };
         }
-        self.path_cache
-            .write()
-            .insert(String::new(), cur_id.clone());
+        self.cache_folder_id(String::new(), cur_id.clone());
         Ok(cur_id)
     }
 
     async fn resolve_existing_folder(&self, rel_dir: &str) -> Result<Option<String>, RemoteError> {
         let rel = normalize_rel_path(rel_dir);
-        if let Some(id) = self.lookup_path_cache(&rel) {
+        if let Some(id) = self.lookup_folder_cache(&rel) {
             return Ok(Some(id));
         }
         let Some(mut cur_id) = self.resolve_existing_root().await? else {
@@ -644,7 +831,7 @@ impl DirectGdriveClient {
                 prefix.push('/');
             }
             prefix.push_str(seg);
-            if let Some(cached) = self.path_cache.read().get(&prefix).cloned() {
+            if let Some(cached) = self.cached_folder_id(&prefix) {
                 cur_id = cached;
                 continue;
             }
@@ -653,20 +840,18 @@ impl DirectGdriveClient {
                 return Ok(None);
             };
             cur_id = item.id;
-            self.path_cache
-                .write()
-                .insert(prefix.clone(), cur_id.clone());
+            self.cache_folder_id(prefix.clone(), cur_id.clone());
         }
         Ok(Some(cur_id))
     }
 
     async fn ensure_folder(&self, rel_dir: &str) -> Result<String, RemoteError> {
         let rel = normalize_rel_path(rel_dir);
-        if let Some(id) = self.lookup_path_cache(&rel) {
+        if let Some(id) = self.lookup_folder_cache(&rel) {
             return Ok(id);
         }
         let _guard = self.dir_lock.lock().await;
-        if let Some(id) = self.path_cache.read().get(&rel).cloned() {
+        if let Some(id) = self.cached_folder_id(&rel) {
             return Ok(id);
         }
         let mut cur_id = self.ensure_root_locked().await?;
@@ -680,7 +865,7 @@ impl DirectGdriveClient {
                 prefix.push('/');
             }
             prefix.push_str(seg);
-            if let Some(cached) = self.path_cache.read().get(&prefix).cloned() {
+            if let Some(cached) = self.cached_folder_id(&prefix) {
                 cur_id = cached;
                 continue;
             }
@@ -690,9 +875,7 @@ impl DirectGdriveClient {
             } else {
                 self.create_folder_in_parent(&cur_id, seg).await?
             };
-            self.path_cache
-                .write()
-                .insert(prefix.clone(), cur_id.clone());
+            self.cache_folder_id(prefix.clone(), cur_id.clone());
         }
         Ok(cur_id)
     }
@@ -702,7 +885,8 @@ impl DirectGdriveClient {
         rel_path: &str,
         bypass_cache: bool,
     ) -> Result<Option<String>, RemoteError> {
-        if !bypass_cache && let Some(id) = self.lookup_path_cache(rel_path) {
+        let bypass = bypass_cache || is_lease_path(rel_path);
+        if !bypass && let Some(id) = self.lookup_file_cache(rel_path) {
             return Ok(Some(id));
         }
         let (parent, name) = split_parent_name(rel_path);
@@ -712,16 +896,35 @@ impl DirectGdriveClient {
         let Some(parent_id) = self.resolve_existing_folder(parent).await? else {
             return Ok(None);
         };
+        let put_before = self.snapshot_put_state();
         let found = self
             .find_child_in_parent(&parent_id, name, Some(false))
             .await?;
-        let Some(item) = found.into_iter().next() else {
+        if found.is_empty() {
+            let mut cache = self.path_cache.write();
+            if self.scan_had_no_overlapping_puts(put_before) {
+                cache.remove(rel_path);
+            }
             return Ok(None);
-        };
-        self.path_cache
-            .write()
-            .insert(rel_path.to_string(), item.id.clone());
-        Ok(Some(item.id))
+        }
+        let mut ids: SmallVec<[String; 1]> = SmallVec::new();
+        for item in found {
+            if !ids.iter().any(|existing| existing == &item.id) {
+                ids.push(item.id);
+            }
+        }
+        let first_id = ids[0].clone();
+        if !is_lease_path(rel_path) {
+            let mut cache = self.path_cache.write();
+            let scan_is_complete = self.scan_had_no_overlapping_puts(put_before);
+            Self::merge_scanned_file_ids_locked(
+                &mut cache,
+                rel_path.to_string(),
+                ids,
+                scan_is_complete,
+            );
+        }
+        Ok(Some(first_id))
     }
 
     pub(crate) async fn create_dir(&self, path: &str) -> Result<(), RemoteError> {
@@ -779,7 +982,11 @@ impl DirectGdriveClient {
 
     pub(crate) async fn put_bytes(&self, path: &str, data: Bytes) -> Result<(), RemoteError> {
         with_default_remote_lane(RemoteLane::Background, async {
+            let _put_guard = PutGenerationGuard::enter(&self.in_flight_puts, &self.put_generation);
             let rel = normalize_rel_path(path);
+            if let Some(entry) = self.path_cache.write().get_mut(&rel) {
+                entry.complete_for_delete = false;
+            }
             let (parent, name) = split_parent_name(&rel);
             if name.is_empty() {
                 return Err(RemoteError::Permanent(format!(
@@ -818,7 +1025,7 @@ impl DirectGdriveClient {
                 self.upload_resumable_single_put(&parent_id, name, data)
                     .await?
             };
-            self.path_cache.write().insert(rel, file_id);
+            self.cache_append_file_id_from_put(rel, file_id);
             Ok(())
         })
         .await
@@ -1565,7 +1772,7 @@ impl DirectGdriveClient {
             return Ok(Vec::new());
         }
         let rel = normalize_rel_path(path);
-        let mut bypass_cache = false;
+        let mut bypass_cache = is_lease_path(&rel);
 
         for attempt in 0..2 {
             let Some(file_id) = self.resolve_file_id(&rel, bypass_cache).await? else {
@@ -1620,7 +1827,7 @@ impl DirectGdriveClient {
     pub(crate) async fn exists(&self, path: &str) -> Result<bool, RemoteError> {
         with_default_remote_lane(RemoteLane::Foreground, async {
             let rel = normalize_rel_path(path);
-            let cached_id = self.lookup_path_cache(&rel);
+            let cached_id = self.lookup_file_cache(&rel);
             if let Some(cached_id) = cached_id {
                 let uri = format!(
                     "{DRIVE_FILES_API}/{cached_id}?fields=id,trashed&supportsAllDrives=true"
@@ -1652,6 +1859,12 @@ impl DirectGdriveClient {
     }
 
     pub(crate) async fn list(&self, prefix: &str) -> Result<Vec<String>, RemoteError> {
+        enum ListedChild {
+            Folder(String),
+            Files(SmallVec<[String; 1]>),
+            Ambiguous,
+        }
+
         with_default_remote_lane(RemoteLane::Foreground, async {
             let rel_dir = normalize_rel_path(prefix);
             let mut attempt = 0usize;
@@ -1661,12 +1874,14 @@ impl DirectGdriveClient {
                     return Ok(Vec::new());
                 };
 
+                let put_before = self.snapshot_put_state();
                 let q = format!(
                     "'{}' in parents and trashed = false",
                     escape_drive_query(&folder_id)
                 );
                 let mut out = Vec::new();
                 let mut seen = HashSet::new();
+                let mut listed_entries: HashMap<String, ListedChild> = HashMap::new();
                 let mut page_token: Option<String> = None;
                 let mut retry_stale_folder = false;
 
@@ -1702,19 +1917,41 @@ impl DirectGdriveClient {
                     let parsed: DriveFileList = serde_json::from_slice(&bytes).map_err(|e| {
                         RemoteError::Backend(format!("parse drive list failed: {e}"))
                     })?;
-                    {
-                        let mut cache = self.path_cache.write();
-                        for item in parsed.files {
-                            let child_rel = if rel_dir.is_empty() {
-                                item.name
-                            } else {
-                                format!("{rel_dir}/{}", item.name)
-                            };
-                            cache.insert(child_rel.clone(), item.id);
-                            if item.mime_type != FOLDER_MIME_TYPE && seen.insert(child_rel.clone())
-                            {
-                                out.push(child_rel);
+                    for item in parsed.files {
+                        let child_rel = if rel_dir.is_empty() {
+                            item.name
+                        } else {
+                            format!("{rel_dir}/{}", item.name)
+                        };
+                        let is_folder = item.mime_type == FOLDER_MIME_TYPE;
+                        if !is_lease_path(&child_rel) {
+                            match listed_entries.entry(child_rel.clone()) {
+                                std::collections::hash_map::Entry::Vacant(e) => {
+                                    if is_folder {
+                                        e.insert(ListedChild::Folder(item.id));
+                                    } else {
+                                        let mut ids = SmallVec::new();
+                                        ids.push(item.id);
+                                        e.insert(ListedChild::Files(ids));
+                                    }
+                                }
+                                std::collections::hash_map::Entry::Occupied(mut e) => {
+                                    match e.get_mut() {
+                                        ListedChild::Folder(_) if is_folder => {}
+                                        ListedChild::Files(ids) if !is_folder => {
+                                            if !ids.iter().any(|existing| existing == &item.id) {
+                                                ids.push(item.id);
+                                            }
+                                        }
+                                        _ => {
+                                            *e.get_mut() = ListedChild::Ambiguous;
+                                        }
+                                    }
+                                }
                             }
+                        }
+                        if !is_folder && seen.insert(child_rel.clone()) {
+                            out.push(child_rel);
                         }
                     }
 
@@ -1728,20 +1965,81 @@ impl DirectGdriveClient {
                     attempt += 1;
                     continue;
                 }
+
+                if !listed_entries.is_empty() {
+                    let mut cache = self.path_cache.write();
+                    let scan_is_complete = self.scan_had_no_overlapping_puts(put_before);
+                    for (child_rel, entry) in listed_entries {
+                        match entry {
+                            ListedChild::Folder(id) => {
+                                cache.insert(child_rel, CachedDriveEntry::folder(id));
+                            }
+                            ListedChild::Files(ids) => {
+                                Self::merge_scanned_file_ids_locked(
+                                    &mut cache,
+                                    child_rel,
+                                    ids,
+                                    scan_is_complete,
+                                );
+                            }
+                            ListedChild::Ambiguous => {
+                                cache.remove(&child_rel);
+                            }
+                        }
+                    }
+                }
                 return Ok(out);
             }
         })
         .await
     }
 
+    async fn delete_file_id(&self, file_id: &str) -> Result<(), RemoteError> {
+        let uri = format!("{DRIVE_FILES_API}/{file_id}?supportsAllDrives=true");
+        let (status, headers, bytes) = self
+            .send_authed(Method::DELETE, &uri, &[], Buffer::new())
+            .await?;
+        if !status.is_success() && status != StatusCode::NOT_FOUND {
+            return Err(Self::map_http_error(
+                status,
+                &headers,
+                &bytes,
+                "drive delete",
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) async fn delete(&self, path: &str) -> Result<(), RemoteError> {
         with_default_remote_lane(RemoteLane::Background, async {
             let rel = normalize_rel_path(path);
-            self.path_cache.write().remove(&rel);
+            let cached_entry = self.path_cache.write().remove(&rel);
             let (parent, name) = split_parent_name(&rel);
             if name.is_empty() {
                 return Ok(());
             }
+
+            // Consume cached file ID(s) directly ONLY when populated by a complete scan
+            // (`complete_for_delete == true`), strictly excluding `meta/leases/*` (`ADR-0001`/`0007`)
+            // and ambiguous/folder/single-PUT entries.
+            if !is_lease_path(&rel)
+                && let Some(entry) = cached_entry
+                && entry.complete_for_delete
+                && !entry.is_folder
+                && !entry.ids.is_empty()
+            {
+                self.metrics.record_path_cache_hit();
+                for id in entry.ids {
+                    self.delete_file_id(&id).await?;
+                }
+                return Ok(());
+            }
+            if !is_lease_path(&rel) {
+                self.metrics.record_path_cache_miss();
+            }
+
+            // Cache miss, incomplete single-PUT entry, ambiguity, or `meta/leases/` path:
+            // fall back to live Drive lookup so all duplicate IDs are discovered and deleted.
             let Some(parent_id) = self.resolve_existing_folder(parent).await? else {
                 return Ok(());
             };
@@ -1749,18 +2047,7 @@ impl DirectGdriveClient {
                 .find_child_in_parent(&parent_id, name, Some(false))
                 .await?;
             for item in matches {
-                let uri = format!("{DRIVE_FILES_API}/{}?supportsAllDrives=true", item.id);
-                let (status, headers, bytes) = self
-                    .send_authed(Method::DELETE, &uri, &[], Buffer::new())
-                    .await?;
-                if !status.is_success() && status != StatusCode::NOT_FOUND {
-                    return Err(Self::map_http_error(
-                        status,
-                        &headers,
-                        &bytes,
-                        "drive delete",
-                    ));
-                }
+                self.delete_file_id(&item.id).await?;
             }
             Ok(())
         })
