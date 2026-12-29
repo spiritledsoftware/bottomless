@@ -58,6 +58,11 @@ pub struct BackendProfile {
     pub if_not_exists: bool,
     pub max_prefetch_window: usize,
     pub max_coalesce_gap_bytes: u64,
+    /// Default incremental `.bwal` shipping interval for small WAL deltas.
+    pub wal_ship_interval_ns: i64,
+    /// Default trailing debounce window (in milliseconds) coalescing `Pack`-commit
+    /// notifications into a single `.bwal` batch.
+    pub pack_commit_debounce_ms: u64,
 }
 
 impl BackendProfile {
@@ -69,6 +74,8 @@ impl BackendProfile {
         if_not_exists: true,
         max_prefetch_window: 4,
         max_coalesce_gap_bytes: 256 * 1024,
+        wal_ship_interval_ns: 5_000_000_000,
+        pack_commit_debounce_ms: 500,
     };
 
     /// Profile for S3-compatible remotes (AWS S3, Cloudflare R2, MinIO; `pack_target = 16 MiB`).
@@ -79,6 +86,8 @@ impl BackendProfile {
         if_not_exists: true,
         max_prefetch_window: 4,
         max_coalesce_gap_bytes: 256 * 1024,
+        wal_ship_interval_ns: 5_000_000_000,
+        pack_commit_debounce_ms: 1_000,
     };
 
     /// Profile for Backblaze B2 S3-compatible remotes (`pack_target = 16 MiB`, `if_not_exists = false`).
@@ -89,6 +98,8 @@ impl BackendProfile {
         if_not_exists: false,
         max_prefetch_window: 4,
         max_coalesce_gap_bytes: 256 * 1024,
+        wal_ship_interval_ns: 10_000_000_000,
+        pack_commit_debounce_ms: 1_000,
     };
 
     /// Profile for Google Drive remotes (`pack_target = 24 MiB`, `if_not_exists = false`).
@@ -99,6 +110,8 @@ impl BackendProfile {
         if_not_exists: false,
         max_prefetch_window: 8,
         max_coalesce_gap_bytes: 512 * 1024,
+        wal_ship_interval_ns: 20_000_000_000,
+        pack_commit_debounce_ms: 2_000,
     };
 }
 
