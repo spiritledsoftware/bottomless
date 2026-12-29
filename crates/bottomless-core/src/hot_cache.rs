@@ -117,9 +117,43 @@ fn with_dentry_key_slice<R>(parent: InodeId, name_folded: &str, f: impl FnOnce(&
     }
 }
 
-/// Dentry cache value: `Some((child_inode, child_kind))` for positive hits,
+/// Positive cached directory entry storing child identity and an optional canonical name
+/// (`None` when the stored `dentries.name` is byte-identical to `dentries.name_folded`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedDentryEntry {
+    pub inode: InodeId,
+    pub kind: NodeKind,
+    /// Stored canonical `dentries.name`, or `None` when byte-identical to `name_folded`.
+    pub canonical_name: Option<Arc<str>>,
+}
+
+impl CachedDentryEntry {
+    /// Construct a positive cached dentry, storing `canonical_name` as `None` whenever
+    /// `name == name_folded` to avoid extra allocations on the common case.
+    #[inline]
+    pub fn new(inode: InodeId, kind: NodeKind, name: &str, name_folded: &str) -> Self {
+        let canonical_name = if name == name_folded {
+            None
+        } else {
+            Some(Arc::from(name))
+        };
+        Self {
+            inode,
+            kind,
+            canonical_name,
+        }
+    }
+
+    /// Resolve the canonical stored name, falling back to `name_folded` when identical.
+    #[inline]
+    pub fn canonical_name_or<'a>(&'a self, name_folded: &'a str) -> &'a str {
+        self.canonical_name.as_deref().unwrap_or(name_folded)
+    }
+}
+
+/// Dentry cache value: `Some(entry)` for positive hits,
 /// `None` for negative (`ENOENT`) hits.
-pub type CachedDentry = Option<(InodeId, NodeKind)>;
+pub type CachedDentry = Option<CachedDentryEntry>;
 
 /// Deterministic shard index `[0..64)` for an inode.
 #[inline]
@@ -465,7 +499,7 @@ impl HotCache {
     /// Returns:
     /// - `None`: cache miss
     /// - `Some(None)`: cached negative (`ENOENT`) hit
-    /// - `Some(Some((child_inode, child_kind)))`: cached positive hit
+    /// - `Some(Some(entry))`: cached positive hit including optional canonical name
     #[inline]
     pub fn get_dentry(&self, parent: InodeId, name_folded: &str) -> Option<CachedDentry> {
         let shard = &self.dentry_shards[dentry_shard(parent, name_folded)];
@@ -473,9 +507,37 @@ impl HotCache {
             if self.should_promote()
                 && let Some(mut guard) = shard.try_write()
             {
-                return guard.get(key).copied();
+                return guard.get(key).cloned();
             }
-            shard.read().peek(key).copied()
+            shard.read().peek(key).cloned()
+        })
+    }
+
+    /// Fast-path dentry lookup returning only `(InodeId, NodeKind)` without cloning `Arc<str>`.
+    ///
+    /// Returns:
+    /// - `None`: cache miss
+    /// - `Some(None)`: cached negative (`ENOENT`) hit
+    /// - `Some(Some((child_inode, child_kind)))`: cached positive hit
+    #[inline]
+    pub fn get_dentry_id(
+        &self,
+        parent: InodeId,
+        name_folded: &str,
+    ) -> Option<Option<(InodeId, NodeKind)>> {
+        let shard = &self.dentry_shards[dentry_shard(parent, name_folded)];
+        with_dentry_key_slice(parent, name_folded, |key| {
+            if self.should_promote()
+                && let Some(mut guard) = shard.try_write()
+            {
+                return guard
+                    .get(key)
+                    .map(|val| val.as_ref().map(|e| (e.inode, e.kind)));
+            }
+            shard
+                .read()
+                .peek(key)
+                .map(|val| val.as_ref().map(|e| (e.inode, e.kind)))
         })
     }
 
@@ -483,12 +545,12 @@ impl HotCache {
     pub fn insert_dentry_if_epoch_matches(
         &self,
         parent: InodeId,
-        name_folded: String,
+        name_folded: &str,
         value: CachedDentry,
         expected_epoch: u64,
     ) -> bool {
-        let shard = dentry_shard(parent, &name_folded);
-        let key = DentryKey::from_parts(parent, &name_folded);
+        let shard = dentry_shard(parent, name_folded);
+        let key = DentryKey::from_parts(parent, name_folded);
         let mut guard = self.dentry_shards[shard].write();
         if self.dentry_epochs[shard].load(Ordering::Acquire) != expected_epoch {
             return false;
@@ -499,9 +561,9 @@ impl HotCache {
 
     /// Writer-side post-commit dentry update: bumps shard epoch, stores the new mapping,
     /// and invalidates `parent`'s cached directory listing.
-    pub fn update_dentry(&self, parent: InodeId, name_folded: String, value: CachedDentry) {
-        let shard = dentry_shard(parent, &name_folded);
-        let key = DentryKey::from_parts(parent, &name_folded);
+    pub fn update_dentry(&self, parent: InodeId, name_folded: &str, value: CachedDentry) {
+        let shard = dentry_shard(parent, name_folded);
+        let key = DentryKey::from_parts(parent, name_folded);
         let mut guard = self.dentry_shards[shard].write();
         self.dentry_epochs[shard].fetch_add(1, Ordering::Release);
         guard.put(key, value);
