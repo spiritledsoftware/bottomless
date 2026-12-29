@@ -24,8 +24,10 @@ use opendal::{
     services,
 };
 use parking_lot::Mutex;
+use rand::RngExt;
+use serde::Deserialize;
 use thiserror::Error;
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 use url::Url;
 use zeroize::Zeroize;
 
@@ -101,7 +103,7 @@ impl BackendProfile {
 }
 
 /// Errors returned by [`RemoteStore`] operations.
-#[derive(Debug, Error)]
+#[derive(Debug, Clone, Error)]
 pub enum RemoteError {
     #[error("remote object not found: {0}")]
     NotFound(String),
@@ -251,40 +253,263 @@ pub fn current_remote_lane(method: &Method) -> RemoteLane {
     REMOTE_LANE.try_with(|lane| *lane).unwrap_or(default_lane)
 }
 
+/// Request cost model for [`PriorityHttpTransport`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum QuotaCostModel {
+    /// Every HTTP request consumes `1` token (S3, Backblaze B2, and generic HTTP remotes).
+    #[default]
+    Uniform,
+    /// Google Drive API v3 quota-unit weighting (`5` metadata GET, `50` create/update/delete,
+    /// `100` list, `200` `alt=media` Range-GET/download, `50 * N` batch).
+    GdriveQuotaUnits,
+}
+
+/// Optional explicit token-bucket cost attached via `http::Request::extensions_mut()`.
+///
+/// Overrides the configured [`QuotaCostModel`] when present (for example, `QuotaCost::drive_batch(n)`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QuotaCost(pub u32);
+
+impl QuotaCost {
+    /// Google Drive metadata `files.get` (`5` quota units).
+    pub const GDRIVE_METADATA_GET: Self = Self(5);
+    /// Google Drive create, update, or delete (`50` quota units).
+    pub const GDRIVE_CREATE_OR_DELETE: Self = Self(50);
+    /// Google Drive `files.list` (`100` quota units).
+    pub const GDRIVE_LIST: Self = Self(100);
+    /// Google Drive `alt=media` Range-GET or full download (`200` quota units).
+    pub const GDRIVE_MEDIA_DOWNLOAD: Self = Self(200);
+
+    /// Google Drive batch request containing `count` sub-requests (`50 * count` quota units).
+    pub const fn drive_batch(count: usize) -> Self {
+        let n = if count == 0 { 1 } else { count };
+        let cost = n.saturating_mul(50);
+        Self(if cost > u32::MAX as usize {
+            u32::MAX
+        } else {
+            cost as u32
+        })
+    }
+}
+
+fn uri_has_alt_media(uri: &http::Uri) -> bool {
+    uri.query()
+        .is_some_and(|q| q.split('&').any(|pair| pair == "alt=media"))
+}
+
+fn count_batch_subrequests(body: &Buffer) -> usize {
+    if body.is_empty() {
+        return 1;
+    }
+    let bytes = body.to_bytes();
+    let text = String::from_utf8_lossy(&bytes);
+    let count = text
+        .lines()
+        .filter(|line| {
+            let lower = line.trim().to_ascii_lowercase();
+            lower.starts_with("content-type:") && lower.contains("application/http")
+        })
+        .count();
+    count.max(1)
+}
+
+/// Classify the token-bucket quota-unit cost of an outbound HTTP request under `model`.
+fn classify_request_quota_cost(req: &Request<Buffer>, model: QuotaCostModel) -> u32 {
+    if let Some(explicit) = req.extensions().get::<QuotaCost>() {
+        return explicit.0.max(1);
+    }
+    match model {
+        QuotaCostModel::Uniform => 1,
+        QuotaCostModel::GdriveQuotaUnits => {
+            let uri = req.uri();
+            let path = uri.path().trim_end_matches('/');
+
+            // OAuth2 token endpoint is outside Drive API v3 quota accounting.
+            if uri
+                .host()
+                .is_some_and(|h| h.eq_ignore_ascii_case("oauth2.googleapis.com"))
+                || path.ends_with("/token")
+            {
+                return 1;
+            }
+
+            // Drive multipart batch endpoint (`50 * N` units).
+            if path.contains("/batch/") || path.ends_with("/batch") {
+                return QuotaCost::drive_batch(count_batch_subrequests(req.body())).0;
+            }
+
+            match *req.method() {
+                Method::GET | Method::HEAD => {
+                    if uri_has_alt_media(uri) {
+                        QuotaCost::GDRIVE_MEDIA_DOWNLOAD.0
+                    } else if path.ends_with("/files") {
+                        QuotaCost::GDRIVE_LIST.0
+                    } else {
+                        QuotaCost::GDRIVE_METADATA_GET.0
+                    }
+                }
+                Method::POST | Method::PUT | Method::PATCH | Method::DELETE => {
+                    QuotaCost::GDRIVE_CREATE_OR_DELETE.0
+                }
+                _ => QuotaCost::GDRIVE_METADATA_GET.0,
+            }
+        }
+    }
+}
+
+/// Structured classification of a Google Drive API error response body (`error.errors[].reason`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum GdriveErrorClass {
+    /// Transient per-user / per-project rate limit (`userRateLimitExceeded`, `rateLimitExceeded`,
+    /// `sharingRateLimitExceeded`); triggers AIMD backoff and retry.
+    RateLimit(String),
+    /// Permanent quota or storage exhaustion (`dailyLimitExceeded`, `storageQuotaExceeded`);
+    /// must fail fast without retry or circuit-breaker tripping.
+    PermanentQuota(String),
+    /// Google Drive `backendError`; triggers AIMD backoff and retries on idempotent verbs.
+    BackendError,
+    /// Expired or revoked OAuth2 grant (`invalid_grant`); must fail fast without retry.
+    InvalidGrant,
+    /// Unrecognized or non-rate-limit error body.
+    Other,
+}
+
+#[derive(Debug, Deserialize)]
+struct GdriveErrorEnvelope {
+    error: GdriveErrorBody,
+}
+
+#[derive(Debug, Deserialize)]
+struct GdriveErrorBody {
+    #[serde(default)]
+    errors: Vec<GdriveErrorItem>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GdriveErrorItem {
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+/// Parse Google Drive JSON `error.errors[].reason` (with safe fallback for non-JSON bodies)
+/// so permanent quota failures fail fast while rate-limit and backend errors trigger AIMD backoff.
+pub(crate) fn classify_gdrive_error_body(bytes: &[u8]) -> GdriveErrorClass {
+    let text = String::from_utf8_lossy(bytes);
+    if is_invalid_grant_error(&text) {
+        return GdriveErrorClass::InvalidGrant;
+    }
+
+    if let Ok(env) = serde_json::from_slice::<GdriveErrorEnvelope>(bytes)
+        && !env.error.errors.is_empty()
+    {
+        let mut rate_limit_reason: Option<String> = None;
+        let mut has_backend_error = false;
+        for item in env.error.errors {
+            let Some(reason) = item.reason else {
+                continue;
+            };
+            match reason.as_str() {
+                "dailyLimitExceeded" | "storageQuotaExceeded" => {
+                    return GdriveErrorClass::PermanentQuota(reason);
+                }
+                "userRateLimitExceeded" | "rateLimitExceeded" | "sharingRateLimitExceeded" => {
+                    if rate_limit_reason.is_none() {
+                        rate_limit_reason = Some(reason);
+                    }
+                }
+                "backendError" => {
+                    has_backend_error = true;
+                }
+                _ => {}
+            }
+        }
+        if let Some(reason) = rate_limit_reason {
+            return GdriveErrorClass::RateLimit(reason);
+        }
+        if has_backend_error {
+            return GdriveErrorClass::BackendError;
+        }
+        return GdriveErrorClass::Other;
+    }
+
+    // Fallback for plain-text or non-standard error payloads.
+    if text.contains("dailyLimitExceeded") {
+        return GdriveErrorClass::PermanentQuota("dailyLimitExceeded".to_string());
+    }
+    if text.contains("storageQuotaExceeded") {
+        return GdriveErrorClass::PermanentQuota("storageQuotaExceeded".to_string());
+    }
+    if text.contains("userRateLimitExceeded") {
+        return GdriveErrorClass::RateLimit("userRateLimitExceeded".to_string());
+    }
+    if text.contains("sharingRateLimitExceeded") {
+        return GdriveErrorClass::RateLimit("sharingRateLimitExceeded".to_string());
+    }
+    if text.contains("rateLimitExceeded") {
+        return GdriveErrorClass::RateLimit("rateLimitExceeded".to_string());
+    }
+    if text.contains("backendError") {
+        return GdriveErrorClass::BackendError;
+    }
+    GdriveErrorClass::Other
+}
+
 /// Configuration for [`PriorityHttpTransport`].
 #[derive(Debug, Clone, Copy)]
 pub struct PriorityLimiterConfig {
-    /// Sustained token-bucket refill rate in HTTP requests per second (default `8.0` for Google Drive).
+    /// Sustained token-bucket refill rate in tokens (requests or Drive quota units) per second.
     pub requests_per_sec: f64,
     /// Maximum burst capacity in tokens (must be `>= 1.0`).
     pub burst_capacity: f64,
-    /// Maximum number of retries on HTTP `429` or `403 rateLimitExceeded`.
+    /// Maximum number of retries on rate-limit (`429`/`403` rate-limit) or transient
+    /// (`408`/`5xx`/transport) failures for retryable requests.
     pub max_retries: usize,
     /// Base delay for exponential backoff when `Retry-After` is absent.
     pub base_backoff: Duration,
     /// Upper bound on retry backoff sleep.
     pub max_backoff: Duration,
+    /// Per-request token weighting model ([`QuotaCostModel::GdriveQuotaUnits`] for Google Drive,
+    /// [`QuotaCostModel::Uniform`] for S3/B2).
+    pub cost_model: QuotaCostModel,
+    /// Time-windowed AIMD recovery growth rate per second (e.g. `0.04` = `+4%/s`).
+    pub recovery_rate_per_sec: f64,
 }
 
 impl PriorityLimiterConfig {
-    /// Default adaptive rate-limiter ceiling for Google Drive (AIMD halves on `429`/`403
-    /// rateLimitExceeded` and smoothly recovers back toward `requests_per_sec` on `2xx`).
+    /// Default quota-weighted adaptive rate-limiter ceiling for Google Drive:
+    /// `4,800 units/s` (`288,000 units/min`, safely below Google's `325,000 units/min/user` cap),
+    /// `3,200`-unit burst (`16` concurrent `alt=media` Range-GETs), and `+4%/s` time-windowed
+    /// AIMD recovery after multiplicative halving on `429`/`403` rate-limit or `backendError`.
     pub const GDRIVE_DEFAULT: Self = Self {
-        requests_per_sec: 40.0,
-        burst_capacity: 32.0,
+        requests_per_sec: 4_800.0,
+        burst_capacity: 3_200.0,
         max_retries: 5,
         base_backoff: Duration::from_millis(250),
         max_backoff: Duration::from_secs(30),
+        cost_model: QuotaCostModel::GdriveQuotaUnits,
+        recovery_rate_per_sec: 0.04,
     };
+}
+
+struct Waiter {
+    cost: f64,
+    tx: oneshot::Sender<()>,
+}
+
+fn prune_closed_front(queue: &mut VecDeque<Waiter>) {
+    while queue.front().is_some_and(|w| w.tx.is_closed()) {
+        queue.pop_front();
+    }
 }
 
 struct SchedulerState {
     tokens: f64,
     current_rate: f64,
     last_refill: Instant,
+    last_recovery: Instant,
     cooldown_until: Option<Instant>,
-    fg_waiters: VecDeque<oneshot::Sender<()>>,
-    bg_waiters: VecDeque<oneshot::Sender<()>>,
+    fg_waiters: VecDeque<Waiter>,
+    bg_waiters: VecDeque<Waiter>,
     drainer_running: bool,
 }
 
@@ -292,55 +517,114 @@ struct PriorityScheduler {
     max_rate_per_sec: f64,
     min_rate_per_sec: f64,
     burst_capacity: f64,
+    recovery_rate_per_sec: f64,
     state: Mutex<SchedulerState>,
+    wake: Notify,
 }
 
 impl PriorityScheduler {
-    fn new(rate_per_sec: f64, burst_capacity: f64) -> Arc<Self> {
+    fn new(rate_per_sec: f64, burst_capacity: f64, recovery_rate_per_sec: f64) -> Arc<Self> {
         let max_rate = rate_per_sec.max(0.1);
-        let min_rate = (max_rate * 0.2).max(2.0).min(max_rate);
+        let min_rate = (max_rate * 0.05).max(1.0).min(max_rate);
         let burst = burst_capacity.max(1.0);
+        let recovery_rate = recovery_rate_per_sec.clamp(0.0, 1.0);
+        let now = Instant::now();
         Arc::new(Self {
             max_rate_per_sec: max_rate,
             min_rate_per_sec: min_rate,
             burst_capacity: burst,
+            recovery_rate_per_sec: recovery_rate,
             state: Mutex::new(SchedulerState {
                 tokens: burst,
                 current_rate: max_rate,
-                last_refill: Instant::now(),
+                last_refill: now,
+                last_recovery: now,
                 cooldown_until: None,
                 fg_waiters: VecDeque::new(),
                 bg_waiters: VecDeque::new(),
                 drainer_running: false,
             }),
+            wake: Notify::new(),
         })
     }
 
+    fn required_tokens(&self, cost: f64) -> f64 {
+        cost.max(1.0).min(self.burst_capacity)
+    }
+
     fn on_rate_limit(&self, delay: Duration) {
+        self.on_rate_limit_at(delay, Instant::now());
+    }
+
+    fn on_rate_limit_at(&self, delay: Duration, now: Instant) {
         let mut st = self.state.lock();
-        st.current_rate = (st.current_rate * 0.5).max(self.min_rate_per_sec);
+        let already_in_cooldown = st.cooldown_until.is_some_and(|until| now < until);
+        if !already_in_cooldown {
+            st.current_rate = (st.current_rate * 0.5).max(self.min_rate_per_sec);
+        }
+        // Drain positive tokens (preserving any negative deficit from oversized batches) so
+        // cooldown expiry NEVER unleashes a burst storm.
+        st.tokens = st.tokens.min(0.0);
+        st.last_refill = now;
         if !delay.is_zero() {
-            let target = Instant::now() + delay;
-            match st.cooldown_until {
-                Some(existing) if existing >= target => {}
-                _ => st.cooldown_until = Some(target),
-            }
+            let target = now + delay;
+            let new_until = match st.cooldown_until {
+                Some(existing) if existing >= target => existing,
+                _ => target,
+            };
+            st.cooldown_until = Some(new_until);
+            st.last_recovery = new_until;
+        } else {
+            st.last_recovery = now;
         }
     }
 
     fn on_success(&self) {
+        self.on_success_at(Instant::now());
+    }
+
+    fn on_success_at(&self, now: Instant) {
         let mut st = self.state.lock();
-        if st.current_rate < self.max_rate_per_sec {
-            st.current_rate = (st.current_rate + 0.5).min(self.max_rate_per_sec);
+        if let Some(until) = st.cooldown_until {
+            if now < until {
+                st.last_recovery = until;
+                return;
+            }
+            st.last_recovery = st.last_recovery.max(until);
         }
+        if st.current_rate >= self.max_rate_per_sec || self.recovery_rate_per_sec <= 0.0 {
+            st.last_recovery = now;
+            return;
+        }
+        let elapsed = now
+            .saturating_duration_since(st.last_recovery)
+            .as_secs_f64()
+            .min(3600.0);
+        if elapsed <= 0.0 {
+            return;
+        }
+        // Account for tokens earned at the previous rate before raising `current_rate`.
+        self.refill_locked(&mut st, now);
+        let growth = (1.0 + self.recovery_rate_per_sec).powf(elapsed);
+        st.current_rate = (st.current_rate * growth).min(self.max_rate_per_sec);
+        st.last_recovery = now;
     }
 
     fn refill_locked(&self, st: &mut SchedulerState, now: Instant) {
-        if let Some(until) = st.cooldown_until
-            && now >= until
-        {
+        if let Some(until) = st.cooldown_until {
+            if now < until {
+                // Clamp tokens <= 0 throughout cooldown so tokens never accumulate while paused.
+                st.tokens = st.tokens.min(0.0);
+                st.last_refill = now;
+                return;
+            }
+            // Cooldown expired at `until`: discard cooldown window and refill only post-`until`.
             st.cooldown_until = None;
+            st.tokens = st.tokens.min(0.0);
+            st.last_refill = st.last_refill.max(until);
+            st.last_recovery = st.last_recovery.max(until);
         }
+
         let elapsed = now.saturating_duration_since(st.last_refill).as_secs_f64();
         if elapsed > 0.0 {
             st.tokens = (st.tokens + elapsed * st.current_rate).min(self.burst_capacity);
@@ -348,46 +632,65 @@ impl PriorityScheduler {
         }
     }
 
-    fn time_until_next_dispatch(&self, st: &SchedulerState, now: Instant) -> Duration {
-        let cooldown_wait = st
-            .cooldown_until
-            .map(|until| until.saturating_duration_since(now))
-            .unwrap_or(Duration::ZERO);
-        let token_wait = if st.tokens >= 1.0 {
-            Duration::ZERO
-        } else {
-            let missing = 1.0 - st.tokens;
-            let secs = (missing / st.current_rate).max(0.001);
-            Duration::from_secs_f64(secs)
-        };
-        cooldown_wait.max(token_wait)
+    fn next_required_tokens(&self, st: &SchedulerState) -> f64 {
+        st.fg_waiters
+            .front()
+            .or_else(|| st.bg_waiters.front())
+            .map(|w| self.required_tokens(w.cost))
+            .unwrap_or(1.0)
     }
 
-    async fn acquire(self: &Arc<Self>, lane: RemoteLane) {
-        let rx = {
+    fn time_until_next_dispatch(&self, st: &SchedulerState, now: Instant) -> Duration {
+        if let Some(until) = st.cooldown_until {
+            let cooldown_wait = until.saturating_duration_since(now);
+            if !cooldown_wait.is_zero() {
+                return cooldown_wait;
+            }
+        }
+        let required = self.next_required_tokens(st);
+        if st.tokens >= required {
+            Duration::ZERO
+        } else {
+            let missing = required - st.tokens;
+            let secs = (missing / st.current_rate).max(0.001);
+            Duration::from_secs_f64(secs)
+        }
+    }
+
+    async fn acquire(self: &Arc<Self>, lane: RemoteLane, cost: u32) {
+        let cost_f = f64::from(cost.max(1));
+        let required = self.required_tokens(cost_f);
+        let (rx, should_wake) = {
             let mut st = self.state.lock();
             let now = Instant::now();
             self.refill_locked(&mut st, now);
+            prune_closed_front(&mut st.fg_waiters);
+            prune_closed_front(&mut st.bg_waiters);
 
             let cooled_down = st.cooldown_until.is_none();
             let can_take_fast = cooled_down
                 && match lane {
-                    RemoteLane::Foreground => st.fg_waiters.is_empty() && st.tokens >= 1.0,
+                    RemoteLane::Foreground => st.fg_waiters.is_empty() && st.tokens >= required,
                     RemoteLane::Background => {
-                        st.fg_waiters.is_empty() && st.bg_waiters.is_empty() && st.tokens >= 1.0
+                        st.fg_waiters.is_empty()
+                            && st.bg_waiters.is_empty()
+                            && st.tokens >= required
                     }
                 };
             if can_take_fast {
-                st.tokens -= 1.0;
+                st.tokens -= cost_f;
                 return;
             }
 
+            let fg_was_empty = st.fg_waiters.is_empty();
             let (tx, rx) = oneshot::channel();
+            let waiter = Waiter { cost: cost_f, tx };
             match lane {
-                RemoteLane::Foreground => st.fg_waiters.push_back(tx),
-                RemoteLane::Background => st.bg_waiters.push_back(tx),
+                RemoteLane::Foreground => st.fg_waiters.push_back(waiter),
+                RemoteLane::Background => st.bg_waiters.push_back(waiter),
             }
 
+            let wake = st.drainer_running && lane == RemoteLane::Foreground && fg_was_empty;
             if !st.drainer_running {
                 st.drainer_running = true;
                 let sched = Arc::clone(self);
@@ -395,9 +698,12 @@ impl PriorityScheduler {
                     sched.drain_loop().await;
                 });
             }
-            rx
+            (rx, wake)
         };
 
+        if should_wake {
+            self.wake.notify_one();
+        }
         let _ = rx.await;
     }
 
@@ -407,21 +713,38 @@ impl PriorityScheduler {
                 let mut st = self.state.lock();
                 let now = Instant::now();
                 self.refill_locked(&mut st, now);
+                prune_closed_front(&mut st.fg_waiters);
+                prune_closed_front(&mut st.bg_waiters);
 
-                // Dispatch foreground waiters first while cooled down and tokens remain.
+                // Dispatch foreground waiters strictly before background waiters while cooled down.
                 if st.cooldown_until.is_none() {
-                    while st.tokens >= 1.0 {
-                        if let Some(tx) = st.fg_waiters.pop_front() {
-                            if tx.send(()).is_ok() {
-                                st.tokens -= 1.0;
+                    loop {
+                        prune_closed_front(&mut st.fg_waiters);
+                        if let Some(front) = st.fg_waiters.front() {
+                            let req = self.required_tokens(front.cost);
+                            if st.tokens >= req {
+                                let w = st.fg_waiters.pop_front().expect("checked front");
+                                if w.tx.send(()).is_ok() {
+                                    st.tokens -= w.cost;
+                                }
+                                continue;
                             }
-                            continue;
+                            // Wait for foreground head-of-line so cheaper background requests
+                            // cannot starve heavier foreground `Hydrate` Range-GETs.
+                            break;
                         }
-                        if let Some(tx) = st.bg_waiters.pop_front() {
-                            if tx.send(()).is_ok() {
-                                st.tokens -= 1.0;
+
+                        prune_closed_front(&mut st.bg_waiters);
+                        if let Some(front) = st.bg_waiters.front() {
+                            let req = self.required_tokens(front.cost);
+                            if st.tokens >= req {
+                                let w = st.bg_waiters.pop_front().expect("checked front");
+                                if w.tx.send(()).is_ok() {
+                                    st.tokens -= w.cost;
+                                }
+                                continue;
                             }
-                            continue;
+                            break;
                         }
                         break;
                     }
@@ -436,13 +759,62 @@ impl PriorityScheduler {
             };
 
             if !sleep_for.is_zero() {
-                tokio::time::sleep(sleep_for).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(sleep_for) => {}
+                    _ = self.wake.notified() => {}
+                }
             }
         }
     }
 }
 
-/// Two-lane priority HTTP rate limiter and `429`/`403 rateLimitExceeded` backoff wrapper
+/// Apply full jitter (`Uniform[0, cap]`) to an exponential backoff duration cap.
+fn full_jitter_duration(cap: Duration) -> Duration {
+    let cap_nanos = cap.as_nanos().min(u128::from(u64::MAX)) as u64;
+    if cap_nanos == 0 {
+        return Duration::ZERO;
+    }
+    Duration::from_nanos(rand::rng().random_range(0..=cap_nanos))
+}
+
+/// Compute retry backoff honoring positive `Retry-After` headers (clamped to `max`) and
+/// falling back to AWS Full Jitter (`Uniform[0, min(max, base * 2^attempt)]`) when absent or zero.
+pub(crate) fn compute_jittered_backoff(
+    base: Duration,
+    max: Duration,
+    retry_after: Option<Duration>,
+    attempt: usize,
+) -> Duration {
+    if let Some(ra) = retry_after.filter(|d| !d.is_zero()) {
+        return ra.min(max);
+    }
+    let mult = 1u32.checked_shl(attempt.min(10) as u32).unwrap_or(u32::MAX);
+    let cap = base.saturating_mul(mult).min(max);
+    full_jitter_duration(cap)
+}
+
+tokio::task_local! {
+    static TRANSPORT_RETRIES_EXHAUSTED: AtomicBool;
+}
+
+fn mark_transport_retries_exhausted() {
+    let _ = TRANSPORT_RETRIES_EXHAUSTED.try_with(|flag| flag.store(true, Ordering::Relaxed));
+}
+
+/// Run `fut` while tracking whether an inner [`PriorityHttpTransport`] already exhausted its
+/// HTTP retry budget (preventing retry amplification in higher layers such as `Hydrator`).
+pub(crate) async fn with_retry_exhaustion_tracker<F: Future>(fut: F) -> (F::Output, bool) {
+    let flag = AtomicBool::new(false);
+    TRANSPORT_RETRIES_EXHAUSTED
+        .scope(flag, async move {
+            let out = fut.await;
+            let exhausted = TRANSPORT_RETRIES_EXHAUSTED.with(|f| f.load(Ordering::Relaxed));
+            (out, exhausted)
+        })
+        .await
+}
+
+/// Two-lane priority HTTP rate limiter and `429`/`403`/`408`/`5xx`/transport backoff wrapper
 /// implementing OpenDAL's [`HttpTransport`] trait.
 #[derive(Clone)]
 pub struct PriorityHttpTransport {
@@ -460,24 +832,53 @@ impl fmt::Debug for PriorityHttpTransport {
 }
 
 impl PriorityHttpTransport {
-    /// Wrap an inner [`HttpTransporter`] with a two-lane priority token bucket and retry policy.
+    /// Wrap an inner [`HttpTransporter`] with a two-lane quota-weighted priority token bucket
+    /// and retry policy.
     pub fn new(inner: HttpTransporter, config: PriorityLimiterConfig) -> Self {
         Self {
             inner,
-            scheduler: PriorityScheduler::new(config.requests_per_sec, config.burst_capacity),
+            scheduler: PriorityScheduler::new(
+                config.requests_per_sec,
+                config.burst_capacity,
+                config.recovery_rate_per_sec,
+            ),
             config,
         }
     }
 
     fn compute_backoff(&self, retry_after: Option<Duration>, attempt: usize) -> Duration {
-        if let Some(ra) = retry_after {
-            return ra.min(self.config.max_backoff);
+        compute_jittered_backoff(
+            self.config.base_backoff,
+            self.config.max_backoff,
+            retry_after,
+            attempt,
+        )
+    }
+
+    /// Consume one retry slot, applying AIMD rate reduction when requested and marking
+    /// `TRANSPORT_RETRIES_EXHAUSTED` once retries are spent so outer layers do not amplify.
+    fn try_consume_retry(
+        &self,
+        attempt: &mut usize,
+        retry_after: Option<Duration>,
+        apply_aimd: bool,
+    ) -> Option<Duration> {
+        let delay = self.compute_backoff(retry_after, *attempt);
+        if apply_aimd {
+            self.scheduler.on_rate_limit(delay);
         }
-        let mult = 1u32.checked_shl(attempt.min(10) as u32).unwrap_or(u32::MAX);
-        self.config
-            .base_backoff
-            .saturating_mul(mult)
-            .min(self.config.max_backoff)
+        if *attempt < self.config.max_retries {
+            *attempt += 1;
+            return Some(delay);
+        }
+        if self.config.max_retries > 0 {
+            mark_transport_retries_exhausted();
+        }
+        None
+    }
+
+    fn request_cost(&self, req: &Request<Buffer>) -> u32 {
+        classify_request_quota_cost(req, self.config.cost_model)
     }
 }
 
@@ -495,7 +896,7 @@ pub fn parse_retry_after_header(raw: &str, now: SystemTime) -> Option<Duration> 
     ))
 }
 
-fn parse_retry_after(headers: &http::HeaderMap) -> Option<Duration> {
+pub(crate) fn parse_retry_after(headers: &http::HeaderMap) -> Option<Duration> {
     let raw = headers.get(http::header::RETRY_AFTER)?.to_str().ok()?;
     parse_retry_after_header(raw, SystemTime::now())
 }
@@ -556,9 +957,62 @@ fn parse_imf_fixdate(s: &str) -> Option<u64> {
     u64::try_from(secs).ok()
 }
 
-fn is_gdrive_rate_limit_body(bytes: &[u8]) -> bool {
-    let text = String::from_utf8_lossy(bytes);
-    text.contains("rateLimitExceeded") || text.contains("userRateLimitExceeded")
+fn is_idempotent_method(method: &Method) -> bool {
+    matches!(*method, Method::GET | Method::HEAD | Method::DELETE)
+}
+
+fn is_transient_http_status(status: StatusCode) -> bool {
+    status == StatusCode::REQUEST_TIMEOUT
+        || (status.is_server_error() && status != StatusCode::NOT_IMPLEMENTED)
+}
+
+fn is_retryable_transport_error(err: &opendal::Error) -> bool {
+    if has_invalid_grant_in_error_chain(err) {
+        return false;
+    }
+    match err.kind() {
+        ErrorKind::NotFound
+        | ErrorKind::PermissionDenied
+        | ErrorKind::AlreadyExists
+        | ErrorKind::ConditionNotMatch
+        | ErrorKind::ConfigInvalid
+        | ErrorKind::Unsupported
+        | ErrorKind::RangeNotSatisfied
+        | ErrorKind::ChecksumMismatch
+        | ErrorKind::IsADirectory
+        | ErrorKind::NotADirectory
+        | ErrorKind::IsSameFile
+        | ErrorKind::Conflict => false,
+        _ => {
+            if err.is_temporary() {
+                return true;
+            }
+            let mut cur: Option<&(dyn StdError + 'static)> = err.source();
+            while let Some(src) = cur {
+                if let Some(req_err) = src.downcast_ref::<reqwest::Error>()
+                    && (req_err.is_timeout()
+                        || req_err.is_connect()
+                        || req_err.is_request()
+                        || req_err.is_body()
+                        || req_err.is_decode())
+                {
+                    return true;
+                }
+                cur = src.source();
+            }
+            false
+        }
+    }
+}
+
+fn replay_response(parts: http::response::Parts, bytes: Bytes) -> Response<HttpBody> {
+    let len = bytes.len() as u64;
+    let replay = Buffer::from(bytes);
+    let replay_body = HttpBody::new(
+        futures::stream::iter(std::iter::once(Ok(replay))),
+        Some(len),
+    );
+    Response::from_parts(parts, replay_body)
 }
 
 fn clone_request(req: &Request<Buffer>) -> opendal::Result<Request<Buffer>> {
@@ -595,20 +1049,55 @@ fn rate_limited_opendal_error(status: StatusCode, retry_after: Option<Duration>)
 impl HttpTransport for PriorityHttpTransport {
     async fn fetch(&self, req: Request<Buffer>) -> opendal::Result<Response<HttpBody>> {
         let lane = current_remote_lane(req.method());
+        let cost = self.request_cost(&req);
+        let is_idempotent = is_idempotent_method(req.method());
         let mut attempt = 0usize;
 
         loop {
             let attempt_req = clone_request(&req)?;
-            self.scheduler.acquire(lane).await;
-            let resp = self.inner.fetch(attempt_req).await?;
+            self.scheduler.acquire(lane, cost).await;
+
+            let resp = match self.inner.fetch(attempt_req).await {
+                Ok(r) => r,
+                Err(err) => {
+                    if is_idempotent
+                        && is_retryable_transport_error(&err)
+                        && let Some(delay) = self.try_consume_retry(&mut attempt, None, false)
+                    {
+                        if !delay.is_zero() {
+                            tokio::time::sleep(delay).await;
+                        }
+                        continue;
+                    }
+                    return Err(err);
+                }
+            };
+
             let status = resp.status();
 
             if status == StatusCode::TOO_MANY_REQUESTS {
                 let retry_after = parse_retry_after(resp.headers());
-                let delay = self.compute_backoff(retry_after, attempt);
-                self.scheduler.on_rate_limit(delay);
-                if attempt < self.config.max_retries {
-                    attempt += 1;
+                let (parts, mut body) = resp.into_parts();
+                let bytes = match body.to_buffer().await {
+                    Ok(buf) => buf.to_bytes(),
+                    Err(err) => {
+                        if let Some(delay) = self.try_consume_retry(&mut attempt, retry_after, true)
+                        {
+                            if !delay.is_zero() {
+                                tokio::time::sleep(delay).await;
+                            }
+                            continue;
+                        }
+                        return Err(err);
+                    }
+                };
+                if matches!(
+                    classify_gdrive_error_body(&bytes),
+                    GdriveErrorClass::PermanentQuota(_) | GdriveErrorClass::InvalidGrant
+                ) {
+                    return Ok(replay_response(parts, bytes));
+                }
+                if let Some(delay) = self.try_consume_retry(&mut attempt, retry_after, true) {
                     if !delay.is_zero() {
                         tokio::time::sleep(delay).await;
                     }
@@ -619,28 +1108,104 @@ impl HttpTransport for PriorityHttpTransport {
 
             if status == StatusCode::FORBIDDEN {
                 let (parts, mut body) = resp.into_parts();
-                let buf = body.to_buffer().await?;
-                let bytes = buf.to_bytes();
-                if is_gdrive_rate_limit_body(&bytes) {
-                    let retry_after = parse_retry_after(&parts.headers);
-                    let delay = self.compute_backoff(retry_after, attempt);
-                    self.scheduler.on_rate_limit(delay);
-                    if attempt < self.config.max_retries {
-                        attempt += 1;
+                let retry_after = parse_retry_after(&parts.headers);
+                let bytes = match body.to_buffer().await {
+                    Ok(buf) => buf.to_bytes(),
+                    Err(err) => {
+                        if is_idempotent
+                            && is_retryable_transport_error(&err)
+                            && let Some(delay) =
+                                self.try_consume_retry(&mut attempt, retry_after, false)
+                        {
+                            if !delay.is_zero() {
+                                tokio::time::sleep(delay).await;
+                            }
+                            continue;
+                        }
+                        return Err(err);
+                    }
+                };
+                match classify_gdrive_error_body(&bytes) {
+                    GdriveErrorClass::RateLimit(_) => {
+                        if let Some(delay) = self.try_consume_retry(&mut attempt, retry_after, true)
+                        {
+                            if !delay.is_zero() {
+                                tokio::time::sleep(delay).await;
+                            }
+                            continue;
+                        }
+                        return Err(rate_limited_opendal_error(status, retry_after));
+                    }
+                    GdriveErrorClass::BackendError => {
+                        if is_idempotent {
+                            if let Some(delay) =
+                                self.try_consume_retry(&mut attempt, retry_after, true)
+                            {
+                                if !delay.is_zero() {
+                                    tokio::time::sleep(delay).await;
+                                }
+                                continue;
+                            }
+                        } else {
+                            let delay = self.compute_backoff(retry_after, attempt);
+                            self.scheduler.on_rate_limit(delay);
+                        }
+                        return Ok(replay_response(parts, bytes));
+                    }
+                    GdriveErrorClass::PermanentQuota(_)
+                    | GdriveErrorClass::InvalidGrant
+                    | GdriveErrorClass::Other => {
+                        return Ok(replay_response(parts, bytes));
+                    }
+                }
+            }
+
+            if is_transient_http_status(status) {
+                let retry_after = parse_retry_after(resp.headers());
+                let (parts, mut body) = resp.into_parts();
+                let bytes = match body.to_buffer().await {
+                    Ok(buf) => buf.to_bytes(),
+                    Err(err) => {
+                        let apply_aimd = status == StatusCode::SERVICE_UNAVAILABLE;
+                        if is_idempotent
+                            && is_retryable_transport_error(&err)
+                            && let Some(delay) =
+                                self.try_consume_retry(&mut attempt, retry_after, apply_aimd)
+                        {
+                            if !delay.is_zero() {
+                                tokio::time::sleep(delay).await;
+                            }
+                            continue;
+                        }
+                        return Err(err);
+                    }
+                };
+                let class = classify_gdrive_error_body(&bytes);
+                if matches!(
+                    class,
+                    GdriveErrorClass::PermanentQuota(_) | GdriveErrorClass::InvalidGrant
+                ) {
+                    return Ok(replay_response(parts, bytes));
+                }
+                let apply_aimd = status == StatusCode::SERVICE_UNAVAILABLE
+                    || matches!(
+                        class,
+                        GdriveErrorClass::BackendError | GdriveErrorClass::RateLimit(_)
+                    );
+                if is_idempotent {
+                    if let Some(delay) =
+                        self.try_consume_retry(&mut attempt, retry_after, apply_aimd)
+                    {
                         if !delay.is_zero() {
                             tokio::time::sleep(delay).await;
                         }
                         continue;
                     }
-                    return Err(rate_limited_opendal_error(status, retry_after));
+                } else if apply_aimd {
+                    let delay = self.compute_backoff(retry_after, attempt);
+                    self.scheduler.on_rate_limit(delay);
                 }
-                let len = bytes.len() as u64;
-                let replay = Buffer::from(bytes);
-                let replay_body = HttpBody::new(
-                    futures::stream::iter(std::iter::once(Ok(replay))),
-                    Some(len),
-                );
-                return Ok(Response::from_parts(parts, replay_body));
+                return Ok(replay_response(parts, bytes));
             }
 
             if status.is_success() {
