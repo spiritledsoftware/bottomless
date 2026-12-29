@@ -573,6 +573,18 @@ pub trait Vfs: Send + Sync {
     /// worker threads can dispatch background sequential prefetch onto `remote_rt`.
     fn attach_remote_runtime(&self, _handle: tokio::runtime::Handle) {}
     fn write(&self, fh: FileHandle, offset: u64, data: &[u8]) -> Result<u32, VfsError>;
+    /// Write `data` at `offset` on `fh`, optionally preserving `mtime_ns` (for deferred kernel
+    /// writeback page flushes such as Linux `FUSE_WRITEBACK_CACHE`).
+    fn write_with_options(
+        &self,
+        fh: FileHandle,
+        offset: u64,
+        data: &[u8],
+        preserve_mtime: bool,
+    ) -> Result<u32, VfsError> {
+        let _ = preserve_mtime;
+        self.write(fh, offset, data)
+    }
     fn create(
         &self,
         parent: InodeId,
