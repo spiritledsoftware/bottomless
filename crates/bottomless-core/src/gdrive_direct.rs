@@ -12,6 +12,8 @@ use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc;
+use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
@@ -26,7 +28,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::Deserialize;
 use serde_json::json;
 use smallvec::SmallVec;
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, oneshot};
 use url::form_urlencoded;
 
 use crate::db::open_local_db_normal;
@@ -265,13 +267,125 @@ struct PersistedSyncMeta {
     root_ancestors: Vec<(String, String)>,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct CooldownOverlay {
     removed_paths: HashSet<String>,
     removed_subtrees: HashSet<String>,
     live_folders: HashMap<String, String>,
     live_files: HashMap<String, SmallVec<[String; 1]>>,
     root_ancestors: Vec<(String, String)>,
+}
+
+impl CooldownOverlay {
+    fn is_empty_mutations(&self) -> bool {
+        self.removed_paths.is_empty()
+            && self.removed_subtrees.is_empty()
+            && self.live_folders.is_empty()
+            && self.live_files.is_empty()
+    }
+}
+
+enum DbOp {
+    GetFolder {
+        rel: String,
+        reply: oneshot::Sender<Result<Option<String>, rusqlite::Error>>,
+    },
+    GetFile {
+        rel: String,
+        reply: oneshot::Sender<Result<SmallVec<[String; 1]>, rusqlite::Error>>,
+    },
+    PutFolder {
+        rel: String,
+        id: String,
+        root_ancestors: Option<Vec<(String, String)>>,
+    },
+    AppendFile {
+        rel: String,
+        id: String,
+    },
+    MergeScannedFileIds {
+        rel: String,
+        scanned_ids: Vec<String>,
+        scan_is_complete: bool,
+    },
+    ApplyListedBatch {
+        listed_entries: HashMap<String, ListedChild>,
+        scan_is_complete: bool,
+    },
+    RemovePath {
+        rel: String,
+        reply: oneshot::Sender<Result<(), rusqlite::Error>>,
+    },
+    RemoveSubtree {
+        rel_dir: String,
+        reply: oneshot::Sender<Result<(), rusqlite::Error>>,
+    },
+    ClearScope {
+        reply: oneshot::Sender<Result<(), rusqlite::Error>>,
+    },
+    SeedFreshToken {
+        token: String,
+        mydrive_root_id: Option<String>,
+        overlay: CooldownOverlay,
+        reply: oneshot::Sender<Result<(), rusqlite::Error>>,
+    },
+    ApplyChangesAndPreload {
+        root_segments: Vec<String>,
+        root_is_mydrive: bool,
+        mydrive_root_id: Option<String>,
+        persisted_root_ancestors: Vec<(String, String)>,
+        changes: Vec<DriveChange>,
+        new_start_page_token: String,
+        overlay: CooldownOverlay,
+        file_capacity: usize,
+        folder_capacity: usize,
+        reply: oneshot::Sender<Result<DeltaApplyOutcome, rusqlite::Error>>,
+    },
+    FlushOverlay {
+        overlay: CooldownOverlay,
+        reply: oneshot::Sender<Result<(), rusqlite::Error>>,
+    },
+}
+
+/// Dedicated single-threaded FIFO worker owning [`LocalCacheDb`].
+///
+/// Every SQLite operation is enqueued while holding `path_cache.lock()` and drained strictly in
+/// FIFO order off Tokio async worker threads, eliminating L2 resurrection TOCTOU races and
+/// out-of-order SQLite write inversions. On `Drop`, closing the channel drains all pending writes
+/// cleanly before joining the worker thread.
+struct LocalDbWorker {
+    tx: Option<mpsc::Sender<DbOp>>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl LocalDbWorker {
+    fn spawn(mut db: LocalCacheDb) -> Result<Self, std::io::Error> {
+        let (tx, rx) = mpsc::channel::<DbOp>();
+        let handle = thread::Builder::new()
+            .name("bottomless-gdrive-db".to_string())
+            .spawn(move || {
+                while let Ok(op) = rx.recv() {
+                    db.execute_op(op);
+                }
+            })?;
+        Ok(Self {
+            tx: Some(tx),
+            handle: Some(handle),
+        })
+    }
+
+    fn send(&self, op: DbOp) -> bool {
+        self.tx.as_ref().is_some_and(|tx| tx.send(op).is_ok())
+    }
+}
+
+impl Drop for LocalDbWorker {
+    fn drop(&mut self) {
+        self.tx.take();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 struct InvalidatedEntry {
@@ -677,22 +791,26 @@ fn load_preload_rows_tx(
 }
 
 /// Dedicated `PRAGMA synchronous = NORMAL` SQLite persistence layer for `gdrive_path_cache` and
-/// `gdrive_change_state`. Always accessed exclusively inside `tokio::task::spawn_blocking` and
-/// NEVER while holding [`RamPathCache`]'s mutex.
+/// `gdrive_change_state`, owned exclusively by [`LocalDbWorker`] and drained strictly FIFO off
+/// Tokio async worker threads.
 struct LocalCacheDb {
     conn: Connection,
     scope: String,
     max_persisted_file_rows: usize,
     writes_since_prune: usize,
+    /// Latched `true` if a destructive invalidation or overlay flush fails on SQLite so
+    /// subsequent queued L2 reads never serve un-invalidated rows.
+    reads_disabled: bool,
 }
 
 impl LocalCacheDb {
     fn open(
         path: &std::path::Path,
         scope: String,
+        root_segments: &[String],
         max_persisted_file_rows: usize,
     ) -> Result<(Self, PersistedSyncMeta), crate::db::DbError> {
-        let conn = open_local_db_normal(path)?;
+        let mut conn = open_local_db_normal(path)?;
         let row: Option<(String, String, String)> = conn
             .query_row(
                 "SELECT page_token, mydrive_root_id, root_ancestors_json
@@ -703,12 +821,41 @@ impl LocalCacheDb {
             )
             .optional()?;
 
+        let has_cached_rows: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM gdrive_path_cache WHERE scope = ?1)",
+            params![&scope],
+            |r| r.get(0),
+        )?;
+
         let (page_token, mydrive_root_id, root_ancestors) = match row {
             Some((tok, root_id, anc_json)) if !tok.is_empty() => {
                 let root_id_opt = (!root_id.is_empty()).then_some(root_id);
                 let ancestors: Vec<(String, String)> =
                     serde_json::from_str(&anc_json).unwrap_or_default();
-                (Some(tok), root_id_opt, ancestors)
+                let ancestors_invalid = !root_segments.is_empty()
+                    && has_cached_rows
+                    && (ancestors.len() != root_segments.len()
+                        || ancestors
+                            .iter()
+                            .zip(root_segments.iter())
+                            .any(|((seg, id), expected)| seg != expected || id.is_empty()));
+                if ancestors_invalid {
+                    // Fail closed on legacy/incomplete `root_ancestors_json`: wipe persisted rows
+                    // and reset change state so startup re-seeds cleanly with a full ancestor chain.
+                    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                    tx.execute(
+                        "DELETE FROM gdrive_path_cache WHERE scope = ?1",
+                        params![&scope],
+                    )?;
+                    tx.execute(
+                        "DELETE FROM gdrive_change_state WHERE scope = ?1",
+                        params![&scope],
+                    )?;
+                    tx.commit()?;
+                    (None, None, Vec::new())
+                } else {
+                    (Some(tok), root_id_opt, ancestors)
+                }
             }
             _ => {
                 // Without a saved change token we cannot delta-sync leftover rows; wipe them
@@ -727,6 +874,7 @@ impl LocalCacheDb {
                 scope,
                 max_persisted_file_rows,
                 writes_since_prune: 0,
+                reads_disabled: false,
             },
             PersistedSyncMeta {
                 page_token,
@@ -734,6 +882,132 @@ impl LocalCacheDb {
                 root_ancestors,
             },
         ))
+    }
+
+    fn execute_op(&mut self, op: DbOp) {
+        match op {
+            DbOp::GetFolder { rel, reply } => {
+                let res = if self.reads_disabled {
+                    Ok(None)
+                } else {
+                    self.get_folder(&rel)
+                };
+                let _ = reply.send(res);
+            }
+            DbOp::GetFile { rel, reply } => {
+                let res = if self.reads_disabled {
+                    Ok(SmallVec::new())
+                } else {
+                    self.get_file(&rel)
+                };
+                let _ = reply.send(res);
+            }
+            DbOp::PutFolder {
+                rel,
+                id,
+                root_ancestors,
+            } => {
+                if !self.reads_disabled
+                    && let Err(e) = self.put_folder(&rel, &id, root_ancestors.as_deref())
+                {
+                    tracing::warn!(error = %e, "failed to persist Drive folder ID in local.db");
+                }
+            }
+            DbOp::AppendFile { rel, id } => {
+                if !self.reads_disabled
+                    && let Err(e) = self.append_file(&rel, &id)
+                {
+                    tracing::warn!(error = %e, "failed to persist Drive file ID in local.db");
+                }
+            }
+            DbOp::MergeScannedFileIds {
+                rel,
+                scanned_ids,
+                scan_is_complete,
+            } => {
+                if !self.reads_disabled
+                    && let Err(e) =
+                        self.merge_scanned_file_ids(&rel, &scanned_ids, scan_is_complete)
+                {
+                    tracing::warn!(
+                        error = %e,
+                        "failed to persist scanned Drive file IDs in local.db"
+                    );
+                }
+            }
+            DbOp::ApplyListedBatch {
+                listed_entries,
+                scan_is_complete,
+            } => {
+                if !self.reads_disabled
+                    && let Err(e) = self.apply_listed_batch(&listed_entries, scan_is_complete)
+                {
+                    tracing::warn!(
+                        error = %e,
+                        "failed to persist listed Drive entries in local.db"
+                    );
+                }
+            }
+            DbOp::RemovePath { rel, reply } => {
+                let res = self.remove_path(&rel);
+                if res.is_err() {
+                    self.reads_disabled = true;
+                }
+                let _ = reply.send(res);
+            }
+            DbOp::RemoveSubtree { rel_dir, reply } => {
+                let res = self.remove_subtree(&rel_dir);
+                if res.is_err() {
+                    self.reads_disabled = true;
+                }
+                let _ = reply.send(res);
+            }
+            DbOp::ClearScope { reply } => {
+                let res = self.clear_persisted_scope();
+                let _ = reply.send(res);
+            }
+            DbOp::SeedFreshToken {
+                token,
+                mydrive_root_id,
+                overlay,
+                reply,
+            } => {
+                let res = self.seed_fresh_token(&token, mydrive_root_id.as_deref(), &overlay);
+                let _ = reply.send(res);
+            }
+            DbOp::ApplyChangesAndPreload {
+                root_segments,
+                root_is_mydrive,
+                mydrive_root_id,
+                persisted_root_ancestors,
+                changes,
+                new_start_page_token,
+                overlay,
+                file_capacity,
+                folder_capacity,
+                reply,
+            } => {
+                let res = self.apply_changes_and_preload(
+                    &root_segments,
+                    root_is_mydrive,
+                    mydrive_root_id.as_deref(),
+                    &persisted_root_ancestors,
+                    &changes,
+                    &new_start_page_token,
+                    &overlay,
+                    file_capacity,
+                    folder_capacity,
+                );
+                let _ = reply.send(res);
+            }
+            DbOp::FlushOverlay { overlay, reply } => {
+                let res = self.flush_overlay(&overlay);
+                if res.is_err() {
+                    self.reads_disabled = true;
+                }
+                let _ = reply.send(res);
+            }
+        }
     }
 
     fn get_folder(&self, rel: &str) -> Result<Option<String>, rusqlite::Error> {
@@ -954,27 +1228,28 @@ impl LocalCacheDb {
         delete_db_subtree(&self.conn, &self.scope, rel_dir)
     }
 
-    fn remove_tombstones(
-        &mut self,
-        paths: &HashSet<String>,
-        subtrees: &HashSet<String>,
-    ) -> Result<(), rusqlite::Error> {
-        if paths.is_empty() && subtrees.is_empty() {
+    fn flush_overlay(&mut self, overlay: &CooldownOverlay) -> Result<(), rusqlite::Error> {
+        if overlay.is_empty_mutations() && overlay.root_ancestors.is_empty() {
             return Ok(());
         }
+        let now = now_unix_ns();
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        for rel_dir in subtrees {
-            delete_db_subtree(&tx, &self.scope, rel_dir)?;
-        }
-        for rel in paths {
+        let empty_inv = HashSet::new();
+        flush_cooldown_overlay_tx(&tx, &self.scope, overlay, &empty_inv, now)?;
+        if !overlay.root_ancestors.is_empty()
+            && let Ok(anc_json) = serde_json::to_string(&overlay.root_ancestors)
+        {
             tx.execute(
-                "DELETE FROM gdrive_path_cache WHERE scope = ?1 AND rel_path = ?2",
-                params![&self.scope, rel],
+                "UPDATE gdrive_change_state
+                 SET root_ancestors_json = ?2, updated_at_ns = ?3
+                 WHERE scope = ?1",
+                params![&self.scope, &anc_json, now],
             )?;
         }
-        tx.commit()
+        tx.commit()?;
+        self.maybe_prune_file_rows(false)
     }
 
     fn clear_persisted_scope(&mut self) -> Result<(), rusqlite::Error> {
@@ -1047,51 +1322,70 @@ impl LocalCacheDb {
                 .conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-            for change in changes {
-                let effective_id =
-                    change
-                        .file_id
-                        .as_deref()
-                        .filter(|s| !s.is_empty())
-                        .or_else(|| {
-                            change
-                                .file
-                                .as_ref()
-                                .map(|f| f.id.as_str())
-                                .filter(|s| !s.is_empty())
-                        });
-                let Some(file_id) = effective_id else {
-                    continue;
-                };
+            // Fail closed if non-root persisted rows exist without a valid complete ancestor chain.
+            if !root_segments.is_empty() {
+                let has_rows: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM gdrive_path_cache WHERE scope = ?1)",
+                    params![&self.scope],
+                    |r| r.get(0),
+                )?;
+                let ancestors_valid = effective_root_ancestors.len() == root_segments.len()
+                    && effective_root_ancestors
+                        .iter()
+                        .zip(root_segments.iter())
+                        .all(|((seg, id), expected)| seg == expected && !id.is_empty());
+                if has_rows && !ancestors_valid {
+                    delete_db_subtree(&tx, &self.scope, "")?;
+                    effective_root_ancestors.clear();
+                    wiped_scope = true;
+                }
+            }
 
-                if !wiped_scope
-                    && change_invalidates_root_ancestors(
+            if !wiped_scope {
+                for change in changes {
+                    let effective_id =
+                        change
+                            .file_id
+                            .as_deref()
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| {
+                                change
+                                    .file
+                                    .as_ref()
+                                    .map(|f| f.id.as_str())
+                                    .filter(|s| !s.is_empty())
+                            });
+                    let Some(file_id) = effective_id else {
+                        continue;
+                    };
+
+                    if change_invalidates_root_ancestors(
                         root_segments,
                         &effective_root_ancestors,
                         mydrive_root_id,
                         change,
                         file_id,
-                    )
-                {
-                    delete_db_subtree(&tx, &self.scope, "")?;
-                    effective_root_ancestors.clear();
-                    wiped_scope = true;
-                    break;
-                }
+                    ) {
+                        delete_db_subtree(&tx, &self.scope, "")?;
+                        effective_root_ancestors.clear();
+                        wiped_scope = true;
+                        break;
+                    }
 
-                let root_ancestors_complete = !root_segments.is_empty()
-                    && effective_root_ancestors.len() == root_segments.len();
-                apply_single_change(
-                    &tx,
-                    &self.scope,
-                    root_segments,
-                    root_ancestors_complete,
-                    root_is_mydrive,
-                    mydrive_root_id,
-                    change,
-                    file_id,
-                    &mut invalidated,
-                )?;
+                    let root_ancestors_complete = !root_segments.is_empty()
+                        && effective_root_ancestors.len() == root_segments.len();
+                    apply_single_change(
+                        &tx,
+                        &self.scope,
+                        root_segments,
+                        root_ancestors_complete,
+                        root_is_mydrive,
+                        mydrive_root_id,
+                        change,
+                        file_id,
+                        &mut invalidated,
+                    )?;
+                }
             }
 
             // Flush any own-session tombstones and live RAM entries written during `!db_synced`.
@@ -1163,23 +1457,33 @@ struct RamPathCache {
     /// succeeded. While `false`, persisted `local.db` rows are NEVER read or mutated so transient
     /// startup errors cannot serve unverified stale Drive IDs.
     db_synced: bool,
+    /// `true` ONLY while a `LocalDbWorker` is attached and awaiting initial delta sync / seed.
+    /// Always `false` in RAM-only mode, after sync finishes, or after persistence is disabled so
+    /// `unsynced_*` overlays never grow unboundedly.
+    record_cooldown_overlay: bool,
     /// Persisted `changes.list` page token loaded from `local.db` on open, awaiting delta sync.
     pending_page_token: Option<String>,
     /// Timestamp of the last failed startup sync attempt (for transient retry cooldown).
     last_sync_failure: Option<Instant>,
     /// Monotonic counter bumped on every RAM mutation/removal so concurrent L2 reads never
-    /// promote stale rows after a concurrent invalidation.
+    /// promote stale rows after a concurrent invalidation and cooldown overlays capture only
+    /// post-snapshot mutations.
     mutation_gen: u64,
-    /// Paths removed/written while `!db_synced` so startup sync does not resurrect deleted paths
-    /// or lose own-session live writes.
-    unsynced_removed_paths: HashSet<String>,
-    unsynced_removed_subtrees: HashSet<String>,
-    unsynced_live_folders: HashMap<String, String>,
-    unsynced_live_files: HashMap<String, SmallVec<[String; 1]>>,
+    /// Paths removed/written while `record_cooldown_overlay && !db_synced`, tagged with the
+    /// `mutation_gen` at which they were recorded.
+    unsynced_removed_paths: HashMap<String, u64>,
+    unsynced_removed_subtrees: HashMap<String, u64>,
+    unsynced_live_folders: HashMap<String, (String, u64)>,
+    unsynced_live_files: HashMap<String, (SmallVec<[String; 1]>, u64)>,
 }
 
 impl RamPathCache {
-    fn new(root_is_mydrive: bool, file_capacity: usize, sync_meta: PersistedSyncMeta) -> Self {
+    fn new(
+        root_is_mydrive: bool,
+        file_capacity: usize,
+        has_local_db: bool,
+        sync_meta: PersistedSyncMeta,
+    ) -> Self {
         let file_cap = file_capacity.max(1);
         let folder_cap = DEFAULT_GDRIVE_FOLDER_CACHE_CAPACITY;
         let mut folders = LruCache::new(NonZeroUsize::new(folder_cap).expect("folder_cap >= 1"));
@@ -1195,14 +1499,29 @@ impl RamPathCache {
             mydrive_root_id: sync_meta.mydrive_root_id,
             root_ancestors: sync_meta.root_ancestors,
             db_synced: false,
+            record_cooldown_overlay: has_local_db,
             pending_page_token: sync_meta.page_token,
             last_sync_failure: None,
             mutation_gen: 0,
-            unsynced_removed_paths: HashSet::new(),
-            unsynced_removed_subtrees: HashSet::new(),
+            unsynced_removed_paths: HashMap::new(),
+            unsynced_removed_subtrees: HashMap::new(),
             unsynced_live_folders: HashMap::new(),
             unsynced_live_files: HashMap::new(),
         }
+    }
+
+    fn clear_cooldown_overlay(&mut self) {
+        self.unsynced_removed_paths.clear();
+        self.unsynced_removed_subtrees.clear();
+        self.unsynced_live_folders.clear();
+        self.unsynced_live_files.clear();
+    }
+
+    fn disable_persistence(&mut self) {
+        self.db_synced = false;
+        self.record_cooldown_overlay = false;
+        self.pending_page_token = None;
+        self.clear_cooldown_overlay();
     }
 
     fn reset_ram(&mut self) {
@@ -1263,15 +1582,18 @@ impl RamPathCache {
             return false;
         }
         self.mutation_gen = self.mutation_gen.wrapping_add(1);
+        let mgen = self.mutation_gen;
         self.files.pop(&rel);
         self.folders.put(rel.clone(), id.clone());
         if let Some(ancestors) = root_ancestors {
             self.root_ancestors = ancestors;
         }
         if !self.db_synced {
-            self.unsynced_removed_paths.remove(&rel);
-            self.unsynced_live_files.remove(&rel);
-            self.unsynced_live_folders.insert(rel, id);
+            if self.record_cooldown_overlay {
+                self.unsynced_removed_paths.remove(&rel);
+                self.unsynced_live_files.remove(&rel);
+                self.unsynced_live_folders.insert(rel, (id, mgen));
+            }
             return false;
         }
         true
@@ -1289,6 +1611,7 @@ impl RamPathCache {
             return false;
         }
         self.mutation_gen = self.mutation_gen.wrapping_add(1);
+        let mgen = self.mutation_gen;
         self.folders.pop(&rel);
         let merged_ids = if let Some(entry) = self.files.get_mut(&rel) {
             if !entry.ids.iter().any(|existing| existing == &id) {
@@ -1305,9 +1628,11 @@ impl RamPathCache {
             ids
         };
         if !self.db_synced {
-            self.unsynced_removed_paths.remove(&rel);
-            self.unsynced_live_folders.remove(&rel);
-            self.unsynced_live_files.insert(rel, merged_ids);
+            if self.record_cooldown_overlay {
+                self.unsynced_removed_paths.remove(&rel);
+                self.unsynced_live_folders.remove(&rel);
+                self.unsynced_live_files.insert(rel, (merged_ids, mgen));
+            }
             return false;
         }
         true
@@ -1366,10 +1691,13 @@ impl RamPathCache {
             return false;
         }
         let merged = self.merge_scanned_file_ids_ram(&rel, scanned_ids, scan_is_complete);
+        let mgen = self.mutation_gen;
         if !self.db_synced {
-            self.unsynced_removed_paths.remove(&rel);
-            self.unsynced_live_folders.remove(&rel);
-            self.unsynced_live_files.insert(rel, merged);
+            if self.record_cooldown_overlay {
+                self.unsynced_removed_paths.remove(&rel);
+                self.unsynced_live_folders.remove(&rel);
+                self.unsynced_live_files.insert(rel, (merged, mgen));
+            }
             return false;
         }
         true
@@ -1390,32 +1718,36 @@ impl RamPathCache {
             match entry {
                 ListedChild::Folder(id) => {
                     self.mutation_gen = self.mutation_gen.wrapping_add(1);
+                    let mgen = self.mutation_gen;
                     self.files.pop(child_rel);
                     self.folders.put(child_rel.clone(), id.clone());
-                    if !self.db_synced {
+                    if !self.db_synced && self.record_cooldown_overlay {
                         self.unsynced_removed_paths.remove(child_rel);
                         self.unsynced_live_files.remove(child_rel);
                         self.unsynced_live_folders
-                            .insert(child_rel.clone(), id.clone());
+                            .insert(child_rel.clone(), (id.clone(), mgen));
                     }
                 }
                 ListedChild::Files(ids) => {
                     let merged =
                         self.merge_scanned_file_ids_ram(child_rel, ids.clone(), scan_is_complete);
-                    if !self.db_synced {
+                    let mgen = self.mutation_gen;
+                    if !self.db_synced && self.record_cooldown_overlay {
                         self.unsynced_removed_paths.remove(child_rel);
                         self.unsynced_live_folders.remove(child_rel);
-                        self.unsynced_live_files.insert(child_rel.clone(), merged);
+                        self.unsynced_live_files
+                            .insert(child_rel.clone(), (merged, mgen));
                     }
                 }
                 ListedChild::Ambiguous => {
                     self.mutation_gen = self.mutation_gen.wrapping_add(1);
+                    let mgen = self.mutation_gen;
                     self.files.pop(child_rel);
                     self.folders.pop(child_rel);
-                    if !self.db_synced {
+                    if !self.db_synced && self.record_cooldown_overlay {
                         self.unsynced_live_files.remove(child_rel);
                         self.unsynced_live_folders.remove(child_rel);
-                        self.unsynced_removed_paths.insert(child_rel.clone());
+                        self.unsynced_removed_paths.insert(child_rel.clone(), mgen);
                     }
                 }
             }
@@ -1425,12 +1757,15 @@ impl RamPathCache {
 
     fn remove_path(&mut self, rel: &str) -> (Option<CachedFileEntry>, bool) {
         self.mutation_gen = self.mutation_gen.wrapping_add(1);
+        let mgen = self.mutation_gen;
         self.folders.pop(rel);
         let removed_file = self.files.pop(rel);
         if !self.db_synced {
-            self.unsynced_live_files.remove(rel);
-            self.unsynced_live_folders.remove(rel);
-            self.unsynced_removed_paths.insert(rel.to_string());
+            if self.record_cooldown_overlay {
+                self.unsynced_live_files.remove(rel);
+                self.unsynced_live_folders.remove(rel);
+                self.unsynced_removed_paths.insert(rel.to_string(), mgen);
+            }
             return (removed_file, false);
         }
         (removed_file, true)
@@ -1464,43 +1799,107 @@ impl RamPathCache {
 
     fn remove_subtree(&mut self, rel_dir: &str) -> bool {
         self.remove_subtree_ram(rel_dir);
+        let mgen = self.mutation_gen;
         if !self.db_synced {
-            self.unsynced_live_files
-                .retain(|k, _| !is_path_in_subtree(k, rel_dir));
-            self.unsynced_live_folders
-                .retain(|k, _| !is_path_in_subtree(k, rel_dir));
-            self.unsynced_removed_subtrees.insert(rel_dir.to_string());
+            if self.record_cooldown_overlay {
+                self.unsynced_live_files
+                    .retain(|k, _| !is_path_in_subtree(k, rel_dir));
+                self.unsynced_live_folders
+                    .retain(|k, _| !is_path_in_subtree(k, rel_dir));
+                self.unsynced_removed_subtrees
+                    .insert(rel_dir.to_string(), mgen);
+            }
             return false;
         }
         true
     }
 
-    fn take_cooldown_overlay(&mut self) -> CooldownOverlay {
-        CooldownOverlay {
-            removed_paths: std::mem::take(&mut self.unsynced_removed_paths),
-            removed_subtrees: std::mem::take(&mut self.unsynced_removed_subtrees),
-            live_folders: std::mem::take(&mut self.unsynced_live_folders),
-            live_files: std::mem::take(&mut self.unsynced_live_files),
+    /// Snapshot (clone without draining) the current cooldown overlay plus `mutation_gen` so a
+    /// failed SQLite sync/seed never discards recorded cooldown mutations.
+    fn snapshot_cooldown_overlay(&self) -> (CooldownOverlay, u64) {
+        let overlay = CooldownOverlay {
+            removed_paths: self.unsynced_removed_paths.keys().cloned().collect(),
+            removed_subtrees: self.unsynced_removed_subtrees.keys().cloned().collect(),
+            live_folders: self
+                .unsynced_live_folders
+                .iter()
+                .map(|(k, (v, _))| (k.clone(), v.clone()))
+                .collect(),
+            live_files: self
+                .unsynced_live_files
+                .iter()
+                .map(|(k, (v, _))| (k.clone(), v.clone()))
+                .collect(),
             root_ancestors: self.root_ancestors.clone(),
+        };
+        (overlay, self.mutation_gen)
+    }
+
+    /// Drain all cooldown entries and return ONLY mutations recorded strictly after `since_gen`
+    /// (concurrent mutations that arrived while the DB worker was executing sync/seed).
+    fn drain_concurrent_overlay_after(&mut self, since_gen: u64) -> CooldownOverlay {
+        let removed_paths: HashSet<String> = self
+            .unsynced_removed_paths
+            .drain()
+            .filter_map(|(k, g)| (g > since_gen).then_some(k))
+            .collect();
+        let removed_subtrees: HashSet<String> = self
+            .unsynced_removed_subtrees
+            .drain()
+            .filter_map(|(k, g)| (g > since_gen).then_some(k))
+            .collect();
+        let live_folders: HashMap<String, String> = self
+            .unsynced_live_folders
+            .drain()
+            .filter_map(|(k, (v, g))| (g > since_gen).then_some((k, v)))
+            .collect();
+        let live_files: HashMap<String, SmallVec<[String; 1]>> = self
+            .unsynced_live_files
+            .drain()
+            .filter_map(|(k, (v, g))| (g > since_gen).then_some((k, v)))
+            .collect();
+        let root_ancestors = if self.mutation_gen > since_gen {
+            self.root_ancestors.clone()
+        } else {
+            Vec::new()
+        };
+        CooldownOverlay {
+            removed_paths,
+            removed_subtrees,
+            live_folders,
+            live_files,
+            root_ancestors,
         }
     }
 
-    fn is_removed_during_sync(&self, rel: &str) -> bool {
-        self.unsynced_removed_paths.contains(rel)
-            || self
-                .unsynced_removed_subtrees
-                .iter()
-                .any(|dir| is_path_in_subtree(rel, dir))
-    }
-
-    fn finish_delta_sync(&mut self, outcome: DeltaApplyOutcome, mydrive_root_id: Option<String>) {
+    fn finish_delta_sync(
+        &mut self,
+        outcome: DeltaApplyOutcome,
+        mydrive_root_id: Option<String>,
+        since_gen: u64,
+    ) -> CooldownOverlay {
+        let concurrent_overlay = self.drain_concurrent_overlay_after(since_gen);
         self.mutation_gen = self.mutation_gen.wrapping_add(1);
         if let Some(id) = mydrive_root_id {
             self.mydrive_root_id = Some(id);
         }
 
         if outcome.wiped_scope {
+            // Preserve only RAM entries created concurrently after `since_gen`.
             self.reset_ram();
+            for (rel, id) in &concurrent_overlay.live_folders {
+                self.folders.put(rel.clone(), id.clone());
+            }
+            for (rel, ids) in &concurrent_overlay.live_files {
+                self.files.put(
+                    rel.clone(),
+                    CachedFileEntry {
+                        ids: ids.clone(),
+                        complete_for_delete: false,
+                    },
+                );
+            }
+            self.root_ancestors = concurrent_overlay.root_ancestors.clone();
         } else {
             // Only pop RAM entries whose `file_id` actually matches the invalidated ID (so a
             // fresh own-session replacement uploaded during cooldown is not mistakenly evicted).
@@ -1525,18 +1924,28 @@ impl RamPathCache {
                     }
                 }
             }
-            self.root_ancestors = outcome.effective_root_ancestors;
+            if concurrent_overlay.root_ancestors.is_empty() {
+                self.root_ancestors = outcome.effective_root_ancestors;
+            }
         }
 
+        let is_concurrently_removed = |rel: &str| {
+            concurrent_overlay.removed_paths.contains(rel)
+                || concurrent_overlay
+                    .removed_subtrees
+                    .iter()
+                    .any(|dir| is_path_in_subtree(rel, dir))
+        };
+
         // Insert oldest-first so the most recently updated rows land at the MRU head, never
-        // resurrecting paths deleted concurrently while `spawn_blocking` was running.
+        // resurrecting paths deleted concurrently while the DB worker was running.
         for (rel, id) in outcome.preload_folders.into_iter().rev() {
-            if !self.folders.contains(&rel) && !self.is_removed_during_sync(&rel) {
+            if !self.folders.contains(&rel) && !is_concurrently_removed(&rel) {
                 self.folders.put(rel, id);
             }
         }
         for (rel, ids) in outcome.preload_files.into_iter().rev() {
-            if !self.files.contains(&rel) && !self.is_removed_during_sync(&rel) {
+            if !self.files.contains(&rel) && !is_concurrently_removed(&rel) {
                 self.files.put(
                     rel,
                     CachedFileEntry {
@@ -1548,8 +1957,27 @@ impl RamPathCache {
         }
 
         self.pending_page_token = None;
+        self.record_cooldown_overlay = false;
         self.db_synced = true;
         self.last_sync_failure = None;
+        concurrent_overlay
+    }
+
+    fn finish_fresh_seed(
+        &mut self,
+        mydrive_root_id: Option<String>,
+        since_gen: u64,
+    ) -> CooldownOverlay {
+        let concurrent_overlay = self.drain_concurrent_overlay_after(since_gen);
+        self.mutation_gen = self.mutation_gen.wrapping_add(1);
+        if let Some(id) = mydrive_root_id {
+            self.mydrive_root_id = Some(id);
+        }
+        self.pending_page_token = None;
+        self.record_cooldown_overlay = false;
+        self.db_synced = true;
+        self.last_sync_failure = None;
+        concurrent_overlay
     }
 }
 
@@ -1589,9 +2017,10 @@ pub(crate) struct DirectGdriveClient {
     /// duplicate file IDs (`SmallVec<[String; 1]>`). Never holds SQLite I/O locks.
     /// `meta/leases` and `meta/leases/*` are strictly excluded (`ADR-0001`/`0007`).
     path_cache: Mutex<RamPathCache>,
-    /// Optional dedicated `PRAGMA synchronous = NORMAL` SQLite persistence handle for `local.db`,
-    /// always executed inside `tokio::task::spawn_blocking` off Tokio async worker threads.
-    local_db: Option<Arc<Mutex<LocalCacheDb>>>,
+    /// Optional dedicated single-threaded FIFO worker owning the `PRAGMA synchronous = NORMAL`
+    /// SQLite persistence connection for `local.db`. Every op is enqueued while holding
+    /// `path_cache.lock()` and drained strictly FIFO off Tokio async worker threads.
+    local_db: Option<LocalDbWorker>,
     /// Fast-path atomic flag set once startup `changes.list` delta sync (or `startPageToken`
     /// seeding) has completed (or immediately `true` when `local_db_path` is `None`).
     delta_synced: AtomicBool,
@@ -1782,14 +2211,19 @@ impl DirectGdriveClient {
         let max_persisted_file_rows = capacity.saturating_mul(4).max(MIN_PERSISTED_FILE_ROWS);
 
         let (local_db, sync_meta) = match local_db_path {
-            Some(path) => {
-                match LocalCacheDb::open(&path, root_display.clone(), max_persisted_file_rows) {
-                    Ok((db, meta)) => (Some(Arc::new(Mutex::new(db))), meta),
+            Some(path) => match LocalCacheDb::open(
+                &path,
+                root_display.clone(),
+                &root_segments,
+                max_persisted_file_rows,
+            ) {
+                Ok((db, meta)) => match LocalDbWorker::spawn(db) {
+                    Ok(worker) => (Some(worker), meta),
                     Err(e) => {
                         tracing::warn!(
                             path = %path.display(),
                             error = %e,
-                            "failed to open local.db for Google Drive path cache; falling back to RAM-only LRU"
+                            "failed to spawn Google Drive local.db worker thread; falling back to RAM-only LRU"
                         );
                         (
                             None,
@@ -1800,8 +2234,23 @@ impl DirectGdriveClient {
                             },
                         )
                     }
+                },
+                Err(e) => {
+                    tracing::warn!(
+                        path = %path.display(),
+                        error = %e,
+                        "failed to open local.db for Google Drive path cache; falling back to RAM-only LRU"
+                    );
+                    (
+                        None,
+                        PersistedSyncMeta {
+                            page_token: None,
+                            mydrive_root_id: None,
+                            root_ancestors: Vec::new(),
+                        },
+                    )
                 }
-            }
+            },
             None => (
                 None,
                 PersistedSyncMeta {
@@ -1812,8 +2261,10 @@ impl DirectGdriveClient {
             ),
         };
 
-        let delta_synced = local_db.is_none();
-        let ram_cache = RamPathCache::new(root_segments.is_empty(), capacity, sync_meta);
+        let has_local_db = local_db.is_some();
+        let delta_synced = !has_local_db;
+        let ram_cache =
+            RamPathCache::new(root_segments.is_empty(), capacity, has_local_db, sync_meta);
         Self {
             root_display,
             root_segments,
@@ -1957,27 +2408,24 @@ impl DirectGdriveClient {
         }
     }
 
-    async fn flush_post_sync_tombstones(&self, db: &Arc<Mutex<LocalCacheDb>>) {
-        let (paths, subtrees) = {
-            let mut cache = self.path_cache.lock();
-            (
-                std::mem::take(&mut cache.unsynced_removed_paths),
-                std::mem::take(&mut cache.unsynced_removed_subtrees),
-            )
-        };
-        if paths.is_empty() && subtrees.is_empty() {
+    fn enqueue_db_op(&self, op: DbOp) -> bool {
+        self.local_db.as_ref().is_some_and(|w| w.send(op))
+    }
+
+    async fn await_invalidation_reply(
+        &self,
+        rx: Option<oneshot::Receiver<Result<(), rusqlite::Error>>>,
+        context: &str,
+    ) {
+        let Some(rx) = rx else {
             return;
-        }
-        let db_clone = Arc::clone(db);
-        let res = tokio::task::spawn_blocking(move || {
-            db_clone.lock().remove_tombstones(&paths, &subtrees)
-        })
-        .await;
-        if !matches!(res, Ok(Ok(()))) {
+        };
+        if !matches!(rx.await, Ok(Ok(()))) {
             tracing::warn!(
-                "failed to flush concurrent Drive tombstones to local.db; disabling local.db cache reads"
+                context,
+                "failed to invalidate Drive path cache in local.db; disabling local.db persistence"
             );
-            self.path_cache.lock().db_synced = false;
+            self.path_cache.lock().disable_persistence();
         }
     }
 
@@ -1986,11 +2434,14 @@ impl DirectGdriveClient {
     /// ID on first open).
     ///
     /// - NEVER invoked for `meta/leases` or `meta/leases/*` (`ADR-0001`/`0007`).
-    /// - All `rusqlite` I/O runs inside `tokio::task::spawn_blocking` off Tokio async workers and
-    ///   never while holding `path_cache.lock()`.
+    /// - All `rusqlite` I/O runs strictly FIFO on the dedicated [`LocalDbWorker`] thread off Tokio
+    ///   async workers and never while holding `path_cache.lock()`.
+    /// - Cooldown overlays are snapshotted (never drained before SQLite commit), and any concurrent
+    ///   mutations that arrive during sync are flushed into the FIFO queue BEFORE releasing
+    ///   `path_cache.lock()` with `db_synced = true` so no subsequent L2 read observes stale rows.
     /// - On HTTP `410`/`400`/`404` invalid token or excessive pagination drift: wipes persisted
-    ///   scope + stale token, re-seeds `startPageToken`, and falls back cleanly to on-demand
-    ///   `files.list`. If SQLite wipe fails, `db_synced` stays `false` so stale rows are never served.
+    ///   scope + stale token + cooldown overlay, re-seeds `startPageToken`, and falls back cleanly
+    ///   to on-demand `files.list`. If SQLite wipe fails, `db_synced` stays `false`.
     /// - On transient network/5xx/429 failure: leaves `db_synced = false` so unverified persisted
     ///   entries in `local.db` are NEVER served, preserving `local.db` for retry once online.
     async fn ensure_delta_synced(&self) -> Result<(), RemoteError> {
@@ -2002,10 +2453,10 @@ impl DirectGdriveClient {
             return Ok(());
         }
 
-        let Some(ref db_arc) = self.local_db else {
+        if self.local_db.is_none() {
             self.delta_synced.store(true, Ordering::Release);
             return Ok(());
-        };
+        }
 
         let (
             pending_token,
@@ -2047,32 +2498,61 @@ impl DirectGdriveClient {
                             changes,
                             new_start_page_token,
                         } => {
-                            let overlay = self.path_cache.lock().take_cooldown_overlay();
-                            let db_clone = Arc::clone(db_arc);
-                            let root_segments = self.root_segments.clone();
-                            let root_is_mydrive = root_segments.is_empty();
-                            let mydrive_id_clone = mydrive_root_id.clone();
-                            let outcome_res = tokio::task::spawn_blocking(move || {
-                                db_clone.lock().apply_changes_and_preload(
-                                    &root_segments,
-                                    root_is_mydrive,
-                                    mydrive_id_clone.as_deref(),
-                                    &persisted_ancestors,
-                                    &changes,
-                                    &new_start_page_token,
-                                    &overlay,
-                                    file_cap,
-                                    folder_cap,
-                                )
-                            })
-                            .await;
+                            let (snapshot_gen, reply_rx) = {
+                                let cache = self.path_cache.lock();
+                                let (overlay, mgen) = cache.snapshot_cooldown_overlay();
+                                let (tx, rx) = oneshot::channel();
+                                let sent = self.enqueue_db_op(DbOp::ApplyChangesAndPreload {
+                                    root_segments: self.root_segments.clone(),
+                                    root_is_mydrive: self.root_segments.is_empty(),
+                                    mydrive_root_id: mydrive_root_id.clone(),
+                                    persisted_root_ancestors: persisted_ancestors,
+                                    changes,
+                                    new_start_page_token,
+                                    overlay,
+                                    file_capacity: file_cap,
+                                    folder_capacity: folder_cap,
+                                    reply: tx,
+                                });
+                                (mgen, sent.then_some(rx))
+                            };
+
+                            let outcome_res = match reply_rx {
+                                Some(rx) => rx.await,
+                                None => {
+                                    self.path_cache.lock().disable_persistence();
+                                    self.delta_synced.store(true, Ordering::Release);
+                                    return Ok(());
+                                }
+                            };
 
                             match outcome_res {
                                 Ok(Ok(outcome)) => {
-                                    self.path_cache
-                                        .lock()
-                                        .finish_delta_sync(outcome, mydrive_root_id);
-                                    self.flush_post_sync_tombstones(db_arc).await;
+                                    let flush_rx = {
+                                        let mut cache = self.path_cache.lock();
+                                        let concurrent_overlay = cache.finish_delta_sync(
+                                            outcome,
+                                            mydrive_root_id,
+                                            snapshot_gen,
+                                        );
+                                        if !concurrent_overlay.is_empty_mutations()
+                                            || !concurrent_overlay.root_ancestors.is_empty()
+                                        {
+                                            let (tx, rx) = oneshot::channel();
+                                            let sent = self.enqueue_db_op(DbOp::FlushOverlay {
+                                                overlay: concurrent_overlay,
+                                                reply: tx,
+                                            });
+                                            sent.then_some(rx)
+                                        } else {
+                                            None
+                                        }
+                                    };
+                                    self.await_invalidation_reply(
+                                        flush_rx,
+                                        "post-delta-sync overlay flush",
+                                    )
+                                    .await;
                                     self.delta_synced.store(true, Ordering::Release);
                                     return Ok(());
                                 }
@@ -2084,12 +2564,12 @@ impl DirectGdriveClient {
                                     self.path_cache.lock().last_sync_failure = Some(Instant::now());
                                     return Ok(());
                                 }
-                                Err(e) => {
+                                Err(_) => {
                                     tracing::warn!(
-                                        error = %e,
-                                        "Drive delta sync blocking task panicked/cancelled; bypassing persisted cache"
+                                        "Drive local.db worker disconnected during delta sync; disabling persistence"
                                     );
-                                    self.path_cache.lock().last_sync_failure = Some(Instant::now());
+                                    self.path_cache.lock().disable_persistence();
+                                    self.delta_synced.store(true, Ordering::Release);
                                     return Ok(());
                                 }
                             }
@@ -2099,15 +2579,25 @@ impl DirectGdriveClient {
                                 root = %self.root_display,
                                 "Google Drive changes.list pageToken expired/invalid; clearing persisted path cache and re-seeding"
                             );
-                            let db_clone = Arc::clone(db_arc);
-                            let clear_res = tokio::task::spawn_blocking(move || {
-                                db_clone.lock().clear_persisted_scope()
-                            })
-                            .await;
+                            let clear_rx = {
+                                let _cache = self.path_cache.lock();
+                                let (tx, rx) = oneshot::channel();
+                                self.enqueue_db_op(DbOp::ClearScope { reply: tx })
+                                    .then_some(rx)
+                            };
+                            let clear_res = match clear_rx {
+                                Some(rx) => rx.await,
+                                None => {
+                                    self.path_cache.lock().disable_persistence();
+                                    self.delta_synced.store(true, Ordering::Release);
+                                    return Ok(());
+                                }
+                            };
                             match clear_res {
                                 Ok(Ok(())) => {
                                     let mut cache = self.path_cache.lock();
                                     cache.reset_ram();
+                                    cache.clear_cooldown_overlay();
                                     cache.pending_page_token = None;
                                     cache.db_synced = false;
                                 }
@@ -2122,15 +2612,12 @@ impl DirectGdriveClient {
                                     cache.last_sync_failure = Some(Instant::now());
                                     return Ok(());
                                 }
-                                Err(e) => {
+                                Err(_) => {
                                     tracing::warn!(
-                                        error = %e,
-                                        "Drive cache clear blocking task failed; keeping local.db bypassed"
+                                        "Drive local.db worker disconnected during scope clear; disabling persistence"
                                     );
-                                    let mut cache = self.path_cache.lock();
-                                    cache.reset_ram();
-                                    cache.db_synced = false;
-                                    cache.last_sync_failure = Some(Instant::now());
+                                    self.path_cache.lock().disable_persistence();
+                                    self.delta_synced.store(true, Ordering::Release);
                                     return Ok(());
                                 }
                             }
@@ -2140,39 +2627,58 @@ impl DirectGdriveClient {
 
                 // Fresh open or post-410 reset: fetch and persist a new `startPageToken`.
                 let fresh_token = self.fetch_start_page_token().await?;
-                let overlay = self.path_cache.lock().take_cooldown_overlay();
-                let db_clone = Arc::clone(db_arc);
-                let mydrive_id_clone = mydrive_root_id.clone();
-                let seed_res = tokio::task::spawn_blocking(move || {
-                    db_clone.lock().seed_fresh_token(
-                        &fresh_token,
-                        mydrive_id_clone.as_deref(),
-                        &overlay,
-                    )
-                })
-                .await;
+                let (snapshot_gen, seed_rx) = {
+                    let cache = self.path_cache.lock();
+                    let (overlay, mgen) = cache.snapshot_cooldown_overlay();
+                    let (tx, rx) = oneshot::channel();
+                    let sent = self.enqueue_db_op(DbOp::SeedFreshToken {
+                        token: fresh_token,
+                        mydrive_root_id: mydrive_root_id.clone(),
+                        overlay,
+                        reply: tx,
+                    });
+                    (mgen, sent.then_some(rx))
+                };
+                let seed_res = match seed_rx {
+                    Some(rx) => rx.await,
+                    None => {
+                        self.path_cache.lock().disable_persistence();
+                        self.delta_synced.store(true, Ordering::Release);
+                        return Ok(());
+                    }
+                };
 
                 match seed_res {
                     Ok(Ok(())) => {
-                        {
+                        let flush_rx = {
                             let mut cache = self.path_cache.lock();
-                            if let Some(id) = mydrive_root_id {
-                                cache.mydrive_root_id = Some(id);
+                            let concurrent_overlay =
+                                cache.finish_fresh_seed(mydrive_root_id, snapshot_gen);
+                            if !concurrent_overlay.is_empty_mutations()
+                                || !concurrent_overlay.root_ancestors.is_empty()
+                            {
+                                let (tx, rx) = oneshot::channel();
+                                let sent = self.enqueue_db_op(DbOp::FlushOverlay {
+                                    overlay: concurrent_overlay,
+                                    reply: tx,
+                                });
+                                sent.then_some(rx)
+                            } else {
+                                None
                             }
-                            cache.pending_page_token = None;
-                            cache.db_synced = true;
-                            cache.last_sync_failure = None;
-                        }
-                        self.flush_post_sync_tombstones(db_arc).await;
+                        };
+                        self.await_invalidation_reply(flush_rx, "post-seed overlay flush")
+                            .await;
                         self.delta_synced.store(true, Ordering::Release);
                     }
                     Ok(Err(e)) => {
                         tracing::warn!(error = %e, "failed to persist Drive startPageToken in local.db");
                         self.path_cache.lock().last_sync_failure = Some(Instant::now());
                     }
-                    Err(e) => {
-                        tracing::warn!(error = %e, "Drive startPageToken blocking task failed");
-                        self.path_cache.lock().last_sync_failure = Some(Instant::now());
+                    Err(_) => {
+                        tracing::warn!("Drive local.db worker disconnected during token seed");
+                        self.path_cache.lock().disable_persistence();
+                        self.delta_synced.store(true, Ordering::Release);
                     }
                 }
                 Ok::<(), RemoteError>(())
@@ -2462,17 +2968,24 @@ impl DirectGdriveClient {
         if is_lease_path(rel) {
             return None;
         }
-        let (l1_hit, can_query_l2, gen_before) = self.path_cache.lock().get_folder_l1(rel);
-        if l1_hit.is_some() || !can_query_l2 {
+        let (l1_hit, l2_rx, gen_before) = {
+            let mut cache = self.path_cache.lock();
+            let (hit, can_query_l2, gen_before) = cache.get_folder_l1(rel);
+            if hit.is_some() || !can_query_l2 {
+                (hit, None, gen_before)
+            } else {
+                let (tx, rx) = oneshot::channel();
+                let sent = self.enqueue_db_op(DbOp::GetFolder {
+                    rel: rel.to_string(),
+                    reply: tx,
+                });
+                (None, sent.then_some(rx), gen_before)
+            }
+        };
+        if l1_hit.is_some() {
             return l1_hit;
         }
-        let db = self.local_db.as_ref()?.clone();
-        let rel_owned = rel.to_string();
-        let found = tokio::task::spawn_blocking(move || db.lock().get_folder(&rel_owned))
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .flatten()?;
+        let found = l2_rx?.await.ok()?.ok()??;
         self.path_cache
             .lock()
             .promote_folder_from_l2(rel.to_string(), found.clone(), gen_before);
@@ -2483,16 +2996,24 @@ impl DirectGdriveClient {
         if is_lease_path(rel) {
             return None;
         }
-        let (l1_hit, can_query_l2, gen_before) = self.path_cache.lock().get_file_l1(rel);
-        if l1_hit.is_some() || !can_query_l2 {
+        let (l1_hit, l2_rx, gen_before) = {
+            let mut cache = self.path_cache.lock();
+            let (hit, can_query_l2, gen_before) = cache.get_file_l1(rel);
+            if hit.is_some() || !can_query_l2 {
+                (hit, None, gen_before)
+            } else {
+                let (tx, rx) = oneshot::channel();
+                let sent = self.enqueue_db_op(DbOp::GetFile {
+                    rel: rel.to_string(),
+                    reply: tx,
+                });
+                (None, sent.then_some(rx), gen_before)
+            }
+        };
+        if l1_hit.is_some() {
             return l1_hit;
         }
-        let db = self.local_db.as_ref()?.clone();
-        let rel_owned = rel.to_string();
-        let ids = tokio::task::spawn_blocking(move || db.lock().get_file(&rel_owned))
-            .await
-            .ok()
-            .and_then(Result::ok)?;
+        let ids = l2_rx?.await.ok()?.ok()?;
         let first = ids.first().cloned()?;
         self.path_cache
             .lock()
@@ -2500,7 +3021,7 @@ impl DirectGdriveClient {
         Some(first)
     }
 
-    async fn cache_folder_id(
+    fn cache_folder_id(
         &self,
         rel: String,
         id: String,
@@ -2509,74 +3030,65 @@ impl DirectGdriveClient {
         if is_lease_path(&rel) {
             return;
         }
-        let should_persist =
-            self.path_cache
-                .lock()
-                .put_folder(rel.clone(), id.clone(), root_ancestors.clone());
-        if should_persist && let Some(ref db) = self.local_db {
-            let db_clone = Arc::clone(db);
-            let res = tokio::task::spawn_blocking(move || {
-                db_clone
-                    .lock()
-                    .put_folder(&rel, &id, root_ancestors.as_deref())
-            })
-            .await;
-            if let Ok(Err(e)) = res {
-                tracing::warn!(error = %e, "failed to persist Drive folder ID in local.db");
-            }
+        let mut cache = self.path_cache.lock();
+        let should_persist = cache.put_folder(rel.clone(), id.clone(), root_ancestors.clone());
+        if should_persist {
+            self.enqueue_db_op(DbOp::PutFolder {
+                rel,
+                id,
+                root_ancestors,
+            });
         }
     }
 
-    async fn cache_append_file_id_from_put(&self, rel: String, id: String) {
+    fn cache_append_file_id_from_put(&self, rel: String, id: String) {
         if is_lease_path(&rel) {
             return;
         }
-        let should_persist = self
-            .path_cache
-            .lock()
-            .append_file_from_put(rel.clone(), id.clone());
-        if should_persist && let Some(ref db) = self.local_db {
-            let db_clone = Arc::clone(db);
-            let res =
-                tokio::task::spawn_blocking(move || db_clone.lock().append_file(&rel, &id)).await;
-            if let Ok(Err(e)) = res {
-                tracing::warn!(error = %e, "failed to persist Drive file ID in local.db");
-            }
+        let mut cache = self.path_cache.lock();
+        let should_persist = cache.append_file_from_put(rel.clone(), id.clone());
+        if should_persist {
+            self.enqueue_db_op(DbOp::AppendFile { rel, id });
         }
     }
 
     async fn cache_remove_path(&self, rel: &str) -> Option<CachedFileEntry> {
-        let (removed, should_persist) = self.path_cache.lock().remove_path(rel);
-        if should_persist && let Some(ref db) = self.local_db {
-            let db_clone = Arc::clone(db);
-            let rel_owned = rel.to_string();
-            let res =
-                tokio::task::spawn_blocking(move || db_clone.lock().remove_path(&rel_owned)).await;
-            if !matches!(res, Ok(Ok(()))) {
-                tracing::warn!(
-                    "failed to invalidate Drive path in local.db; disabling local.db cache reads"
-                );
-                self.path_cache.lock().db_synced = false;
-            }
-        }
+        let (removed, reply_rx) = {
+            let mut cache = self.path_cache.lock();
+            let (removed, should_persist) = cache.remove_path(rel);
+            let rx = if should_persist {
+                let (tx, rx) = oneshot::channel();
+                self.enqueue_db_op(DbOp::RemovePath {
+                    rel: rel.to_string(),
+                    reply: tx,
+                })
+                .then_some(rx)
+            } else {
+                None
+            };
+            (removed, rx)
+        };
+        self.await_invalidation_reply(reply_rx, "remove_path").await;
         removed
     }
 
     async fn cache_remove_subtree(&self, rel_dir: &str) {
-        let should_persist = self.path_cache.lock().remove_subtree(rel_dir);
-        if should_persist && let Some(ref db) = self.local_db {
-            let db_clone = Arc::clone(db);
-            let dir_owned = rel_dir.to_string();
-            let res =
-                tokio::task::spawn_blocking(move || db_clone.lock().remove_subtree(&dir_owned))
-                    .await;
-            if !matches!(res, Ok(Ok(()))) {
-                tracing::warn!(
-                    "failed to invalidate Drive subtree in local.db; disabling local.db cache reads"
-                );
-                self.path_cache.lock().db_synced = false;
+        let reply_rx = {
+            let mut cache = self.path_cache.lock();
+            let should_persist = cache.remove_subtree(rel_dir);
+            if should_persist {
+                let (tx, rx) = oneshot::channel();
+                self.enqueue_db_op(DbOp::RemoveSubtree {
+                    rel_dir: rel_dir.to_string(),
+                    reply: tx,
+                })
+                .then_some(rx)
+            } else {
+                None
             }
-        }
+        };
+        self.await_invalidation_reply(reply_rx, "remove_subtree")
+            .await;
     }
 
     fn snapshot_put_state(&self) -> (u64, usize) {
@@ -2615,8 +3127,7 @@ impl DirectGdriveClient {
         }
         if !is_lease {
             let anc_opt = (!ancestors.is_empty()).then_some(ancestors);
-            self.cache_folder_id(String::new(), cur_id.clone(), anc_opt)
-                .await;
+            self.cache_folder_id(String::new(), cur_id.clone(), anc_opt);
         }
         Ok(Some(cur_id))
     }
@@ -2643,8 +3154,7 @@ impl DirectGdriveClient {
         }
         if !is_lease {
             let anc_opt = (!ancestors.is_empty()).then_some(ancestors);
-            self.cache_folder_id(String::new(), cur_id.clone(), anc_opt)
-                .await;
+            self.cache_folder_id(String::new(), cur_id.clone(), anc_opt);
         }
         Ok(cur_id)
     }
@@ -2687,8 +3197,7 @@ impl DirectGdriveClient {
             };
             cur_id = item.id;
             if !lease {
-                self.cache_folder_id(prefix.clone(), cur_id.clone(), None)
-                    .await;
+                self.cache_folder_id(prefix.clone(), cur_id.clone(), None);
             }
         }
         Ok(Some(cur_id))
@@ -2730,8 +3239,7 @@ impl DirectGdriveClient {
                 self.create_folder_in_parent(&cur_id, seg).await?
             };
             if !lease {
-                self.cache_folder_id(prefix.clone(), cur_id.clone(), None)
-                    .await;
+                self.cache_folder_id(prefix.clone(), cur_id.clone(), None);
             }
         }
         Ok(cur_id)
@@ -2764,8 +3272,29 @@ impl DirectGdriveClient {
             .find_child_in_parent(&parent_id, name, Some(false))
             .await?;
         if found.is_empty() {
-            if !lease && self.scan_had_no_overlapping_puts(put_before) {
-                let _ = self.cache_remove_path(rel_path).await;
+            if !lease {
+                // T3 #100 TOCTOU invariant: acquire `path_cache.lock()` FIRST, then check
+                // `scan_had_no_overlapping_puts` and enqueue DB removal under the same lock.
+                let reply_rx = {
+                    let mut cache = self.path_cache.lock();
+                    if self.scan_had_no_overlapping_puts(put_before) {
+                        let (_, should_persist) = cache.remove_path(rel_path);
+                        if should_persist {
+                            let (tx, rx) = oneshot::channel();
+                            self.enqueue_db_op(DbOp::RemovePath {
+                                rel: rel_path.to_string(),
+                                reply: tx,
+                            })
+                            .then_some(rx)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                };
+                self.await_invalidation_reply(reply_rx, "resolve_file_id empty")
+                    .await;
             }
             return Ok(None);
         }
@@ -2777,28 +3306,18 @@ impl DirectGdriveClient {
         }
         let first_id = ids[0].clone();
         if !lease {
+            // T3 #100 TOCTOU invariant: acquire `path_cache.lock()` FIRST, then compute
+            // `scan_is_complete` and perform RAM merge + FIFO DB enqueue under the same lock.
+            let mut cache = self.path_cache.lock();
             let scan_is_complete = self.scan_had_no_overlapping_puts(put_before);
-            let should_persist = self.path_cache.lock().merge_scanned_file_ids(
-                rel_path.to_string(),
-                ids.clone(),
-                scan_is_complete,
-            );
-            if should_persist && let Some(ref db) = self.local_db {
-                let db_clone = Arc::clone(db);
-                let rel_owned = rel_path.to_string();
-                let ids_vec: Vec<String> = ids.into_iter().collect();
-                let res = tokio::task::spawn_blocking(move || {
-                    db_clone
-                        .lock()
-                        .merge_scanned_file_ids(&rel_owned, &ids_vec, scan_is_complete)
-                })
-                .await;
-                if let Ok(Err(e)) = res {
-                    tracing::warn!(
-                        error = %e,
-                        "failed to persist scanned Drive file IDs in local.db"
-                    );
-                }
+            let should_persist =
+                cache.merge_scanned_file_ids(rel_path.to_string(), ids.clone(), scan_is_complete);
+            if should_persist {
+                self.enqueue_db_op(DbOp::MergeScannedFileIds {
+                    rel: rel_path.to_string(),
+                    scanned_ids: ids.into_iter().collect(),
+                    scan_is_complete,
+                });
             }
         }
         Ok(Some(first_id))
@@ -2913,7 +3432,7 @@ impl DirectGdriveClient {
                 self.upload_resumable_single_put(&parent_id, name, data)
                     .await?
             };
-            self.cache_append_file_id_from_put(rel, file_id).await;
+            self.cache_append_file_id_from_put(rel, file_id);
             Ok(())
         })
         .await
@@ -3871,25 +4390,17 @@ impl DirectGdriveClient {
                 }
 
                 if !listed_entries.is_empty() {
+                    // T3 #100 TOCTOU invariant: acquire `path_cache.lock()` FIRST, then compute
+                    // `scan_is_complete` and perform RAM merge + FIFO DB enqueue under the same lock.
+                    let mut cache = self.path_cache.lock();
                     let scan_is_complete = self.scan_had_no_overlapping_puts(put_before);
-                    let should_persist = self
-                        .path_cache
-                        .lock()
-                        .apply_listed_batch(&listed_entries, scan_is_complete);
-                    if should_persist && let Some(ref db) = self.local_db {
-                        let db_clone = Arc::clone(db);
-                        let res = tokio::task::spawn_blocking(move || {
-                            db_clone
-                                .lock()
-                                .apply_listed_batch(&listed_entries, scan_is_complete)
-                        })
-                        .await;
-                        if let Ok(Err(e)) = res {
-                            tracing::warn!(
-                                error = %e,
-                                "failed to persist listed Drive entries in local.db"
-                            );
-                        }
+                    let should_persist =
+                        cache.apply_listed_batch(&listed_entries, scan_is_complete);
+                    if should_persist {
+                        self.enqueue_db_op(DbOp::ApplyListedBatch {
+                            listed_entries,
+                            scan_is_complete,
+                        });
                     }
                 }
                 return Ok(out);
