@@ -6,15 +6,18 @@
 //! `<= 5 MiB`, 2-RTT single-PUT resumable uploads for larger Packs, and direct Range-GETs — all
 //! routed through [`crate::remote::PriorityHttpTransport`].
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use http::header::{ACCEPT_ENCODING, AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, LOCATION, RANGE};
+use http::header::{
+    ACCEPT_ENCODING, AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, LOCATION, RANGE,
+};
 use http::{Method, Request, StatusCode};
 use opendal::{Buffer, HttpTransporter};
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::Mutex as AsyncMutex;
@@ -22,17 +25,28 @@ use url::form_urlencoded;
 
 use crate::gdrive_auth::{GdriveCredentials, is_invalid_grant_error};
 use crate::remote::{
-    GdriveErrorClass, RemoteError, RemoteLane, classify_gdrive_error_body, parse_retry_after,
-    with_default_remote_lane, with_remote_lane,
+    BypassTransportRetries, GdriveErrorClass, PriorityLimiterConfig, RemoteError, RemoteLane,
+    classify_gdrive_error_body, compute_jittered_backoff, mark_transport_retries_exhausted,
+    parse_retry_after, with_default_remote_lane, with_remote_lane, with_retry_exhaustion_tracker,
 };
 
 const OAUTH_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const DRIVE_FILES_API: &str = "https://www.googleapis.com/drive/v3/files";
+const DRIVE_GENERATE_IDS_API: &str = "https://www.googleapis.com/drive/v3/files/generateIds";
 const DRIVE_UPLOAD_API: &str = "https://www.googleapis.com/upload/drive/v3/files";
 const FOLDER_MIME_TYPE: &str = "application/vnd.google-apps.folder";
 
 /// Payloads `<= 5 MiB` upload in a single 1-RTT `multipart/related` POST (Google Drive API limit).
 const MULTIPART_UPLOAD_MAX_BYTES: usize = 5 * 1024 * 1024;
+
+/// Number of pre-generated Google Drive file IDs fetched per `files.generateIds` call.
+const GENERATE_IDS_BATCH_COUNT: usize = 100;
+
+/// Google Drive resumable upload chunk alignment granularity (`256 KiB`).
+const RESUMABLE_CHUNK_GRANULARITY: usize = 256 * 1024;
+
+/// HTTP `308 Resume Incomplete` status code returned by Google Drive resumable upload probes.
+const STATUS_RESUME_INCOMPLETE: u16 = 308;
 
 #[derive(Debug, Deserialize)]
 struct TokenResponse {
@@ -65,6 +79,43 @@ struct DriveIdOnly {
     id: String,
 }
 
+#[derive(Debug, Deserialize)]
+struct DriveGeneratedIds {
+    #[serde(default)]
+    ids: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DriveFileSizeCheck {
+    id: String,
+    #[serde(default)]
+    size: Option<String>,
+    #[serde(default)]
+    trashed: bool,
+}
+
+enum ResumableTarget<'a> {
+    Create {
+        parent_id: &'a str,
+        name: &'a str,
+        pregen_id: Option<&'a str>,
+    },
+    Patch {
+        existing_id: &'a str,
+    },
+}
+
+enum ResumableInitOutcome {
+    SessionUri(String),
+    AlreadyCreated(String),
+}
+
+enum ResumableStep {
+    InitSession,
+    Upload { session_uri: String, offset: usize },
+    Probe { session_uri: String },
+}
+
 /// Direct Google Drive v3 client routed through a caller-supplied [`HttpTransporter`]
 /// (typically wrapped in [`crate::remote::PriorityHttpTransport`]).
 pub(crate) struct DirectGdriveClient {
@@ -72,11 +123,19 @@ pub(crate) struct DirectGdriveClient {
     root_segments: Vec<String>,
     credentials: GdriveCredentials,
     transport: HttpTransporter,
+    limiter_config: PriorityLimiterConfig,
     token: AsyncMutex<Option<(String, Instant)>>,
     /// Persistent relative-path (`""`, `"packs"`, `"packs/000001_....bpack"`) -> Google Drive file ID.
     path_cache: RwLock<HashMap<String, String>>,
     /// Serializes folder-creation walks so concurrent uploads never create duplicate folders.
     dir_lock: AsyncMutex<()>,
+    /// Pool of pre-generated Google Drive file IDs (`files.generateIds`) for duplicate-free
+    /// resumable upload session re-initialization.
+    id_pool: Mutex<VecDeque<String>>,
+    /// Serializes `files.generateIds` refills so concurrent uploads share a single batch fetch.
+    id_refill_lock: AsyncMutex<()>,
+    /// Latched to `false` when the endpoint does not support `files.generateIds` (clean fallback).
+    generate_ids_supported: AtomicBool,
 }
 
 impl std::fmt::Debug for DirectGdriveClient {
@@ -135,11 +194,69 @@ fn is_immutable_path(rel_path: &str) -> bool {
                 || rel_path.ends_with(".manifest.json.enc")))
 }
 
+/// Parse a `308 Resume Incomplete` `Range: bytes=0-<last>` header into the next 256 KiB-aligned
+/// byte offset strictly below `total_len` (or `0` when no `Range` header is present).
+fn parse_resumable_range_offset(headers: &http::HeaderMap, total_len: usize) -> usize {
+    let Some(raw) = headers.get(RANGE).and_then(|v| v.to_str().ok()) else {
+        return 0;
+    };
+    let trimmed = raw.trim();
+    let rest = if let Some(r) = trimmed.strip_prefix("bytes=") {
+        r
+    } else if trimmed.len() >= 6 && trimmed[..6].eq_ignore_ascii_case("bytes=") {
+        &trimmed[6..]
+    } else {
+        return 0;
+    };
+    let first_range = rest.split(',').next().unwrap_or("").trim();
+    let Some((start_str, end_str)) = first_range.split_once('-') else {
+        return 0;
+    };
+    if start_str.trim() != "0" {
+        return 0;
+    }
+    let Ok(last_byte) = end_str.trim().parse::<usize>() else {
+        return 0;
+    };
+    let next_byte = last_byte.saturating_add(1);
+    if next_byte >= total_len {
+        return (total_len.saturating_sub(1) / RESUMABLE_CHUNK_GRANULARITY)
+            * RESUMABLE_CHUNK_GRANULARITY;
+    }
+    (next_byte / RESUMABLE_CHUNK_GRANULARITY) * RESUMABLE_CHUNK_GRANULARITY
+}
+
+fn parse_completed_file_id(
+    resp_bytes: &[u8],
+    known_id: Option<&str>,
+    context: &str,
+) -> Result<String, RemoteError> {
+    if !resp_bytes.is_empty() {
+        match serde_json::from_slice::<DriveIdOnly>(resp_bytes) {
+            Ok(parsed) if !parsed.id.is_empty() => return Ok(parsed.id),
+            Ok(_) => {}
+            Err(e) if known_id.is_none() => {
+                return Err(RemoteError::Backend(format!(
+                    "parse {context} response failed: {e}"
+                )));
+            }
+            Err(_) => {}
+        }
+    }
+    if let Some(id) = known_id {
+        return Ok(id.to_string());
+    }
+    Err(RemoteError::Backend(format!(
+        "{context} response missing file id"
+    )))
+}
+
 impl DirectGdriveClient {
     pub(crate) fn new(
         root: &str,
         credentials: GdriveCredentials,
         transport: HttpTransporter,
+        limiter_config: PriorityLimiterConfig,
     ) -> Self {
         let (root_display, root_segments) = normalize_root(root);
         let mut initial_cache = HashMap::new();
@@ -151,9 +268,13 @@ impl DirectGdriveClient {
             root_segments,
             credentials,
             transport,
+            limiter_config,
             token: AsyncMutex::new(None),
             path_cache: RwLock::new(initial_cache),
             dir_lock: AsyncMutex::new(()),
+            id_pool: Mutex::new(VecDeque::new()),
+            id_refill_lock: AsyncMutex::new(()),
+            generate_ids_supported: AtomicBool::new(true),
         }
     }
 
@@ -582,71 +703,14 @@ impl DirectGdriveClient {
         }
 
         // Payloads > 5 MiB must use resumable PATCH (Google Drive v3 5 MiB `uploadType=media` cap).
-        let total_len = data.len();
-        let init_uri = format!(
-            "{DRIVE_UPLOAD_API}/{existing_id}?uploadType=resumable&fields=id&supportsAllDrives=true"
-        );
-        let (init_status, init_headers, init_bytes) = self
-            .send_authed(
-                Method::PATCH,
-                &init_uri,
-                &[
-                    (
-                        "x-upload-content-type",
-                        "application/octet-stream".to_string(),
-                    ),
-                    ("x-upload-content-length", total_len.to_string()),
-                ],
-                Buffer::new(),
-            )
-            .await?;
-        if init_status == StatusCode::NOT_FOUND {
-            return Ok(Some(StatusCode::NOT_FOUND));
-        }
-        if !init_status.is_success() {
-            return Err(Self::map_http_error(
-                init_status,
-                &init_headers,
-                &init_bytes,
-                "drive resumable PATCH initiate",
-            ));
-        }
-        let location = init_headers
-            .get(LOCATION)
-            .and_then(|v| v.to_str().ok())
-            .ok_or_else(|| {
-                RemoteError::Backend(
-                    "drive resumable PATCH initiate missing Location header".into(),
-                )
-            })?
-            .to_string();
-        let put_req = Request::builder()
-            .method(Method::PUT)
-            .uri(&location)
-            .header(CONTENT_TYPE, "application/octet-stream")
-            .header(CONTENT_LENGTH, total_len.to_string())
-            .body(Buffer::from(data))
-            .map_err(|e| RemoteError::Backend(format!("build resumable PATCH PUT failed: {e}")))?;
-        let resp = self
-            .transport
-            .send(put_req)
+        match self
+            .execute_resumable_upload(ResumableTarget::Patch { existing_id }, data)
             .await
-            .map_err(RemoteError::from)?;
-        let status = resp.status();
-        let resp_headers = resp.headers().clone();
-        let resp_bytes = resp.into_body().to_bytes();
-        if status.is_success() {
-            return Ok(None);
+        {
+            Ok(_) => Ok(None),
+            Err(RemoteError::NotFound(_)) => Ok(Some(StatusCode::NOT_FOUND)),
+            Err(err) => Err(err),
         }
-        if status == StatusCode::NOT_FOUND {
-            return Ok(Some(StatusCode::NOT_FOUND));
-        }
-        Err(Self::map_http_error(
-            status,
-            &resp_headers,
-            &resp_bytes,
-            "drive resumable PATCH PUT",
-        ))
     }
 
     pub(crate) async fn put_bytes(&self, path: &str, data: Bytes) -> Result<(), RemoteError> {
@@ -743,84 +807,528 @@ impl DirectGdriveClient {
         Ok(parsed.id)
     }
 
-    async fn upload_resumable_single_put(
+    async fn next_generated_id(&self) -> Result<Option<String>, RemoteError> {
+        if let Some(id) = self.id_pool.lock().pop_front() {
+            return Ok(Some(id));
+        }
+        if !self.generate_ids_supported.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+
+        let _refill_guard = self.id_refill_lock.lock().await;
+        if let Some(id) = self.id_pool.lock().pop_front() {
+            return Ok(Some(id));
+        }
+        if !self.generate_ids_supported.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+
+        let uri = format!(
+            "{DRIVE_GENERATE_IDS_API}?count={GENERATE_IDS_BATCH_COUNT}&space=drive&fields=ids"
+        );
+        let (status, headers, bytes) = match self
+            .send_authed(Method::GET, &uri, &[], Buffer::new())
+            .await
+        {
+            Ok(resp) => resp,
+            Err(RemoteError::InvalidGrant(msg)) => return Err(RemoteError::InvalidGrant(msg)),
+            Err(_) => {
+                // Clean transient fallback: keep `generate_ids_supported = true` for future
+                // uploads and proceed without a pre-generated ID on this upload.
+                return Ok(None);
+            }
+        };
+
+        if !status.is_success() {
+            let err = Self::map_http_error(status, &headers, &bytes, "drive files.generateIds");
+            if matches!(err, RemoteError::InvalidGrant(_)) {
+                return Err(err);
+            }
+            if !err.is_transport_or_availability() {
+                self.generate_ids_supported.store(false, Ordering::Release);
+            }
+            return Ok(None);
+        }
+
+        let Ok(parsed) = serde_json::from_slice::<DriveGeneratedIds>(&bytes) else {
+            self.generate_ids_supported.store(false, Ordering::Release);
+            return Ok(None);
+        };
+        let mut iter = parsed.ids.into_iter().filter(|id| !id.is_empty());
+        let Some(first) = iter.next() else {
+            self.generate_ids_supported.store(false, Ordering::Release);
+            return Ok(None);
+        };
+        self.id_pool.lock().extend(iter);
+        Ok(Some(first))
+    }
+
+    async fn verify_existing_pregenerated_file(
         &self,
-        parent_id: &str,
-        name: &str,
-        data: Bytes,
+        file_id: &str,
+        expected_len: usize,
     ) -> Result<String, RemoteError> {
-        let total_len = data.len();
-        let metadata = json!({
-            "name": name,
-            "parents": [parent_id],
-        })
-        .to_string();
-        let init_uri =
-            format!("{DRIVE_UPLOAD_API}?uploadType=resumable&fields=id&supportsAllDrives=true");
-        let (init_status, init_headers, init_bytes) = self
-            .send_authed(
-                Method::POST,
-                &init_uri,
-                &[
-                    (
-                        CONTENT_TYPE.as_str(),
-                        "application/json; charset=UTF-8".to_string(),
+        let uri =
+            format!("{DRIVE_FILES_API}/{file_id}?fields=id,size,trashed&supportsAllDrives=true");
+        let (status, headers, bytes) = self
+            .send_authed(Method::GET, &uri, &[], Buffer::new())
+            .await?;
+        if !status.is_success() {
+            return Err(Self::map_http_error(
+                status,
+                &headers,
+                &bytes,
+                "drive verify pre-generated file",
+            ));
+        }
+        let item: DriveFileSizeCheck = serde_json::from_slice(&bytes).map_err(|e| {
+            RemoteError::Backend(format!("parse drive pre-generated file check failed: {e}"))
+        })?;
+        if item.trashed {
+            return Err(RemoteError::AlreadyExists(format!(
+                "drive pre-generated file '{file_id}' already exists in trash"
+            )));
+        }
+        if let Some(ref size_str) = item.size {
+            let actual_len = size_str.parse::<usize>().map_err(|e| {
+                RemoteError::Backend(format!(
+                    "parse drive pre-generated file size '{size_str}' failed: {e}"
+                ))
+            })?;
+            if actual_len != expected_len {
+                return Err(RemoteError::AlreadyExists(format!(
+                    "drive pre-generated file '{file_id}' size mismatch (expected {expected_len}, got {actual_len})"
+                )));
+            }
+        }
+        Ok(item.id)
+    }
+
+    async fn initiate_resumable_session(
+        &self,
+        target: &ResumableTarget<'_>,
+        total_len: usize,
+    ) -> Result<ResumableInitOutcome, RemoteError> {
+        let (method, init_uri, headers, body, context, pregen_id) = match *target {
+            ResumableTarget::Create {
+                parent_id,
+                name,
+                pregen_id,
+            } => {
+                let metadata = match pregen_id {
+                    Some(id) => json!({
+                        "id": id,
+                        "name": name,
+                        "parents": [parent_id],
+                    })
+                    .to_string(),
+                    None => json!({
+                        "name": name,
+                        "parents": [parent_id],
+                    })
+                    .to_string(),
+                };
+                (
+                    Method::POST,
+                    format!(
+                        "{DRIVE_UPLOAD_API}?uploadType=resumable&fields=id&supportsAllDrives=true"
                     ),
+                    vec![
+                        (
+                            CONTENT_TYPE.as_str(),
+                            "application/json; charset=UTF-8".to_string(),
+                        ),
+                        (
+                            "x-upload-content-type",
+                            "application/octet-stream".to_string(),
+                        ),
+                        ("x-upload-content-length", total_len.to_string()),
+                    ],
+                    Buffer::from(Bytes::from(metadata)),
+                    "drive resumable initiate",
+                    pregen_id,
+                )
+            }
+            ResumableTarget::Patch { existing_id } => (
+                Method::PATCH,
+                format!(
+                    "{DRIVE_UPLOAD_API}/{existing_id}?uploadType=resumable&fields=id&supportsAllDrives=true"
+                ),
+                vec![
                     (
                         "x-upload-content-type",
                         "application/octet-stream".to_string(),
                     ),
                     ("x-upload-content-length", total_len.to_string()),
                 ],
-                Buffer::from(Bytes::from(metadata)),
-            )
-            .await?;
+                Buffer::new(),
+                "drive resumable PATCH initiate",
+                None,
+            ),
+        };
+
+        let (init_status, init_headers, init_bytes) =
+            self.send_authed(method, &init_uri, &headers, body).await?;
+
+        if init_status == StatusCode::CONFLICT
+            && let Some(id) = pregen_id
+        {
+            let verified_id = self
+                .verify_existing_pregenerated_file(id, total_len)
+                .await?;
+            return Ok(ResumableInitOutcome::AlreadyCreated(verified_id));
+        }
+
         if !init_status.is_success() {
             return Err(Self::map_http_error(
                 init_status,
                 &init_headers,
                 &init_bytes,
-                "drive resumable initiate",
+                context,
             ));
         }
 
         let location = init_headers
             .get(LOCATION)
             .and_then(|v| v.to_str().ok())
-            .ok_or_else(|| {
-                RemoteError::Backend("drive resumable initiate missing Location header".into())
-            })?
+            .ok_or_else(|| RemoteError::Backend(format!("{context} missing Location header")))?
             .to_string();
+        Ok(ResumableInitOutcome::SessionUri(location))
+    }
 
-        // Send the full Pack payload in ONE single PUT without 4 MiB chunk-ACK stops.
-        let put_req = Request::builder()
-            .method(Method::PUT)
-            .uri(&location)
-            .header(CONTENT_TYPE, "application/octet-stream")
-            .header(CONTENT_LENGTH, total_len.to_string())
-            .body(Buffer::from(data))
-            .map_err(|e| RemoteError::Backend(format!("build resumable PUT failed: {e}")))?;
-
-        let resp = self
-            .transport
-            .send(put_req)
-            .await
-            .map_err(RemoteError::from)?;
-        let status = resp.status();
-        let resp_headers = resp.headers().clone();
-        let resp_bytes = resp.into_body().to_bytes();
-        if !status.is_success() {
-            return Err(Self::map_http_error(
-                status,
-                &resp_headers,
-                &resp_bytes,
-                "drive resumable PUT",
-            ));
+    async fn sleep_resumable_backoff(
+        &self,
+        recovery_attempts: &mut usize,
+        max_recoveries: usize,
+        retry_after: Option<Duration>,
+    ) -> bool {
+        if *recovery_attempts >= max_recoveries {
+            if max_recoveries > 0 {
+                mark_transport_retries_exhausted();
+            }
+            return false;
         }
-        let parsed: DriveIdOnly = serde_json::from_slice(&resp_bytes).map_err(|e| {
-            RemoteError::Backend(format!("parse drive resumable PUT response failed: {e}"))
-        })?;
-        Ok(parsed.id)
+        let delay = compute_jittered_backoff(
+            self.limiter_config.base_backoff,
+            self.limiter_config.max_backoff,
+            retry_after,
+            *recovery_attempts,
+        );
+        *recovery_attempts += 1;
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+        true
+    }
+
+    async fn execute_resumable_upload(
+        &self,
+        target: ResumableTarget<'_>,
+        data: Bytes,
+    ) -> Result<String, RemoteError> {
+        let total_len = data.len();
+        let max_recoveries = self.limiter_config.max_retries;
+        let max_progress_steps = total_len
+            .div_ceil(RESUMABLE_CHUNK_GRANULARITY)
+            .saturating_add(max_recoveries)
+            .saturating_add(4);
+        let known_id = match target {
+            ResumableTarget::Create { pregen_id, .. } => pregen_id,
+            ResumableTarget::Patch { existing_id } => Some(existing_id),
+        };
+        let pregen_id = match target {
+            ResumableTarget::Create { pregen_id, .. } => pregen_id,
+            ResumableTarget::Patch { .. } => None,
+        };
+
+        let mut step = ResumableStep::InitSession;
+        let mut recovery_attempts = 0usize;
+        let mut progress_steps = 0usize;
+
+        loop {
+            match step {
+                ResumableStep::InitSession => {
+                    let (init_res, init_transport_exhausted) = with_retry_exhaustion_tracker(
+                        self.initiate_resumable_session(&target, total_len),
+                    )
+                    .await;
+                    match init_res {
+                        Ok(ResumableInitOutcome::AlreadyCreated(id)) => return Ok(id),
+                        Ok(ResumableInitOutcome::SessionUri(session_uri)) => {
+                            step = ResumableStep::Upload {
+                                session_uri,
+                                offset: 0,
+                            };
+                        }
+                        Err(err) => {
+                            if init_transport_exhausted {
+                                mark_transport_retries_exhausted();
+                                return Err(err);
+                            }
+                            if !err.is_transport_or_availability() {
+                                return Err(err);
+                            }
+                            let retry_after = match err {
+                                RemoteError::RateLimited {
+                                    retry_after_secs, ..
+                                } => retry_after_secs.map(Duration::from_secs),
+                                _ => None,
+                            };
+                            if !self
+                                .sleep_resumable_backoff(
+                                    &mut recovery_attempts,
+                                    max_recoveries,
+                                    retry_after,
+                                )
+                                .await
+                            {
+                                return Err(err);
+                            }
+                            step = ResumableStep::InitSession;
+                        }
+                    }
+                }
+
+                ResumableStep::Upload {
+                    session_uri,
+                    offset,
+                } => {
+                    let chunk = data.slice(offset..);
+                    let chunk_len = chunk.len();
+                    let mut req_builder = Request::builder()
+                        .method(Method::PUT)
+                        .uri(&session_uri)
+                        .extension(BypassTransportRetries)
+                        .header(CONTENT_TYPE, "application/octet-stream")
+                        .header(CONTENT_LENGTH, chunk_len.to_string());
+                    if offset > 0 && total_len > 0 {
+                        req_builder = req_builder.header(
+                            CONTENT_RANGE,
+                            format!("bytes {offset}-{}/{total_len}", total_len - 1),
+                        );
+                    }
+                    let put_req = req_builder.body(Buffer::from(chunk)).map_err(|e| {
+                        RemoteError::Backend(format!("build resumable PUT failed: {e}"))
+                    })?;
+
+                    let resp = match self.transport.send(put_req).await {
+                        Ok(r) => r,
+                        Err(opendal_err) => {
+                            let err = RemoteError::from(opendal_err);
+                            if !err.is_transport_or_availability() {
+                                return Err(err);
+                            }
+                            if !self
+                                .sleep_resumable_backoff(
+                                    &mut recovery_attempts,
+                                    max_recoveries,
+                                    None,
+                                )
+                                .await
+                            {
+                                return Err(err);
+                            }
+                            step = ResumableStep::Probe { session_uri };
+                            continue;
+                        }
+                    };
+
+                    let status = resp.status();
+                    let resp_headers = resp.headers().clone();
+                    let resp_bytes = resp.into_body().to_bytes();
+
+                    if status.is_success() {
+                        return parse_completed_file_id(
+                            &resp_bytes,
+                            known_id,
+                            "drive resumable PUT",
+                        );
+                    }
+
+                    if status.as_u16() == STATUS_RESUME_INCOMPLETE {
+                        let next_offset = parse_resumable_range_offset(&resp_headers, total_len);
+                        if next_offset > offset && progress_steps < max_progress_steps {
+                            progress_steps += 1;
+                            step = ResumableStep::Upload {
+                                session_uri,
+                                offset: next_offset,
+                            };
+                            continue;
+                        }
+                        let err = RemoteError::Backend(
+                            "drive resumable PUT returned 308 without forward progress".into(),
+                        );
+                        if !self
+                            .sleep_resumable_backoff(
+                                &mut recovery_attempts,
+                                max_recoveries,
+                                parse_retry_after(&resp_headers),
+                            )
+                            .await
+                        {
+                            return Err(err);
+                        }
+                        step = ResumableStep::Upload {
+                            session_uri,
+                            offset: next_offset,
+                        };
+                        continue;
+                    }
+
+                    if status == StatusCode::NOT_FOUND || status == StatusCode::GONE {
+                        let err = Self::map_http_error(
+                            status,
+                            &resp_headers,
+                            &resp_bytes,
+                            "drive resumable PUT session expired",
+                        );
+                        if !self
+                            .sleep_resumable_backoff(&mut recovery_attempts, max_recoveries, None)
+                            .await
+                        {
+                            return Err(err);
+                        }
+                        step = ResumableStep::InitSession;
+                        continue;
+                    }
+
+                    if status == StatusCode::CONFLICT
+                        && let Some(id) = pregen_id
+                    {
+                        return self.verify_existing_pregenerated_file(id, total_len).await;
+                    }
+
+                    let err = Self::map_http_error(
+                        status,
+                        &resp_headers,
+                        &resp_bytes,
+                        "drive resumable PUT",
+                    );
+                    if !err.is_transport_or_availability() {
+                        return Err(err);
+                    }
+                    if !self
+                        .sleep_resumable_backoff(
+                            &mut recovery_attempts,
+                            max_recoveries,
+                            parse_retry_after(&resp_headers),
+                        )
+                        .await
+                    {
+                        return Err(err);
+                    }
+                    step = ResumableStep::Probe { session_uri };
+                }
+
+                ResumableStep::Probe { session_uri } => {
+                    let probe_req = Request::builder()
+                        .method(Method::PUT)
+                        .uri(&session_uri)
+                        .extension(BypassTransportRetries)
+                        .header(CONTENT_LENGTH, "0")
+                        .header(CONTENT_RANGE, format!("bytes */{total_len}"))
+                        .body(Buffer::new())
+                        .map_err(|e| {
+                            RemoteError::Backend(format!(
+                                "build resumable status probe failed: {e}"
+                            ))
+                        })?;
+
+                    let resp = match self.transport.send(probe_req).await {
+                        Ok(r) => r,
+                        Err(opendal_err) => {
+                            let err = RemoteError::from(opendal_err);
+                            if !err.is_transport_or_availability() {
+                                return Err(err);
+                            }
+                            if !self
+                                .sleep_resumable_backoff(
+                                    &mut recovery_attempts,
+                                    max_recoveries,
+                                    None,
+                                )
+                                .await
+                            {
+                                return Err(err);
+                            }
+                            step = ResumableStep::Probe { session_uri };
+                            continue;
+                        }
+                    };
+
+                    let status = resp.status();
+                    let resp_headers = resp.headers().clone();
+                    let resp_bytes = resp.into_body().to_bytes();
+
+                    if status.is_success() {
+                        return parse_completed_file_id(
+                            &resp_bytes,
+                            known_id,
+                            "drive resumable status probe",
+                        );
+                    }
+
+                    if status.as_u16() == STATUS_RESUME_INCOMPLETE {
+                        let next_offset = parse_resumable_range_offset(&resp_headers, total_len);
+                        step = ResumableStep::Upload {
+                            session_uri,
+                            offset: next_offset,
+                        };
+                        continue;
+                    }
+
+                    if status == StatusCode::NOT_FOUND || status == StatusCode::GONE {
+                        step = ResumableStep::InitSession;
+                        continue;
+                    }
+
+                    if status == StatusCode::CONFLICT
+                        && let Some(id) = pregen_id
+                    {
+                        return self.verify_existing_pregenerated_file(id, total_len).await;
+                    }
+
+                    let err = Self::map_http_error(
+                        status,
+                        &resp_headers,
+                        &resp_bytes,
+                        "drive resumable status probe",
+                    );
+                    if !err.is_transport_or_availability() {
+                        return Err(err);
+                    }
+                    if !self
+                        .sleep_resumable_backoff(
+                            &mut recovery_attempts,
+                            max_recoveries,
+                            parse_retry_after(&resp_headers),
+                        )
+                        .await
+                    {
+                        return Err(err);
+                    }
+                    step = ResumableStep::Probe { session_uri };
+                }
+            }
+        }
+    }
+
+    async fn upload_resumable_single_put(
+        &self,
+        parent_id: &str,
+        name: &str,
+        data: Bytes,
+    ) -> Result<String, RemoteError> {
+        let pregen_id = self.next_generated_id().await?;
+        self.execute_resumable_upload(
+            ResumableTarget::Create {
+                parent_id,
+                name,
+                pregen_id: pregen_id.as_deref(),
+            },
+            data,
+        )
+        .await
     }
 
     async fn download_media(

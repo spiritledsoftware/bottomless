@@ -893,3 +893,561 @@ async fn hydrator_retries_transient_errors_avoids_amplification_and_fails_fast_o
         "Hydrator must not amplify exhausted PriorityHttpTransport 5xx retries (expected 1 + 2 = 3 attempts)"
     );
 }
+
+// ---------------------------------------------------------------------------
+// 5. Resumable 308/Content-Range recovery, pre-generated IDs, dropped-200,
+//    404/409 session re-init, fallback, and zero Packer retry amplification
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn gdrive_resumable_recovery_pregen_ids_308_dropped_200_404_409_and_no_amplification() {
+    use http::header::{CONTENT_RANGE, LOCATION, RANGE};
+    use std::collections::HashMap;
+
+    const PAYLOAD_LEN: usize = 5 * 1024 * 1024 + 512 * 1024; // 5.5 MiB (> 5 MiB multipart cap)
+    let mut payload_vec = vec![0u8; PAYLOAD_LEN];
+    for (i, b) in payload_vec.iter_mut().enumerate() {
+        *b = ((i.wrapping_mul(31)) ^ (i >> 8)) as u8;
+    }
+    let payload = Bytes::from(payload_vec);
+
+    #[derive(Default)]
+    struct MockDriveState {
+        generate_ids_calls: usize,
+        init_ids_seen: Vec<Option<String>>,
+        put_data_calls: Vec<(String, Option<String>, usize)>, // (session_uri, content_range, body_len)
+        probe_calls: Vec<(String, Option<String>)>,           // (session_uri, content_range)
+        media_get_uris: Vec<String>,
+        files: HashMap<String, Vec<u8>>,
+        // Scenario controls:
+        scenario: u8,
+        scenario_step: usize,
+        session_seq: usize,
+        active_session_buf: Vec<u8>,
+        active_session_id: String,
+    }
+
+    let state = Arc::new(Mutex::new(MockDriveState::default()));
+    let st = state.clone();
+
+    let transport = ScriptedHttpTransport::new(move |req| {
+        let method = req.method().clone();
+        let uri = req.uri().to_string();
+        let headers = req.headers().clone();
+        let body = req.into_body().to_bytes();
+
+        if uri.contains("oauth2.googleapis.com/token") {
+            return Ok(json_response(
+                StatusCode::OK,
+                r#"{"access_token":"tok-resumable","expires_in":3600}"#,
+                None,
+            ));
+        }
+
+        let mut s = st.lock();
+
+        // files.generateIds
+        if method == Method::GET && uri.contains("/files/generateIds") {
+            s.generate_ids_calls += 1;
+            if s.scenario == 5 {
+                return Ok(json_response(
+                    StatusCode::NOT_IMPLEMENTED,
+                    r#"{"error":{"code":501,"message":"not supported"}}"#,
+                    None,
+                ));
+            }
+            return Ok(json_response(
+                StatusCode::OK,
+                r#"{"ids":["pregen-1","pregen-2","pregen-3","pregen-4","pregen-5"]}"#,
+                None,
+            ));
+        }
+
+        // Folder lookup/creation (`packs`)
+        if method == Method::GET && uri.contains("/drive/v3/files?") {
+            return Ok(json_response(
+                StatusCode::OK,
+                r#"{"files":[{"id":"packs-folder","name":"packs","mimeType":"application/vnd.google-apps.folder"}]}"#,
+                None,
+            ));
+        }
+
+        // Verify pre-generated file metadata on 409 conflict
+        if method == Method::GET && uri.contains("fields=id,size,trashed") {
+            let id = uri
+                .split("/files/")
+                .nth(1)
+                .and_then(|rest| rest.split('?').next())
+                .unwrap_or("")
+                .to_string();
+            let size = s.files.get(&id).map(|v| v.len()).unwrap_or(0);
+            return Ok(json_response(
+                StatusCode::OK,
+                &format!(r#"{{"id":"{id}","size":"{size}","trashed":false}}"#),
+                None,
+            ));
+        }
+
+        // alt=media Range-GET (verifies path_cache captured file ID without files.list)
+        if method == Method::GET && uri.contains("alt=media") {
+            s.media_get_uris.push(uri.clone());
+            return Ok(bytes_response(StatusCode::PARTIAL_CONTENT, vec![0x42; 16]));
+        }
+
+        // Resumable session initiate (`POST /upload/drive/v3/files?uploadType=resumable...`)
+        if method == Method::POST && uri.contains("uploadType=resumable") {
+            let meta: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let req_id = meta.get("id").and_then(|v| v.as_str()).map(str::to_string);
+            s.init_ids_seen.push(req_id.clone());
+
+            // Scenario 4, second init -> 409 Conflict (already finalized under same pregen ID)
+            if s.scenario == 4 && s.scenario_step == 2 {
+                s.scenario_step += 1;
+                return Ok(json_response(
+                    StatusCode::CONFLICT,
+                    r#"{"error":{"code":409,"message":"File ID already exists"}}"#,
+                    None,
+                ));
+            }
+
+            s.session_seq += 1;
+            let assigned_id = req_id.unwrap_or_else(|| format!("server-id-{}", s.session_seq));
+            s.active_session_id = assigned_id;
+            s.active_session_buf.clear();
+            let loc = format!(
+                "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&upload_id=sess-{}",
+                s.session_seq
+            );
+            let resp_body = HttpBody::new(
+                futures::stream::iter(std::iter::once(Ok(Buffer::new()))),
+                Some(0),
+            );
+            return Ok(Response::builder()
+                .status(StatusCode::OK)
+                .header(LOCATION, loc)
+                .body(resp_body)
+                .unwrap());
+        }
+
+        // Resumable PUT (data upload or 0-byte `bytes */total` status probe)
+        if method == Method::PUT && uri.contains("upload_id=") {
+            let cr = headers
+                .get(CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            let is_probe =
+                body.is_empty() && cr.as_deref().is_some_and(|v| v.starts_with("bytes */"));
+
+            if is_probe {
+                s.probe_calls.push((uri.clone(), cr));
+                match s.scenario {
+                    1 => {
+                        // Scenario 1: report unaligned committed byte `600_000` (next=600_001 ->
+                        // client must align down to 512 KiB = 524_288).
+                        let resp_body = HttpBody::new(
+                            futures::stream::iter(std::iter::once(Ok(Buffer::new()))),
+                            Some(0),
+                        );
+                        return Ok(Response::builder()
+                            .status(StatusCode::from_u16(308).unwrap())
+                            .header(RANGE, "bytes=0-600000")
+                            .body(resp_body)
+                            .unwrap());
+                    }
+                    2 => {
+                        // Scenario 2: dropped-200 recovery -> probe confirms 200 OK with ID!
+                        let id = s.active_session_id.clone();
+                        return Ok(json_response(
+                            StatusCode::OK,
+                            &format!(r#"{{"id":"{id}"}}"#),
+                            None,
+                        ));
+                    }
+                    3 => {
+                        // Scenario 3: 404 expired session -> client re-inits with same pregen ID.
+                        s.scenario_step += 1;
+                        return Ok(json_response(
+                            StatusCode::NOT_FOUND,
+                            r#"{"error":{"code":404,"message":"session expired"}}"#,
+                            None,
+                        ));
+                    }
+                    4 => {
+                        // Scenario 4: 410 expired session after server actually committed file.
+                        s.scenario_step += 1;
+                        return Ok(json_response(
+                            StatusCode::GONE,
+                            r#"{"error":{"code":410,"message":"session gone"}}"#,
+                            None,
+                        ));
+                    }
+                    6 => {
+                        // Scenario 6: persistent 503 to test retry exhaustion + Packer anti-amplification.
+                        return Ok(json_response(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            r#"{"error":{"code":503,"errors":[{"reason":"backendError"}]}}"#,
+                            None,
+                        ));
+                    }
+                    _ => {}
+                }
+            } else {
+                s.put_data_calls.push((uri.clone(), cr.clone(), body.len()));
+                match s.scenario {
+                    1 => {
+                        if s.scenario_step == 0 {
+                            s.scenario_step = 1;
+                            // Commit first 600_001 bytes, then interrupt with 429!
+                            s.active_session_buf.extend_from_slice(&body[..600_001]);
+                            return Ok(json_response(
+                                StatusCode::TOO_MANY_REQUESTS,
+                                r#"{"error":{"code":429,"errors":[{"reason":"rateLimitExceeded"}]}}"#,
+                                None,
+                            ));
+                        }
+                        // Resumed PUT from 524_288: stitch into active buffer and finalize!
+                        assert_eq!(
+                            cr.as_deref(),
+                            Some(&format!("bytes 524288-{}/{PAYLOAD_LEN}", PAYLOAD_LEN - 1) as &str)
+                        );
+                        s.active_session_buf.truncate(524_288);
+                        s.active_session_buf.extend_from_slice(&body);
+                        let id = s.active_session_id.clone();
+                        let committed = s.active_session_buf.clone();
+                        s.files.insert(id.clone(), committed);
+                        return Ok(json_response(
+                            StatusCode::OK,
+                            &format!(r#"{{"id":"{id}"}}"#),
+                            None,
+                        ));
+                    }
+                    2 => {
+                        // Server receives full payload and finalizes, then connection drops before 200!
+                        let id = s.active_session_id.clone();
+                        s.files.insert(id, body.to_vec());
+                        return Err(opendal::Error::new(
+                            ErrorKind::Unexpected,
+                            "connection reset while reading 200 OK",
+                        )
+                        .set_temporary());
+                    }
+                    3 => {
+                        if s.scenario_step == 0 {
+                            s.scenario_step = 1;
+                            return Ok(json_response(
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                r#"{"error":{"code":503,"errors":[{"reason":"backendError"}]}}"#,
+                                None,
+                            ));
+                        }
+                        let id = s.active_session_id.clone();
+                        s.files.insert(id.clone(), body.to_vec());
+                        return Ok(json_response(
+                            StatusCode::OK,
+                            &format!(r#"{{"id":"{id}"}}"#),
+                            None,
+                        ));
+                    }
+                    4 => {
+                        if s.scenario_step == 0 {
+                            s.scenario_step = 1;
+                            // Server secretly finalized file right before transport error!
+                            let id = s.active_session_id.clone();
+                            s.files.insert(id, body.to_vec());
+                            return Err(opendal::Error::new(
+                                ErrorKind::Unexpected,
+                                "socket closed",
+                            )
+                            .set_temporary());
+                        }
+                    }
+                    5 => {
+                        let id = s.active_session_id.clone();
+                        s.files.insert(id.clone(), body.to_vec());
+                        return Ok(json_response(
+                            StatusCode::OK,
+                            &format!(r#"{{"id":"{id}"}}"#),
+                            None,
+                        ));
+                    }
+                    6 => {
+                        return Ok(json_response(
+                            StatusCode::TOO_MANY_REQUESTS,
+                            r#"{"error":{"code":429,"errors":[{"reason":"rateLimitExceeded"}]}}"#,
+                            None,
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        panic!("unexpected Drive request: {method} {uri}");
+    });
+
+    let gdrive_store = Arc::new(
+        OpenDalRemoteStore::from_gdrive_config(GdriveStoreConfig {
+            root: "/".to_string(),
+            credentials: test_gdrive_credentials(),
+            limiter: PriorityLimiterConfig {
+                requests_per_sec: 100_000.0,
+                burst_capacity: 100_000.0,
+                max_retries: 3,
+                base_backoff: Duration::from_millis(2),
+                max_backoff: Duration::from_millis(10),
+                cost_model: QuotaCostModel::GdriveQuotaUnits,
+                recovery_rate_per_sec: 0.04,
+            },
+            tls_policy: TlsPolicy::PreferPq,
+            custom_transport: Some(HttpTransporter::new(transport)),
+        })
+        .unwrap(),
+    );
+
+    // Scenario 1: 429 during full PUT -> ZERO full-body transport replay, 1 probe -> 308 ->
+    // resume from 256 KiB-aligned offset 524_288 -> bit-exact payload on server.
+    state.lock().scenario = 1;
+    gdrive_store
+        .put_bytes("packs/000001_s1.bpack", payload.clone())
+        .await
+        .unwrap();
+    {
+        let s = state.lock();
+        assert_eq!(s.generate_ids_calls, 1);
+        assert_eq!(s.init_ids_seen, vec![Some("pregen-1".to_string())]);
+        assert_eq!(
+            s.put_data_calls.len(),
+            2,
+            "expected exactly 1 initial PUT + 1 offset-resumed PUT (zero blind 429 replay)"
+        );
+        assert_eq!(s.put_data_calls[0].2, PAYLOAD_LEN);
+        assert_eq!(s.put_data_calls[1].2, PAYLOAD_LEN - 524_288);
+        assert_eq!(s.probe_calls.len(), 1);
+        assert_eq!(
+            s.probe_calls[0].1.as_deref(),
+            Some(&format!("bytes */{PAYLOAD_LEN}") as &str)
+        );
+        assert_eq!(
+            s.files.get("pregen-1").unwrap().as_slice(),
+            payload.as_ref()
+        );
+    }
+
+    // Scenario 2: dropped-200 transport reset -> 0-byte probe gets 200 OK -> zero re-upload,
+    // zero duplicate, consumes pregen-2 from pool with 0 extra generateIds calls, and caches ID!
+    {
+        let mut s = state.lock();
+        s.scenario = 2;
+        s.scenario_step = 0;
+        s.init_ids_seen.clear();
+        s.put_data_calls.clear();
+        s.probe_calls.clear();
+    }
+    gdrive_store
+        .put_bytes("packs/000001_s2.bpack", payload.clone())
+        .await
+        .unwrap();
+    {
+        let s = state.lock();
+        assert_eq!(
+            s.generate_ids_calls, 1,
+            "must reuse pooled pre-generated IDs"
+        );
+        assert_eq!(s.init_ids_seen, vec![Some("pregen-2".to_string())]);
+        assert_eq!(
+            s.put_data_calls.len(),
+            1,
+            "dropped-200 recovery must NOT re-upload payload bytes"
+        );
+        assert_eq!(s.probe_calls.len(), 1);
+    }
+    let _ = gdrive_store
+        .get_range("packs/000001_s2.bpack", 0..16)
+        .await
+        .unwrap();
+    assert!(
+        state
+            .lock()
+            .media_get_uris
+            .iter()
+            .any(|u| u.contains("/files/pregen-2?alt=media")),
+        "path_cache must record file ID from dropped-200 probe"
+    );
+
+    // Scenario 3: 503 on PUT -> probe gets 404 expired session -> re-init with SAME pregen-3 ID!
+    {
+        let mut s = state.lock();
+        s.scenario = 3;
+        s.scenario_step = 0;
+        s.init_ids_seen.clear();
+        s.put_data_calls.clear();
+        s.probe_calls.clear();
+    }
+    gdrive_store
+        .put_bytes("packs/000001_s3.bpack", payload.clone())
+        .await
+        .unwrap();
+    {
+        let s = state.lock();
+        assert_eq!(
+            s.init_ids_seen,
+            vec![Some("pregen-3".to_string()), Some("pregen-3".to_string())],
+            "404 session re-init MUST reuse the exact same pre-generated file ID"
+        );
+        assert_eq!(s.probe_calls.len(), 1);
+        assert_eq!(
+            s.files.get("pregen-3").unwrap().as_slice(),
+            payload.as_ref()
+        );
+    }
+
+    // Scenario 4: dropped PUT that actually committed -> probe gets 410 -> re-init with SAME
+    // pregen-4 gets 409 Conflict -> client verifies metadata size/trashed and returns Ok (0 dup)!
+    {
+        let mut s = state.lock();
+        s.scenario = 4;
+        s.scenario_step = 0;
+        s.init_ids_seen.clear();
+        s.put_data_calls.clear();
+        s.probe_calls.clear();
+    }
+    gdrive_store
+        .put_bytes("packs/000001_s4.bpack", payload.clone())
+        .await
+        .unwrap();
+    {
+        let s = state.lock();
+        assert_eq!(
+            s.init_ids_seen,
+            vec![Some("pregen-4".to_string()), Some("pregen-4".to_string())],
+        );
+        assert_eq!(
+            s.put_data_calls.len(),
+            1,
+            "409 conflict verification must complete without re-uploading payload"
+        );
+    }
+
+    // Scenario 5: clean fallback when `files.generateIds` returns 501 (latched off after 1 try).
+    {
+        let mut s = state.lock();
+        s.scenario = 5;
+        s.scenario_step = 0;
+        s.init_ids_seen.clear();
+        s.put_data_calls.clear();
+    }
+    // Consume the last pooled ID (`pregen-5`) first, then next two uploads hit 501 -> latch off.
+    gdrive_store
+        .put_bytes("packs/000001_s5a.bpack", payload.clone())
+        .await
+        .unwrap();
+    gdrive_store
+        .put_bytes("packs/000001_s5b.bpack", payload.clone())
+        .await
+        .unwrap();
+    gdrive_store
+        .put_bytes("packs/000001_s5c.bpack", payload.clone())
+        .await
+        .unwrap();
+    {
+        let s = state.lock();
+        assert_eq!(
+            s.generate_ids_calls, 2,
+            "generateIds must be latched off after 501 fallback"
+        );
+        assert_eq!(
+            s.init_ids_seen,
+            vec![Some("pregen-5".to_string()), None, None],
+        );
+    }
+
+    // Scenario 6: Persistent 429/503 exhausts single-layer resumable recovery (`max_retries = 3`),
+    // and Packer MUST NOT amplify retries (`1` initial data PUT + `3` 0-byte probes, NOT `4x`!).
+    {
+        let mut s = state.lock();
+        s.scenario = 6;
+        s.scenario_step = 0;
+        s.init_ids_seen.clear();
+        s.put_data_calls.clear();
+        s.probe_calls.clear();
+    }
+    let tmp = tempdir().unwrap();
+    let vol_id = VolumeId::from_uuid(Uuid::from_bytes([0x93; 16]));
+    let master = MasterKey::from_bytes([0x93; 32]);
+    let keys = VolumeKeys::derive(&master, &vol_id);
+    let clock = Arc::new(ManualClock::new(2_000_000_000_000));
+    init_meta_db(
+        &tmp.path().join("meta.db"),
+        vol_id,
+        CasePolicy::Sensitive,
+        clock.now_ns(),
+        true,
+    )
+    .unwrap();
+    init_local_db(&tmp.path().join("local.db"), Uuid::new_v4(), clock.now_ns()).unwrap();
+    let vfs = Arc::new(
+        LocalVfs::open_with_runtime(
+            tmp.path(),
+            keys,
+            clock,
+            DEFAULT_SEAL_DEBOUNCE_NS,
+            gdrive_store.clone(),
+            SpaceManagerConfig {
+                cache_max_bytes: 128 * 1024 * 1024,
+                host_free_floor_bytes: 5 * 1024 * 1024 * 1024,
+                host_free_bytes_override: Some(Arc::new(|| 100 * 1024 * 1024 * 1024)),
+            },
+        )
+        .unwrap(),
+    );
+    // Write incompressible > 5 MiB payload so the encoded `.bpack` takes the resumable PUT path.
+    let mut rng = StdRng::seed_from_u64(93);
+    let mut big_incompressible = vec![0u8; 5 * 1024 * 1024 + 512 * 1024];
+    rng.fill_bytes(&mut big_incompressible);
+    let (_attr, open) = vfs
+        .create(
+            ROOT_INODE,
+            b"big_resumable.bin",
+            0o644,
+            OpenFlags(OpenFlags::READ.0 | OpenFlags::WRITE.0),
+            PrincipalId { uid: 0, gid: 0 },
+        )
+        .unwrap();
+    vfs.write(open.fh, 0, &big_incompressible).unwrap();
+    vfs.release(open.fh).unwrap();
+    vfs.seal_all_now().unwrap();
+
+    let packer = Packer::new(
+        vfs,
+        gdrive_store,
+        PackerConfig {
+            max_upload_retries: 3,
+            retry_base_backoff: Duration::from_millis(2),
+            host_free_bytes_override: Some(Arc::new(|| 100 * 1024 * 1024 * 1024)),
+            ..PackerConfig::default()
+        },
+    );
+    let err = packer.flush().await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            bottomless_core::packer::PackerError::Remote(
+                RemoteError::Backend(_) | RemoteError::RateLimited { .. }
+            )
+        ),
+        "expected exhausted Backend/RateLimited error, got {err:?}"
+    );
+    {
+        let s = state.lock();
+        assert_eq!(
+            s.put_data_calls.len(),
+            1,
+            "exhausted resumable recovery must NOT be amplified by Packer into multiple full-body PUTs"
+        );
+        assert_eq!(
+            s.probe_calls.len(),
+            3,
+            "expected exactly max_retries=3 0-byte status probes"
+        );
+    }
+}

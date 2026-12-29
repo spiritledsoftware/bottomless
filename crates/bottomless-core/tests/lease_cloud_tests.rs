@@ -845,3 +845,230 @@ async fn lease_recovers_from_orphaned_claim_and_handles_s3_409_conflict() {
         .unwrap();
     assert!(!won, "S3 409 Conflict must map to Ok(false)");
 }
+
+#[tokio::test]
+async fn lease_verify_singleflight_coalescing_invalidation_generation_debounce_and_fencing() {
+    use async_trait::async_trait;
+    use std::ops::Range;
+    use std::sync::atomic::AtomicUsize;
+    use tokio::sync::Notify;
+
+    /// Deterministic `RemoteStore` wrapper that counts `list()` calls and can pause a specific
+    /// `list()` invocation mid-flight to test concurrent singleflight and generation invalidation.
+    struct BarrierListRemote {
+        inner: Arc<dyn RemoteStore>,
+        list_calls: AtomicUsize,
+        pause_on_list_call: AtomicUsize, // 1-indexed call number to pause, or 0 for none
+        list_entered: Arc<Notify>,
+        list_release: Arc<Notify>,
+    }
+
+    #[async_trait]
+    impl RemoteStore for BarrierListRemote {
+        fn profile(&self) -> BackendProfile {
+            self.inner.profile()
+        }
+        async fn create_dir(&self, path: &str) -> Result<(), RemoteError> {
+            self.inner.create_dir(path).await
+        }
+        async fn put(&self, path: &str, data: Vec<u8>) -> Result<(), RemoteError> {
+            self.inner.put(path, data).await
+        }
+        async fn put_if_not_exists(&self, path: &str, data: Vec<u8>) -> Result<bool, RemoteError> {
+            self.inner.put_if_not_exists(path, data).await
+        }
+        async fn get(&self, path: &str) -> Result<Vec<u8>, RemoteError> {
+            self.inner.get(path).await
+        }
+        async fn get_range(&self, path: &str, range: Range<u64>) -> Result<Vec<u8>, RemoteError> {
+            self.inner.get_range(path, range).await
+        }
+        async fn exists(&self, path: &str) -> Result<bool, RemoteError> {
+            self.inner.exists(path).await
+        }
+        async fn list(&self, prefix: &str) -> Result<Vec<String>, RemoteError> {
+            let call_num = self.list_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            let entries = self.inner.list(prefix).await?;
+            if self.pause_on_list_call.load(Ordering::SeqCst) == call_num {
+                self.list_entered.notify_waiters();
+                self.list_release.notified().await;
+            }
+            Ok(entries)
+        }
+        async fn delete(&self, path: &str) -> Result<(), RemoteError> {
+            self.inner.delete(path).await
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let mem = Arc::new(OpenDalRemoteStore::in_memory().unwrap());
+    let list_entered = Arc::new(Notify::new());
+    let list_release = Arc::new(Notify::new());
+    let remote = Arc::new(BarrierListRemote {
+        inner: mem,
+        list_calls: AtomicUsize::new(0),
+        pause_on_list_call: AtomicUsize::new(0),
+        list_entered: list_entered.clone(),
+        list_release: list_release.clone(),
+    });
+    let keystore = InMemoryKeyStore::new();
+    let initial_ns = 100_000_000_000i64;
+    let clock = Arc::new(ManualClock::new(initial_ns));
+
+    let init = init_volume(
+        InitOptions {
+            name: "singleflight-vol".to_string(),
+            remote_uri: "memory://".to_string(),
+            config_dir: Some(tmp.path().join("cfg")),
+            data_dir: Some(tmp.path().join("data")),
+            case_policy: CasePolicy::Sensitive,
+            allow_spotlight: true,
+            key_store_config: KeyStoreConfig::Keychain,
+            s3_endpoint: None,
+            s3_region: None,
+            gdrive_account: None,
+            tls_policy: None,
+        },
+        remote.as_ref(),
+        Some(&keystore),
+        clock.as_ref(),
+    )
+    .await
+    .unwrap();
+
+    let master_key = keystore.load_master_key(&init.volume_id).unwrap();
+    let keys = VolumeKeys::derive(&master_key, &init.volume_id);
+    let manager = Arc::new(
+        LeaseManager::open(
+            &init.data_dir,
+            remote.clone(),
+            init.volume_id,
+            keys.clone(),
+            clock.clone(),
+        )
+        .unwrap(),
+    );
+
+    // 1. Concurrent 8-way retry wave after startup coalesces into ONE live `meta/leases/` LIST!
+    remote.list_calls.store(0, Ordering::SeqCst);
+    remote.pause_on_list_call.store(1, Ordering::SeqCst);
+    let first_verify_ns = initial_ns + 1_000_000_000;
+    clock.set_ns(first_verify_ns);
+
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let m = manager.clone();
+        handles.push(tokio::spawn(
+            async move { m.verify_lease_for_upload().await },
+        ));
+    }
+    list_entered.notified().await;
+    // Let the remaining 7 callers pile up behind `verify_lock`.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    list_release.notify_waiters();
+    for h in handles {
+        h.await.unwrap().unwrap();
+    }
+    assert_eq!(
+        remote.list_calls.load(Ordering::SeqCst),
+        1,
+        "8 concurrent verify_lease_for_upload callers must coalesce into 1 live LIST"
+    );
+    assert_eq!(
+        read_local_lease_state(&init.data_dir.join("local.db"))
+            .unwrap()
+            .lease_verified_at_ns,
+        first_verify_ns,
+        "first verify must immediately persist lease_verified_at_ns"
+    );
+
+    // 2. Redundant `FULL`-synced timestamp persistence debounced when advanced `< 5s`,
+    //    then persists once advanced `>= 5s`.
+    remote.pause_on_list_call.store(0, Ordering::SeqCst);
+    clock.advance_ns(2 * 1_000_000_000); // +2s (< 5s)
+    manager.invalidate_verify_cache();
+    manager.verify_lease_for_upload().await.unwrap();
+    assert_eq!(remote.list_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        read_local_lease_state(&init.data_dir.join("local.db"))
+            .unwrap()
+            .lease_verified_at_ns,
+        first_verify_ns,
+        "verify advancing < 5s must skip redundant FULL-synced local.db timestamp write"
+    );
+
+    clock.advance_ns(3 * 1_000_000_000); // +5s total (>= 5s)
+    let persisted_second_ns = clock.now_ns();
+    manager.invalidate_verify_cache();
+    manager.verify_lease_for_upload().await.unwrap();
+    assert_eq!(remote.list_calls.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        read_local_lease_state(&init.data_dir.join("local.db"))
+            .unwrap()
+            .lease_verified_at_ns,
+        persisted_second_ns,
+        "verify advancing >= 5s must persist updated lease_verified_at_ns"
+    );
+
+    // 3. Mid-flight `invalidate_verify_cache()` generation bump MUST force a fresh live listing
+    //    even while an earlier generation's listing is in flight, and fencing MUST persist
+    //    `lease_fenced = 1` immediately even within `< 5s`!
+    clock.advance_ns(1_000_000_000); // +1s (< 5s debounce window)
+    manager.invalidate_verify_cache();
+    remote.pause_on_list_call.store(4, Ordering::SeqCst);
+
+    let leader = {
+        let m = manager.clone();
+        tokio::spawn(async move { m.verify_lease_for_upload().await })
+    };
+    list_entered.notified().await;
+
+    // While `leader`'s listing (which already snapshotted epoch 1) is paused in flight,
+    // Host B takes over epoch 2 on remote AND `invalidate_verify_cache()` bumps generation!
+    let holder_b = Uuid::new_v4();
+    let rec2 = LeaseRecord {
+        volume_id: init.volume_id,
+        epoch: 2,
+        holder_id: holder_b,
+        acquired_at_ns: clock.now_ns(),
+    };
+    let (p2, b2) = rec2.encrypt(&keys).unwrap();
+    remote.inner.put(&p2, b2).await.unwrap();
+    manager.invalidate_verify_cache();
+
+    let follower = {
+        let m = manager.clone();
+        tokio::spawn(async move { m.verify_lease_for_upload().await })
+    };
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    list_release.notify_waiters();
+
+    // Leader started before takeover and saw epoch 1 -> Ok(()), but MUST NOT cache for new gen.
+    leader.await.unwrap().unwrap();
+    // Follower arrived after invalidation -> MUST run fresh listing (#5), detect epoch 2 fence,
+    // and durably persist `lease_fenced = 1` immediately!
+    let follower_err = follower.await.unwrap().unwrap_err();
+    assert!(
+        matches!(
+            follower_err,
+            LeaseError::Fenced {
+                local_epoch: 1,
+                winner_epoch: 2,
+                winner_holder,
+            } if winner_holder == holder_b
+        ),
+        "expected LeaseError::Fenced for post-invalidation caller, got {follower_err:?}"
+    );
+    assert_eq!(
+        remote.list_calls.load(Ordering::SeqCst),
+        5,
+        "mid-flight invalidate_verify_cache must force a fresh live meta/leases/ listing"
+    );
+    assert!(manager.is_fenced());
+    assert!(
+        read_local_lease_state(&init.data_dir.join("local.db"))
+            .unwrap()
+            .lease_fenced,
+        "fencing must durably persist lease_fenced = 1 immediately regardless of < 5s debounce"
+    );
+}

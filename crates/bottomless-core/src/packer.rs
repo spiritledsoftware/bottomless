@@ -20,7 +20,7 @@ use crate::crypto::ChunkId;
 use crate::lease::{LeaseError, LeaseManager};
 use crate::local_vfs::LocalVfs;
 use crate::meta_store::CommitPackRequest;
-use crate::remote::{RemoteError, RemoteStore};
+use crate::remote::{RemoteError, RemoteStore, with_retry_exhaustion_tracker};
 use crate::vfs::VfsError;
 
 /// Default quiet window before a `Dirty Chunk` is eligible for normal coalesced packing (`10s`).
@@ -740,7 +740,10 @@ impl Packer {
                         PackerError::LeaseFenced
                             | PackerError::ChunkDigestMismatch(_)
                             | PackerError::Remote(
-                                RemoteError::InvalidGrant(_) | RemoteError::Unsupported(_)
+                                RemoteError::InvalidGrant(_)
+                                    | RemoteError::Unsupported(_)
+                                    | RemoteError::PermissionDenied(_)
+                                    | RemoteError::Permanent(_)
                             )
                     );
                     if first_err.is_none() {
@@ -911,7 +914,10 @@ async fn upload_bytes_with_retries(
         // `Bytes::clone()` is an O(1) atomic refcount bump (zero data copy across retries).
         let payload = immutable_pack_bytes.clone();
 
-        match remote.put_bytes(remote_path, payload).await {
+        let (put_res, transport_exhausted) =
+            with_retry_exhaustion_tracker(remote.put_bytes(remote_path, payload)).await;
+
+        match put_res {
             Ok(()) => {
                 if let Some(cb) = circuit_breaker {
                     cb.record_external_success();
@@ -921,9 +927,6 @@ async fn upload_bytes_with_retries(
                 }
                 return Ok(());
             }
-            Err(RemoteError::Unsupported(msg)) => {
-                return Err(PackerError::Remote(RemoteError::Unsupported(msg)));
-            }
             Err(RemoteError::InvalidGrant(msg)) => {
                 if let Some(slot) = auth_error {
                     *slot.write() = Some(format!("invalid_grant: {msg}"));
@@ -931,6 +934,9 @@ async fn upload_bytes_with_retries(
                 return Err(PackerError::Remote(RemoteError::InvalidGrant(msg)));
             }
             Err(err) => {
+                if !err.is_transport_or_availability() {
+                    return Err(PackerError::Remote(err));
+                }
                 if let Some(cb) = circuit_breaker {
                     cb.record_external_remote_error(&err);
                 }
@@ -940,7 +946,7 @@ async fn upload_bytes_with_retries(
                         return Err(PackerError::LeaseFenced);
                     }
                 }
-                if attempt >= max_retries {
+                if transport_exhausted || attempt >= max_retries {
                     return Err(PackerError::Remote(err));
                 }
                 let shift = attempt.min(10) as u32;
