@@ -2602,7 +2602,7 @@ async fn hydrate_stale_db_row_recovers_cleanly_on_missing_disk_file() {
     let vfs = &env.vfs;
     let lc = vfs.local_cache();
 
-    let payload = deterministic_bytes(33_001, 1024 * 1024);
+    let payload = deterministic_bytes(33_001, 4 * 1024 * 1024);
     let file_ino = write_and_seal(vfs, b"stale_db.bin", &payload);
     env.packer.flush().await.unwrap();
 
@@ -2613,18 +2613,24 @@ async fn hydrate_stale_db_row_recovers_cleanly_on_missing_disk_file() {
         .into_iter()
         .filter_map(|e| e.chunk_id)
         .collect();
-    assert!(cids.len() >= 2, "expected multi-chunk file");
+    assert!(
+        cids.len() >= 4,
+        "expected >= 4 chunks for multi-chunk stale-DB recovery test, got {}",
+        cids.len()
+    );
 
-    // Evict RAM + FD caches while keeping `local_chunks` DB rows intact, then delete the first
-    // chunk file externally to simulate a stale `local.db` row (`File::open` -> `ENOENT`).
+    // Evict RAM + FD caches while keeping `local_chunks` DB rows intact, then delete 3 chunk files
+    // externally to simulate >= 3 stale `local.db` rows in a single read (`MAX_HYDRATE_ATTEMPTS = 3`).
     lc.trim_memory(true);
-    let stale_cid = cids[0];
-    assert!(lc.is_chunk_cached_db(&stale_cid).unwrap());
-    std::fs::remove_file(lc.chunk_path(&stale_cid)).unwrap();
-    assert!(!lc.is_chunk_cached(&stale_cid));
+    let stale_cids = &cids[..3];
+    for cid in stale_cids {
+        assert!(lc.is_chunk_cached_db(cid).unwrap());
+        std::fs::remove_file(lc.chunk_path(cid)).unwrap();
+        assert!(!lc.is_chunk_cached(cid));
+    }
 
-    // Reading through LocalVfs must detect ENOENT, fall back to Hydrate despite the stale DB row,
-    // re-materialize the missing chunk file, and return the exact original payload.
+    // A single LocalVfs read must discover and hydrate ALL >= 3 stale-DB chunks without hitting
+    // `MAX_HYDRATE_ATTEMPTS` ("chunk repeatedly evicted during read hydration").
     let open = vfs.open(file_ino, OpenFlags::READ).unwrap();
     let read_back = vfs
         .read_async(open.fh, 0, payload.len() as u32)
@@ -2632,21 +2638,23 @@ async fn hydrate_stale_db_row_recovers_cleanly_on_missing_disk_file() {
         .unwrap();
     vfs.release(open.fh).unwrap();
     assert_eq!(read_back, payload);
-    assert!(
-        lc.is_chunk_cached(&stale_cid),
-        "stale-DB chunk file must be re-materialized on disk after fallback hydrate"
-    );
+    for cid in stale_cids {
+        assert!(
+            lc.is_chunk_cached(cid),
+            "stale-DB chunk file must be re-materialized on disk after fallback hydrate"
+        );
+    }
 
     // Also verify batch `Hydrator::hydrate_chunks` directly recovers a stale-DB row.
     lc.trim_memory(true);
-    let stale_cid2 = cids[1];
-    std::fs::remove_file(lc.chunk_path(&stale_cid2)).unwrap();
-    assert!(lc.is_chunk_cached_db(&stale_cid2).unwrap());
-    assert!(!lc.is_chunk_cached(&stale_cid2));
+    let stale_cid_batch = cids[3];
+    std::fs::remove_file(lc.chunk_path(&stale_cid_batch)).unwrap();
+    assert!(lc.is_chunk_cached_db(&stale_cid_batch).unwrap());
+    assert!(!lc.is_chunk_cached(&stale_cid_batch));
 
     vfs.hydrator().unwrap().hydrate_chunks(&cids).await.unwrap();
     assert!(
-        lc.is_chunk_cached(&stale_cid2),
+        lc.is_chunk_cached(&stale_cid_batch),
         "hydrate_chunks must probe disk on DB-present cold chunks and recover stale-DB ENOENT"
     );
 }

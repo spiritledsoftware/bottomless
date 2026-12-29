@@ -603,22 +603,23 @@ fn rename_noreplace(src: &Path, dst: &Path) -> io::Result<bool> {
         let err = io::Error::last_os_error();
         match err.raw_os_error() {
             Some(libc::EEXIST) => return Ok(false),
-            Some(libc::ENOTSUP) | Some(libc::EINVAL) => {}
+            Some(libc::ENOTSUP) | Some(libc::EOPNOTSUPP) | Some(libc::EINVAL) => {}
             _ => return Err(err),
         }
     }
 
     #[cfg(target_os = "linux")]
     {
-        // SAFETY: `src_c` and `dst_c` are valid NUL-terminated C strings.
+        // SAFETY: `src_c` and `dst_c` are valid NUL-terminated C strings; variadic `syscall`
+        // integer arguments are explicitly widened to C ABI widths.
         let rc = unsafe {
             libc::syscall(
                 libc::SYS_renameat2,
-                libc::AT_FDCWD,
+                libc::AT_FDCWD as libc::c_long,
                 src_c.as_ptr(),
-                libc::AT_FDCWD,
+                libc::AT_FDCWD as libc::c_long,
                 dst_c.as_ptr(),
-                libc::RENAME_NOREPLACE,
+                libc::RENAME_NOREPLACE as libc::c_ulong,
             )
         };
         if rc == 0 {
@@ -627,7 +628,7 @@ fn rename_noreplace(src: &Path, dst: &Path) -> io::Result<bool> {
         let err = io::Error::last_os_error();
         match err.raw_os_error() {
             Some(libc::EEXIST) => return Ok(false),
-            Some(libc::ENOSYS) | Some(libc::EINVAL) => {}
+            Some(libc::ENOSYS) | Some(libc::EINVAL) | Some(libc::EOPNOTSUPP) => {}
             _ => return Err(err),
         }
     }
@@ -1031,7 +1032,7 @@ impl LocalCache {
     /// Returns `true` if `chunk_id`'s immutable plaintext is currently resident in the hot RAM
     /// cache, without promoting LRU recency or mutating foreground RAM-cache metrics.
     #[inline]
-    pub fn has_chunk_in_ram(&self, chunk_id: &ChunkId) -> bool {
+    pub(crate) fn has_chunk_in_ram(&self, chunk_id: &ChunkId) -> bool {
         self.data_cache.peek_without_promote(chunk_id).is_some()
     }
 
@@ -2494,24 +2495,38 @@ impl LocalCache {
         if chunk_ids.is_empty() {
             return Ok(Vec::new());
         }
-        let conn = self.local_db.lock();
-        let mut stmt = conn
-            .prepare_cached("SELECT 1 FROM local_chunks WHERE chunk_id = ?1")
-            .map_err(|e| VfsError::Io(format!("prepare filter_uncached_chunks_db failed: {e}")))?;
+        if chunk_ids.len() == 1 {
+            return if self.is_chunk_cached_db(&chunk_ids[0])? {
+                Ok(Vec::new())
+            } else {
+                Ok(vec![chunk_ids[0]])
+            };
+        }
+        let mut conn = self.local_db.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .map_err(|e| VfsError::Io(format!("begin filter_uncached_chunks_db tx failed: {e}")))?;
         let mut seen = HashSet::with_capacity(chunk_ids.len());
         let mut uncached = Vec::new();
-        for &cid in chunk_ids {
-            if !seen.insert(cid) {
-                continue;
-            }
-            let present: Option<i64> = stmt
-                .query_row([cid.as_bytes().as_slice()], |r| r.get(0))
-                .optional()
+        {
+            let mut stmt = tx
+                .prepare_cached("SELECT 1 FROM local_chunks WHERE chunk_id = ?1")
                 .map_err(|e| {
-                    VfsError::Io(format!("query filter_uncached_chunks_db failed: {e}"))
+                    VfsError::Io(format!("prepare filter_uncached_chunks_db failed: {e}"))
                 })?;
-            if present.is_none() {
-                uncached.push(cid);
+            for &cid in chunk_ids {
+                if !seen.insert(cid) {
+                    continue;
+                }
+                let present: Option<i64> = stmt
+                    .query_row([cid.as_bytes().as_slice()], |r| r.get(0))
+                    .optional()
+                    .map_err(|e| {
+                        VfsError::Io(format!("query filter_uncached_chunks_db failed: {e}"))
+                    })?;
+                if present.is_none() {
+                    uncached.push(cid);
+                }
             }
         }
         Ok(uncached)

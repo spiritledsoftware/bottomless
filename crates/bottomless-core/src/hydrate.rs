@@ -1078,21 +1078,10 @@ impl Hydrator {
             }
 
             // Re-check RAM + `local.db` presence outside `in_flight.lock()` (zero `stat(2)`).
-            let non_ram_ids: Vec<ChunkId> = run
-                .chunks
-                .iter()
-                .map(|l| l.chunk_id)
-                .filter(|cid| !self.local_cache.has_chunk_in_ram(cid))
-                .collect();
-            let uncached_set: HashSet<ChunkId> = if non_ram_ids.is_empty() {
-                HashSet::new()
-            } else {
-                self.local_cache
-                    .filter_uncached_chunks_db(&non_ram_ids)
-                    .unwrap_or(non_ram_ids)
-                    .into_iter()
-                    .collect()
-            };
+            let uncached_set = filter_uncached_non_ram_db(
+                &self.local_cache,
+                run.chunks.iter().map(|l| l.chunk_id),
+            );
             let uncached_locs: Vec<ChunkLocation> = run
                 .chunks
                 .into_iter()
@@ -1186,6 +1175,26 @@ impl Hydrator {
             }));
         }
     }
+}
+
+/// Filter `chunk_ids` down to those absent from both RAM `ChunkDataCache` and `local.db`'s
+/// `local_chunks` table (zero `stat(2)` syscalls).
+fn filter_uncached_non_ram_db(
+    local_cache: &LocalCache,
+    chunk_ids: impl IntoIterator<Item = ChunkId>,
+) -> HashSet<ChunkId> {
+    let non_ram: Vec<ChunkId> = chunk_ids
+        .into_iter()
+        .filter(|cid| !local_cache.has_chunk_in_ram(cid))
+        .collect();
+    if non_ram.is_empty() {
+        return HashSet::new();
+    }
+    local_cache
+        .filter_uncached_chunks_db(&non_ram)
+        .unwrap_or(non_ram)
+        .into_iter()
+        .collect()
 }
 
 /// Enforce dual-guard budget before writing a hydrated `Chunk` to `Local Cache` (reclaiming
@@ -1488,22 +1497,13 @@ async fn execute_single_hydrate(
     let mut extra_cleanup: Option<InFlightCleanup> = None;
 
     if !candidate_neighbors.is_empty() {
-        let non_ram_neighbor_ids: Vec<ChunkId> = candidate_neighbors
-            .iter()
-            .filter(|nloc| {
-                nloc.chunk_id != chunk_id && !local_cache.has_chunk_in_ram(&nloc.chunk_id)
-            })
-            .map(|nloc| nloc.chunk_id)
-            .collect();
-        let uncached_neighbors: HashSet<ChunkId> = if non_ram_neighbor_ids.is_empty() {
-            HashSet::new()
-        } else {
-            local_cache
-                .filter_uncached_chunks_db(&non_ram_neighbor_ids)
-                .unwrap_or(non_ram_neighbor_ids)
-                .into_iter()
-                .collect()
-        };
+        let uncached_neighbors = filter_uncached_non_ram_db(
+            &local_cache,
+            candidate_neighbors
+                .iter()
+                .filter(|nloc| nloc.chunk_id != chunk_id)
+                .map(|nloc| nloc.chunk_id),
+        );
 
         let mut eligible = Vec::new();
         let mut cur_end = range_end;

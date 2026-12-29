@@ -426,7 +426,7 @@ impl PinPropagator {
 
 /// Non-blocking helper that spawns background [`Hydrator::hydrate_chunks`] for deduplicated,
 /// currently-uncached `ChunkId`s checked via `local.db` (zero `stat(2)` syscalls).
-pub(crate) fn spawn_background_pin_hydrate(
+fn spawn_background_pin_hydrate(
     hydrator: &Arc<Hydrator>,
     local_cache: &LocalCache,
     chunk_ids: Vec<ChunkId>,

@@ -3679,8 +3679,15 @@ fn try_read_from_extents_inline_into(
         Ok(ReadIntoOutcome::Ready(to_read))
     } else {
         if !extra_candidates.is_empty() {
-            let uncached = local_cache.filter_uncached_chunks_db(&extra_candidates)?;
-            missing.extend(uncached);
+            let uncached_db: HashSet<ChunkId> = local_cache
+                .filter_uncached_chunks_db(&extra_candidates)?
+                .into_iter()
+                .collect();
+            for cid in extra_candidates {
+                if uncached_db.contains(&cid) || !local_cache.is_chunk_cached(&cid) {
+                    missing.push(cid);
+                }
+            }
         }
         Ok(ReadIntoOutcome::NeedsHydrate(missing))
     }
@@ -3770,8 +3777,15 @@ fn try_read_staged_inline_into(
         Ok(ReadIntoOutcome::Ready(to_read))
     } else {
         if !extra_candidates.is_empty() {
-            let uncached = local_cache.filter_uncached_chunks_db(&extra_candidates)?;
-            missing.extend(uncached);
+            let uncached_db: HashSet<ChunkId> = local_cache
+                .filter_uncached_chunks_db(&extra_candidates)?
+                .into_iter()
+                .collect();
+            for cid in extra_candidates {
+                if uncached_db.contains(&cid) || !local_cache.is_chunk_cached(&cid) {
+                    missing.push(cid);
+                }
+            }
         }
         Ok(ReadIntoOutcome::NeedsHydrate(missing))
     }
