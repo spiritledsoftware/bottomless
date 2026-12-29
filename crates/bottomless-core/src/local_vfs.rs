@@ -2104,11 +2104,20 @@ impl Vfs for LocalVfs {
     }
 
     fn readdir(&self, inode: InodeId, offset: u64) -> Result<Vec<DirEntry>, VfsError> {
+        self.readdir_limited(inode, offset, None)
+    }
+
+    fn readdir_limited(
+        &self,
+        inode: InodeId,
+        offset: u64,
+        limit: Option<usize>,
+    ) -> Result<Vec<DirEntry>, VfsError> {
         let dir = self.meta.get_inode(inode)?;
         if dir.attr.kind != NodeKind::Directory {
             return Err(VfsError::NotDirectory);
         }
-        self.meta.readdir(inode, offset)
+        self.meta.readdir_limited(inode, offset, limit)
     }
 
     fn readdirplus(&self, inode: InodeId, offset: u64) -> Result<Vec<DirEntryPlus>, VfsError> {

@@ -247,51 +247,231 @@ struct CacheControlReentrancyTests {
     }
 }
 
-// MARK: - 4. PackedDirEntryDecoder Tests
+// MARK: - 4. PackedDirEntryDecoder, DirectoryEnumerator & DirectoryParentMap Tests
 
-@Suite("PackedDirEntryDecoder")
-struct PackedDirEntryDecoderTests {
-    @Test("PackedDirEntryDecoder decodes aligned entries and rejects truncated payloads")
-    func decodePackedDirEntries() throws {
-        var bytes = Data()
-        let headerSize = MemoryLayout<BottomlessDirEntryHeader>.size
-        let names = ["alpha.txt", "beta"]
-
-        for (idx, name) in names.enumerated() {
-            let nameData = Data(name.utf8)
-            let unaligned = headerSize + nameData.count
-            let stride = (unaligned + 7) & ~7
-            var attr = BottomlessFileAttr()
-            attr.inode = UInt64(10 + idx)
-            attr.kind = UInt8(BOTTOMLESS_NODE_REGULAR)
-            var hdr = BottomlessDirEntryHeader(
-                cookie: UInt64(idx + 1),
-                attr: attr,
-                name_len: UInt32(nameData.count),
-                entry_stride: UInt32(stride)
-            )
-            withUnsafeBytes(of: &hdr) { bytes.append(contentsOf: $0) }
-            bytes.append(nameData)
-            let pad = stride - unaligned
-            if pad > 0 {
-                bytes.append(Data(repeating: 0, count: pad))
-            }
+private func packTestDirEntries(_ items: [(cookie: UInt64, inode: UInt64, kind: UInt8, name: String)]) -> Data {
+    var bytes = Data()
+    let headerSize = MemoryLayout<BottomlessDirEntryHeader>.size
+    for item in items {
+        let nameData = Data(item.name.utf8)
+        let unaligned = headerSize + nameData.count
+        let stride = (unaligned + 7) & ~7
+        var attr = BottomlessFileAttr()
+        attr.inode = item.inode
+        attr.kind = item.kind
+        var hdr = BottomlessDirEntryHeader(
+            cookie: item.cookie,
+            attr: attr,
+            name_len: UInt32(nameData.count),
+            entry_stride: UInt32(stride)
+        )
+        withUnsafeBytes(of: &hdr) { bytes.append(contentsOf: $0) }
+        bytes.append(nameData)
+        let pad = stride - unaligned
+        if pad > 0 {
+            bytes.append(Data(repeating: 0, count: pad))
         }
+    }
+    return bytes
+}
 
+@Suite("PackedDirEntryDecoder and streaming DirectoryEnumerator")
+struct PackedDirEntryDecoderTests {
+    @Test("PackedDirEntryDecoder.forEach decodes aligned entries, supports early stop, and rejects malformed buffers")
+    func forEachDecodingAndEarlyStop() throws {
+        let bytes = packTestDirEntries([
+            (cookie: 1, inode: 10, kind: UInt8(BOTTOMLESS_NODE_REGULAR), name: "alpha.txt"),
+            (cookie: 2, inode: 11, kind: UInt8(BOTTOMLESS_NODE_DIRECTORY), name: "beta"),
+            (cookie: 3, inode: 12, kind: UInt8(BOTTOMLESS_NODE_SYMLINK), name: "gamma.lnk"),
+        ])
+
+        var visited: [(UInt64, UInt64, UInt8, String)] = []
+        let stoppedAll = try PackedDirEntryDecoder.forEach(bytes) { cookie, attr, nameRaw in
+            let name = String(decoding: nameRaw, as: UTF8.self)
+            visited.append((cookie, attr.inode, attr.kind, name))
+            return true
+        }
+        #expect(stoppedAll == false)
+        #expect(visited.count == 3)
+        #expect(visited[0] == (1, 10, UInt8(BOTTOMLESS_NODE_REGULAR), "alpha.txt"))
+        #expect(visited[1] == (2, 11, UInt8(BOTTOMLESS_NODE_DIRECTORY), "beta"))
+        #expect(visited[2] == (3, 12, UInt8(BOTTOMLESS_NODE_SYMLINK), "gamma.lnk"))
+
+        // Early stop after entry 2 must NOT decode entry 3.
+        var partial: [UInt64] = []
+        let stoppedEarly = try PackedDirEntryDecoder.forEach(bytes) { cookie, _, _ in
+            partial.append(cookie)
+            return partial.count < 2
+        }
+        #expect(stoppedEarly == true)
+        #expect(partial == [1, 2])
+
+        // Compatibility `decode` still returns all entries.
         let decoded = try PackedDirEntryDecoder.decode(bytes)
-        #expect(decoded.count == 2)
-        #expect(decoded[0].cookie == 1)
-        #expect(decoded[0].attr.inode == 10)
+        #expect(decoded.count == 3)
         #expect(decoded[0].nameString == "alpha.txt")
-        #expect(decoded[1].cookie == 2)
-        #expect(decoded[1].attr.inode == 11)
-        #expect(decoded[1].nameString == "beta")
 
         // Truncated payload must throw.
         let truncated = bytes.dropLast(4)
         #expect(throws: PackedDirEntryError.self) {
-            _ = try PackedDirEntryDecoder.decode(Data(truncated))
+            _ = try PackedDirEntryDecoder.forEach(Data(truncated)) { _, _, _ in true }
         }
+    }
+
+    @Test("DirectoryEnumerator.streamPages streams bounded pages across packer refills with exact cookie continuity")
+    func multiPageStreamingWithCookieResume() {
+        // 25 entries with non-contiguous cookies (simulating unlinks) plus a defensive "." entry.
+        var backing: [(cookie: UInt64, inode: UInt64, kind: UInt8, name: String)] = [
+            (cookie: 1, inode: 1, kind: UInt8(BOTTOMLESS_NODE_DIRECTORY), name: "."),
+        ]
+        for i in 1...25 {
+            let cookie = UInt64(i * 3)
+            let kind: UInt8 = (i % 5 == 0) ? UInt8(BOTTOMLESS_NODE_DIRECTORY) : UInt8(BOTTOMLESS_NODE_REGULAR)
+            backing.append((cookie: cookie, inode: UInt64(100 + i), kind: kind, name: "entry_\(i)"))
+        }
+        let expectedNames = (1...25).map { "entry_\($0)" }
+
+        for includeDots in [true, false] {
+            // Simulate kernel calling `enumerateDirectory` repeatedly where each packer accepts
+            // at most 6 entries while each FFI fetch is bounded to `pageSize = 4` entries.
+            var startCookie: UInt64 = includeDots ? 2 : 0
+            var collected: [(UInt64, String)] = []
+            var fetchCalls = 0
+
+            while true {
+                let vfsOffset = DirectoryEnumerator.initialVfsOffset(
+                    startCookie: startCookie,
+                    includeDots: includeDots
+                )
+                var packedThisCall = 0
+                var lastNextCookie: UInt64? = nil
+
+                let rc = DirectoryEnumerator.streamPages(
+                    startOffset: vfsOffset,
+                    pageSize: 4,
+                    fetchPage: { offset, maxEntries, consume in
+                        fetchCalls += 1
+                        #expect(maxEntries == 4)
+                        let slice = Array(backing.filter { $0.cookie > offset }.prefix(maxEntries))
+                        let packed = packTestDirEntries(slice)
+                        try packed.withUnsafeBytes { raw in
+                            try consume(raw)
+                        }
+                        return 0
+                    },
+                    onEntry: { cookie, _, nameBytes in
+                        if packedThisCall >= 6 {
+                            return false
+                        }
+                        let name = String(decoding: nameBytes, as: UTF8.self)
+                        let nextCookie = DirectoryEnumerator.nextFSCookie(
+                            entryCookie: cookie,
+                            includeDots: includeDots
+                        )
+                        collected.append((cookie, name))
+                        packedThisCall += 1
+                        lastNextCookie = nextCookie
+                        return true
+                    }
+                )
+                #expect(rc == 0)
+                guard let resumeCookie = lastNextCookie else {
+                    break
+                }
+                startCookie = resumeCookie
+            }
+
+            #expect(collected.map(\.1) == expectedNames)
+            #expect(fetchCalls > 5)
+        }
+
+        // Exact-multiple directory (8 entries, pageSize 4) finishes cleanly without duplicates.
+        let exact = (1...8).map {
+            (cookie: UInt64($0), inode: UInt64(200 + $0), kind: UInt8(BOTTOMLESS_NODE_REGULAR), name: "f\($0)")
+        }
+        var seenExact: [String] = []
+        var exactCalls = 0
+        let rcExact = DirectoryEnumerator.streamPages(
+            startOffset: 0,
+            pageSize: 4,
+            fetchPage: { offset, maxEntries, consume in
+                exactCalls += 1
+                let slice = Array(exact.filter { $0.cookie > offset }.prefix(maxEntries))
+                let packed = packTestDirEntries(slice)
+                try packed.withUnsafeBytes { raw in try consume(raw) }
+                return 0
+            },
+            onEntry: { _, _, nameBytes in
+                seenExact.append(String(decoding: nameBytes, as: UTF8.self))
+                return true
+            }
+        )
+        #expect(rcExact == 0)
+        #expect(seenExact == (1...8).map { "f\($0)" })
+        #expect(exactCalls == 3) // 4 + 4 + 0 (EOF)
+
+        // Backend errno propagates cleanly.
+        let rcErr = DirectoryEnumerator.streamPages(
+            startOffset: 0,
+            pageSize: 4,
+            fetchPage: { _, _, _ in ENOENT },
+            onEntry: { _, _, _ in true }
+        )
+        #expect(rcErr == ENOENT)
+    }
+}
+
+@Suite("DirectoryParentMap directory-only tracking and reclaim cleanup")
+struct DirectoryParentMapTests {
+    @Test("DirectoryParentMap ignores regular files and symlinks and evicts directories on reclaim")
+    func directoryOnlyTrackingAndReclaimEviction() {
+        let backend = MockVolumeBackend()
+        let coordinator = WriteBackCoordinator<(inode: UInt64, kind: UInt8)>(backend: backend)
+        let parentMap = DirectoryParentMap()
+
+        // Root starts mapped to itself.
+        #expect(parentMap.parent(for: 1) == 1)
+        #expect(parentMap.count == 1)
+
+        // Record a directory, a regular file, and a symlink under root.
+        parentMap.record(child: 10, kind: UInt8(BOTTOMLESS_NODE_DIRECTORY), parent: 1)
+        parentMap.record(child: 11, kind: UInt8(BOTTOMLESS_NODE_REGULAR), parent: 1)
+        parentMap.record(child: 12, kind: UInt8(BOTTOMLESS_NODE_SYMLINK), parent: 1)
+        parentMap.record(child: 20, kind: UInt8(BOTTOMLESS_NODE_DIRECTORY), parent: 10)
+
+        #expect(parentMap.contains(10) == true)
+        #expect(parentMap.contains(20) == true)
+        #expect(parentMap.contains(11) == false)
+        #expect(parentMap.contains(12) == false)
+        #expect(parentMap.parent(for: 20) == 10)
+        #expect(parentMap.count == 3) // root (1), dir 10, dir 20
+
+        // Rename directory 20 under root updates its parent; file rename stays ignored.
+        parentMap.record(child: 20, kind: UInt8(BOTTOMLESS_NODE_DIRECTORY), parent: 1)
+        parentMap.record(child: 11, kind: UInt8(BOTTOMLESS_NODE_REGULAR), parent: 10)
+        #expect(parentMap.parent(for: 20) == 1)
+        #expect(parentMap.contains(11) == false)
+
+        // Coordinator reclaim: failed tryReclaim preserves entry; successful tryReclaim evicts directory.
+        _ = coordinator.getOrInsertItem(inode: 20) { (inode: 20, kind: UInt8(BOTTOMLESS_NODE_DIRECTORY)) }
+        let kept = coordinator.reclaim(inode: 20) { _ in false }
+        #expect(kept == false)
+        #expect(parentMap.contains(20) == true)
+
+        let reclaimed = coordinator.reclaim(inode: 20) { candidate in
+            if candidate.kind == UInt8(BOTTOMLESS_NODE_DIRECTORY) {
+                parentMap.remove(inode: candidate.inode)
+            }
+            return true
+        }
+        #expect(reclaimed == true)
+        #expect(parentMap.contains(20) == false)
+        #expect(parentMap.count == 2) // root (1) + dir 10
+
+        // Root inode must never be removed.
+        parentMap.remove(inode: 1)
+        #expect(parentMap.contains(1) == true)
+        #expect(parentMap.parent(for: 1) == 1)
     }
 }
 

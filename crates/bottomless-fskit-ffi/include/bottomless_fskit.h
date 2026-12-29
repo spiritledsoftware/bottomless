@@ -181,6 +181,14 @@ int32_t bottomless_vfs_readdirplus(
     BottomlessByteBuf *out_packed,
     size_t *out_entry_count
 );
+int32_t bottomless_vfs_readdirplus_limited(
+    const BottomlessSession *session,
+    uint64_t dir_inode,
+    uint64_t offset,
+    size_t max_entries,
+    BottomlessByteBuf *out_packed,
+    size_t *out_entry_count
+);
 int32_t bottomless_vfs_open(
     const BottomlessSession *session,
     uint64_t inode,

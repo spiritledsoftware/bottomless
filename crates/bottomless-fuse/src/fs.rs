@@ -702,7 +702,11 @@ impl FuseHandler for BottomlessFs {
         }
 
         let vfs_offset = offset.saturating_sub(2);
-        match self.vfs.readdir(dir_inode, vfs_offset) {
+        let max_entries = (reply.remaining_bytes() / reply.min_entry_bytes()).max(1);
+        match self
+            .vfs
+            .readdir_limited(dir_inode, vfs_offset, Some(max_entries))
+        {
             Ok(entries) => {
                 for entry in entries {
                     self.record_parent(entry.inode, dir_inode);
@@ -1970,6 +1974,15 @@ mod tests {
             ) -> Result<Vec<bottomless_core::vfs::DirEntry>, VfsError> {
                 self.inner.readdir(i, o)
             }
+            fn readdir_limited(
+                &self,
+                i: InodeId,
+                o: u64,
+                limit: Option<usize>,
+            ) -> Result<Vec<bottomless_core::vfs::DirEntry>, VfsError> {
+                self.recorded_limits.lock().unwrap().push(limit);
+                self.inner.readdir_limited(i, o, limit)
+            }
             fn readdirplus(
                 &self,
                 i: InodeId,
@@ -2247,6 +2260,81 @@ mod tests {
             sink.take_all()[0].error,
             -FuseErrno::ENOENT.to_wire(Dialect::Linux)
         );
+
+        // Now verify `FUSE_READDIR` also passes bounded `readdir_limited` limits across pages.
+        let decode_dirents = |payload: &[u8]| -> Vec<(u64, u64, String)> {
+            let mut out = Vec::new();
+            let mut pos = 0usize;
+            while pos < payload.len() {
+                let ino = u64::from_ne_bytes(payload[pos..pos + 8].try_into().unwrap());
+                let off = u64::from_ne_bytes(payload[pos + 8..pos + 16].try_into().unwrap());
+                let namelen =
+                    u32::from_ne_bytes(payload[pos + 16..pos + 20].try_into().unwrap()) as usize;
+                let name_start = pos + 24;
+                let name =
+                    String::from_utf8(payload[name_start..name_start + namelen].to_vec()).unwrap();
+                out.push((ino, off, name));
+                pos += (24 + namelen + 7) & !7;
+            }
+            out
+        };
+
+        for buf_size in [64u32, 128, 256, 1024, 4096] {
+            spy.recorded_limits.lock().unwrap().clear();
+            let mut offset = 0u64;
+            let mut walked = Vec::new();
+            let mut unique = 500u64;
+            loop {
+                let msg = build_msg(
+                    Opcode::Readdir,
+                    unique,
+                    ROOT_INODE.0,
+                    &make_readdirplus_body(offset, buf_size),
+                );
+                unique += 1;
+                dispatch_message(
+                    &state,
+                    &fs,
+                    ReplySink::Mock(sink.clone()),
+                    &msg,
+                    None,
+                    None,
+                    &mut scratch,
+                );
+                let reply = sink.take_all().pop().unwrap();
+                assert_eq!(reply.error, 0);
+                if reply.payload.is_empty() {
+                    break;
+                }
+                let page = decode_dirents(&reply.payload);
+                assert!(!page.is_empty());
+                offset = page.last().unwrap().1;
+                walked.extend(page);
+            }
+
+            assert_eq!(walked[0], (ROOT_INODE.0, 1, ".".to_string()));
+            assert_eq!(walked[1], (ROOT_INODE.0, 2, "..".to_string()));
+            let children: Vec<(u64, u64, String)> = walked[2..].to_vec();
+            let expected_tuples: Vec<(u64, u64, String)> = expected
+                .iter()
+                .map(|e| (e.entry.inode.0, e.entry.cookie + 2, e.entry.name.clone()))
+                .collect();
+            assert_eq!(
+                children, expected_tuples,
+                "readdir mismatch for buf_size={buf_size}"
+            );
+
+            let max_possible = ((buf_size as usize) / 24).max(1);
+            let limits = spy.recorded_limits.lock().unwrap();
+            assert!(!limits.is_empty());
+            for lim in limits.iter() {
+                let lim = lim.expect("FUSE readdir must pass a bounded Some(limit)");
+                assert!(
+                    (1..=max_possible).contains(&lim),
+                    "readdir buf_size={buf_size}: expected limit in 1..={max_possible}, got {lim}"
+                );
+            }
+        }
     }
 
     struct CountingVfs {

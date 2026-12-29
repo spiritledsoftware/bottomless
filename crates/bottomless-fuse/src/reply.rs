@@ -531,6 +531,14 @@ impl ReplyDirectory {
         self.list.add(ino, offset, kind, name)
     }
 
+    pub(crate) fn remaining_bytes(&self) -> usize {
+        self.list.remaining_bytes()
+    }
+
+    pub(crate) fn min_entry_bytes(&self) -> usize {
+        self.list.min_entry_bytes()
+    }
+
     pub(crate) fn ok(self) {
         let bytes = self.list.into_bytes();
         self.raw.send_ok_payload(&bytes);

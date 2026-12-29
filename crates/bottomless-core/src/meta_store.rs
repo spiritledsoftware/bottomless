@@ -16,7 +16,9 @@ use crate::bpack::{PackChunkEntry, PackId};
 use crate::clock::Clock;
 use crate::crypto::{ChunkId, VolumeId};
 use crate::db::{STORAGE_KIND_CHUNKS, STORAGE_KIND_INLINE, open_meta_db};
-use crate::hot_cache::{CachedDentry, CachedDentryEntry, CachedInode, HotCache};
+use crate::hot_cache::{
+    CachedDentry, CachedDentryEntry, CachedInode, HotCache, dentry_shard, inode_shard,
+};
 use crate::local_cache::MetaChunkState;
 use crate::vfs::{
     CasePolicy, DirEntry, DirEntryPlus, FileAttr, FileExtent, INLINE_MAX_BYTES, InodeFlags,
@@ -813,14 +815,72 @@ impl MetaStore {
     }
 
     pub fn readdir(&self, parent: InodeId, offset: u64) -> Result<Vec<DirEntry>, VfsError> {
-        if offset >= i64::MAX as u64 {
+        self.readdir_limited(parent, offset, None)
+    }
+
+    pub fn readdir_limited(
+        &self,
+        parent: InodeId,
+        offset: u64,
+        limit: Option<usize>,
+    ) -> Result<Vec<DirEntry>, VfsError> {
+        if offset >= i64::MAX as u64 || limit == Some(0) {
             return Ok(Vec::new());
         }
         if let Some(cached) = self.cache.get_dir_listing(parent) {
             let start = cached.partition_point(|e| e.cookie <= offset);
-            return Ok(cached[start..].to_vec());
+            let slice = &cached[start..];
+            let take = limit.map_or(slice.len(), |n| n.min(slice.len()));
+            return Ok(slice[..take].to_vec());
         }
         let epoch = self.cache.dir_epoch(parent);
+        if let Some(lim) = limit {
+            let lim_i64 = i64::try_from(lim).unwrap_or(i64::MAX);
+            let conn = self.read_pool.checkout();
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT cookie, child_inode, child_kind, name
+                     FROM dentries
+                     WHERE parent_inode = ?1 AND cookie > ?2
+                     ORDER BY cookie ASC
+                     LIMIT ?3",
+                )
+                .map_err(sqlite_err)?;
+            let rows = stmt
+                .query_map(params![parent.0 as i64, offset as i64, lim_i64], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                })
+                .map_err(sqlite_err)?;
+
+            let mut out = Vec::with_capacity(lim.min(1024));
+            for row in rows {
+                let (cookie, child_inode, child_kind, name) = row.map_err(sqlite_err)?;
+                out.push(DirEntry {
+                    cookie: cookie as u64,
+                    inode: InodeId(child_inode as u64),
+                    kind: NodeKind::try_from_db_i64(child_kind)?,
+                    name,
+                });
+            }
+            drop(stmt);
+            drop(conn);
+
+            // When starting at offset 0 and SQLite returned strictly fewer rows than `LIMIT`,
+            // we observed the complete directory listing and can populate `dir_shards` safely.
+            if offset == 0 && (out.len() as u64) < (lim_i64 as u64) {
+                let arc: Arc<[DirEntry]> = out.as_slice().into();
+                let _ = self
+                    .cache
+                    .insert_dir_listing_if_epoch_matches(parent, arc, epoch);
+            }
+            return Ok(out);
+        }
+
         let conn = self.read_pool.checkout();
         let mut stmt = conn
             .prepare_cached(
@@ -875,19 +935,28 @@ impl MetaStore {
         if offset >= i64::MAX as u64 || limit == Some(0) {
             return Ok(Vec::new());
         }
+        // Snapshot all 64 inode & dentry shard seqlock epochs BEFORE querying SQLite so any
+        // concurrent writer mutation aborts stale HotCache inserts (ADR-0004).
+        let inode_epochs = self.cache.snapshot_inode_epochs();
+        let dentry_epochs = self.cache.snapshot_dentry_epochs();
+
         let sql = if limit.is_some() {
-            "SELECT d.cookie, d.child_inode, d.child_kind, d.name,
+            "SELECT d.cookie, d.child_inode, d.child_kind, d.name, d.name_folded,
                     i.kind, i.mode, i.uid, i.gid, i.nlink, i.size,
-                    i.atime_ns, i.mtime_ns, i.ctime_ns, i.crtime_ns, i.flags, i.generation
+                    i.atime_ns, i.mtime_ns, i.ctime_ns, i.crtime_ns, i.flags, i.generation,
+                    i.write_generation, i.has_pending, i.committed_storage_kind,
+                    EXISTS(SELECT 1 FROM xattrs WHERE inode = i.inode)
              FROM dentries d
              JOIN inodes i ON i.inode = d.child_inode
              WHERE d.parent_inode = ?1 AND d.cookie > ?2
              ORDER BY d.cookie ASC
              LIMIT ?3"
         } else {
-            "SELECT d.cookie, d.child_inode, d.child_kind, d.name,
+            "SELECT d.cookie, d.child_inode, d.child_kind, d.name, d.name_folded,
                     i.kind, i.mode, i.uid, i.gid, i.nlink, i.size,
-                    i.atime_ns, i.mtime_ns, i.ctime_ns, i.crtime_ns, i.flags, i.generation
+                    i.atime_ns, i.mtime_ns, i.ctime_ns, i.crtime_ns, i.flags, i.generation,
+                    i.write_generation, i.has_pending, i.committed_storage_kind,
+                    EXISTS(SELECT 1 FROM xattrs WHERE inode = i.inode)
              FROM dentries d
              JOIN inodes i ON i.inode = d.child_inode
              WHERE d.parent_inode = ?1 AND d.cookie > ?2
@@ -904,35 +973,47 @@ impl MetaStore {
                 .map_err(sqlite_err)?
         };
 
-        let mut out = Vec::with_capacity(limit.map_or(0, |n| n.min(1024)));
+        let init_cap = limit.map_or(0, |n| n.min(1024));
+        let mut out = Vec::with_capacity(init_cap);
+        let mut cache_fills = Vec::with_capacity(init_cap);
         while let Some(r) = rows.next().map_err(sqlite_err)? {
             let cookie = r.get::<_, i64>(0).map_err(sqlite_err)?;
             let child_inode = r.get::<_, i64>(1).map_err(sqlite_err)?;
-            let child_kind = r.get::<_, i64>(2).map_err(sqlite_err)?;
+            let child_kind_raw = r.get::<_, i64>(2).map_err(sqlite_err)?;
             let name = r.get::<_, String>(3).map_err(sqlite_err)?;
-            let kind = r.get::<_, i64>(4).map_err(sqlite_err)?;
-            let mode = r.get::<_, i64>(5).map_err(sqlite_err)?;
-            let uid = r.get::<_, i64>(6).map_err(sqlite_err)?;
-            let gid = r.get::<_, i64>(7).map_err(sqlite_err)?;
-            let nlink = r.get::<_, i64>(8).map_err(sqlite_err)?;
-            let size = r.get::<_, i64>(9).map_err(sqlite_err)?;
-            let atime_ns = r.get::<_, i64>(10).map_err(sqlite_err)?;
-            let mtime_ns = r.get::<_, i64>(11).map_err(sqlite_err)?;
-            let ctime_ns = r.get::<_, i64>(12).map_err(sqlite_err)?;
-            let crtime_ns = r.get::<_, i64>(13).map_err(sqlite_err)?;
-            let flags = r.get::<_, i64>(14).map_err(sqlite_err)?;
-            let generation = r.get::<_, i64>(15).map_err(sqlite_err)?;
+            let name_folded = r.get::<_, String>(4).map_err(sqlite_err)?;
+            let kind_raw = r.get::<_, i64>(5).map_err(sqlite_err)?;
+            let mode = r.get::<_, i64>(6).map_err(sqlite_err)?;
+            let uid = r.get::<_, i64>(7).map_err(sqlite_err)?;
+            let gid = r.get::<_, i64>(8).map_err(sqlite_err)?;
+            let nlink = r.get::<_, i64>(9).map_err(sqlite_err)?;
+            let size = r.get::<_, i64>(10).map_err(sqlite_err)?;
+            let atime_ns = r.get::<_, i64>(11).map_err(sqlite_err)?;
+            let mtime_ns = r.get::<_, i64>(12).map_err(sqlite_err)?;
+            let ctime_ns = r.get::<_, i64>(13).map_err(sqlite_err)?;
+            let crtime_ns = r.get::<_, i64>(14).map_err(sqlite_err)?;
+            let flags = r.get::<_, i64>(15).map_err(sqlite_err)?;
+            let generation = r.get::<_, i64>(16).map_err(sqlite_err)?;
+            let write_generation = r.get::<_, i64>(17).map_err(sqlite_err)?;
+            let has_pending_raw = r.get::<_, i64>(18).map_err(sqlite_err)?;
+            let committed_storage_kind = r.get::<_, i64>(19).map_err(sqlite_err)?;
+            let has_xattrs = r.get::<_, bool>(20).map_err(sqlite_err)?;
 
             let inode = InodeId(child_inode as u64);
-            let entry = DirEntry {
-                cookie: cookie as u64,
-                inode,
-                kind: NodeKind::try_from_db_i64(child_kind)?,
-                name,
+            let child_kind = NodeKind::try_from_db_i64(child_kind_raw)?;
+            let kind = NodeKind::try_from_db_i64(kind_raw)?;
+            let has_pending = has_pending_raw != 0;
+            let is_chunked = kind == NodeKind::RegularFile
+                && (has_pending || committed_storage_kind == STORAGE_KIND_CHUNKS);
+            let inline_extents = if is_chunked {
+                None
+            } else {
+                Some(SmallVec::new())
             };
+
             let attr = FileAttr {
                 inode,
-                kind: NodeKind::try_from_db_i64(kind)?,
+                kind,
                 size: size as u64,
                 mode: mode as u32,
                 nlink: nlink as u32,
@@ -947,8 +1028,43 @@ impl MetaStore {
                 flags: InodeFlags(flags as u32),
                 generation: generation as u64,
             };
+            let cached_inode = CachedInode {
+                attr: attr.clone(),
+                write_generation: write_generation as u64,
+                has_pending,
+                committed_storage_kind,
+                inline_extents,
+                has_xattrs,
+            };
+            let dentry_entry = CachedDentryEntry::new(inode, child_kind, &name, &name_folded);
+            let entry = DirEntry {
+                cookie: cookie as u64,
+                inode,
+                kind: child_kind,
+                name,
+            };
+            cache_fills.push((name_folded, dentry_entry, cached_inode));
             out.push(DirEntryPlus { entry, attr });
         }
+        drop(rows);
+        drop(stmt);
+        drop(conn);
+
+        for (name_folded, dentry_entry, cached_inode) in cache_fills {
+            let inode = cached_inode.attr.inode;
+            let _ = self.cache.insert_inode_if_epoch_matches(
+                inode,
+                cached_inode,
+                inode_epochs[inode_shard(inode)],
+            );
+            let _ = self.cache.insert_dentry_if_epoch_matches(
+                parent,
+                &name_folded,
+                Some(dentry_entry),
+                dentry_epochs[dentry_shard(parent, &name_folded)],
+            );
+        }
+
         Ok(out)
     }
 

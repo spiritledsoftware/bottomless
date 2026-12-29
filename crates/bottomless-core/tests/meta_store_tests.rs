@@ -4,14 +4,16 @@ use bottomless_core::bpack::{PackChunkEntry, PackId};
 use bottomless_core::clock::{Clock, ManualClock};
 use bottomless_core::crypto::{ChunkId, VolumeId};
 use bottomless_core::db::init_meta_db;
-use bottomless_core::hot_cache::HotCache;
+use bottomless_core::hot_cache::{
+    CachedDentryEntry, CachedInode, HotCache, dentry_shard, inode_shard,
+};
 use bottomless_core::local_vfs::LocalVfs;
 use bottomless_core::meta_store::{
     CommitPackRequest, HandleHooks, MAX_GROUP_COMMIT_BATCH, MetaStore, WriteOp, WriteOutcome,
 };
 use bottomless_core::vfs::{
-    CasePolicy, FileExtent, InodeId, NodeKind, OpenFlags, PrincipalId, ROOT_INODE, Vfs, VfsError,
-    fold_filename_cow,
+    CasePolicy, FileExtent, InodeId, NodeKind, OpenFlags, PrincipalId, ROOT_INODE, SetAttr, Vfs,
+    VfsError, XattrFlags, fold_filename_cow,
 };
 use icu_casemap::CaseMapper;
 use parking_lot::Mutex;
@@ -453,4 +455,351 @@ fn fold_filename_cow_ascii_fast_path_matches_unicode_folding() {
             ref_insensitive
         );
     }
+}
+
+#[test]
+fn readdir_limited_multi_page_continuity_cache_miss_cache_hit_and_invalidation() {
+    let owner = PrincipalId { uid: 501, gid: 20 };
+    let (_dir, _clock, vfs) = setup_vfs(CasePolicy::Sensitive);
+
+    let big_dir = vfs.mkdir(ROOT_INODE, b"big", 0o755, owner).unwrap();
+    for i in 0..250usize {
+        let name = format!("entry_{i:04}");
+        if i % 10 == 0 {
+            vfs.mkdir(big_dir.inode, name.as_bytes(), 0o755, owner)
+                .unwrap();
+        } else {
+            let (_, open) = vfs
+                .create(
+                    big_dir.inode,
+                    name.as_bytes(),
+                    0o644,
+                    OpenFlags::WRITE,
+                    owner,
+                )
+                .unwrap();
+            vfs.release(open.fh).unwrap();
+        }
+    }
+
+    let expected = vfs.readdir(big_dir.inode, 0).unwrap();
+    assert_eq!(expected.len(), 250);
+
+    // 1. Cache-miss bounded SQLite pagination must reproduce the exact full listing.
+    vfs.hot_cache().trim(true);
+    assert!(vfs.hot_cache().get_dir_listing(big_dir.inode).is_none());
+    let mut miss_walked = Vec::new();
+    let mut offset = 0u64;
+    loop {
+        let page = vfs
+            .readdir_limited(big_dir.inode, offset, Some(37))
+            .unwrap();
+        assert!(page.len() <= 37);
+        if page.is_empty() {
+            break;
+        }
+        offset = page.last().unwrap().cookie;
+        miss_walked.extend(page);
+    }
+    assert_eq!(miss_walked, expected);
+    // Bounded multi-page miss must not insert a truncated slice into `dir_shards`.
+    assert!(vfs.hot_cache().get_dir_listing(big_dir.inode).is_none());
+
+    // 2. Cache-hit slicing over cached `Arc<[DirEntry]>` must match across arbitrary page sizes.
+    let _ = vfs.readdir(big_dir.inode, 0).unwrap();
+    assert!(vfs.hot_cache().get_dir_listing(big_dir.inode).is_some());
+    for page_size in [1usize, 17, 64, 250, 512] {
+        let mut hit_walked = Vec::new();
+        let mut off = 0u64;
+        loop {
+            let page = vfs
+                .readdir_limited(big_dir.inode, off, Some(page_size))
+                .unwrap();
+            assert!(page.len() <= page_size);
+            if page.is_empty() {
+                break;
+            }
+            off = page.last().unwrap().cookie;
+            hit_walked.extend(page);
+        }
+        assert_eq!(hit_walked, expected, "mismatch for page_size={page_size}");
+    }
+
+    // 3. `limit == Some(0)` returns empty on valid directory, and still errors on invalid inodes.
+    assert!(
+        vfs.readdir_limited(big_dir.inode, 0, Some(0))
+            .unwrap()
+            .is_empty()
+    );
+    let regular_inode = expected
+        .iter()
+        .find(|e| e.kind == NodeKind::RegularFile)
+        .unwrap()
+        .inode;
+    assert!(matches!(
+        vfs.readdir_limited(regular_inode, 0, Some(0)),
+        Err(VfsError::NotDirectory)
+    ));
+    assert!(matches!(
+        vfs.readdir_limited(InodeId(999_999), 0, Some(10)),
+        Err(VfsError::NotFound)
+    ));
+
+    // 4. Small directory complete on first bounded page populates `dir_shards`, and mutations invalidate it.
+    let small_dir = vfs.mkdir(ROOT_INODE, b"small", 0o755, owner).unwrap();
+    for i in 0..8usize {
+        let (_, open) = vfs
+            .create(
+                small_dir.inode,
+                format!("s{i}").as_bytes(),
+                0o644,
+                OpenFlags::WRITE,
+                owner,
+            )
+            .unwrap();
+        vfs.release(open.fh).unwrap();
+    }
+    vfs.hot_cache().trim(true);
+    let small_page = vfs.readdir_limited(small_dir.inode, 0, Some(64)).unwrap();
+    assert_eq!(small_page.len(), 8);
+    assert!(vfs.hot_cache().get_dir_listing(small_dir.inode).is_some());
+
+    vfs.unlink(small_dir.inode, b"s3").unwrap();
+    assert!(vfs.hot_cache().get_dir_listing(small_dir.inode).is_none());
+    let after_unlink = vfs.readdir_limited(small_dir.inode, 0, Some(64)).unwrap();
+    assert_eq!(after_unlink.len(), 7);
+    assert!(!after_unlink.iter().any(|e| e.name == "s3"));
+}
+
+#[test]
+fn readdirplus_limited_populates_hot_cache_and_respects_epoch_invalidation() {
+    let owner = PrincipalId { uid: 501, gid: 20 };
+    let (dir, _clock, vfs) = setup_vfs(CasePolicy::Insensitive);
+
+    // Inline file with xattr.
+    let (inline_attr, h_inline) = vfs
+        .create(
+            ROOT_INODE,
+            b"AlphaFile.TXT",
+            0o640,
+            OpenFlags::READ.union(OpenFlags::WRITE),
+            owner,
+        )
+        .unwrap();
+    vfs.write(h_inline.fh, 0, b"inline-body").unwrap();
+    vfs.release(h_inline.fh).unwrap();
+    vfs.setxattr(
+        inline_attr.inode,
+        b"user.tag",
+        b"v1",
+        XattrFlags::CreateOrReplace,
+    )
+    .unwrap();
+
+    // Chunked (> 4 KiB) file sealed so `committed_storage_kind == STORAGE_KIND_CHUNKS`.
+    let (chunked_attr, h_chunked) = vfs
+        .create(
+            ROOT_INODE,
+            b"Chunked.BIN",
+            0o600,
+            OpenFlags::READ.union(OpenFlags::WRITE),
+            owner,
+        )
+        .unwrap();
+    let chunk_payload: Vec<u8> = (0..12_288).map(|i| (i % 251) as u8).collect();
+    vfs.write(h_chunked.fh, 0, &chunk_payload).unwrap();
+    vfs.fsync(h_chunked.fh, false).unwrap();
+    vfs.release(h_chunked.fh).unwrap();
+
+    // Unicode NFD file and a subdirectory.
+    let unicode_nfd = "Cafe\u{0301}.md";
+    let (uni_attr, h_uni) = vfs
+        .create(
+            ROOT_INODE,
+            unicode_nfd.as_bytes(),
+            0o644,
+            OpenFlags::WRITE,
+            owner,
+        )
+        .unwrap();
+    vfs.release(h_uni.fh).unwrap();
+    let sub_attr = vfs.mkdir(ROOT_INODE, b"SubDir", 0o750, owner).unwrap();
+
+    // Additional entries for multi-page `readdirplus_limited` pagination.
+    for i in 0..80usize {
+        let (_, open) = vfs
+            .create(
+                ROOT_INODE,
+                format!("Extra_{i:03}.dat").as_bytes(),
+                0o644,
+                OpenFlags::WRITE,
+                owner,
+            )
+            .unwrap();
+        vfs.release(open.fh).unwrap();
+    }
+
+    let expected = vfs.readdirplus(ROOT_INODE, 0).unwrap();
+    assert_eq!(expected.len(), 84);
+
+    // Cold scan via bounded `readdirplus_limited` pages must populate both `inode_shards`
+    // and `dentry_shards` (with canonical names, xattr presence, and chunked extent safety).
+    vfs.hot_cache().trim(true);
+    let mut walked = Vec::new();
+    let mut offset = 0u64;
+    loop {
+        let page = vfs
+            .readdirplus_limited(ROOT_INODE, offset, Some(23))
+            .unwrap();
+        assert!(page.len() <= 23);
+        if page.is_empty() {
+            break;
+        }
+        offset = page.last().unwrap().entry.cookie;
+        walked.extend(page);
+    }
+    assert_eq!(walked, expected);
+
+    // Mutate SQLite out-of-band behind HotCache's back to prove immediate follow-up
+    // `getattr`, `lookup_with_name`, `open`, and `getxattr` hit RAM instead of SQLite.
+    {
+        let raw_conn = Connection::open(dir.path().join("meta.db")).unwrap();
+        raw_conn
+            .execute(
+                "UPDATE inodes SET mode = ?1 WHERE inode IN (?2, ?3, ?4)",
+                rusqlite::params![
+                    0o777i64,
+                    inline_attr.inode.0 as i64,
+                    uni_attr.inode.0 as i64,
+                    sub_attr.inode.0 as i64,
+                ],
+            )
+            .unwrap();
+        raw_conn
+            .execute(
+                "UPDATE dentries SET name = 'SQLITE_SENTINEL' WHERE child_inode IN (?1, ?2)",
+                rusqlite::params![inline_attr.inode.0 as i64, uni_attr.inode.0 as i64],
+            )
+            .unwrap();
+    }
+
+    // Immediate `getattr` hits HotCache (sees original modes, not sentinel 0o777).
+    assert_eq!(vfs.getattr(inline_attr.inode).unwrap().mode, 0o640);
+    assert_eq!(vfs.getattr(uni_attr.inode).unwrap().mode, 0o644);
+    assert_eq!(vfs.getattr(sub_attr.inode).unwrap().mode, 0o750);
+
+    // Immediate `lookup_with_name` hits HotCache with canonical spelling (case-insensitive & Unicode).
+    let (hit_inline, hit_inline_name) = vfs.lookup_with_name(ROOT_INODE, b"alphafile.txt").unwrap();
+    assert_eq!(hit_inline.inode, inline_attr.inode);
+    assert_eq!(hit_inline.mode, 0o640);
+    assert_eq!(hit_inline_name, "AlphaFile.TXT");
+
+    let (hit_uni, hit_uni_name) = vfs
+        .lookup_with_name(ROOT_INODE, "CAF\u{00c9}.MD".as_bytes())
+        .unwrap();
+    assert_eq!(hit_uni.inode, uni_attr.inode);
+    assert_eq!(hit_uni_name, unicode_nfd);
+
+    // `has_xattrs` populated accurately so `getxattr` does NOT falsely short-circuit with NoData.
+    assert_eq!(vfs.getxattr(inline_attr.inode, b"user.tag").unwrap(), b"v1");
+    assert!(matches!(
+        vfs.getxattr(uni_attr.inode, b"user.tag"),
+        Err(VfsError::NoData)
+    ));
+
+    // Chunked file populated via `readdirplus_limited` reads back its exact full payload
+    // (proving `inline_extents: None` falls back to extent lookup instead of returning zeros/EOF).
+    let open_chunked = vfs.open(chunked_attr.inode, OpenFlags::READ).unwrap();
+    let read_back = vfs
+        .read(open_chunked.fh, 0, chunk_payload.len() as u32)
+        .unwrap();
+    vfs.release(open_chunked.fh).unwrap();
+    assert_eq!(read_back, chunk_payload);
+
+    // Restore DB rows before testing post-scan mutations & seqlock epoch rejection.
+    {
+        let raw_conn = Connection::open(dir.path().join("meta.db")).unwrap();
+        raw_conn
+            .execute(
+                "UPDATE inodes SET mode = ?1 WHERE inode = ?2",
+                rusqlite::params![0o640i64, inline_attr.inode.0 as i64],
+            )
+            .unwrap();
+        raw_conn
+            .execute(
+                "UPDATE inodes SET mode = ?1 WHERE inode = ?2",
+                rusqlite::params![0o644i64, uni_attr.inode.0 as i64],
+            )
+            .unwrap();
+        raw_conn
+            .execute(
+                "UPDATE inodes SET mode = ?1 WHERE inode = ?2",
+                rusqlite::params![0o750i64, sub_attr.inode.0 as i64],
+            )
+            .unwrap();
+        raw_conn
+            .execute(
+                "UPDATE dentries SET name = 'AlphaFile.TXT' WHERE child_inode = ?1",
+                [inline_attr.inode.0 as i64],
+            )
+            .unwrap();
+        raw_conn
+            .execute(
+                "UPDATE dentries SET name = ?1 WHERE child_inode = ?2",
+                rusqlite::params![unicode_nfd, uni_attr.inode.0 as i64],
+            )
+            .unwrap();
+    }
+
+    // Snapshot epochs before a mutation, mutate via VFS, then assert stale epoch inserts abort!
+    let stale_inode_epochs = vfs.hot_cache().snapshot_inode_epochs();
+    let stale_dentry_epochs = vfs.hot_cache().snapshot_dentry_epochs();
+
+    let updated = vfs
+        .setattr(
+            inline_attr.inode,
+            SetAttr {
+                mode: Some(0o600),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(updated.mode, 0o600);
+    assert_eq!(vfs.getattr(inline_attr.inode).unwrap().mode, 0o600);
+
+    let mut stale_cached = CachedInode::inline(inline_attr.clone(), 0);
+    stale_cached.attr.mode = 0o777;
+    assert!(
+        !vfs.hot_cache().insert_inode_if_epoch_matches(
+            inline_attr.inode,
+            stale_cached,
+            stale_inode_epochs[inode_shard(inline_attr.inode)],
+        ),
+        "stale epoch insert must abort after concurrent setattr"
+    );
+    assert_eq!(vfs.getattr(inline_attr.inode).unwrap().mode, 0o600);
+
+    vfs.rename(ROOT_INODE, b"alphafile.txt", ROOT_INODE, b"Renamed.TXT")
+        .unwrap();
+    let stale_dentry = CachedDentryEntry::new(
+        inline_attr.inode,
+        NodeKind::RegularFile,
+        "AlphaFile.TXT",
+        "alphafile.txt",
+    );
+    assert!(
+        !vfs.hot_cache().insert_dentry_if_epoch_matches(
+            ROOT_INODE,
+            "alphafile.txt",
+            Some(stale_dentry),
+            stale_dentry_epochs[dentry_shard(ROOT_INODE, "alphafile.txt")],
+        ),
+        "stale dentry epoch insert must abort after concurrent rename"
+    );
+    assert!(matches!(
+        vfs.lookup_with_name(ROOT_INODE, b"alphafile.txt"),
+        Err(VfsError::NotFound)
+    ));
+    let (_, new_name) = vfs.lookup_with_name(ROOT_INODE, b"renamed.txt").unwrap();
+    assert_eq!(new_name, "Renamed.TXT");
 }

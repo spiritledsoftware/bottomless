@@ -46,6 +46,16 @@ fn c_header_struct_layouts_match_rust_repr_c_byte_for_byte() {
 #include <stddef.h>
 #include "bottomless_fskit.h"
 
+/* Compile-time prototype verification without referencing the symbol at link time. */
+extern int32_t bottomless_vfs_readdirplus_limited(
+    const BottomlessSession *,
+    uint64_t,
+    uint64_t,
+    size_t,
+    BottomlessByteBuf *,
+    size_t *
+);
+
 #define CHECK(expr) do {{ if (!(expr)) {{ fprintf(stderr, "FAIL: %s\n", #expr); return 1; }} }} while (0)
 
 int main(void) {{
@@ -944,5 +954,240 @@ fn close_async_completes_cleanly_with_in_flight_read_cold_async() {
     let (cold_errno, cold_bytes) = rrx.recv_timeout(Duration::from_secs(10)).unwrap();
     assert_eq!(cold_errno, 0);
     assert_eq!(cold_bytes, payload);
+    assert_eq!(ctx_rx.recv_timeout(Duration::from_secs(15)).unwrap(), 0);
+}
+
+#[test]
+fn readdirplus_limited_streams_packed_pages_with_exact_cookies_and_bounds() {
+    let tmp = TempDir::new().unwrap();
+    let remote_dir = tmp.path().join("remote");
+    std::fs::create_dir_all(&remote_dir).unwrap();
+    let data_dir = tmp.path().join("data");
+    let config_dir = tmp.path().join("config");
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let remote = OpenDalRemoteStore::from_fs(&remote_dir).unwrap();
+    let ks = InMemoryKeyStore::new();
+    let clock = SystemClock::new();
+    let init = rt
+        .block_on(init_volume(
+            InitOptions {
+                name: "page-vol".into(),
+                remote_uri: format!("file://{}", remote_dir.display()),
+                config_dir: Some(config_dir),
+                data_dir: Some(data_dir.clone()),
+                case_policy: CasePolicy::Sensitive,
+                allow_spotlight: true,
+                key_store_config: KeyStoreConfig::Env,
+                s3_endpoint: None,
+                s3_region: None,
+                gdrive_account: None,
+                tls_policy: None,
+            },
+            &remote,
+            Some(&ks),
+            &clock,
+        ))
+        .unwrap();
+    let master_key = MasterKey::from_recovery_key(&init.recovery_key).unwrap();
+
+    let session = BottomlessSession::into_raw(Arc::new(
+        BottomlessSession::open_local_for_test(
+            &data_dir,
+            &remote_dir,
+            "page-vol".into(),
+            init.volume_id,
+            master_key,
+            None,
+            false,
+            OwnedCacheHooks::default(),
+        )
+        .unwrap(),
+    ));
+
+    let mut dir_attr = BottomlessFileAttr::default();
+    assert_eq!(
+        unsafe {
+            bottomless_vfs_mkdir(
+                session,
+                ROOT_INODE.0,
+                b"paged".as_ptr(),
+                5,
+                0o755,
+                501,
+                20,
+                &raw mut dir_attr,
+            )
+        },
+        0
+    );
+
+    let mut first_file_inode = 0u64;
+    for i in 0..65usize {
+        let name = format!("item_{i:03}_align_check");
+        let mut out = BottomlessFileAttr::default();
+        let rc = if i % 9 == 0 {
+            unsafe {
+                bottomless_vfs_mkdir(
+                    session,
+                    dir_attr.inode,
+                    name.as_ptr(),
+                    name.len(),
+                    0o755,
+                    501,
+                    20,
+                    &raw mut out,
+                )
+            }
+        } else {
+            unsafe {
+                bottomless_vfs_create(
+                    session,
+                    dir_attr.inode,
+                    name.as_ptr(),
+                    name.len(),
+                    0o644,
+                    501,
+                    20,
+                    &raw mut out,
+                )
+            }
+        };
+        assert_eq!(rc, 0);
+        if out.kind == BOTTOMLESS_NODE_REGULAR && first_file_inode == 0 {
+            first_file_inode = out.inode;
+        }
+    }
+
+    let decode_packed = |packed: BottomlessByteBuf| -> Vec<(u64, u64, u8, String)> {
+        let mut decoded = Vec::new();
+        let mut off = 0usize;
+        let hdr_sz = size_of::<BottomlessDirEntryHeader>();
+        while off < packed.len {
+            let hdr = unsafe { ptr::read(packed.ptr.add(off).cast::<BottomlessDirEntryHeader>()) };
+            assert!(hdr.entry_stride as usize >= hdr_sz + hdr.name_len as usize);
+            assert_eq!(hdr.entry_stride % 8, 0);
+            let name_slice = unsafe {
+                std::slice::from_raw_parts(packed.ptr.add(off + hdr_sz), hdr.name_len as usize)
+            };
+            let name = std::str::from_utf8(name_slice).unwrap().to_owned();
+            decoded.push((hdr.cookie, hdr.attr.inode, hdr.attr.kind, name));
+            off += hdr.entry_stride as usize;
+        }
+        assert_eq!(off, packed.len);
+        decoded
+    };
+
+    // Baseline unbounded listing.
+    let mut full_packed = BottomlessByteBuf::empty();
+    let mut full_count = 0usize;
+    assert_eq!(
+        unsafe {
+            bottomless_vfs_readdirplus(
+                session,
+                dir_attr.inode,
+                0,
+                &raw mut full_packed,
+                &raw mut full_count,
+            )
+        },
+        0
+    );
+    assert_eq!(full_count, 65);
+    let expected = decode_packed(full_packed);
+    unsafe { bottomless_byte_buf_free(full_packed) };
+
+    // Page through with multiple page sizes (1, non-divisor, exact divisor, larger than dir).
+    for page_size in [1usize, 7, 13, 65, 128] {
+        let mut walked = Vec::new();
+        let mut offset = 0u64;
+        loop {
+            let mut packed = BottomlessByteBuf::empty();
+            let mut count = usize::MAX;
+            let rc = unsafe {
+                bottomless_vfs_readdirplus_limited(
+                    session,
+                    dir_attr.inode,
+                    offset,
+                    page_size,
+                    &raw mut packed,
+                    &raw mut count,
+                )
+            };
+            assert_eq!(rc, 0);
+            assert!(count <= page_size);
+            let page = decode_packed(packed);
+            unsafe { bottomless_byte_buf_free(packed) };
+            assert_eq!(page.len(), count);
+            if page.is_empty() {
+                break;
+            }
+            offset = page.last().unwrap().0;
+            walked.extend(page);
+            if count < page_size {
+                break;
+            }
+        }
+        assert_eq!(walked, expected, "mismatch for page_size={page_size}");
+    }
+
+    // max_entries == 0 succeeds with 0 entries on a valid directory, and still validates inode kind.
+    let mut zero_packed = BottomlessByteBuf::empty();
+    let mut zero_count = 99usize;
+    assert_eq!(
+        unsafe {
+            bottomless_vfs_readdirplus_limited(
+                session,
+                dir_attr.inode,
+                0,
+                0,
+                &raw mut zero_packed,
+                &raw mut zero_count,
+            )
+        },
+        0
+    );
+    assert_eq!(zero_count, 0);
+    assert_eq!(zero_packed.len, 0);
+    assert!(zero_packed.ptr.is_null());
+
+    assert_eq!(
+        unsafe {
+            bottomless_vfs_readdirplus_limited(
+                session,
+                first_file_inode,
+                0,
+                16,
+                &raw mut zero_packed,
+                &raw mut zero_count,
+            )
+        },
+        libc::ENOTDIR
+    );
+    assert_eq!(
+        unsafe {
+            bottomless_vfs_readdirplus_limited(
+                session,
+                999_999,
+                0,
+                16,
+                &raw mut zero_packed,
+                &raw mut zero_count,
+            )
+        },
+        libc::ENOENT
+    );
+
+    let (ctx_tx, ctx_rx) = mpsc::channel::<i32>();
+    unsafe {
+        bottomless_session_close_async(
+            session,
+            Box::into_raw(Box::new(ctx_tx)).cast::<c_void>(),
+            status_cb,
+        );
+    }
     assert_eq!(ctx_rx.recv_timeout(Duration::from_secs(15)).unwrap(), 0);
 }
