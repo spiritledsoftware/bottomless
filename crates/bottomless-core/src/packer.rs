@@ -15,7 +15,8 @@ use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::bpack::{
-    BpackError, ChunkPayload, PACK_ENCODE_WAVE_MAX_BYTES, PackEncoder, PackId, pack_remote_path,
+    BpackError, ChunkPayload, PACK_ENCODE_WAVE_MAX_BYTES, PackEncoder, PackId,
+    pack_encode_wave_max_chunks, pack_remote_path,
 };
 use crate::circuit_breaker::CircuitBreaker;
 use crate::crypto::ChunkId;
@@ -885,7 +886,7 @@ fn prepare_encoded_pack(
     }
 
     let estimated_raw_bytes: u64 = batch.iter().map(|c| c.raw_len).sum();
-    let wave_max_chunks = (crate::codec_pool::codec_pool().worker_count() * 2).max(4);
+    let wave_max_chunks = pack_encode_wave_max_chunks();
     let keys = vfs.keys();
     let mut encoder: Option<PackEncoder<'_>> = None;
     let mut idx = 0usize;

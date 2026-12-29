@@ -6,7 +6,7 @@ use bottomless_core::bpack::{
     BPACK_CIPHER_SUITE, BPACK_HEADER_LEN, BPACK_HEADER_MAGIC, BPACK_TRAILER_LEN,
     BPACK_TRAILER_MAGIC, BpackError, COMPRESSION_NONE, COMPRESSION_ZSTD, ChunkPayload, PackEncoder,
     PackId, chunk_record_aad, compress_chunk_payload, decode_chunk_record,
-    decode_chunk_records_parallel, decode_pack_footer, encode_pack, encode_pack_owned,
+    decode_chunk_records_parallel, decode_pack_footer, encode_pack,
 };
 use bottomless_core::chunker::CHUNK_MAX_BYTES;
 use bottomless_core::clock::{Clock, ManualClock};
@@ -1223,7 +1223,7 @@ async fn packer_fails_fast_on_permanent_errors_and_retries_only_transport_failur
 }
 
 #[test]
-fn bpack_streaming_encoder_and_owned_roundtrip_releases_plaintext_and_verifies_digests() {
+fn bpack_streaming_encoder_roundtrip_releases_plaintext_and_verifies_digests() {
     let keys = test_keys(0x94);
     let pack_id = PackId::new_v7();
 
@@ -1298,31 +1298,6 @@ fn bpack_streaming_encoder_and_owned_roundtrip_releases_plaintext_and_verifies_d
         assert_eq!(&decoded, exp_plain);
     }
 
-    // Verify `encode_pack_owned` produces bit-exact round-trip decoding across multiple waves.
-    let owned_pack_id = PackId::new_v7();
-    let owned_inputs: Vec<(bottomless_core::crypto::ChunkId, ChunkPayload)> = expected_chunks
-        .iter()
-        .map(|(cid, data, _)| (*cid, ChunkPayload::Owned(data.clone())))
-        .collect();
-    let owned_encoded = encode_pack_owned(&keys, owned_pack_id, owned_inputs).unwrap();
-    let owned_index = decode_pack_footer(&keys, &owned_encoded.bytes).unwrap();
-    let records: Vec<(bottomless_core::crypto::ChunkId, u64, &[u8])> = owned_index
-        .entries
-        .iter()
-        .map(|e| {
-            let start = e.pack_offset as usize;
-            let end = start + e.pack_enc_len as usize;
-            (e.chunk_id, e.pack_offset, &owned_encoded.bytes[start..end])
-        })
-        .collect();
-    let decoded_all = decode_chunk_records_parallel(&keys, owned_pack_id, &records).unwrap();
-    for ((exp_cid, exp_plain, _), (got_cid, got_plain)) in
-        expected_chunks.iter().zip(decoded_all.iter())
-    {
-        assert_eq!(got_cid, exp_cid);
-        assert_eq!(got_plain, exp_plain);
-    }
-
     // ADR-0002: `push_chunks_verified` must reject a Chunk whose payload mismatches its ChunkId.
     let mut bad_encoder = PackEncoder::new(&keys, PackId::new_v7(), 1, 64 * 1024);
     let expected_cid = expected_chunks[0].0;
@@ -1345,21 +1320,55 @@ async fn packer_bounds_concurrent_encodes_allows_concurrent_uploads_and_verifies
     use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize};
     use tokio::sync::Barrier;
 
+    struct EncodeRendezvous {
+        active: usize,
+        max_active: usize,
+        first_pair_met: bool,
+    }
+
     struct EncodeTrackingClock {
         now_ns: AtomicI64,
         track_encodes: AtomicBool,
-        active_encodes: AtomicUsize,
-        max_active_encodes: AtomicUsize,
+        rendezvous: parking_lot::Mutex<EncodeRendezvous>,
+        cv: parking_lot::Condvar,
     }
 
     impl Clock for EncodeTrackingClock {
         fn now_ns(&self) -> i64 {
             let ts = self.now_ns.fetch_add(1_000, Ordering::AcqRel);
             if self.track_encodes.load(Ordering::Acquire) {
-                let active = self.active_encodes.fetch_add(1, Ordering::AcqRel) + 1;
-                self.max_active_encodes.fetch_max(active, Ordering::AcqRel);
-                std::thread::sleep(Duration::from_millis(40));
-                self.active_encodes.fetch_sub(1, Ordering::AcqRel);
+                let is_first_pair = {
+                    let mut st = self.rendezvous.lock();
+                    st.active += 1;
+                    if st.active > st.max_active {
+                        st.max_active = st.active;
+                    }
+                    if !st.first_pair_met {
+                        if st.active >= 2 {
+                            st.first_pair_met = true;
+                            self.cv.notify_all();
+                        } else {
+                            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                            while !st.first_pair_met {
+                                if self.cv.wait_until(&mut st, deadline).timed_out() {
+                                    break;
+                                }
+                            }
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                };
+
+                // Hold briefly once 2 encodes are active together so queued tasks 3..6 would
+                // overlap here if the encode semaphore were broken (> 2).
+                if is_first_pair {
+                    std::thread::sleep(Duration::from_millis(30));
+                }
+
+                let mut st = self.rendezvous.lock();
+                st.active -= 1;
             }
             ts
         }
@@ -1429,8 +1438,12 @@ async fn packer_bounds_concurrent_encodes_allows_concurrent_uploads_and_verifies
     let clock = Arc::new(EncodeTrackingClock {
         now_ns: AtomicI64::new(20_000 * SEC_NS),
         track_encodes: AtomicBool::new(false),
-        active_encodes: AtomicUsize::new(0),
-        max_active_encodes: AtomicUsize::new(0),
+        rendezvous: parking_lot::Mutex::new(EncodeRendezvous {
+            active: 0,
+            max_active: 0,
+            first_pair_met: false,
+        }),
+        cv: parking_lot::Condvar::new(),
     });
 
     init_meta_db(
@@ -1485,7 +1498,7 @@ async fn packer_bounds_concurrent_encodes_allows_concurrent_uploads_and_verifies
         "expected >= 8 packs uploaded, got {}",
         summary.packs_uploaded
     );
-    let peak_encodes = clock.max_active_encodes.load(Ordering::Acquire);
+    let peak_encodes = clock.rendezvous.lock().max_active;
     assert!(
         (1..=2).contains(&peak_encodes),
         "Packer must bound concurrent encodes to <= 2, observed {peak_encodes}"
