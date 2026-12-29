@@ -21,7 +21,9 @@ use crate::crypto::{ChunkId, MasterKey, VolumeKeys};
 use crate::evictor::Evictor;
 use crate::hot_cache::HotCache;
 use crate::hydrate::{HydrateBudgetMode, HydrateError, Hydrator};
-use crate::local_cache::{ChunkSyncMode, LocalCache, pread_exact_into_read_buf};
+use crate::local_cache::{
+    ChunkSyncMode, InFlightChunkGuard, LocalCache, MetaChunkState, pread_exact_into_read_buf,
+};
 use crate::locks::LockManager;
 use crate::meta_store::{HandleHooks, MetaStore, WriteOp, WriteOutcome};
 use crate::pin::{PinPropagator, spawn_background_pin_hydrate};
@@ -783,7 +785,6 @@ impl LocalVfs {
                     let size = stage.staged_size;
                     let mtime_ns = stage.mtime_ns;
                     let ctime_ns = stage.ctime_ns;
-                    guard.bump_seal_gen();
                     let mark_uncommitted = size > INLINE_MAX_BYTES as u64
                         && self.handles.read().is_freshly_created(inode);
                     self.meta.submit(WriteOp::SyncStagedAttr {
@@ -846,7 +847,6 @@ impl LocalVfs {
             let after_dirty = stage.dirty_bytes_total();
             let (staged_size, mtime_ns, ctime_ns) =
                 (stage.staged_size, stage.mtime_ns, stage.ctime_ns);
-            guard.bump_seal_gen();
             guard.sync_overlay();
             if let Some(res) = reservation {
                 res.commit(after_dirty.saturating_sub(before_dirty));
@@ -931,7 +931,6 @@ impl LocalVfs {
         }
         let after_dirty = stage.dirty_bytes_total();
         let (staged_size, mtime_ns, ctime_ns) = (stage.staged_size, stage.mtime_ns, stage.ctime_ns);
-        guard.bump_seal_gen();
         guard.sync_overlay();
         if let Some(res) = reservation {
             res.commit(after_dirty);
@@ -1046,6 +1045,91 @@ struct SealCandidate {
     snapshot: SealSnapshot,
 }
 
+/// Maximum bounded retries for `force && !skip_writable` seals (`seal_all_now` / `flush_all_staged`)
+/// when a live staged inode's `seal_gen` advances during unlocked Phase 2.
+const FORCE_SEAL_MAX_RETRIES: usize = 3;
+
+/// Release `guard`, delete any `cleanup_cids` that are unreferenced in `meta.db` and not
+/// in-flight for another seal, and reconcile surviving referenced `cleanup_cids` against
+/// `meta.db`'s `(pack_id IS NOT NULL, pinned_refcount > 0)` so an aborted Phase-3 seal never
+/// strands a deduplicated already-packed (or pinned) `Chunk` as `Dirty` in `local.db` or leaks
+/// `SpaceManager::dirty_bytes`. Marks `local_cache` desynced on any cleanup error.
+fn cleanup_aborted_seal_chunks(
+    meta: &MetaStore,
+    local_cache: &LocalCache,
+    guard: InFlightChunkGuard,
+    cleanup_cids: &[ChunkId],
+    now_ns: i64,
+) {
+    if cleanup_cids.is_empty() {
+        drop(guard);
+        return;
+    }
+
+    let mut unique: Vec<ChunkId> = Vec::with_capacity(cleanup_cids.len());
+    let mut seen: HashSet<ChunkId> = HashSet::with_capacity(cleanup_cids.len());
+    for &cid in cleanup_cids {
+        if seen.insert(cid) {
+            unique.push(cid);
+        }
+    }
+
+    // Query `meta.db` pack/pin states while `in_flight_writes` is locked so we only delete or
+    // reconcile chunks that have no other concurrent in-flight seal.
+    let mut surviving_states: Vec<(ChunkId, MetaChunkState)> = Vec::new();
+    let delete_res = local_cache.release_guard_and_delete_unreferenced(guard, &unique, |cands| {
+        let states = meta.chunk_pack_states_for(cands)?;
+        let mut unreferenced = Vec::new();
+        for &cid in cands {
+            if let Some(&st) = states.get(&cid) {
+                surviving_states.push((cid, st));
+            } else {
+                unreferenced.push(cid);
+            }
+        }
+        Ok(unreferenced)
+    });
+    if let Err(err) = delete_res {
+        local_cache.mark_desynced();
+        eprintln!("bottomless: aborted-seal chunk cleanup failed: {err}");
+        return;
+    }
+
+    if surviving_states.is_empty() {
+        return;
+    }
+
+    let mut dirty = Vec::new();
+    let mut clean = Vec::new();
+    let mut pinned = Vec::new();
+    let mut unpinned = Vec::new();
+    for (cid, st) in surviving_states {
+        if st.is_packed {
+            clean.push(cid);
+        } else {
+            dirty.push(cid);
+        }
+        if st.is_pinned {
+            pinned.push(cid);
+        } else {
+            unpinned.push(cid);
+        }
+    }
+
+    // Reconcile `is_pinned` BEFORE transitioning `Dirty -> Clean` so a pinned already-packed
+    // Chunk is never briefly observable as Clean + unpinned to `Evictor`, and `SpaceManager`
+    // transitions `dirty_bytes -> pinned_clean_bytes` accurately.
+    if let Err(err) = local_cache.sync_chunk_pin_states(&pinned, &unpinned) {
+        local_cache.mark_desynced();
+        eprintln!("bottomless: aborted-seal pin reconciliation failed: {err}");
+        return;
+    }
+    if let Err(err) = local_cache.sync_chunk_states(&dirty, &clean, now_ns) {
+        local_cache.mark_desynced();
+        eprintln!("bottomless: aborted-seal state reconciliation failed: {err}");
+    }
+}
+
 /// Seal a set of candidate staged inodes using a 3-phase protocol so remote base-`Chunk`
 /// `Hydrate`, FastCDC `StreamCDC`, and `Dirty Chunk` writes never hold any per-inode stage lock:
 ///
@@ -1053,15 +1137,19 @@ struct SealCandidate {
 ///   file `Arc<File>`, and monotonic `seal_gen`, then immediately release the slot lock.
 /// - **Phase 2 (completely unlocked):** Run coalesced base-`Chunk` `Hydrate` + `StreamCDC`
 ///   (parallelized across CPU cores for batches of `>= 4`) and `write_dirty_chunks_batch` under
-///   an [`crate::local_cache::InFlightChunkGuard`].
+///   an [`InFlightChunkGuard`].
 /// - **Phase 3 (ascending `InodeId` re-lock & atomic commit):** Re-lock candidate slots in
 ///   strictly ascending `InodeId` order, verify `seal_gen` is unchanged (and `!has_writable_handles`
 ///   when `skip_writable`), commit surviving inodes atomically via `meta.submit_batch`, clear
-///   staged state + wait-free seqlock overlays, release unused chunk guards cleanly, remove
-///   `active_write_files` rows, and unlink `work/<inode>.dat`.
+///   staged state + seqlock overlays, remove `active_write_files` rows, release slot locks, and
+///   clean up / reconcile any aborted chunk writes.
+///
+/// When `force && !skip_writable` (`seal_all_now` / `flush_all_staged`), live (`nlink > 0`)
+/// staged inodes aborted by a concurrent `seal_gen` bump are retried up to
+/// [`FORCE_SEAL_MAX_RETRIES`] times.
 fn seal_inodes_batched(
     shared: &SealerShared,
-    mut inodes: Vec<InodeId>,
+    inodes: Vec<InodeId>,
     force: bool,
     skip_writable: bool,
     sync_mode: ChunkSyncMode,
@@ -1070,99 +1158,104 @@ fn seal_inodes_batched(
         return Ok(0);
     }
 
-    // Always process in strictly ascending `InodeId` order for deadlock-free Phase-3 re-locking.
-    inodes.sort_unstable();
-    inodes.dedup();
-
     const SEAL_BATCH_MAX_INODES: usize = 64;
+    let retry_raced = force && !skip_writable;
+    let mut pending_inodes = inodes;
     let mut total_sealed = 0usize;
     let mut first_err: Option<VfsError> = None;
 
-    for batch_inodes in inodes.chunks(SEAL_BATCH_MAX_INODES) {
-        let now_ns = shared.clock.now_ns();
-        let retry_deadline = seal_failure_retry_deadline(shared, now_ns);
-        let mut candidates: Vec<SealCandidate> = Vec::with_capacity(batch_inodes.len());
-        let mut prune_later: Vec<InodeId> = Vec::new();
-        let mut freed_dirty_bytes: u64 = 0;
-        let mut batch_sealed: usize = 0;
-        let mut batch_err: Option<VfsError> = None;
+    for attempt in 0..=FORCE_SEAL_MAX_RETRIES {
+        // Always process in strictly ascending `InodeId` order for deadlock-free Phase-3 re-locking.
+        pending_inodes.sort_unstable();
+        pending_inodes.dedup();
+        let mut raced_retry_inodes: Vec<InodeId> = Vec::new();
 
-        // ── Phase 1: Brief per-slot lock to snapshot stage state + `seal_gen`, then unlock ──
-        for &inode in batch_inodes {
-            let Some(slot) = shared.staging.get_existing_slot(inode) else {
-                continue;
-            };
-            let mut guard = slot.lock();
-            let Some(stage) = guard.stage() else {
-                drop(guard);
-                drop(slot);
-                prune_later.push(inode);
-                continue;
-            };
-            if skip_writable && shared.handles.read().has_writable_handles(inode) {
-                continue;
-            }
-            if !force {
-                let Some(deadline_ns) = stage.seal_after_ns else {
+        for batch_inodes in pending_inodes.chunks(SEAL_BATCH_MAX_INODES) {
+            let phase1_now_ns = shared.clock.now_ns();
+            let mut candidates: Vec<SealCandidate> = Vec::with_capacity(batch_inodes.len());
+            let mut prune_later: Vec<InodeId> = Vec::new();
+            let mut freed_dirty_bytes: u64 = 0;
+            let mut batch_sealed: usize = 0;
+            let mut batch_err: Option<VfsError> = None;
+
+            // ── Phase 1: Brief per-slot lock to snapshot stage state + `seal_gen`, then unlock ──
+            for &inode in batch_inodes {
+                let Some(slot) = shared.staging.get_existing_slot(inode) else {
                     continue;
                 };
-                if now_ns < deadline_ns {
-                    continue;
-                }
-            }
-            // DESIGN.md §5: NEVER seal nlink == 0 open-unlinked inodes!
-            let entry = match shared.meta.get_inode(inode) {
-                Ok(e) => e,
-                Err(VfsError::NotFound) => {
-                    if let Some(s) = guard.take_stage() {
-                        freed_dirty_bytes = freed_dirty_bytes.saturating_add(s.dirty_bytes_total());
-                        s.remove_work_file();
-                        let _ = shared.local_cache.remove_active_write_file(inode);
-                    }
+                let mut guard = slot.lock();
+                let Some(stage) = guard.stage() else {
                     drop(guard);
                     drop(slot);
                     prune_later.push(inode);
                     continue;
+                };
+                if skip_writable && shared.handles.read().has_writable_handles(inode) {
+                    continue;
                 }
-                Err(e) => {
-                    batch_err = Some(e);
-                    break;
+                if !force {
+                    let Some(deadline_ns) = stage.seal_after_ns else {
+                        continue;
+                    };
+                    if phase1_now_ns < deadline_ns {
+                        continue;
+                    }
                 }
-            };
-            if entry.attr.nlink == 0 {
-                continue;
+                // DESIGN.md §5: NEVER seal nlink == 0 open-unlinked inodes!
+                let entry = match shared.meta.get_inode(inode) {
+                    Ok(e) => e,
+                    Err(VfsError::NotFound) => {
+                        if let Some(s) = guard.take_stage() {
+                            freed_dirty_bytes =
+                                freed_dirty_bytes.saturating_add(s.dirty_bytes_total());
+                            s.remove_work_file();
+                            let _ = shared.local_cache.remove_active_write_file(inode);
+                        }
+                        drop(guard);
+                        drop(slot);
+                        prune_later.push(inode);
+                        continue;
+                    }
+                    Err(e) => {
+                        batch_err = Some(e);
+                        break;
+                    }
+                };
+                if entry.attr.nlink == 0 {
+                    continue;
+                }
+
+                let seal_gen = guard.seal_gen();
+                let snapshot = stage.snapshot_for_seal();
+                drop(guard);
+                candidates.push(SealCandidate {
+                    inode,
+                    slot,
+                    seal_gen,
+                    snapshot,
+                });
             }
 
-            let seal_gen = guard.seal_gen();
-            let snapshot = stage.snapshot_for_seal();
-            drop(guard);
-            candidates.push(SealCandidate {
-                inode,
-                slot,
-                seal_gen,
-                snapshot,
-            });
-        }
+            // Flush any Phase-1 `NotFound` dirty-byte accounting immediately so SpaceManager stays
+            // accurate while Phase 2 runs unlocked.
+            if freed_dirty_bytes > 0
+                && let Some(sm) = shared.local_cache.space_manager()
+            {
+                sm.sub_dirty(freed_dirty_bytes);
+                freed_dirty_bytes = 0;
+            }
 
-        // Flush any Phase-1 `NotFound` dirty-byte accounting immediately so SpaceManager stays
-        // accurate while Phase 2 runs unlocked.
-        if freed_dirty_bytes > 0
-            && let Some(sm) = shared.local_cache.space_manager()
-        {
-            sm.sub_dirty(freed_dirty_bytes);
-            freed_dirty_bytes = 0;
-        }
+            if batch_err.is_none() && !candidates.is_empty() {
+                // ── Phase 2: Completely unlocked base-Chunk Hydrate + StreamCDC + Dirty Chunk write ──
+                let worker_count = std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(1)
+                    .min(candidates.len())
+                    .min(8);
 
-        if batch_err.is_none() && !candidates.is_empty() {
-            // ── Phase 2: Completely unlocked base-Chunk Hydrate + StreamCDC + Dirty Chunk write ──
-            let worker_count = std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(1)
-                .min(candidates.len())
-                .min(8);
-
-            let plan_results: Vec<Result<SealPlan, VfsError>> =
-                if worker_count >= 2 && candidates.len() >= 4 {
+                let plan_results: Vec<Result<SealPlan, VfsError>> = if worker_count >= 2
+                    && candidates.len() >= 4
+                {
                     let group_size = candidates.len().div_ceil(worker_count);
                     let results: Vec<Vec<Result<SealPlan, VfsError>>> = std::thread::scope(|s| {
                         let handles: Vec<_> = candidates
@@ -1195,295 +1288,320 @@ fn seal_inodes_batched(
                         .collect()
                 };
 
-            let mut plan_ok: Vec<(usize, SealPlan)> = Vec::with_capacity(plan_results.len());
-            let mut plan_err: Vec<(usize, VfsError)> = Vec::new();
-            for (idx, res) in plan_results.into_iter().enumerate() {
-                match res {
-                    Ok(plan) => plan_ok.push((idx, plan)),
-                    Err(err) => plan_err.push((idx, err)),
+                // Re-sample clock AFTER Phase-2 remote Hydrate + FastCDC so chunk timestamps,
+                // Packer quiet windows, and error retry backoff are never skewed by slow Hydrates.
+                let post_phase2_now_ns = shared.clock.now_ns();
+                let retry_deadline = seal_failure_retry_deadline(shared, post_phase2_now_ns);
+
+                let mut plan_ok: Vec<(usize, SealPlan)> = Vec::with_capacity(plan_results.len());
+                let mut plan_err: Vec<(usize, VfsError)> = Vec::new();
+                for (idx, res) in plan_results.into_iter().enumerate() {
+                    match res {
+                        Ok(plan) => plan_ok.push((idx, plan)),
+                        Err(err) => plan_err.push((idx, err)),
+                    }
                 }
-            }
 
-            let mut in_flight_guard = None;
-            if !plan_ok.is_empty() {
-                let any_fsynced = plan_ok
-                    .iter()
-                    .any(|(idx, _)| candidates[*idx].snapshot.was_fsynced);
-                let batch_sync = if any_fsynced {
-                    ChunkSyncMode::Full
-                } else {
-                    sync_mode
-                };
+                let mut in_flight_guard = None;
+                if !plan_ok.is_empty() {
+                    let any_fsynced = plan_ok
+                        .iter()
+                        .any(|(idx, _)| candidates[*idx].snapshot.was_fsynced);
+                    let batch_sync = if any_fsynced {
+                        ChunkSyncMode::Full
+                    } else {
+                        sync_mode
+                    };
 
-                let mut all_chunk_ids: Vec<ChunkId> = Vec::new();
-                let mut all_slices: Vec<(ChunkId, &[u8])> = Vec::new();
-                for (_, plan) in &plan_ok {
-                    if let SealPlan::Chunks { new_chunks, .. } = plan {
-                        for (cid, bytes) in new_chunks {
-                            all_chunk_ids.push(*cid);
-                            all_slices.push((*cid, bytes.as_slice()));
+                    let mut all_chunk_ids: Vec<ChunkId> = Vec::new();
+                    let mut all_slices: Vec<(ChunkId, &[u8])> = Vec::new();
+                    for (_, plan) in &plan_ok {
+                        if let SealPlan::Chunks { new_chunks, .. } = plan {
+                            for (cid, bytes) in new_chunks {
+                                all_chunk_ids.push(*cid);
+                                all_slices.push((*cid, bytes.as_slice()));
+                            }
                         }
                     }
-                }
 
-                let guard_opt = if all_chunk_ids.is_empty() {
-                    None
-                } else {
-                    Some(shared.local_cache.acquire_in_flight_chunks(&all_chunk_ids))
-                };
+                    let guard_opt = if all_chunk_ids.is_empty() {
+                        None
+                    } else {
+                        Some(shared.local_cache.acquire_in_flight_chunks(&all_chunk_ids))
+                    };
 
-                if !all_slices.is_empty()
-                    && let Err(write_err) =
-                        shared
-                            .local_cache
-                            .write_dirty_chunks_batch(&all_slices, batch_sync, now_ns)
-                {
-                    if let Some(guard) = guard_opt {
-                        let _ = shared.local_cache.release_guard_and_delete_unreferenced(
-                            guard,
-                            &all_chunk_ids,
-                            |cands| shared.meta.filter_unreferenced_chunks(cands),
-                        );
-                    }
-                    let failed_indices: Vec<usize> =
-                        plan_ok.drain(..).map(|(idx, _)| idx).collect();
-                    for (pos, idx) in failed_indices.into_iter().enumerate() {
-                        let err = if pos == 0 {
-                            write_err.clone()
-                        } else {
-                            VfsError::Io(write_err.to_string())
-                        };
-                        plan_err.push((idx, err));
-                    }
-                } else {
-                    in_flight_guard = guard_opt;
-                }
-            }
-
-            // ── Phase 3a: Apply retry backoff for genuine (non-raced) Phase-2 errors ──
-            for (idx, err) in plan_err {
-                let cand = &candidates[idx];
-                let mut guard = cand.slot.lock();
-                // If `seal_gen` changed during Phase 2, the error came from a stale snapshot
-                // (e.g. concurrent truncate causing `UnexpectedEof`): skip cleanly without
-                // penalizing `seal_after_ns` or failing the batch.
-                if guard.seal_gen() == cand.seal_gen && guard.stage().is_some() {
-                    if guard
-                        .stage()
-                        .is_some_and(|stage| stage.seal_after_ns.is_some())
+                    if !all_slices.is_empty()
+                        && let Err(write_err) = shared.local_cache.write_dirty_chunks_batch(
+                            &all_slices,
+                            batch_sync,
+                            post_phase2_now_ns,
+                        )
                     {
-                        guard.set_seal_after_ns(Some(retry_deadline));
-                    }
-                    if batch_err.is_none() {
-                        batch_err = Some(err);
+                        if let Some(guard) = guard_opt {
+                            cleanup_aborted_seal_chunks(
+                                &shared.meta,
+                                &shared.local_cache,
+                                guard,
+                                &all_chunk_ids,
+                                post_phase2_now_ns,
+                            );
+                        }
+                        let failed_indices: Vec<usize> =
+                            plan_ok.drain(..).map(|(idx, _)| idx).collect();
+                        for idx in failed_indices {
+                            plan_err.push((idx, write_err.clone()));
+                        }
+                    } else {
+                        in_flight_guard = guard_opt;
                     }
                 }
-            }
 
-            // ── Phase 3b: Ordered re-lock (ascending `InodeId`), verify `seal_gen`, atomic commit ──
-            let mut remove_active_rows: Vec<InodeId> = Vec::new();
-            let mut cleanup_cids: Vec<ChunkId> = Vec::new();
-
-            if !plan_ok.is_empty() {
-                let mut surviving: Vec<(InodeId, InodeStageGuard<'_>, Vec<ChunkId>)> =
-                    Vec::with_capacity(plan_ok.len());
-                let mut ops: Vec<WriteOp> = Vec::with_capacity(plan_ok.len());
-
-                for (idx, plan) in plan_ok {
+                // ── Phase 3a: Apply retry backoff for genuine (non-raced) Phase-2 errors ──
+                for (idx, err) in plan_err {
                     let cand = &candidates[idx];
-                    let cids: Vec<ChunkId> = match &plan {
-                        SealPlan::Inline(_) => Vec::new(),
-                        SealPlan::Chunks { new_chunks, .. } => {
-                            new_chunks.iter().map(|(cid, _)| *cid).collect()
-                        }
-                    };
-
                     let mut guard = cand.slot.lock();
-                    let still_same_gen =
-                        guard.seal_gen() == cand.seal_gen && guard.stage().is_some();
-                    if !still_same_gen {
-                        cleanup_cids.extend(cids);
-                        if guard.stage().is_none() {
-                            prune_later.push(cand.inode);
-                        }
+                    if guard.stage().is_none() {
+                        prune_later.push(cand.inode);
                         continue;
                     }
-                    if skip_writable && shared.handles.read().has_writable_handles(cand.inode) {
-                        cleanup_cids.extend(cids);
-                        continue;
-                    }
-                    if !force
-                        && !guard
+                    // If `seal_gen` changed during Phase 2, the error came from a stale snapshot
+                    // (e.g. concurrent truncate causing `UnexpectedEof`): skip cleanly without
+                    // penalizing `seal_after_ns` or failing the batch.
+                    if guard.seal_gen() == cand.seal_gen {
+                        if guard
                             .stage()
-                            .and_then(|s| s.seal_after_ns)
-                            .is_some_and(|deadline| now_ns >= deadline)
-                    {
-                        cleanup_cids.extend(cids);
-                        continue;
+                            .is_some_and(|stage| stage.seal_after_ns.is_some())
+                        {
+                            guard.set_seal_after_ns(Some(retry_deadline));
+                        }
+                        if batch_err.is_none() {
+                            batch_err = Some(err);
+                        }
+                    } else if retry_raced {
+                        raced_retry_inodes.push(cand.inode);
                     }
-
-                    match shared.meta.get_inode(cand.inode) {
-                        Ok(e) if e.attr.nlink > 0 => {}
-                        Ok(_) => {
-                            // Open-unlinked (`nlink == 0`): preserve working file until final release.
-                            cleanup_cids.extend(cids);
-                            continue;
-                        }
-                        Err(VfsError::NotFound) => {
-                            if let Some(s) = guard.take_stage() {
-                                freed_dirty_bytes =
-                                    freed_dirty_bytes.saturating_add(s.dirty_bytes_total());
-                                s.remove_work_file();
-                                let _ = shared.local_cache.remove_active_write_file(cand.inode);
-                            }
-                            cleanup_cids.extend(cids);
-                            prune_later.push(cand.inode);
-                            continue;
-                        }
-                        Err(err) => {
-                            if batch_err.is_none() {
-                                batch_err = Some(err);
-                            }
-                            cleanup_cids.extend(cids);
-                            continue;
-                        }
-                    }
-
-                    let mark_uncommitted = shared.handles.read().is_freshly_created(cand.inode);
-                    let snap = &cand.snapshot;
-                    let op = match plan {
-                        SealPlan::Inline(data) => WriteOp::SealInline {
-                            inode: cand.inode,
-                            data,
-                            mtime_ns: snap.mtime_ns,
-                            ctime_ns: snap.ctime_ns,
-                            fdatasync_wal: snap.was_fsynced,
-                        },
-                        SealPlan::Chunks {
-                            extents,
-                            new_chunks,
-                        } => {
-                            let chunk_raw_lens: Vec<_> = new_chunks
-                                .iter()
-                                .map(|(cid, bytes)| (*cid, bytes.len() as u64))
-                                .collect();
-                            WriteOp::SealChunks {
-                                inode: cand.inode,
-                                size: snap.staged_size,
-                                mtime_ns: snap.mtime_ns,
-                                ctime_ns: snap.ctime_ns,
-                                now_ns,
-                                extents,
-                                chunk_raw_lens,
-                                fdatasync_wal: snap.was_fsynced,
-                                mark_uncommitted,
-                            }
-                        }
-                    };
-                    surviving.push((cand.inode, guard, cids));
-                    ops.push(op);
                 }
 
-                let mut committed_inodes: Vec<InodeId> = Vec::new();
-                if !ops.is_empty() {
-                    let results = shared.meta.submit_batch(ops);
-                    for ((inode, guard, cids), res) in surviving.iter_mut().zip(results) {
-                        match res {
-                            Ok(WriteOutcome::SkippedUnlinked) => {
-                                cleanup_cids.extend(cids.iter().copied());
+                // ── Phase 3b: Ordered re-lock (ascending `InodeId`), verify `seal_gen`, atomic commit ──
+                let mut remove_active_rows: Vec<InodeId> = Vec::new();
+                let mut cleanup_cids: Vec<ChunkId> = Vec::new();
+
+                if !plan_ok.is_empty() {
+                    let mut surviving: Vec<(InodeId, InodeStageGuard<'_>, Vec<ChunkId>)> =
+                        Vec::with_capacity(plan_ok.len());
+                    let mut ops: Vec<WriteOp> = Vec::with_capacity(plan_ok.len());
+
+                    for (idx, plan) in plan_ok {
+                        let cand = &candidates[idx];
+                        let cids: Vec<ChunkId> = match &plan {
+                            SealPlan::Inline(_) => Vec::new(),
+                            SealPlan::Chunks { new_chunks, .. } => {
+                                new_chunks.iter().map(|(cid, _)| *cid).collect()
                             }
+                        };
+
+                        let mut guard = cand.slot.lock();
+                        let still_same_gen =
+                            guard.seal_gen() == cand.seal_gen && guard.stage().is_some();
+                        if !still_same_gen {
+                            cleanup_cids.extend(cids);
+                            if guard.stage().is_none() {
+                                prune_later.push(cand.inode);
+                            } else if retry_raced {
+                                raced_retry_inodes.push(cand.inode);
+                            }
+                            continue;
+                        }
+                        if skip_writable && shared.handles.read().has_writable_handles(cand.inode) {
+                            cleanup_cids.extend(cids);
+                            continue;
+                        }
+                        if !force
+                            && !guard
+                                .stage()
+                                .and_then(|s| s.seal_after_ns)
+                                .is_some_and(|deadline| post_phase2_now_ns >= deadline)
+                        {
+                            cleanup_cids.extend(cids);
+                            continue;
+                        }
+
+                        match shared.meta.get_inode(cand.inode) {
+                            Ok(e) if e.attr.nlink > 0 => {}
                             Ok(_) => {
-                                committed_inodes.push(*inode);
-                                // DESIGN.md §5: clear staged state + seqlock overlay and unlink
-                                // `work/<inode>.dat` ONLY AFTER `meta.db-wal` commit succeeds.
-                                if let Some(done_stage) = guard.take_stage() {
-                                    freed_dirty_bytes = freed_dirty_bytes
-                                        .saturating_add(done_stage.dirty_bytes_total());
-                                    done_stage.remove_work_file();
-                                    remove_active_rows.push(*inode);
-                                    prune_later.push(*inode);
+                                // Open-unlinked (`nlink == 0`): preserve working file until final release.
+                                cleanup_cids.extend(cids);
+                                continue;
+                            }
+                            Err(VfsError::NotFound) => {
+                                if let Some(s) = guard.take_stage() {
+                                    freed_dirty_bytes =
+                                        freed_dirty_bytes.saturating_add(s.dirty_bytes_total());
+                                    s.remove_work_file();
+                                    let _ = shared.local_cache.remove_active_write_file(cand.inode);
                                 }
-                                batch_sealed += 1;
-                                total_sealed += 1;
+                                cleanup_cids.extend(cids);
+                                prune_later.push(cand.inode);
+                                continue;
                             }
                             Err(err) => {
-                                cleanup_cids.extend(cids.iter().copied());
-                                if guard
-                                    .stage()
-                                    .is_some_and(|stage| stage.seal_after_ns.is_some())
-                                {
-                                    guard.set_seal_after_ns(Some(retry_deadline));
-                                }
                                 if batch_err.is_none() {
                                     batch_err = Some(err);
                                 }
+                                cleanup_cids.extend(cids);
+                                continue;
+                            }
+                        }
+
+                        let mark_uncommitted = shared.handles.read().is_freshly_created(cand.inode);
+                        let snap = &cand.snapshot;
+                        let op = match plan {
+                            SealPlan::Inline(data) => WriteOp::SealInline {
+                                inode: cand.inode,
+                                data,
+                                mtime_ns: snap.mtime_ns,
+                                ctime_ns: snap.ctime_ns,
+                                fdatasync_wal: snap.was_fsynced,
+                            },
+                            SealPlan::Chunks {
+                                extents,
+                                new_chunks,
+                            } => {
+                                let chunk_raw_lens: Vec<_> = new_chunks
+                                    .iter()
+                                    .map(|(cid, bytes)| (*cid, bytes.len() as u64))
+                                    .collect();
+                                WriteOp::SealChunks {
+                                    inode: cand.inode,
+                                    size: snap.staged_size,
+                                    mtime_ns: snap.mtime_ns,
+                                    ctime_ns: snap.ctime_ns,
+                                    now_ns: post_phase2_now_ns,
+                                    extents,
+                                    chunk_raw_lens,
+                                    fdatasync_wal: snap.was_fsynced,
+                                    mark_uncommitted,
+                                }
+                            }
+                        };
+                        surviving.push((cand.inode, guard, cids));
+                        ops.push(op);
+                    }
+
+                    let mut committed_inodes: Vec<InodeId> = Vec::new();
+                    if !ops.is_empty() {
+                        let results = shared.meta.submit_batch(ops);
+                        for ((inode, guard, cids), res) in surviving.iter_mut().zip(results) {
+                            match res {
+                                Ok(WriteOutcome::SkippedUnlinked) => {
+                                    cleanup_cids.extend(cids.iter().copied());
+                                }
+                                Ok(_) => {
+                                    committed_inodes.push(*inode);
+                                    // DESIGN.md §5: clear staged state + seqlock overlay and unlink
+                                    // `work/<inode>.dat` ONLY AFTER `meta.db-wal` commit succeeds.
+                                    if let Some(done_stage) = guard.take_stage() {
+                                        freed_dirty_bytes = freed_dirty_bytes
+                                            .saturating_add(done_stage.dirty_bytes_total());
+                                        done_stage.remove_work_file();
+                                        remove_active_rows.push(*inode);
+                                        prune_later.push(*inode);
+                                    }
+                                    batch_sealed += 1;
+                                    total_sealed += 1;
+                                }
+                                Err(err) => {
+                                    cleanup_cids.extend(cids.iter().copied());
+                                    if guard
+                                        .stage()
+                                        .is_some_and(|stage| stage.seal_after_ns.is_some())
+                                    {
+                                        guard.set_seal_after_ns(Some(retry_deadline));
+                                    }
+                                    if batch_err.is_none() {
+                                        batch_err = Some(err);
+                                    }
+                                }
                             }
                         }
                     }
-                }
 
-                if let Some(guard) = in_flight_guard.take() {
-                    if cleanup_cids.is_empty() {
+                    // Drop `in_flight_guard` immediately on the happy path when no aborted chunks
+                    // need cleanup; otherwise defer cleanup until after releasing `surviving` locks.
+                    if cleanup_cids.is_empty()
+                        && let Some(guard) = in_flight_guard.take()
+                    {
                         drop(guard);
+                    }
+
+                    if !committed_inodes.is_empty() {
+                        let mut handles_w = shared.handles.write();
+                        for inode in &committed_inodes {
+                            handles_w.clear_freshly_created(*inode);
+                        }
+                    }
+
+                    // Remove `active_write_files` rows BEFORE releasing `surviving` guards
+                    // (preserving `InodeStageSlot -> local_db` lock order) so a concurrent writer
+                    // cannot upsert a fresh working-file row and have it deleted post-unlock.
+                    let remove_res = if !remove_active_rows.is_empty() {
+                        shared
+                            .local_cache
+                            .remove_active_write_files_batch(&remove_active_rows)
                     } else {
-                        let _ = shared.local_cache.release_guard_and_delete_unreferenced(
+                        Ok(())
+                    };
+                    if let Err(err) = remove_res
+                        && batch_err.is_none()
+                    {
+                        batch_err = Some(err);
+                    }
+
+                    // Release all per-inode stage locks BEFORE running orphan chunk deletion and
+                    // pack/pin state reconciliation for aborted candidates.
+                    drop(surviving);
+
+                    if let Some(guard) = in_flight_guard.take() {
+                        cleanup_aborted_seal_chunks(
+                            &shared.meta,
+                            &shared.local_cache,
                             guard,
                             &cleanup_cids,
-                            |cands| shared.meta.filter_unreferenced_chunks(cands),
+                            post_phase2_now_ns,
                         );
                     }
+                } else if let Some(guard) = in_flight_guard.take() {
+                    drop(guard);
                 }
+            }
 
-                if !committed_inodes.is_empty() {
-                    let mut handles_w = shared.handles.write();
-                    for inode in &committed_inodes {
-                        handles_w.clear_freshly_created(*inode);
-                    }
+            // Drop `candidates` BEFORE `prune_if_idle` so `Arc::strong_count(slot)` returns to 1
+            // for idle slots.
+            drop(candidates);
+
+            if let Some(sm) = shared.local_cache.space_manager() {
+                if freed_dirty_bytes > 0 {
+                    sm.sub_dirty(freed_dirty_bytes);
                 }
-
-                // Remove `active_write_files` rows BEFORE releasing `surviving` guards (preserving
-                // `InodeStageSlot -> local_db` lock order) so a concurrent writer cannot upsert a
-                // fresh working-file row and have it deleted post-unlock.
-                let remove_res = if !remove_active_rows.is_empty() {
-                    shared
-                        .local_cache
-                        .remove_active_write_files_batch(&remove_active_rows)
-                } else {
-                    Ok(())
-                };
-                if let Err(err) = remove_res
-                    && batch_err.is_none()
-                {
-                    batch_err = Some(err);
+                if batch_sealed > 0 {
+                    sm.maybe_notify_evictor();
                 }
+            }
+            for inode in prune_later {
+                shared.staging.prune_if_idle(inode);
+            }
 
-                drop(surviving);
-            } else if let Some(guard) = in_flight_guard.take() {
-                drop(guard);
+            if let Some(err) = batch_err
+                && first_err.is_none()
+            {
+                first_err = Some(err);
             }
         }
 
-        // Drop `candidates` BEFORE `prune_if_idle` so `Arc::strong_count(slot)` returns to 1 for
-        // idle slots.
-        drop(candidates);
-
-        if let Some(sm) = shared.local_cache.space_manager() {
-            if freed_dirty_bytes > 0 {
-                sm.sub_dirty(freed_dirty_bytes);
-            }
-            if batch_sealed > 0 {
-                sm.maybe_notify_evictor();
-            }
+        if !retry_raced || raced_retry_inodes.is_empty() || attempt == FORCE_SEAL_MAX_RETRIES {
+            break;
         }
-        for inode in prune_later {
-            shared.staging.prune_if_idle(inode);
-        }
-
-        if let Some(err) = batch_err
-            && first_err.is_none()
-        {
-            first_err = Some(err);
-        }
+        pending_inodes = raced_retry_inodes;
     }
 
     if let Some(err) = first_err {
@@ -1555,11 +1673,7 @@ fn commit_seal_plan(
                 .collect();
             if let Err(err) = local_cache.write_dirty_chunks_batch(&batch_slices, sync_mode, now_ns)
             {
-                let _ = local_cache.release_guard_and_delete_unreferenced(
-                    in_flight_guard,
-                    &chunk_ids,
-                    |cands| meta.filter_unreferenced_chunks(cands),
-                );
+                cleanup_aborted_seal_chunks(meta, local_cache, in_flight_guard, &chunk_ids, now_ns);
                 return Err(err);
             }
 
@@ -1581,13 +1695,16 @@ fn commit_seal_plan(
 
             match submit_res {
                 Ok(WriteOutcome::SkippedUnlinked) => {
-                    // Clean up any newly written dirty chunks not referenced by live inodes while
-                    // atomically releasing `in_flight_guard`; caller must NOT unlink
-                    // `work/<inode>.dat` while open-unlinked handles remain.
-                    let _ = local_cache.release_guard_and_delete_unreferenced(
+                    // Clean up any newly written dirty chunks not referenced by live inodes and
+                    // reconcile any referenced packed/pinned chunks while releasing
+                    // `in_flight_guard`; caller must NOT unlink `work/<inode>.dat` while
+                    // open-unlinked handles remain.
+                    cleanup_aborted_seal_chunks(
+                        meta,
+                        local_cache,
                         in_flight_guard,
                         &chunk_ids,
-                        |cands| meta.filter_unreferenced_chunks(cands),
+                        now_ns,
                     );
                     Ok(false)
                 }
@@ -1596,10 +1713,12 @@ fn commit_seal_plan(
                     Ok(true)
                 }
                 Err(err) => {
-                    let _ = local_cache.release_guard_and_delete_unreferenced(
+                    cleanup_aborted_seal_chunks(
+                        meta,
+                        local_cache,
                         in_flight_guard,
                         &chunk_ids,
-                        |cands| meta.filter_unreferenced_chunks(cands),
+                        now_ns,
                     );
                     Err(err)
                 }
@@ -1903,7 +2022,6 @@ impl Vfs for LocalVfs {
                 let staged_size = stage.staged_size;
                 let staged_mtime = stage.mtime_ns;
                 let staged_ctime = stage.ctime_ns;
-                guard.bump_seal_gen();
                 guard.sync_overlay();
 
                 // Apply any non-size attribute changes (mode/owner/flags/atime/crtime) in meta.db
@@ -1958,7 +2076,6 @@ impl Vfs for LocalVfs {
             updated.size = stage.staged_size;
             updated.mtime_ns = stage.mtime_ns;
             updated.ctime_ns = stage.ctime_ns;
-            guard.bump_seal_gen();
             guard.sync_overlay();
         } else {
             if inline_size_gt_zero {
@@ -1992,6 +2109,10 @@ impl Vfs for LocalVfs {
         if dir.attr.kind != NodeKind::Directory {
             return Err(VfsError::NotDirectory);
         }
+        // Sample `stage_clear_epoch` BEFORE reading `meta.db` so if any staged inode seals and
+        // clears its overlay mid-scan, we refresh entries without overlays via `self.getattr`
+        // rather than returning stale pre-seal `meta.db` sizes.
+        let epoch_before = self.staging.stage_clear_epoch();
         let mut entries = self.meta.readdirplus_limited(inode, offset, limit)?;
         for item in &mut entries {
             if let Some((staged_size, mtime_ns, ctime_ns)) =
@@ -2000,6 +2121,23 @@ impl Vfs for LocalVfs {
                 item.attr.size = staged_size;
                 item.attr.mtime_ns = mtime_ns;
                 item.attr.ctime_ns = ctime_ns;
+            }
+        }
+        if self.staging.stage_clear_epoch() != epoch_before {
+            for item in &mut entries {
+                if let Some((staged_size, mtime_ns, ctime_ns)) =
+                    self.staging.staged_attr_overlay(item.entry.inode)
+                {
+                    item.attr.size = staged_size;
+                    item.attr.mtime_ns = mtime_ns;
+                    item.attr.ctime_ns = ctime_ns;
+                } else {
+                    match self.getattr(item.entry.inode) {
+                        Ok(fresh_attr) => item.attr = fresh_attr,
+                        Err(VfsError::NotFound) => {}
+                        Err(err) => return Err(err),
+                    }
+                }
             }
         }
         Ok(entries)
@@ -2057,7 +2195,6 @@ impl Vfs for LocalVfs {
                             if is_writable {
                                 stage.seal_after_ns = None;
                             }
-                            guard.bump_seal_gen();
                             guard.sync_overlay();
                             Ok(entry.write_generation)
                         } else {
@@ -2256,7 +2393,6 @@ impl Vfs for LocalVfs {
                 }
                 stage.persist_stage_meta(&self.local_cache)?;
                 stage.seal_after_ns = None;
-                guard.bump_seal_gen();
                 guard.sync_overlay();
                 attr.size = 0;
                 attr.mtime_ns = now_ns;
@@ -2509,9 +2645,6 @@ impl Vfs for LocalVfs {
                 let size = stage.staged_size;
                 let mtime_ns = stage.mtime_ns;
                 let ctime_ns = stage.ctime_ns;
-                // Advance `seal_gen` so any unlocked Phase-2 seal snapshotted with
-                // `was_fsynced = false` cannot commit non-fsynced chunks and unlink work/<inode>.dat.
-                guard.bump_seal_gen();
                 let mark_uncommitted =
                     size > INLINE_MAX_BYTES as u64 && self.handles.read().is_freshly_created(inode);
                 self.meta.submit(WriteOp::SyncStagedAttr {

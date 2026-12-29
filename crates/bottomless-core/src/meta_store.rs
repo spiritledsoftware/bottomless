@@ -1043,6 +1043,44 @@ impl MetaStore {
         })
     }
 
+    /// Query `meta.db`'s `(pack_id IS NOT NULL, pinned_refcount > 0)` for a specific subset of
+    /// `chunk_ids`. Absent IDs are unreferenced in `meta.db`.
+    pub fn chunk_pack_states_for(
+        &self,
+        chunk_ids: &[ChunkId],
+    ) -> Result<HashMap<ChunkId, MetaChunkState>, VfsError> {
+        if chunk_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let conn = self.read_pool.checkout();
+        with_read_tx(&conn, |c| {
+            let mut stmt = c
+                .prepare_cached(
+                    "SELECT pack_id IS NOT NULL, pinned_refcount > 0 FROM chunks WHERE chunk_id = ?1",
+                )
+                .map_err(sqlite_err)?;
+            let mut out = HashMap::with_capacity(chunk_ids.len());
+            for &cid in chunk_ids {
+                if let Some((is_packed, is_pinned)) = stmt
+                    .query_row([cid.as_bytes().as_slice()], |r| {
+                        Ok((r.get::<_, bool>(0)?, r.get::<_, bool>(1)?))
+                    })
+                    .optional()
+                    .map_err(sqlite_err)?
+                {
+                    out.insert(
+                        cid,
+                        MetaChunkState {
+                            is_packed,
+                            is_pinned,
+                        },
+                    );
+                }
+            }
+            Ok(out)
+        })
+    }
+
     pub fn read_symlink(&self, inode: InodeId) -> Result<Vec<u8>, VfsError> {
         if let Some(hit) = self.cache.get_symlink(inode) {
             return Ok(hit.to_vec());

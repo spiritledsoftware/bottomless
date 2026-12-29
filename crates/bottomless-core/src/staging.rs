@@ -79,8 +79,7 @@ pub enum SealPlan {
 /// Phase 1 of batched sealing so Phase 2 (coalesced base-`Chunk` `Hydrate`, `StreamCDC`, and
 /// `Dirty Chunk` writes) executes completely outside per-inode stage locks.
 #[derive(Debug)]
-pub struct SealSnapshot {
-    pub inode: InodeId,
+pub(crate) struct SealSnapshot {
     pub file: Arc<File>,
     pub staged_size: u64,
     pub base_extents: Vec<FileExtent>,
@@ -91,8 +90,10 @@ pub struct SealSnapshot {
     pub ctime_ns: i64,
 }
 
-/// Wait-free seqlock mirroring `(has_stage, staged_size, mtime_ns, ctime_ns)` for a single
-/// [`InodeStageSlot`] so `stat`/`getattr`/`readdirplus` never block on an in-flight seal or write.
+/// Optimistic seqlock mirroring `(has_stage, staged_size, mtime_ns, ctime_ns)` for a single
+/// [`InodeStageSlot`]: non-blocking with respect to the per-inode stage mutex (retries briefly
+/// only while a writer is publishing 4 atomic stores) so `stat`/`getattr`/`readdirplus` never
+/// stall behind an in-flight seal or write.
 ///
 /// Writers are strictly serialized by the enclosing slot's `Mutex<InodeStageState>`.
 #[derive(Debug, Default)]
@@ -127,7 +128,8 @@ impl StageAttrSeqlock {
         self.seq.store(seq.wrapping_add(2), Ordering::Release);
     }
 
-    /// Wait-free consistent snapshot of `(staged_size, mtime_ns, ctime_ns)` if a stage is active.
+    /// Optimistic non-blocking snapshot of `(staged_size, mtime_ns, ctime_ns)` if a stage is
+    /// active; never acquires the per-inode stage mutex.
     #[inline]
     fn read(&self) -> Option<(u64, i64, i64)> {
         loop {
@@ -153,23 +155,26 @@ impl StageAttrSeqlock {
 #[derive(Debug, Default)]
 struct InodeStageState {
     stage: Option<StagedFile>,
-    /// Monotonic generation bumped on every staged-state mutation (write, truncate, setattr,
-    /// fsync, writable open, stage install/removal) so an unlocked Phase-2 seal detects
-    /// concurrent races in Phase 3 and aborts/defers cleanly.
+    /// Monotonic generation bumped on every staged-state mutation (automatically via
+    /// `stage_mut()`, `set_stage()`, `take_stage()`, or `bump_seal_gen()` on writable open) so an
+    /// unlocked Phase-2 seal detects concurrent races in Phase 3 and aborts/defers cleanly.
     seal_gen: u64,
 }
 
-/// Per-inode staging slot pairing a `Mutex`-protected stage state + monotonic `seal_gen` with a
-/// wait-free [`StageAttrSeqlock`] so `(read, write, setattr, fsync, seal)` on the same inode
-/// serialize cleanly while `stat`/`getattr`/`readdirplus` never block on an in-flight seal.
+/// Per-inode staging slot pairing a `Mutex`-protected stage state + monotonic `seal_gen` with an
+/// optimistic [`StageAttrSeqlock`] so `(read, write, setattr, fsync, seal)` on the same inode
+/// serialize cleanly while `stat`/`getattr`/`readdirplus` never block on the stage mutex.
 #[derive(Debug, Default)]
 pub struct InodeStageSlot {
     state: Mutex<InodeStageState>,
     overlay: StageAttrSeqlock,
+    /// Shared monotonic counter owned by [`StagingTable`] incremented (`Release`) just before
+    /// clearing an overlay in `take_stage()` so `readdirplus` can detect mid-scan seal clears.
+    stage_clear_epoch: Arc<AtomicU64>,
 }
 
-/// RAII lock guard for [`InodeStageSlot`] that automatically synchronizes the wait-free seqlock
-/// overlay before releasing the underlying mutex whenever `stage_mut()` was accessed.
+/// RAII lock guard for [`InodeStageSlot`] that automatically advances `seal_gen` on `stage_mut()`
+/// and synchronizes the optimistic seqlock overlay before releasing the underlying mutex.
 pub struct InodeStageGuard<'a> {
     slot: &'a InodeStageSlot,
     guard: MutexGuard<'a, InodeStageState>,
@@ -177,6 +182,14 @@ pub struct InodeStageGuard<'a> {
 }
 
 impl InodeStageSlot {
+    fn new(stage_clear_epoch: Arc<AtomicU64>) -> Self {
+        Self {
+            state: Mutex::new(InodeStageState::default()),
+            overlay: StageAttrSeqlock::default(),
+            stage_clear_epoch,
+        }
+    }
+
     #[inline]
     pub fn lock(&self) -> InodeStageGuard<'_> {
         InodeStageGuard {
@@ -195,9 +208,10 @@ impl InodeStageSlot {
         })
     }
 
-    /// Wait-free read of `(staged_size, mtime_ns, ctime_ns)` without acquiring the slot mutex.
+    /// Optimistic non-blocking read of `(staged_size, mtime_ns, ctime_ns)` without acquiring the
+    /// per-inode stage mutex.
     #[inline]
-    pub fn read_attr_overlay(&self) -> Option<(u64, i64, i64)> {
+    pub(crate) fn read_attr_overlay(&self) -> Option<(u64, i64, i64)> {
         self.overlay.read()
     }
 }
@@ -208,13 +222,20 @@ impl InodeStageGuard<'_> {
         self.guard.stage.as_ref()
     }
 
+    /// Borrow the active [`StagedFile`] mutably, immediately advancing `seal_gen` and marking the
+    /// overlay dirty so even an early `?` error after a partial file/state mutation cannot leave
+    /// `seal_gen` unbumped or the seqlock stale.
     #[inline]
     pub fn stage_mut(&mut self) -> Option<&mut StagedFile> {
-        self.overlay_dirty = true;
+        if self.guard.stage.is_some() {
+            self.guard.seal_gen = self.guard.seal_gen.wrapping_add(1);
+            self.overlay_dirty = true;
+        }
         self.guard.stage.as_mut()
     }
 
-    /// Update only `seal_after_ns` on the active stage without touching the attribute overlay.
+    /// Update only `seal_after_ns` on the active stage without touching `seal_gen` or the
+    /// attribute overlay.
     #[inline]
     pub fn set_seal_after_ns(&mut self, deadline_ns: Option<i64>) -> bool {
         if let Some(stage) = self.guard.stage.as_mut() {
@@ -235,7 +256,7 @@ impl InodeStageGuard<'_> {
         self.guard.seal_gen = self.guard.seal_gen.wrapping_add(1);
     }
 
-    /// Install a [`StagedFile`], advance `seal_gen`, and publish its wait-free attribute overlay.
+    /// Install a [`StagedFile`], advance `seal_gen`, and publish its attribute overlay.
     pub fn set_stage(&mut self, stage: StagedFile) {
         let overlay = Some((stage.staged_size, stage.mtime_ns, stage.ctime_ns));
         self.guard.stage = Some(stage);
@@ -244,18 +265,22 @@ impl InodeStageGuard<'_> {
         self.overlay_dirty = false;
     }
 
-    /// Remove and return the active [`StagedFile`], advance `seal_gen`, and clear the overlay.
+    /// Remove and return the active [`StagedFile`], advance `seal_gen`, increment the table's
+    /// `stage_clear_epoch` (`Release`), and clear the attribute overlay.
     pub fn take_stage(&mut self) -> Option<StagedFile> {
         let taken = self.guard.stage.take();
         if taken.is_some() {
             self.guard.seal_gen = self.guard.seal_gen.wrapping_add(1);
+            // Increment `stage_clear_epoch` BEFORE clearing the overlay so any reader that
+            // observes `overlay == None` (Acquire) is guaranteed to see the incremented epoch.
+            self.slot.stage_clear_epoch.fetch_add(1, Ordering::Release);
             self.slot.overlay.write(None);
             self.overlay_dirty = false;
         }
         taken
     }
 
-    /// Publish the current staged `(staged_size, mtime_ns, ctime_ns)` to the wait-free overlay.
+    /// Publish the current staged `(staged_size, mtime_ns, ctime_ns)` to the seqlock overlay.
     #[inline]
     pub fn sync_overlay(&mut self) {
         let overlay = self
@@ -282,11 +307,12 @@ const STAGING_SHARDS: usize = 64;
 type StageShard = RwLock<HashMap<InodeId, Arc<InodeStageSlot>>>;
 
 /// 64-way sharded table of per-inode staging locks with a lock-free `active_count` fast path
-/// and per-slot wait-free seqlock attribute overlays so `stat`/`ls`/Finder never block on an
+/// and per-slot optimistic seqlock attribute overlays so `stat`/`ls`/Finder never block on an
 /// in-flight seal.
 pub struct StagingTable {
     shards: Box<[StageShard]>,
     active_count: AtomicUsize,
+    stage_clear_epoch: Arc<AtomicU64>,
 }
 
 impl std::fmt::Debug for StagingTable {
@@ -312,12 +338,20 @@ impl StagingTable {
         Self {
             shards,
             active_count: AtomicUsize::new(0),
+            stage_clear_epoch: Arc::new(AtomicU64::new(0)),
         }
     }
 
     #[inline]
     fn shard_index(inode: InodeId) -> usize {
         ((inode.0.wrapping_mul(0x9e37_79b9_7f4a_7c15)) >> 58) as usize
+    }
+
+    /// Monotonic epoch incremented (`Release`) whenever any staged inode's overlay is cleared by
+    /// `take_stage()`, allowing `readdirplus` to detect and refresh entries sealed mid-scan.
+    #[inline]
+    pub(crate) fn stage_clear_epoch(&self) -> u64 {
+        self.stage_clear_epoch.load(Ordering::Acquire)
     }
 
     /// Return the per-inode lock slot for `inode`, creating one if absent.
@@ -330,7 +364,7 @@ impl StagingTable {
         if let Some(existing) = map.get(&inode) {
             return existing.clone();
         }
-        let created = Arc::new(InodeStageSlot::default());
+        let created = Arc::new(InodeStageSlot::new(Arc::clone(&self.stage_clear_epoch)));
         map.insert(inode, created.clone());
         self.active_count.fetch_add(1, Ordering::Release);
         created
@@ -376,8 +410,8 @@ impl StagingTable {
         out
     }
 
-    /// Wait-free attribute overlay `(staged_size, mtime_ns, ctime_ns)` if `inode` is currently
-    /// staged; never acquires the per-inode stage lock.
+    /// Optimistic non-blocking attribute overlay `(staged_size, mtime_ns, ctime_ns)` if `inode`
+    /// is currently staged; never acquires the per-inode stage mutex.
     #[inline]
     pub fn staged_attr_overlay(&self, inode: InodeId) -> Option<(u64, i64, i64)> {
         if self.active_count.load(Ordering::Acquire) == 0 {
@@ -754,9 +788,8 @@ impl StagedFile {
 
     /// Capture an immutable [`SealSnapshot`] so Phase 2 of batched sealing can run completely
     /// outside per-inode stage locks while keeping the working file descriptor open via `Arc`.
-    pub fn snapshot_for_seal(&self) -> SealSnapshot {
+    pub(crate) fn snapshot_for_seal(&self) -> SealSnapshot {
         SealSnapshot {
-            inode: self.inode,
             file: Arc::clone(&self.file),
             staged_size: self.staged_size,
             base_extents: self.base_extents.clone(),
@@ -973,7 +1006,7 @@ where
 
 /// Like [`compute_sealed_extents_with_hydrate`], operating on an unlocked [`SealSnapshot`]
 /// captured in Phase 1 of batched sealing.
-pub fn compute_sealed_extents_from_snapshot<F>(
+pub(crate) fn compute_sealed_extents_from_snapshot<F>(
     snapshot: &SealSnapshot,
     local_cache: &LocalCache,
     keys: &VolumeKeys,
@@ -1989,42 +2022,5 @@ mod tests {
                 apply_insert(&mut ranges, &mut dirty_total, &mut oracle, a, b);
             }
         }
-    }
-
-    #[test]
-    fn stage_attr_seqlock_is_tear_free_under_concurrent_updates() {
-        let seqlock = Arc::new(StageAttrSeqlock::default());
-        let done = Arc::new(AtomicBool::new(false));
-
-        let mut readers = Vec::new();
-        for _ in 0..4 {
-            let sl = Arc::clone(&seqlock);
-            let done_flag = Arc::clone(&done);
-            readers.push(std::thread::spawn(move || {
-                let mut observed = 0usize;
-                while !done_flag.load(Ordering::Acquire) {
-                    if let Some((size, mtime, ctime)) = sl.read() {
-                        assert_eq!(mtime, (size as i64) * 10, "torn mtime for size={size}");
-                        assert_eq!(ctime, (size as i64) * 100, "torn ctime for size={size}");
-                        observed += 1;
-                    }
-                }
-                observed
-            }));
-        }
-
-        for step in 1u64..=50_000 {
-            if step % 17 == 0 {
-                seqlock.write(None);
-            } else {
-                seqlock.write(Some((step, (step as i64) * 10, (step as i64) * 100)));
-            }
-        }
-        seqlock.write(Some((99_999, 999_990, 9_999_900)));
-        done.store(true, Ordering::Release);
-
-        let total_reads: usize = readers.into_iter().map(|h| h.join().unwrap()).sum();
-        assert!(total_reads > 0, "readers must observe seqlock updates");
-        assert_eq!(seqlock.read(), Some((99_999, 999_990, 9_999_900)));
     }
 }
