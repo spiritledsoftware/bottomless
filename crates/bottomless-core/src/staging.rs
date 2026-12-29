@@ -8,10 +8,10 @@ use std::os::unix::fs::FileExt;
 use std::os::unix::io::AsRawFd;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering, fence};
 
 use fastcdc::v2020::Error as FastCdcError;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, MutexGuard, RwLock};
 use serde::{Deserialize, Serialize};
 
 use crate::chunker::{CHUNK_MAX_BYTES, chunk_stream};
@@ -37,7 +37,7 @@ pub struct StagedFile {
     pub inode: InodeId,
     pub work_path: PathBuf,
     pub work_rel_path: String,
-    pub file: File,
+    pub file: Arc<File>,
     /// Current logical file size.
     pub staged_size: u64,
     /// Base extents captured when staging started (untouched bytes `< valid_base_len` read from here).
@@ -75,19 +75,215 @@ pub enum SealPlan {
     },
 }
 
-/// Per-inode state slot protected by an individual `Mutex` so `(read, write, setattr, fsync, seal)`
-/// on the same inode serialize cleanly while unrelated inodes run in parallel.
+/// Immutable snapshot of a [`StagedFile`] captured under the per-inode stage lock during
+/// Phase 1 of batched sealing so Phase 2 (coalesced base-`Chunk` `Hydrate`, `StreamCDC`, and
+/// `Dirty Chunk` writes) executes completely outside per-inode stage locks.
+#[derive(Debug)]
+pub struct SealSnapshot {
+    pub inode: InodeId,
+    pub file: Arc<File>,
+    pub staged_size: u64,
+    pub base_extents: Vec<FileExtent>,
+    pub valid_base_len: u64,
+    pub dirty_ranges: Vec<(u64, u64)>,
+    pub was_fsynced: bool,
+    pub mtime_ns: i64,
+    pub ctime_ns: i64,
+}
+
+/// Wait-free seqlock mirroring `(has_stage, staged_size, mtime_ns, ctime_ns)` for a single
+/// [`InodeStageSlot`] so `stat`/`getattr`/`readdirplus` never block on an in-flight seal or write.
+///
+/// Writers are strictly serialized by the enclosing slot's `Mutex<InodeStageState>`.
+#[derive(Debug, Default)]
+struct StageAttrSeqlock {
+    /// Even when quiescent; odd while a writer is updating payload fields.
+    seq: AtomicU64,
+    has_stage: AtomicBool,
+    staged_size: AtomicU64,
+    mtime_ns: AtomicI64,
+    ctime_ns: AtomicI64,
+}
+
+impl StageAttrSeqlock {
+    /// Publish updated overlay fields. Caller MUST hold the slot's `Mutex`.
+    #[inline]
+    fn write(&self, overlay: Option<(u64, i64, i64)>) {
+        let seq = self.seq.load(Ordering::Relaxed);
+        debug_assert_eq!(seq & 1, 0, "seqlock writer re-entered");
+        self.seq.store(seq.wrapping_add(1), Ordering::Relaxed);
+        fence(Ordering::Release);
+        match overlay {
+            Some((size, mtime_ns, ctime_ns)) => {
+                self.has_stage.store(true, Ordering::Relaxed);
+                self.staged_size.store(size, Ordering::Relaxed);
+                self.mtime_ns.store(mtime_ns, Ordering::Relaxed);
+                self.ctime_ns.store(ctime_ns, Ordering::Relaxed);
+            }
+            None => {
+                self.has_stage.store(false, Ordering::Relaxed);
+            }
+        }
+        self.seq.store(seq.wrapping_add(2), Ordering::Release);
+    }
+
+    /// Wait-free consistent snapshot of `(staged_size, mtime_ns, ctime_ns)` if a stage is active.
+    #[inline]
+    fn read(&self) -> Option<(u64, i64, i64)> {
+        loop {
+            let seq1 = self.seq.load(Ordering::Acquire);
+            if (seq1 & 1) != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let has_stage = self.has_stage.load(Ordering::Relaxed);
+            let staged_size = self.staged_size.load(Ordering::Relaxed);
+            let mtime_ns = self.mtime_ns.load(Ordering::Relaxed);
+            let ctime_ns = self.ctime_ns.load(Ordering::Relaxed);
+            fence(Ordering::Acquire);
+            let seq2 = self.seq.load(Ordering::Relaxed);
+            if seq1 == seq2 {
+                return has_stage.then_some((staged_size, mtime_ns, ctime_ns));
+            }
+            std::hint::spin_loop();
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct InodeStageState {
+    stage: Option<StagedFile>,
+    /// Monotonic generation bumped on every staged-state mutation (write, truncate, setattr,
+    /// fsync, writable open, stage install/removal) so an unlocked Phase-2 seal detects
+    /// concurrent races in Phase 3 and aborts/defers cleanly.
+    seal_gen: u64,
+}
+
+/// Per-inode staging slot pairing a `Mutex`-protected stage state + monotonic `seal_gen` with a
+/// wait-free [`StageAttrSeqlock`] so `(read, write, setattr, fsync, seal)` on the same inode
+/// serialize cleanly while `stat`/`getattr`/`readdirplus` never block on an in-flight seal.
 #[derive(Debug, Default)]
 pub struct InodeStageSlot {
-    pub stage: Option<StagedFile>,
+    state: Mutex<InodeStageState>,
+    overlay: StageAttrSeqlock,
+}
+
+/// RAII lock guard for [`InodeStageSlot`] that automatically synchronizes the wait-free seqlock
+/// overlay before releasing the underlying mutex whenever `stage_mut()` was accessed.
+pub struct InodeStageGuard<'a> {
+    slot: &'a InodeStageSlot,
+    guard: MutexGuard<'a, InodeStageState>,
+    overlay_dirty: bool,
+}
+
+impl InodeStageSlot {
+    #[inline]
+    pub fn lock(&self) -> InodeStageGuard<'_> {
+        InodeStageGuard {
+            slot: self,
+            guard: self.state.lock(),
+            overlay_dirty: false,
+        }
+    }
+
+    #[inline]
+    pub fn try_lock(&self) -> Option<InodeStageGuard<'_>> {
+        self.state.try_lock().map(|guard| InodeStageGuard {
+            slot: self,
+            guard,
+            overlay_dirty: false,
+        })
+    }
+
+    /// Wait-free read of `(staged_size, mtime_ns, ctime_ns)` without acquiring the slot mutex.
+    #[inline]
+    pub fn read_attr_overlay(&self) -> Option<(u64, i64, i64)> {
+        self.overlay.read()
+    }
+}
+
+impl InodeStageGuard<'_> {
+    #[inline]
+    pub fn stage(&self) -> Option<&StagedFile> {
+        self.guard.stage.as_ref()
+    }
+
+    #[inline]
+    pub fn stage_mut(&mut self) -> Option<&mut StagedFile> {
+        self.overlay_dirty = true;
+        self.guard.stage.as_mut()
+    }
+
+    /// Update only `seal_after_ns` on the active stage without touching the attribute overlay.
+    #[inline]
+    pub fn set_seal_after_ns(&mut self, deadline_ns: Option<i64>) -> bool {
+        if let Some(stage) = self.guard.stage.as_mut() {
+            stage.seal_after_ns = deadline_ns;
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    pub fn seal_gen(&self) -> u64 {
+        self.guard.seal_gen
+    }
+
+    #[inline]
+    pub fn bump_seal_gen(&mut self) {
+        self.guard.seal_gen = self.guard.seal_gen.wrapping_add(1);
+    }
+
+    /// Install a [`StagedFile`], advance `seal_gen`, and publish its wait-free attribute overlay.
+    pub fn set_stage(&mut self, stage: StagedFile) {
+        let overlay = Some((stage.staged_size, stage.mtime_ns, stage.ctime_ns));
+        self.guard.stage = Some(stage);
+        self.guard.seal_gen = self.guard.seal_gen.wrapping_add(1);
+        self.slot.overlay.write(overlay);
+        self.overlay_dirty = false;
+    }
+
+    /// Remove and return the active [`StagedFile`], advance `seal_gen`, and clear the overlay.
+    pub fn take_stage(&mut self) -> Option<StagedFile> {
+        let taken = self.guard.stage.take();
+        if taken.is_some() {
+            self.guard.seal_gen = self.guard.seal_gen.wrapping_add(1);
+            self.slot.overlay.write(None);
+            self.overlay_dirty = false;
+        }
+        taken
+    }
+
+    /// Publish the current staged `(staged_size, mtime_ns, ctime_ns)` to the wait-free overlay.
+    #[inline]
+    pub fn sync_overlay(&mut self) {
+        let overlay = self
+            .guard
+            .stage
+            .as_ref()
+            .map(|s| (s.staged_size, s.mtime_ns, s.ctime_ns));
+        self.slot.overlay.write(overlay);
+        self.overlay_dirty = false;
+    }
+}
+
+impl Drop for InodeStageGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        if self.overlay_dirty {
+            self.sync_overlay();
+        }
+    }
 }
 
 const STAGING_SHARDS: usize = 64;
 
-type StageShard = Mutex<HashMap<InodeId, Arc<Mutex<InodeStageSlot>>>>;
+type StageShard = RwLock<HashMap<InodeId, Arc<InodeStageSlot>>>;
 
 /// 64-way sharded table of per-inode staging locks with a lock-free `active_count` fast path
-/// so read/getattr on idle Volumes acquire zero mutexes.
+/// and per-slot wait-free seqlock attribute overlays so `stat`/`ls`/Finder never block on an
+/// in-flight seal.
 pub struct StagingTable {
     shards: Box<[StageShard]>,
     active_count: AtomicUsize,
@@ -110,7 +306,7 @@ impl Default for StagingTable {
 impl StagingTable {
     pub fn new() -> Self {
         let shards = (0..STAGING_SHARDS)
-            .map(|_| Mutex::new(HashMap::new()))
+            .map(|_| RwLock::new(HashMap::new()))
             .collect::<Vec<_>>()
             .into_boxed_slice();
         Self {
@@ -125,12 +321,16 @@ impl StagingTable {
     }
 
     /// Return the per-inode lock slot for `inode`, creating one if absent.
-    pub fn slot(&self, inode: InodeId) -> Arc<Mutex<InodeStageSlot>> {
-        let mut map = self.shards[Self::shard_index(inode)].lock();
+    pub fn slot(&self, inode: InodeId) -> Arc<InodeStageSlot> {
+        let shard = &self.shards[Self::shard_index(inode)];
+        if let Some(existing) = shard.read().get(&inode) {
+            return existing.clone();
+        }
+        let mut map = shard.write();
         if let Some(existing) = map.get(&inode) {
             return existing.clone();
         }
-        let created = Arc::new(Mutex::new(InodeStageSlot::default()));
+        let created = Arc::new(InodeStageSlot::default());
         map.insert(inode, created.clone());
         self.active_count.fetch_add(1, Ordering::Release);
         created
@@ -138,22 +338,22 @@ impl StagingTable {
 
     /// Return the per-inode slot only if one already exists (lock-free fast path when idle).
     #[inline]
-    pub fn get_existing_slot(&self, inode: InodeId) -> Option<Arc<Mutex<InodeStageSlot>>> {
+    pub fn get_existing_slot(&self, inode: InodeId) -> Option<Arc<InodeStageSlot>> {
         if self.active_count.load(Ordering::Acquire) == 0 {
             return None;
         }
         self.shards[Self::shard_index(inode)]
-            .lock()
+            .read()
             .get(&inode)
             .cloned()
     }
 
     /// Remove an inode's slot from the table if it has no active `StagedFile` and no other holders.
     pub fn prune_if_idle(&self, inode: InodeId) {
-        let mut map = self.shards[Self::shard_index(inode)].lock();
+        let mut map = self.shards[Self::shard_index(inode)].write();
         let should_remove = map.get(&inode).is_some_and(|slot| {
             Arc::strong_count(slot) == 1
-                && slot.try_lock().is_some_and(|guard| guard.stage.is_none())
+                && slot.try_lock().is_some_and(|guard| guard.stage().is_none())
         });
         if should_remove {
             map.remove(&inode);
@@ -168,7 +368,7 @@ impl StagingTable {
         }
         let mut out = Vec::new();
         for shard in &self.shards {
-            let map = shard.lock();
+            let map = shard.read();
             if !map.is_empty() {
                 out.extend(map.keys().copied());
             }
@@ -176,15 +376,17 @@ impl StagingTable {
         out
     }
 
-    /// Fast attribute overlay `(staged_size, mtime_ns, ctime_ns)` if `inode` is currently staged.
+    /// Wait-free attribute overlay `(staged_size, mtime_ns, ctime_ns)` if `inode` is currently
+    /// staged; never acquires the per-inode stage lock.
     #[inline]
     pub fn staged_attr_overlay(&self, inode: InodeId) -> Option<(u64, i64, i64)> {
-        let slot = self.get_existing_slot(inode)?;
-        let guard = slot.lock();
-        guard
-            .stage
-            .as_ref()
-            .map(|s| (s.staged_size, s.mtime_ns, s.ctime_ns))
+        if self.active_count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        self.shards[Self::shard_index(inode)]
+            .read()
+            .get(&inode)?
+            .read_attr_overlay()
     }
 
     /// Total dirty bytes currently staged across all active working files (`work/<inode>.dat`).
@@ -194,10 +396,10 @@ impl StagingTable {
         }
         let mut total = 0u64;
         for shard in &self.shards {
-            let slots: Vec<Arc<Mutex<InodeStageSlot>>> = shard.lock().values().cloned().collect();
+            let slots: Vec<Arc<InodeStageSlot>> = shard.read().values().cloned().collect();
             for slot in slots {
                 let guard = slot.lock();
-                if let Some(stage) = guard.stage.as_ref() {
+                if let Some(stage) = guard.stage() {
                     total = total.saturating_add(stage.dirty_bytes_total());
                 }
             }
@@ -276,7 +478,7 @@ impl StagedFile {
             inode,
             work_path,
             work_rel_path,
-            file,
+            file: Arc::new(file),
             staged_size: initial_size,
             base_extents,
             valid_base_len,
@@ -438,7 +640,7 @@ impl StagedFile {
             inode,
             work_path,
             work_rel_path,
-            file,
+            file: Arc::new(file),
             staged_size,
             base_extents,
             valid_base_len,
@@ -538,54 +740,32 @@ impl StagedFile {
         size: usize,
         local_cache: &LocalCache,
     ) -> Result<Vec<u8>, VfsError> {
-        if offset >= self.staged_size || size == 0 {
-            return Ok(Vec::new());
+        read_staged_at(
+            &self.file,
+            self.staged_size,
+            self.valid_base_len,
+            &self.base_extents,
+            &self.dirty_ranges,
+            offset,
+            size,
+            local_cache,
+        )
+    }
+
+    /// Capture an immutable [`SealSnapshot`] so Phase 2 of batched sealing can run completely
+    /// outside per-inode stage locks while keeping the working file descriptor open via `Arc`.
+    pub fn snapshot_for_seal(&self) -> SealSnapshot {
+        SealSnapshot {
+            inode: self.inode,
+            file: Arc::clone(&self.file),
+            staged_size: self.staged_size,
+            base_extents: self.base_extents.clone(),
+            valid_base_len: self.valid_base_len,
+            dirty_ranges: self.dirty_ranges.clone(),
+            was_fsynced: self.was_fsynced,
+            mtime_ns: self.mtime_ns,
+            ctime_ns: self.ctime_ns,
         }
-        let to_read = (self.staged_size - offset).min(size as u64) as usize;
-        let mut out = vec![0u8; to_read];
-
-        let mut pos = offset;
-        let end = offset + to_read as u64;
-        while pos < end {
-            let out_idx = (pos - offset) as usize;
-            let remaining = (end - pos) as usize;
-
-            if let Some((_, d_end)) = find_dirty_containing(&self.dirty_ranges, pos) {
-                let take = (d_end - pos).min(remaining as u64) as usize;
-                self.file
-                    .read_exact_at(&mut out[out_idx..out_idx + take], pos)
-                    .map_err(|e| VfsError::Io(format!("pread work file failed: {e}")))?;
-                pos += take as u64;
-                continue;
-            }
-
-            // Compute upper bound before next dirty range or end of read.
-            let next_dirty_start = next_dirty_after(&self.dirty_ranges, pos).unwrap_or(end);
-            let seg_end = end.min(next_dirty_start);
-
-            if pos < self.valid_base_len {
-                let base_limit = seg_end.min(self.valid_base_len);
-                if let Some(ext) = find_extent_containing(&self.base_extents, pos) {
-                    let ext_take = (ext.end().min(base_limit) - pos) as usize;
-                    if let Some(chunk_id) = ext.chunk_id {
-                        let chunk_off = ext.chunk_offset as u64 + (pos - ext.logical_offset);
-                        local_cache.read_chunk_exact(
-                            &chunk_id,
-                            chunk_off,
-                            &mut out[out_idx..out_idx + ext_take],
-                        )?;
-                    }
-                    // Sparse hole in base_extents: `out` is already zero-initialized.
-                    pos += ext_take as u64;
-                    continue;
-                }
-            }
-
-            // Unmaterialized sparse hole: `out` is already zero-initialized.
-            pos = seg_end;
-        }
-
-        Ok(out)
     }
 
     /// Exact number of dirty bytes currently tracked in `dirty_ranges` (O(1)).
@@ -698,6 +878,74 @@ pub fn compute_sealed_extents(
     compute_sealed_extents_with_hydrate(stage, local_cache, keys, &|_| Ok(()))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn read_staged_at(
+    file: &File,
+    staged_size: u64,
+    valid_base_len: u64,
+    base_extents: &[FileExtent],
+    dirty_ranges: &[(u64, u64)],
+    offset: u64,
+    size: usize,
+    local_cache: &LocalCache,
+) -> Result<Vec<u8>, VfsError> {
+    if offset >= staged_size || size == 0 {
+        return Ok(Vec::new());
+    }
+    let to_read = (staged_size - offset).min(size as u64) as usize;
+    let mut out = vec![0u8; to_read];
+
+    let mut pos = offset;
+    let end = offset + to_read as u64;
+    while pos < end {
+        let out_idx = (pos - offset) as usize;
+        let remaining = (end - pos) as usize;
+
+        if let Some((_, d_end)) = find_dirty_containing(dirty_ranges, pos) {
+            let take = (d_end - pos).min(remaining as u64) as usize;
+            file.read_exact_at(&mut out[out_idx..out_idx + take], pos)
+                .map_err(|e| VfsError::Io(format!("pread work file failed: {e}")))?;
+            pos += take as u64;
+            continue;
+        }
+
+        // Compute upper bound before next dirty range or end of read.
+        let next_dirty_start = next_dirty_after(dirty_ranges, pos).unwrap_or(end);
+        let seg_end = end.min(next_dirty_start);
+
+        if pos < valid_base_len {
+            let base_limit = seg_end.min(valid_base_len);
+            if let Some(ext) = find_extent_containing(base_extents, pos) {
+                let ext_take = (ext.end().min(base_limit) - pos) as usize;
+                if let Some(chunk_id) = ext.chunk_id {
+                    let chunk_off = ext.chunk_offset as u64 + (pos - ext.logical_offset);
+                    local_cache.read_chunk_exact(
+                        &chunk_id,
+                        chunk_off,
+                        &mut out[out_idx..out_idx + ext_take],
+                    )?;
+                }
+                // Sparse hole in base_extents: `out` is already zero-initialized.
+                pos += ext_take as u64;
+                continue;
+            }
+        }
+
+        // Unmaterialized sparse hole: `out` is already zero-initialized.
+        pos = seg_end;
+    }
+
+    Ok(out)
+}
+
+struct SealInput<'a> {
+    file: &'a File,
+    staged_size: u64,
+    base_extents: &'a [FileExtent],
+    valid_base_len: u64,
+    dirty_ranges: &'a [(u64, u64)],
+}
+
 /// Like [`compute_sealed_extents`], but invokes `ensure_chunks(&chunk_ids)` to hydrate missing
 /// base `Chunk`s. Pre-collects all evicted base `Chunk`s overlapping `rechunk_ranges` (plus
 /// FastCDC's contiguous non-hole `CHUNK_MAX_BYTES` lookahead window) into a single batched call
@@ -713,18 +961,58 @@ pub fn compute_sealed_extents_with_hydrate<F>(
 where
     F: Fn(&[ChunkId]) -> Result<(), VfsError>,
 {
+    let input = SealInput {
+        file: &stage.file,
+        staged_size: stage.staged_size,
+        base_extents: &stage.base_extents,
+        valid_base_len: stage.valid_base_len,
+        dirty_ranges: &stage.dirty_ranges,
+    };
+    compute_sealed_extents_from_input(input, local_cache, keys, ensure_chunks)
+}
+
+/// Like [`compute_sealed_extents_with_hydrate`], operating on an unlocked [`SealSnapshot`]
+/// captured in Phase 1 of batched sealing.
+pub fn compute_sealed_extents_from_snapshot<F>(
+    snapshot: &SealSnapshot,
+    local_cache: &LocalCache,
+    keys: &VolumeKeys,
+    ensure_chunks: &F,
+) -> Result<SealPlan, VfsError>
+where
+    F: Fn(&[ChunkId]) -> Result<(), VfsError>,
+{
+    let input = SealInput {
+        file: &snapshot.file,
+        staged_size: snapshot.staged_size,
+        base_extents: &snapshot.base_extents,
+        valid_base_len: snapshot.valid_base_len,
+        dirty_ranges: &snapshot.dirty_ranges,
+    };
+    compute_sealed_extents_from_input(input, local_cache, keys, ensure_chunks)
+}
+
+fn compute_sealed_extents_from_input<F>(
+    stage: SealInput<'_>,
+    local_cache: &LocalCache,
+    keys: &VolumeKeys,
+    ensure_chunks: &F,
+) -> Result<SealPlan, VfsError>
+where
+    F: Fn(&[ChunkId]) -> Result<(), VfsError>,
+{
     if stage.staged_size <= INLINE_MAX_BYTES as u64 {
         let clip_len = stage.valid_base_len.min(stage.staged_size);
         let mut guarded = HashSet::new();
         let mut read_guards: Vec<ChunkReadGuard<'_>> = Vec::new();
         let mut missing: Vec<ChunkId> = Vec::new();
-        for ext in &stage.base_extents {
+        for ext in stage.base_extents {
             if ext.logical_offset >= clip_len {
                 break;
             }
             let overlap_end = ext.end().min(clip_len);
             // Skip if this base extent slice is completely overwritten by `dirty_ranges`.
-            if uncovered_dirty_bytes(&stage.dirty_ranges, ext.logical_offset, overlap_end) == 0 {
+            if uncovered_dirty_bytes(stage.dirty_ranges, ext.logical_offset, overlap_end) == 0 {
                 continue;
             }
             if let Some(cid) = ext.chunk_id
@@ -745,7 +1033,16 @@ where
                 }
             }
         }
-        let data = stage.read_at(0, stage.staged_size as usize, local_cache)?;
+        let data = read_staged_at(
+            stage.file,
+            stage.staged_size,
+            stage.valid_base_len,
+            stage.base_extents,
+            stage.dirty_ranges,
+            0,
+            stage.staged_size as usize,
+            local_cache,
+        )?;
         drop(read_guards);
         return Ok(SealPlan::Inline(data));
     }
@@ -757,7 +1054,7 @@ where
     // (in which case it must be re-hashed as a smaller tail chunk).
     let mut clipped_base: Vec<FileExtent> = Vec::new();
     let mut truncated_tail_start: Option<u64> = None;
-    for ext in &stage.base_extents {
+    for ext in stage.base_extents {
         if ext.logical_offset >= clip_len {
             break;
         }
@@ -781,7 +1078,7 @@ where
     // Separate `dirty_ranges` (ONLY bytes actually written into `work/<inode>.dat`) from
     // `rechunk_ranges` (ranges that must be re-chunked on seal, including any mid-chunk
     // truncated tail whose unwritten bytes MUST still be read from `base_extents`).
-    let mut dirty_ranges = stage.dirty_ranges.clone();
+    let mut dirty_ranges = stage.dirty_ranges.to_vec();
     clip_dirty_ranges(&mut dirty_ranges, staged_size);
 
     let mut rechunk_ranges = dirty_ranges.clone();
@@ -1027,7 +1324,7 @@ where
                 //    (resynchronization!) and is not inside another rechunk range.
                 let window_start = cursor;
                 let reader = StagedWindowReader {
-                    file: &stage.file,
+                    file: stage.file,
                     local_cache,
                     base_extents: &clipped_base,
                     dirty_ranges: &dirty_ranges,
@@ -1692,5 +1989,42 @@ mod tests {
                 apply_insert(&mut ranges, &mut dirty_total, &mut oracle, a, b);
             }
         }
+    }
+
+    #[test]
+    fn stage_attr_seqlock_is_tear_free_under_concurrent_updates() {
+        let seqlock = Arc::new(StageAttrSeqlock::default());
+        let done = Arc::new(AtomicBool::new(false));
+
+        let mut readers = Vec::new();
+        for _ in 0..4 {
+            let sl = Arc::clone(&seqlock);
+            let done_flag = Arc::clone(&done);
+            readers.push(std::thread::spawn(move || {
+                let mut observed = 0usize;
+                while !done_flag.load(Ordering::Acquire) {
+                    if let Some((size, mtime, ctime)) = sl.read() {
+                        assert_eq!(mtime, (size as i64) * 10, "torn mtime for size={size}");
+                        assert_eq!(ctime, (size as i64) * 100, "torn ctime for size={size}");
+                        observed += 1;
+                    }
+                }
+                observed
+            }));
+        }
+
+        for step in 1u64..=50_000 {
+            if step % 17 == 0 {
+                seqlock.write(None);
+            } else {
+                seqlock.write(Some((step, (step as i64) * 10, (step as i64) * 100)));
+            }
+        }
+        seqlock.write(Some((99_999, 999_990, 9_999_900)));
+        done.store(true, Ordering::Release);
+
+        let total_reads: usize = readers.into_iter().map(|h| h.join().unwrap()).sum();
+        assert!(total_reads > 0, "readers must observe seqlock updates");
+        assert_eq!(seqlock.read(), Some((99_999, 999_990, 9_999_900)));
     }
 }

@@ -1083,3 +1083,516 @@ fn seal_fastcdc_non_resync_overshoot_hydrates_via_single_chunk_fallback() {
     assert_eq!(reconstructed, expected);
     stage.remove_work_file();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stalled_seal_hydrate_does_not_block_concurrent_stat_read_or_write() {
+    use std::sync::{Condvar, Mutex};
+    use std::time::Instant;
+
+    let env = setup_runtime_env(
+        40_000 * SEC_NS,
+        BackendProfile::S3,
+        default_space_config(64 * 1024 * 1024),
+    );
+    env.vfs
+        .attach_remote_runtime(tokio::runtime::Handle::current());
+    let owner = PrincipalId { uid: 501, gid: 20 };
+
+    // 1. Create, seal, pack, and evict `sealing.bin` so a partial edit requires remote base-Chunk
+    //    Hydrate during sealing.
+    let mut expected_sealing = deterministic_bytes(0x5EA1, 300 * 1024);
+    let sealing_inode = write_and_seal(&env.vfs, b"sealing.bin", &expected_sealing);
+    assert_eq!(env.packer.flush().await.unwrap().packs_uploaded, 1);
+    assert!(
+        env.vfs
+            .evictor()
+            .unwrap()
+            .evict_inode(sealing_inode)
+            .unwrap()
+            .chunks_evicted
+            >= 1
+    );
+
+    // Stage a partial edit on `sealing.bin`, close writable handle, and advance past debounce.
+    env.clock.advance_ns(SEC_NS);
+    let patch = deterministic_bytes(0x5EA2, 4096);
+    let open_w = env
+        .vfs
+        .open(sealing_inode, OpenFlags::READ.union(OpenFlags::WRITE))
+        .unwrap();
+    env.vfs.write(open_w.fh, 0, &patch).unwrap();
+    expected_sealing[..patch.len()].copy_from_slice(&patch);
+    env.vfs.release(open_w.fh).unwrap();
+    let expected_sealing_attr = env.vfs.getattr(sealing_inode).unwrap();
+    assert_eq!(expected_sealing_attr.size, expected_sealing.len() as u64);
+
+    // Keep a read-only handle open on `sealing.bin` for concurrent dirty-range reads while stalled.
+    let sealing_ro = env.vfs.open(sealing_inode, OpenFlags::READ).unwrap();
+
+    // 2. Create an unrelated staged file with an open writable handle.
+    let unrelated_init = deterministic_bytes(0xABCD, 64 * 1024);
+    let (unrelated_attr, unrelated_open) = env
+        .vfs
+        .create(
+            ROOT_INODE,
+            b"unrelated.bin",
+            0o644,
+            OpenFlags::READ.union(OpenFlags::WRITE),
+            owner,
+        )
+        .unwrap();
+    env.vfs
+        .write(unrelated_open.fh, 0, &unrelated_init)
+        .unwrap();
+    let unrelated_inode = unrelated_attr.inode;
+
+    // 3. Install a remote Range-GET barrier gate that stalls Phase 2 of `seal_inodes_batched`.
+    //    Using `seal_closed_staged_now()` without advancing `clock` past `DEFAULT_SEAL_DEBOUNCE_NS`
+    //    prevents the background `bottomless-sealer` thread from racing with the test gate.
+    let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+    let gate_hook = Arc::clone(&gate);
+    env.remote.set_get_range_fault(Some(Arc::new(move |_, _| {
+        let (lock, cvar) = &*gate_hook;
+        let mut state = lock.lock().unwrap();
+        state.0 = true;
+        cvar.notify_all();
+        let wait_res = cvar
+            .wait_timeout_while(state, Duration::from_secs(15), |s| !s.1)
+            .unwrap();
+        assert!(
+            wait_res.0.1,
+            "stalled seal hydrate gate timed out without being released"
+        );
+        None
+    })));
+
+    let vfs_sealer = env.vfs.clone();
+    let sealer_thread = std::thread::spawn(move || vfs_sealer.seal_closed_staged_now());
+
+    // Wait until Phase 2 has entered remote base-Chunk Hydrate and stalled on the gate.
+    {
+        let (lock, cvar) = &*gate;
+        let state = lock.lock().unwrap();
+        let (state, _) = cvar
+            .wait_timeout_while(state, Duration::from_secs(10), |s| !s.0)
+            .unwrap();
+        assert!(state.0, "sealer never reached remote base-Chunk Hydrate");
+    }
+
+    // 4. While remote Hydrate is stalled, verify `stat`/`getattr`, `readdirplus`, `read` on the
+    //    sealing inode's dirty prefix, and `stat`/`read`/`write` on the unrelated inode ALL
+    //    complete immediately without blocking!
+    let start = Instant::now();
+
+    let stat_sealing = env.vfs.getattr(sealing_inode).unwrap();
+    assert_eq!(stat_sealing.size, expected_sealing_attr.size);
+    assert_eq!(stat_sealing.mtime_ns, expected_sealing_attr.mtime_ns);
+    assert_eq!(stat_sealing.ctime_ns, expected_sealing_attr.ctime_ns);
+
+    let dir_entries = env.vfs.readdirplus(ROOT_INODE, 0).unwrap();
+    let sealing_dir_entry = dir_entries
+        .iter()
+        .find(|e| e.entry.inode == sealing_inode)
+        .expect("sealing.bin in readdirplus");
+    assert_eq!(sealing_dir_entry.attr.size, expected_sealing_attr.size);
+
+    let dirty_read = env.vfs.read(sealing_ro.fh, 0, patch.len() as u32).unwrap();
+    assert_eq!(dirty_read, patch);
+
+    let unrelated_extra = deterministic_bytes(0xDCBA, 16 * 1024);
+    env.vfs
+        .write(
+            unrelated_open.fh,
+            unrelated_init.len() as u64,
+            &unrelated_extra,
+        )
+        .unwrap();
+    let stat_unrelated = env.vfs.getattr(unrelated_inode).unwrap();
+    assert_eq!(
+        stat_unrelated.size,
+        (unrelated_init.len() + unrelated_extra.len()) as u64
+    );
+    let read_unrelated = env
+        .vfs
+        .read(
+            unrelated_open.fh,
+            unrelated_init.len() as u64,
+            unrelated_extra.len() as u32,
+        )
+        .unwrap();
+    assert_eq!(read_unrelated, unrelated_extra);
+
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "stat/read/write stalled behind remote Hydrate: {:?}",
+        start.elapsed()
+    );
+
+    // 5. Release the Hydrate barrier and verify `sealing.bin` finishes sealing intact.
+    {
+        let (lock, cvar) = &*gate;
+        lock.lock().unwrap().1 = true;
+        cvar.notify_all();
+    }
+    assert_eq!(sealer_thread.join().unwrap().unwrap(), 1);
+    env.remote.set_get_range_fault(None);
+
+    let work_file = env.vfs.local_cache().work_file_path(sealing_inode);
+    assert!(
+        !work_file.exists(),
+        "sealing.bin work file must be unlinked after seal"
+    );
+
+    let mut got = Vec::with_capacity(expected_sealing.len());
+    let mut off = 0u64;
+    while (off as usize) < expected_sealing.len() {
+        let slice = env
+            .vfs
+            .read_async(sealing_ro.fh, off, 256 * 1024)
+            .await
+            .unwrap();
+        assert!(!slice.is_empty());
+        off += slice.len() as u64;
+        got.extend_from_slice(&slice);
+    }
+    assert_eq!(got, expected_sealing);
+
+    env.vfs.release(sealing_ro.fh).unwrap();
+    env.vfs.release(unrelated_open.fh).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_write_and_open_during_phase2_abort_raced_inodes_and_stress_deadlock_free() {
+    use std::collections::HashMap;
+    use std::sync::{Condvar, Mutex};
+
+    let env = setup_runtime_env(
+        45_000 * SEC_NS,
+        BackendProfile::S3,
+        default_space_config(64 * 1024 * 1024),
+    );
+    env.vfs
+        .attach_remote_runtime(tokio::runtime::Handle::current());
+    let owner = PrincipalId { uid: 501, gid: 20 };
+
+    // ── Part A: Deterministic Phase-2 race with concurrent write & open(O_WRONLY) ──
+    let mut expected_raced_write = deterministic_bytes(0x7001, 300 * 1024);
+    let mut expected_raced_open = deterministic_bytes(0x7002, 300 * 1024);
+    let raced_write_inode = write_and_seal(&env.vfs, b"raced_write.bin", &expected_raced_write);
+    let raced_open_inode = write_and_seal(&env.vfs, b"raced_open.bin", &expected_raced_open);
+
+    assert_eq!(env.packer.flush().await.unwrap().packs_uploaded, 1);
+    let evictor = env.vfs.evictor().unwrap();
+    assert!(
+        evictor
+            .evict_inode(raced_write_inode)
+            .unwrap()
+            .chunks_evicted
+            >= 1
+    );
+    assert!(
+        evictor
+            .evict_inode(raced_open_inode)
+            .unwrap()
+            .chunks_evicted
+            >= 1
+    );
+
+    // Stage partial v1 edits on both evicted files and two fresh unrelated files (4 total so
+    // parallel Phase-2 workers and multi-inode ascending Phase-3 re-lock both exercise).
+    let patch_v1 = deterministic_bytes(0x7101, 4096);
+    {
+        let o = env
+            .vfs
+            .open(raced_write_inode, OpenFlags::READ.union(OpenFlags::WRITE))
+            .unwrap();
+        env.vfs.write(o.fh, 0, &patch_v1).unwrap();
+        expected_raced_write[..patch_v1.len()].copy_from_slice(&patch_v1);
+        env.vfs.release(o.fh).unwrap();
+    }
+    {
+        let o = env
+            .vfs
+            .open(raced_open_inode, OpenFlags::READ.union(OpenFlags::WRITE))
+            .unwrap();
+        env.vfs.write(o.fh, 0, &patch_v1).unwrap();
+        expected_raced_open[..patch_v1.len()].copy_from_slice(&patch_v1);
+        env.vfs.release(o.fh).unwrap();
+    }
+
+    let clean_a_data = deterministic_bytes(0x7201, 64 * 1024);
+    let (clean_a_attr, clean_a_open) = env
+        .vfs
+        .create(
+            ROOT_INODE,
+            b"clean_a.bin",
+            0o644,
+            OpenFlags::READ.union(OpenFlags::WRITE),
+            owner,
+        )
+        .unwrap();
+    env.vfs.write(clean_a_open.fh, 0, &clean_a_data).unwrap();
+    env.vfs.release(clean_a_open.fh).unwrap();
+
+    let clean_b_data = deterministic_bytes(0x7202, 64 * 1024);
+    let (clean_b_attr, clean_b_open) = env
+        .vfs
+        .create(
+            ROOT_INODE,
+            b"clean_b.bin",
+            0o644,
+            OpenFlags::READ.union(OpenFlags::WRITE),
+            owner,
+        )
+        .unwrap();
+    env.vfs.write(clean_b_open.fh, 0, &clean_b_data).unwrap();
+    env.vfs.release(clean_b_open.fh).unwrap();
+
+    // Install gate before calling `seal_closed_staged_now()` (without advancing `clock` past
+    // debounce so the background `bottomless-sealer` thread cannot race with this deterministic
+    // Phase-2 stall).
+    let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+    let gate_hook = Arc::clone(&gate);
+    env.remote.set_get_range_fault(Some(Arc::new(move |_, _| {
+        let (lock, cvar) = &*gate_hook;
+        let mut state = lock.lock().unwrap();
+        state.0 = true;
+        cvar.notify_all();
+        let wait_res = cvar
+            .wait_timeout_while(state, Duration::from_secs(15), |s| !s.1)
+            .unwrap();
+        assert!(wait_res.0.1, "Phase-2 race gate timed out");
+        None
+    })));
+
+    let vfs_sealer = env.vfs.clone();
+    let sealer_thread = std::thread::spawn(move || vfs_sealer.seal_closed_staged_now());
+
+    // Wait until Phase 2 is stalled in remote Hydrate.
+    {
+        let (lock, cvar) = &*gate;
+        let state = lock.lock().unwrap();
+        let (state, _) = cvar
+            .wait_timeout_while(state, Duration::from_secs(10), |s| !s.0)
+            .unwrap();
+        assert!(state.0, "sealer never reached remote Hydrate");
+    }
+
+    // Race 1: open -> write v2 -> CLOSE on `raced_write.bin` while Phase 2 is stalled.
+    // Closing before Phase 3 ensures `has_writable_handles == false` at Phase 3, proving that
+    // `seal_gen` mismatch alone aborts the stale seal without dropping `patch_v2`!
+    let patch_v2 = deterministic_bytes(0x7301, 8192);
+    {
+        let o = env
+            .vfs
+            .open(raced_write_inode, OpenFlags::READ.union(OpenFlags::WRITE))
+            .unwrap();
+        env.vfs.write(o.fh, 1024, &patch_v2).unwrap();
+        expected_raced_write[1024..1024 + patch_v2.len()].copy_from_slice(&patch_v2);
+        env.vfs.release(o.fh).unwrap();
+    }
+
+    // Race 2: open(O_WRONLY) on `raced_open.bin` while Phase 2 is stalled.
+    let raced_open_w = env.vfs.open(raced_open_inode, OpenFlags::WRITE).unwrap();
+
+    // Release the gate and wait for `seal_due_inodes` to finish Phase 2 + Phase 3.
+    {
+        let (lock, cvar) = &*gate;
+        lock.lock().unwrap().1 = true;
+        cvar.notify_all();
+    }
+    let sealed_count = sealer_thread.join().unwrap().unwrap();
+    env.remote.set_get_range_fault(None);
+
+    // Exactly the two unrelated files must have sealed; both raced files must have been deferred.
+    assert_eq!(
+        sealed_count, 2,
+        "only clean_a and clean_b should have sealed"
+    );
+    assert!(
+        !env.vfs
+            .local_cache()
+            .work_file_path(clean_a_attr.inode)
+            .exists()
+    );
+    assert!(
+        !env.vfs
+            .local_cache()
+            .work_file_path(clean_b_attr.inode)
+            .exists()
+    );
+    assert!(
+        env.vfs
+            .local_cache()
+            .work_file_path(raced_write_inode)
+            .exists(),
+        "raced_write.bin must remain staged after seal_gen mismatch"
+    );
+    assert!(
+        env.vfs
+            .local_cache()
+            .work_file_path(raced_open_inode)
+            .exists(),
+        "raced_open.bin must remain staged after concurrent open(O_WRONLY)"
+    );
+
+    // Write v2 through the raced O_WRONLY handle, close, advance debounce, and seal both cleanly.
+    let open_patch_v2 = deterministic_bytes(0x7302, 8192);
+    env.vfs
+        .write(raced_open_w.fh, 2048, &open_patch_v2)
+        .unwrap();
+    expected_raced_open[2048..2048 + open_patch_v2.len()].copy_from_slice(&open_patch_v2);
+    env.vfs.release(raced_open_w.fh).unwrap();
+
+    assert_eq!(env.vfs.seal_closed_staged_now().unwrap(), 2);
+
+    // Verify all 4 files read back byte-for-byte with zero lost or corrupted bytes.
+    for (inode, expected) in [
+        (raced_write_inode, expected_raced_write),
+        (raced_open_inode, expected_raced_open),
+        (clean_a_attr.inode, clean_a_data),
+        (clean_b_attr.inode, clean_b_data),
+    ] {
+        let open_r = env.vfs.open(inode, OpenFlags::READ).unwrap();
+        let mut got = Vec::with_capacity(expected.len());
+        let mut off = 0u64;
+        while (off as usize) < expected.len() {
+            let chunk = env
+                .vfs
+                .read_async(open_r.fh, off, 256 * 1024)
+                .await
+                .unwrap();
+            assert!(!chunk.is_empty());
+            off += chunk.len() as u64;
+            got.extend_from_slice(&chunk);
+        }
+        env.vfs.release(open_r.fh).unwrap();
+        assert_eq!(got, expected, "content mismatch for inode {inode:?}");
+    }
+
+    // ── Part B: Multi-threaded stress across 6 inodes (zero deadlocks, zero lost writes) ──
+    let mut stress_inodes = Vec::new();
+    let mut expected_final: HashMap<InodeId, Vec<u8>> = HashMap::new();
+    for idx in 0..6u64 {
+        let name = format!("stress_{idx}.bin");
+        let init = deterministic_bytes(0x8000 + idx, 32 * 1024);
+        let (attr, open) = env
+            .vfs
+            .create(
+                ROOT_INODE,
+                name.as_bytes(),
+                0o644,
+                OpenFlags::READ.union(OpenFlags::WRITE),
+                owner,
+            )
+            .unwrap();
+        env.vfs.write(open.fh, 0, &init).unwrap();
+        env.vfs.release(open.fh).unwrap();
+        stress_inodes.push(attr.inode);
+        expected_final.insert(attr.inode, init);
+    }
+
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut threads = Vec::new();
+
+    // Two concurrent sealer threads hammering `seal_all_now` and `seal_due_inodes`.
+    for mode in 0..2 {
+        let vfs = env.vfs.clone();
+        let clock = env.clock.clone();
+        let stop_flag = Arc::clone(&stop);
+        threads.push(std::thread::spawn(move || {
+            while !stop_flag.load(std::sync::atomic::Ordering::Acquire) {
+                if mode == 0 {
+                    let _ = vfs.seal_all_now().unwrap();
+                } else {
+                    clock.advance_ns(DEFAULT_SEAL_DEBOUNCE_NS + 1);
+                    let _ = vfs.seal_due_inodes().unwrap();
+                }
+            }
+        }));
+    }
+
+    // Two reader/stat threads hammering `getattr`, `readdirplus`, and `read` in reverse inode order.
+    for _ in 0..2 {
+        let vfs = env.vfs.clone();
+        let inodes: Vec<InodeId> = stress_inodes.iter().copied().rev().collect();
+        let stop_flag = Arc::clone(&stop);
+        threads.push(std::thread::spawn(move || {
+            while !stop_flag.load(std::sync::atomic::Ordering::Acquire) {
+                let _ = vfs.readdirplus(ROOT_INODE, 0).unwrap();
+                for &inode in &inodes {
+                    let attr = vfs.getattr(inode).unwrap();
+                    assert!(attr.size >= 4096);
+                    let ro = vfs.open(inode, OpenFlags::READ).unwrap();
+                    let _ = vfs.read(ro.fh, 0, 4096).unwrap();
+                    vfs.release(ro.fh).unwrap();
+                }
+            }
+        }));
+    }
+
+    // One dedicated writer per inode executing writes, fsyncs, and truncates/extensions concurrently
+    // with sealing so each inode's exact final byte state is deterministically verified.
+    let writer_handles: Vec<_> = stress_inodes
+        .iter()
+        .enumerate()
+        .map(|(idx, &inode)| {
+            let vfs = env.vfs.clone();
+            let mut truth = expected_final.remove(&inode).unwrap();
+            std::thread::spawn(move || {
+                for iter in 0..40u64 {
+                    let o = vfs
+                        .open(inode, OpenFlags::READ.union(OpenFlags::WRITE))
+                        .unwrap();
+                    let off = ((iter * 1319 + (idx as u64) * 521) % 24_576) as usize;
+                    let payload = deterministic_bytes(0x9000 + (idx as u64) * 1000 + iter, 4096);
+                    vfs.write(o.fh, off as u64, &payload).unwrap();
+                    let end = off + payload.len();
+                    if end > truth.len() {
+                        truth.resize(end, 0);
+                    }
+                    truth[off..end].copy_from_slice(&payload);
+                    if iter % 5 == 0 {
+                        vfs.fsync(o.fh, true).unwrap();
+                    }
+                    if iter % 11 == 10 {
+                        let new_len = 28 * 1024 + ((iter as usize) * 64);
+                        vfs.setattr(
+                            inode,
+                            SetAttr {
+                                size: Some(new_len as u64),
+                                ..Default::default()
+                            },
+                        )
+                        .unwrap();
+                        truth.resize(new_len, 0);
+                    }
+                    vfs.release(o.fh).unwrap();
+                }
+                (inode, truth)
+            })
+        })
+        .collect();
+
+    let mut verified_truths = Vec::new();
+    for wh in writer_handles {
+        verified_truths.push(wh.join().unwrap());
+    }
+    stop.store(true, std::sync::atomic::Ordering::Release);
+    for th in threads {
+        th.join().unwrap();
+    }
+
+    env.vfs.seal_all_now().unwrap();
+    for (inode, expected) in verified_truths {
+        let attr = env.vfs.getattr(inode).unwrap();
+        assert_eq!(attr.size, expected.len() as u64);
+        let ro = env.vfs.open(inode, OpenFlags::READ).unwrap();
+        let got = env.vfs.read(ro.fh, 0, expected.len() as u32).unwrap();
+        env.vfs.release(ro.fh).unwrap();
+        assert_eq!(
+            got, expected,
+            "lost/corrupted bytes on stress inode {inode:?}"
+        );
+    }
+}
