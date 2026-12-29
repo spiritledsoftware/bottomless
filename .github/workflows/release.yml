@@ -35,14 +35,12 @@ on:
         required: true
         type: string
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - ".github/workflows/release.yml"
-      - ".github/workflows/homebrew.yml"
-      - ".github/workflows/release-please.yml"
       - ".github/actions/install-musl-tools/action.yml"
       - "scripts/homebrew-formula.sh"
       - "install.sh"
-      - "release-please-config.json"
 
 permissions:
   contents: read
@@ -61,10 +59,13 @@ jobs:
     if: >-
       ${{
         github.event_name != 'pull_request'
-        || !(
-          github.event.pull_request.head.repo.full_name == github.repository
-          && (startsWith(github.head_ref, 'release-please--') || startsWith(github.head_ref, 'dependabot/'))
-          && github.event.pull_request.user.type == 'Bot'
+        || (
+          github.event.pull_request.draft != true
+          && !(
+            github.event.pull_request.head.repo.full_name == github.repository
+            && (startsWith(github.head_ref, 'release-please--') || startsWith(github.head_ref, 'dependabot/'))
+            && github.event.pull_request.user.type == 'Bot'
+          )
         )
       }}
     runs-on: ubuntu-24.04
@@ -78,6 +79,7 @@ jobs:
         with:
           # The tag's commit; a pull request's own (inputs.tag is empty).
           ref: ${{ inputs.tag }}
+          persist-credentials: false
           sparse-checkout: |
             Cargo.toml
             Cargo.lock
@@ -171,6 +173,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.tag }}
+          persist-credentials: false
       - uses: ./.github/actions/install-musl-tools
         with:
           target: ${{ matrix.target }}
@@ -195,10 +198,11 @@ jobs:
             fi
           fi
           CARGO_HOME_DIR="${CARGO_HOME:-${HOME}/.cargo}"
-          export CARGO_ENCODED_RUSTFLAGS="$(printf '%s\x1f%s\x1f%s' \
+          CARGO_ENCODED_RUSTFLAGS="$(printf '%s\x1f%s\x1f%s' \
             "--remap-path-prefix=${HOME}=/home" \
             "--remap-path-prefix=${CARGO_HOME_DIR}=/cargo" \
             "--remap-path-prefix=${GITHUB_WORKSPACE}=/src")"
+          export CARGO_ENCODED_RUSTFLAGS
           cargo build --locked --release -p bottomless-cli --target "${TARGET}"
         env:
           TARGET: ${{ matrix.target }}
@@ -221,11 +225,11 @@ jobs:
           bin="target/${TARGET}/release/bottomless"
           file_desc="$(file -b "${bin}")"
           echo "${file_desc}"
-          if ! echo "${file_desc}" | grep -Eq 'statically linked|static-pie linked'; then
+          if ! grep -Eq 'statically linked|static-pie linked' <<< "${file_desc}"; then
             echo "::error::${bin} is not statically linked"
             exit 1
           fi
-          if readelf -l "${bin}" | grep -q 'INTERP'; then
+          if grep -q 'INTERP' < <(readelf -l "${bin}"); then
             echo "::error::${bin} has a dynamic PT_INTERP header"
             exit 1
           fi
@@ -257,7 +261,7 @@ jobs:
 
           ver_out="$(run_isolated "${iso_home}" "${iso_prefix}/bin/bottomless" --version)"
           echo "${TARGET} version => ${ver_out}"
-          echo "${ver_out}" | grep -Fq "bottomless ${VERSION}"
+          grep -Fq "bottomless ${VERSION}" <<< "${ver_out}"
 
           run_isolated "${iso_home}" "${iso_prefix}/bin/bottomless" doctor
           run_isolated "${iso_home}" "${iso_prefix}/bin/bottomless" service template --platform linux --volume smoke >/dev/null
@@ -276,11 +280,13 @@ jobs:
   build-and-package-macos:
     name: Build, package & smoke-test macOS (aarch64 + x86_64)
     needs: prepare
-    runs-on: macos-26
+    runs-on: blacksmith-6vcpu-macos-26
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.tag }}
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
@@ -319,10 +325,16 @@ jobs:
           fi
 
           CARGO_HOME_DIR="${CARGO_HOME:-${HOME}/.cargo}"
-          export CARGO_ENCODED_RUSTFLAGS="$(printf '%s\x1f%s\x1f%s' \
+          CARGO_ENCODED_RUSTFLAGS="$(printf '%s\x1f%s\x1f%s' \
             "--remap-path-prefix=${HOME}=/home" \
             "--remap-path-prefix=${CARGO_HOME_DIR}=/cargo" \
             "--remap-path-prefix=${GITHUB_WORKSPACE}=/src")"
+          export CARGO_ENCODED_RUSTFLAGS
+
+          if [ "$(uname -m)" = "arm64" ] && ! arch -x86_64 /usr/bin/true >/dev/null 2>&1; then
+            softwareupdate --install-rosetta --agree-to-license
+            arch -x86_64 /usr/bin/true
+          fi
 
           mkdir -p dist
           for pair in aarch64-apple-darwin:arm64 x86_64-apple-darwin:x86_64; do
@@ -333,7 +345,7 @@ jobs:
             bin="target/${target}/release/bottomless"
             file_desc="$(file -b "${bin}")"
             echo "${target} => ${file_desc}"
-            echo "${file_desc}" | grep -Fq "${expected_arch}"
+            grep -Fq "${expected_arch}" <<< "${file_desc}"
 
             pkg="bottomless-${TAG}-${target}"
             tarball="${pkg}.tar.gz"
@@ -359,11 +371,11 @@ jobs:
             BOTTOMLESS_PREFIX="${iso_prefix}" \
               run_for_target "${target}" /bin/bash install.sh
 
-            file -b "${iso_prefix}/bin/bottomless" | grep -Fq "${expected_arch}"
+            grep -Fq "${expected_arch}" < <(file -b "${iso_prefix}/bin/bottomless")
 
             ver_out="$(run_isolated "${target}" "${iso_home}" "${iso_prefix}/bin/bottomless" --version)"
             echo "${target} version => ${ver_out}"
-            echo "${ver_out}" | grep -Fq "bottomless ${VERSION}"
+            grep -Fq "bottomless ${VERSION}" <<< "${ver_out}"
 
             run_isolated "${target}" "${iso_home}" "${iso_prefix}/bin/bottomless" doctor
             run_isolated "${target}" "${iso_home}" "${iso_prefix}/bin/bottomless" service template --platform macos --volume smoke >/dev/null
@@ -395,6 +407,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.tag }}
+          persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
           pattern: tarball-*
@@ -405,7 +418,7 @@ jobs:
           set -euo pipefail
           (
             cd dist
-            LC_ALL=C ls -1 bottomless-*.tar.gz | sort | xargs sha256sum > SHA256SUMS
+            printf '%s\n' bottomless-*.tar.gz | LC_ALL=C sort | xargs sha256sum > SHA256SUMS
           )
           cat dist/SHA256SUMS
           sh scripts/homebrew-formula.sh "${VERSION}" dist/SHA256SUMS > /tmp/bottomless.rb

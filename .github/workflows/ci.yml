@@ -2,6 +2,7 @@ name: CI
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches:
       - main
@@ -35,6 +36,7 @@ jobs:
         if: github.event_name == 'pull_request' || github.event_name == 'push'
         with:
           fetch-depth: 2
+          persist-credentials: false
       - name: Determine CI surface matrix
         id: filter
         run: |
@@ -76,12 +78,12 @@ jobs:
             emit true false false true
             exit 0
           fi
-          if [ "${IS_RELEASE_PLEASE}" = "true" ]; then
-            emit true false false false
-            exit 0
-          fi
           if ! git rev-parse --verify HEAD^2 >/dev/null 2>&1; then
-            emit true true true true
+            if [ "${IS_DRAFT}" = "true" ] || [ "${IS_BOT_BUMP}" = "true" ]; then
+              emit true false false true
+            else
+              emit true true true true
+            fi
             exit 0
           fi
           changed="$(git -c core.quotepath=false diff --no-renames --name-only HEAD^1 HEAD)"
@@ -105,10 +107,16 @@ jobs:
             run_site=true
           fi
 
+          if [ "${IS_DRAFT}" = "true" ] || [ "${IS_BOT_BUMP}" = "true" ]; then
+            run_macos=false
+            run_swift=false
+          fi
+
           emit "${run_linux}" "${run_macos}" "${run_swift}" "${run_site}"
         env:
           EVENT_NAME: ${{ github.event_name }}
-          IS_RELEASE_PLEASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'release-please--') && github.event.pull_request.user.type == 'Bot' }}
+          IS_DRAFT: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft == true }}
+          IS_BOT_BUMP: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.head_ref, 'release-please--') || startsWith(github.head_ref, 'dependabot/')) && github.event.pull_request.user.type == 'Bot' }}
 
   check-linux:
     name: Check (ubuntu-latest)
@@ -118,6 +126,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Start FUSE3 install (background)
         run: |
@@ -182,17 +192,17 @@ jobs:
         run: cargo test --doc --locked --workspace
 
   check-macos:
-    name: Check (macos-latest)
-    needs: changes
-    if: needs.changes.outputs.run_macos == 'true'
-    runs-on: macos-latest
+    name: Check (blacksmith-6vcpu-macos-latest)
+    needs: [changes, check-linux]
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.run_macos == 'true' && (needs.check-linux.result == 'success' || needs.check-linux.result == 'skipped') }}
+    runs-on: blacksmith-6vcpu-macos-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
 
       - name: Install cargo-nextest
         uses: taiki-e/install-action@v2
@@ -201,14 +211,9 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Clippy
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings
-
+      # Formatting, clippy, and doctests already run on Linux (check-linux); keep macOS focused on native test execution.
       - name: Test (nextest)
         run: cargo nextest run --profile ci --locked --workspace
-
-      - name: Doctests
-        run: cargo test --doc --locked --workspace
 
       - name: Cache Swift build artifacts (macOS)
         if: needs.changes.outputs.run_swift == 'true'
@@ -243,6 +248,8 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v6
