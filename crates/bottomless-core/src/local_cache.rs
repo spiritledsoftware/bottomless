@@ -1,7 +1,7 @@
 //! Content-addressed 256-bucket `Local Cache`, 64-shard read-only `Chunk` FD cache,
 //! 8-shard hot RAM `Chunk` cache, and 4,096-stripe `open_chunk_refs` read guards (DESIGN.md §6).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -16,7 +16,9 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering}
 use lru::LruCache;
 use parking_lot::{Mutex, RwLock};
 use rusqlite::{Connection, ErrorCode, OptionalExtension, TransactionBehavior, params};
+use uuid::Uuid;
 
+use crate::bpack::PackId;
 use crate::crypto::ChunkId;
 use crate::db::{ensure_local_db, open_local_db};
 use crate::metrics::VolumeMetrics;
@@ -102,6 +104,18 @@ pub struct LocalReplicationState {
     pub last_shipped_wal_salt1: u32,
     pub last_shipped_wal_salt2: u32,
     pub last_checkpoint_ts_ns: i64,
+}
+
+/// Immutable cached `PackId` references for a retained snapshot (`bwal_seq == 0`) or
+/// incremental `.bwal` batch (`bwal_seq >= 1`) persisted in `local.db`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedSnapshotPackEntry {
+    pub bwal_seq: u64,
+    pub page_size: u32,
+    pub last_frame: u32,
+    pub wal_salt1: u32,
+    pub wal_salt2: u32,
+    pub pack_ids: Vec<PackId>,
 }
 
 /// Authoritative `meta.db` state for a `Chunk`, used during mount-time `LocalCache` reconciliation.
@@ -2066,6 +2080,189 @@ impl LocalCache {
         self.with_local_state_write("update local_state.lease_fenced", |tx| {
             tx.execute("UPDATE local_state SET lease_fenced = 1 WHERE id = 1", [])?;
             Ok(())
+        })
+    }
+
+    /// Load cached immutable `PackId` entries for `(epoch, holder_id, snap_gen)` matching
+    /// `expected_bsnap_blake3_hex` from `local.db`'s `retained_snapshot_packs` table.
+    pub fn load_retained_snapshot_packs(
+        &self,
+        epoch: u64,
+        holder_id: Uuid,
+        snap_gen: u64,
+        expected_bsnap_blake3_hex: &str,
+    ) -> Result<BTreeMap<u64, CachedSnapshotPackEntry>, VfsError> {
+        let holder_str = holder_id.to_string();
+        let conn = self.local_db.lock();
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT bwal_seq, bsnap_blake3_hex, page_size, last_frame,
+                        wal_salt1, wal_salt2, pack_ids
+                 FROM retained_snapshot_packs
+                 WHERE epoch = ?1 AND holder_id = ?2 AND snap_gen = ?3
+                 ORDER BY bwal_seq ASC",
+            )
+            .map_err(|e| VfsError::Io(format!("prepare load_retained_snapshot_packs: {e}")))?;
+
+        let rows = stmt
+            .query_map(params![epoch as i64, holder_str, snap_gen as i64], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, Vec<u8>>(6)?,
+                ))
+            })
+            .map_err(|e| VfsError::Io(format!("query load_retained_snapshot_packs: {e}")))?;
+
+        let mut out = BTreeMap::new();
+        for row in rows {
+            let (bwal_seq_i64, digest, page_size_i64, last_frame_i64, salt1_i64, salt2_i64, raw) =
+                row.map_err(|e| VfsError::Io(format!("row load_retained_snapshot_packs: {e}")))?;
+            if digest != expected_bsnap_blake3_hex || raw.len() % 16 != 0 {
+                continue;
+            }
+            let (Ok(bwal_seq), Ok(page_size), Ok(last_frame), Ok(wal_salt1), Ok(wal_salt2)) = (
+                u64::try_from(bwal_seq_i64),
+                u32::try_from(page_size_i64),
+                u32::try_from(last_frame_i64),
+                u32::try_from(salt1_i64),
+                u32::try_from(salt2_i64),
+            ) else {
+                continue;
+            };
+            let mut pack_ids = Vec::with_capacity(raw.len() / 16);
+            let (chunks, _) = raw.as_chunks::<16>();
+            for &arr in chunks {
+                pack_ids.push(PackId::from_bytes(arr));
+            }
+            out.insert(
+                bwal_seq,
+                CachedSnapshotPackEntry {
+                    bwal_seq,
+                    page_size,
+                    last_frame,
+                    wal_salt1,
+                    wal_salt2,
+                    pack_ids,
+                },
+            );
+        }
+        Ok(out)
+    }
+
+    /// Persist immutable verified `PackId` entries for `(epoch, holder_id, snap_gen)` into
+    /// `local.db`'s rebuildable `retained_snapshot_packs` table in one transaction.
+    pub fn store_retained_snapshot_packs(
+        &self,
+        epoch: u64,
+        holder_id: Uuid,
+        snap_gen: u64,
+        bsnap_blake3_hex: &str,
+        entries: &[CachedSnapshotPackEntry],
+    ) -> Result<(), VfsError> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let holder_str = holder_id.to_string();
+        let mut conn = self.local_db.lock();
+        run_immediate_tx_with_retry(&mut conn, "store_retained_snapshot_packs", |tx| {
+            let mut stmt = tx.prepare_cached(
+                "INSERT OR REPLACE INTO retained_snapshot_packs (
+                     epoch, holder_id, snap_gen, bwal_seq, bsnap_blake3_hex,
+                     page_size, last_frame, wal_salt1, wal_salt2, pack_ids
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            )?;
+            for entry in entries {
+                let unique: BTreeSet<PackId> = entry.pack_ids.iter().copied().collect();
+                let mut raw = Vec::with_capacity(unique.len() * 16);
+                for pid in unique {
+                    raw.extend_from_slice(pid.as_bytes());
+                }
+                stmt.execute(params![
+                    epoch as i64,
+                    holder_str.as_str(),
+                    snap_gen as i64,
+                    entry.bwal_seq as i64,
+                    bsnap_blake3_hex,
+                    i64::from(entry.page_size),
+                    i64::from(entry.last_frame),
+                    i64::from(entry.wal_salt1),
+                    i64::from(entry.wal_salt2),
+                    raw.as_slice(),
+                ])?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Remove cached `retained_snapshot_packs` rows for snapshot generations no longer retained
+    /// remotely (or whose authenticated `.bsnap` digest no longer matches), keeping the table
+    /// bounded.
+    pub fn prune_retained_snapshot_packs(
+        &self,
+        live_snapshots: &[(u64, Uuid, u64, String)],
+    ) -> Result<usize, VfsError> {
+        let live_set: HashSet<(i64, String, i64, &str)> = live_snapshots
+            .iter()
+            .map(|(epoch, holder, snap_gen, digest)| {
+                (
+                    *epoch as i64,
+                    holder.to_string(),
+                    *snap_gen as i64,
+                    digest.as_str(),
+                )
+            })
+            .collect();
+
+        let mut conn = self.local_db.lock();
+        let existing: Vec<(i64, String, i64, String)> = {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT DISTINCT epoch, holder_id, snap_gen, bsnap_blake3_hex
+                     FROM retained_snapshot_packs",
+                )
+                .map_err(|e| VfsError::Io(format!("prepare prune_retained_snapshot_packs: {e}")))?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                })
+                .map_err(|e| VfsError::Io(format!("query prune_retained_snapshot_packs: {e}")))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(|e| {
+                    VfsError::Io(format!("row prune_retained_snapshot_packs: {e}"))
+                })?);
+            }
+            out
+        };
+
+        let stale: Vec<(i64, String, i64, String)> = existing
+            .into_iter()
+            .filter(|(e, h, g, d)| !live_set.contains(&(*e, h.clone(), *g, d.as_str())))
+            .collect();
+        if stale.is_empty() {
+            return Ok(0);
+        }
+
+        run_immediate_tx_with_retry(&mut conn, "prune_retained_snapshot_packs", |tx| {
+            let mut del = tx.prepare_cached(
+                "DELETE FROM retained_snapshot_packs
+                 WHERE epoch = ?1 AND holder_id = ?2 AND snap_gen = ?3 AND bsnap_blake3_hex = ?4",
+            )?;
+            let mut removed = 0usize;
+            for (epoch, holder, snap_gen, digest) in &stale {
+                removed += del.execute(params![epoch, holder, snap_gen, digest])?;
+            }
+            Ok(removed)
         })
     }
 

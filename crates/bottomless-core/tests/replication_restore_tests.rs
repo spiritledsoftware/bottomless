@@ -18,10 +18,11 @@ use bottomless_core::remote::{
     BackendProfile, FaultInjectingRemoteStore, OpenDalRemoteStore, RemoteStore,
 };
 use bottomless_core::replicator::{
-    BSNAP_FRAME_RAW_BYTES, DEFAULT_ONLINE_CHECKPOINT_INTERVAL_NS, Replicator, ReplicatorConfig,
-    ReplicatorError, SnapshotManifest, WAL_FORMAT_VERSION, WAL_MAGIC_BE, WAL_MAGIC_LE,
-    WalParseCursor, bwal_remote_path, decode_bsnap, decode_bwal, encode_bsnap_from_file,
-    parse_sqlite_wal, parse_sqlite_wal_from_cursor, parse_sqlite_wal_header, snapshot_data_path,
+    BSNAP_FRAME_RAW_BYTES, BWAL_V2_AAD_MAGIC, DEFAULT_ONLINE_CHECKPOINT_INTERVAL_NS, Replicator,
+    ReplicatorConfig, ReplicatorError, SnapshotManifest, WAL_FORMAT_VERSION, WAL_MAGIC_BE,
+    WAL_MAGIC_LE, WalParseCursor, bwal_remote_path, decode_bsnap, decode_bwal, decode_bwal_header,
+    encode_bsnap_from_file, encode_bwal, encode_bwal_v2, parse_sqlite_wal,
+    parse_sqlite_wal_from_cursor, parse_sqlite_wal_header, snapshot_data_path,
     snapshot_manifest_path, wal_checksum_step,
 };
 use bottomless_core::restore::{RestoreError, RestoreOptions, restore_reconcile, restore_volume};
@@ -3143,4 +3144,193 @@ async fn pipelined_multi_bwal_restore_bit_identical_under_out_of_order_downloads
             assert_eq!(got, format!("round-{round:02}-data").as_bytes());
         }
     }
+}
+
+#[tokio::test]
+async fn bwal_v2_and_manifest_pack_refs_tamper_downgrade_and_restore_baseline() {
+    // 1. Cryptographic codec invariants for `.bwal` v2 vs legacy v1 (`ADR-0002`, `OPT-17`).
+    let vol_id = VolumeId::new_v4();
+    let holder_id = Uuid::new_v4();
+    let master = MasterKey::generate();
+    let keys = VolumeKeys::derive(&master, &vol_id);
+    let wal = build_synthetic_wal(false, 4096, 11, 22, &[(1, 1, vec![0x5Au8; 4096])]);
+    let parsed = parse_sqlite_wal(&wal).unwrap().unwrap();
+
+    let p_high = PackId::new_v7_at_ns(2_000_000_000_000_000_000);
+    let p_low = PackId::new_v7_at_ns(1_000_000_000_000_000_000);
+    // Supply unsorted duplicates; encoder must canonicalize (sorted + deduplicated).
+    let (enc_v2, dedup_v2) = encode_bwal_v2(
+        &keys,
+        &vol_id,
+        1,
+        &holder_id,
+        1,
+        1,
+        &parsed.header,
+        &parsed.committed_frames,
+        parsed.last_commit_db_size,
+        &[p_high, p_low, p_high],
+    )
+    .unwrap();
+    assert_eq!(dedup_v2, 1);
+    assert!(
+        enc_v2.starts_with(&BWAL_V2_AAD_MAGIC),
+        ".bwal v2 wire bytes must start with BWAL\\x02 header"
+    );
+
+    let dec_v2 = decode_bwal(&keys, &vol_id, 1, &holder_id, 1, 1, &enc_v2).unwrap();
+    assert_eq!(dec_v2.referenced_pack_ids, Some(vec![p_low, p_high]));
+    assert_eq!(dec_v2.pages.len(), 1);
+
+    let hdr_v2 = decode_bwal_header(&keys, &vol_id, 1, &holder_id, 1, 1, &enc_v2).unwrap();
+    assert_eq!(hdr_v2.referenced_pack_ids, Some(vec![p_low, p_high]));
+    assert_eq!(hdr_v2.page_count, 1);
+
+    // (a) Tamper version byte in wire header (`BWAL\x02` -> `BWAL\x01`): MUST fail AEAD.
+    let mut bad_ver = enc_v2.clone();
+    bad_ver[4] = 1;
+    assert!(matches!(
+        decode_bwal(&keys, &vol_id, 1, &holder_id, 1, 1, &bad_ver),
+        Err(ReplicatorError::Crypto(_))
+    ));
+
+    // (b) Strip 5-byte `BWAL\x02` prefix (downgrade attempt to v1): MUST fail AEAD (`aad_v1 != aad_v2`).
+    let stripped = &enc_v2[BWAL_V2_AAD_MAGIC.len()..];
+    assert!(matches!(
+        decode_bwal(&keys, &vol_id, 1, &holder_id, 1, 1, stripped),
+        Err(ReplicatorError::Crypto(_))
+    ));
+
+    // (c) Flip a ciphertext byte inside `.bwal` v2: MUST fail AEAD in both decoders.
+    let mut tampered_body = enc_v2.clone();
+    let last_idx = tampered_body.len() - 1;
+    tampered_body[last_idx] ^= 0x40;
+    assert!(matches!(
+        decode_bwal(&keys, &vol_id, 1, &holder_id, 1, 1, &tampered_body),
+        Err(ReplicatorError::Crypto(_))
+    ));
+    assert!(matches!(
+        decode_bwal_header(&keys, &vol_id, 1, &holder_id, 1, 1, &tampered_body),
+        Err(ReplicatorError::Crypto(_))
+    ));
+
+    // (d) Wrong contextual AAD (`bwal_seq` mismatch): MUST fail AEAD.
+    assert!(matches!(
+        decode_bwal(&keys, &vol_id, 1, &holder_id, 1, 2, &enc_v2),
+        Err(ReplicatorError::Crypto(_))
+    ));
+
+    // (e) Legacy `.bwal` v1 still decodes cleanly with `referenced_pack_ids == None`.
+    let (enc_v1, _) = encode_bwal(
+        &keys,
+        &vol_id,
+        1,
+        &holder_id,
+        1,
+        1,
+        &parsed.header,
+        &parsed.committed_frames,
+        parsed.last_commit_db_size,
+    )
+    .unwrap();
+    let dec_v1 = decode_bwal(&keys, &vol_id, 1, &holder_id, 1, 1, &enc_v1).unwrap();
+    assert_eq!(dec_v1.referenced_pack_ids, None);
+    assert_eq!(dec_v1.pages, dec_v2.pages);
+
+    // 2. End-to-end Replicator + Restore baseline manifest & `.bwal` v2 pack-ref parity.
+    let env = setup_volume("opt17-pack-refs-e2e").await;
+    let cfg = ReplicatorConfig {
+        retry_base_backoff: Duration::ZERO,
+        ..Default::default()
+    };
+    let (vfs, lm, packer, replicator) = open_vfs_and_services(&env, cfg);
+
+    // Pack 1 inside snapshot S1.
+    let data1 = vec![0x11u8; 64 * 1024];
+    create_and_write_file(&vfs, ROOT_INODE, "snap_file.bin", &data1);
+    packer.flush().await.unwrap();
+    let s1_sum = replicator.force_snapshot().await.unwrap();
+    let s1_gen = s1_sum.snapshot_uploaded.unwrap();
+
+    let packs_after_s1: Vec<PackId> = vfs
+        .meta_store()
+        .list_packs()
+        .unwrap()
+        .into_iter()
+        .map(|p| p.pack_id)
+        .collect();
+    assert_eq!(packs_after_s1.len(), 1);
+    let p1 = packs_after_s1[0];
+
+    let s1_mpath = snapshot_manifest_path(lm.local_epoch(), lm.local_holder_id(), s1_gen);
+    let s1_raw = env.remote.get(&s1_mpath).await.unwrap();
+    let s1_manifest = SnapshotManifest::decrypt(&s1_mpath, &s1_raw, &env.keys).unwrap();
+    assert_eq!(s1_manifest.referenced_pack_ids, Some(vec![p1]));
+
+    // Legacy manifest JSON (missing `referenced_pack_ids` field) still deserializes as `None`.
+    let legacy_json = serde_json::json!({
+        "volume_id": s1_manifest.volume_id,
+        "epoch": s1_manifest.epoch,
+        "holder_id": s1_manifest.holder_id,
+        "snap_gen": s1_manifest.snap_gen,
+        "db_size_bytes": s1_manifest.db_size_bytes,
+        "frame_count": s1_manifest.frame_count,
+        "bsnap_blake3_hex": s1_manifest.bsnap_blake3_hex,
+        "created_at_ns": s1_manifest.created_at_ns,
+    });
+    let legacy_manifest: SnapshotManifest = serde_json::from_value(legacy_json).unwrap();
+    assert_eq!(legacy_manifest.referenced_pack_ids, None);
+
+    // Pack 2 shipped via `.bwal` v2 #1.
+    let data2 = vec![0x22u8; 64 * 1024];
+    create_and_write_file(&vfs, ROOT_INODE, "wal_file.bin", &data2);
+    packer.flush().await.unwrap();
+    let w1_sum = replicator.flush().await.unwrap();
+    let w1_seq = w1_sum.bwal_uploaded.unwrap();
+
+    let mut expected_both: Vec<PackId> = vfs
+        .meta_store()
+        .list_packs()
+        .unwrap()
+        .into_iter()
+        .map(|p| p.pack_id)
+        .collect();
+    expected_both.sort_unstable();
+    assert_eq!(expected_both.len(), 2);
+
+    let w1_path = bwal_remote_path(lm.local_epoch(), lm.local_holder_id(), s1_gen, w1_seq);
+    let w1_raw = env.remote.get(&w1_path).await.unwrap();
+    assert!(w1_raw.starts_with(&BWAL_V2_AAD_MAGIC));
+    let w1_hdr = decode_bwal_header(
+        &env.keys,
+        &env.volume_id,
+        lm.local_epoch(),
+        &lm.local_holder_id(),
+        s1_gen,
+        w1_seq,
+        &w1_raw,
+    )
+    .unwrap();
+    assert_eq!(w1_hdr.referenced_pack_ids, Some(expected_both.clone()));
+
+    // Restore into epoch 2: baseline snapshot manifest MUST also carry exact `referenced_pack_ids`.
+    drop(vfs);
+    let restore_tmp = tempdir().unwrap();
+    let mut r_opts = RestoreOptions::new("opt17-restored", "memory://")
+        .with_recovery_key(env.recovery_key.clone());
+    r_opts.config_dir = Some(restore_tmp.path().join("cfg"));
+    r_opts.data_dir = Some(restore_tmp.path().join("data"));
+    r_opts.settle_window = Duration::ZERO;
+    let r_rep = restore_volume(r_opts, env.remote.as_ref(), None, env.clock.as_ref())
+        .await
+        .unwrap();
+
+    let base_mpath = snapshot_manifest_path(
+        r_rep.new_epoch,
+        r_rep.new_holder_id,
+        r_rep.baseline_snap_gen,
+    );
+    let base_raw = env.remote.get(&base_mpath).await.unwrap();
+    let base_manifest = SnapshotManifest::decrypt(&base_mpath, &base_raw, &env.keys).unwrap();
+    assert_eq!(base_manifest.referenced_pack_ids, Some(expected_both));
 }

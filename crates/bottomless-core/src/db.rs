@@ -203,6 +203,20 @@ CREATE TABLE IF NOT EXISTS active_write_files (
     dirty_since_ns INTEGER NOT NULL,
     stage_meta TEXT
 );
+
+CREATE TABLE IF NOT EXISTS retained_snapshot_packs (
+    epoch INTEGER NOT NULL,
+    holder_id TEXT NOT NULL,
+    snap_gen INTEGER NOT NULL,
+    bwal_seq INTEGER NOT NULL,
+    bsnap_blake3_hex TEXT NOT NULL,
+    page_size INTEGER NOT NULL DEFAULT 0,
+    last_frame INTEGER NOT NULL DEFAULT 0,
+    wal_salt1 INTEGER NOT NULL DEFAULT 0,
+    wal_salt2 INTEGER NOT NULL DEFAULT 0,
+    pack_ids BLOB NOT NULL,
+    PRIMARY KEY (epoch, holder_id, snap_gen, bwal_seq)
+) WITHOUT ROWID;
 "#;
 
 const GDRIVE_CACHE_SCHEMA: &str = r#"
@@ -429,6 +443,22 @@ fn migrate_local_db(conn: &Connection) -> Result<(), DbError> {
             )?;
         }
     }
+
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS retained_snapshot_packs (
+             epoch INTEGER NOT NULL,
+             holder_id TEXT NOT NULL,
+             snap_gen INTEGER NOT NULL,
+             bwal_seq INTEGER NOT NULL,
+             bsnap_blake3_hex TEXT NOT NULL,
+             page_size INTEGER NOT NULL DEFAULT 0,
+             last_frame INTEGER NOT NULL DEFAULT 0,
+             wal_salt1 INTEGER NOT NULL DEFAULT 0,
+             wal_salt2 INTEGER NOT NULL DEFAULT 0,
+             pack_ids BLOB NOT NULL,
+             PRIMARY KEY (epoch, holder_id, snap_gen, bwal_seq)
+         ) WITHOUT ROWID;",
+    )?;
     Ok(())
 }
 

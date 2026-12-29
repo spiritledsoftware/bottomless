@@ -17,6 +17,7 @@ use tokio::sync::{Mutex as AsyncMutex, Notify, watch};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
+use crate::bpack::PackId;
 use crate::crypto::{CryptoError, VolumeId, VolumeKeys, decrypt_aead, encrypt_aead};
 use crate::lease::{LeaseError, LeaseManager, list_verified_leases};
 use crate::local_cache::{LocalCache, LocalReplicationState};
@@ -40,8 +41,12 @@ pub const WAL_HEADER_SIZE: usize = 32;
 /// SQLite WAL frame header size in bytes.
 pub const WAL_FRAME_HEADER_SIZE: usize = 24;
 
-/// AAD magic prefix for incremental `.bwal` objects (`DESIGN.md` §4).
+/// AAD magic prefix for legacy incremental `.bwal` v1 objects (`DESIGN.md` §4).
 pub const BWAL_AAD_MAGIC: [u8; 5] = *b"BWAL\x01";
+
+/// Wire header and AAD magic prefix for `.bwal` v2 objects carrying authenticated
+/// `referenced_pack_ids` (`OPT-17`, `ADR-0002`).
+pub const BWAL_V2_AAD_MAGIC: [u8; 5] = *b"BWAL\x02";
 
 /// AAD magic prefix for 1 MiB `.bsnap` snapshot frames (`DESIGN.md` §4).
 pub const BSNP_AAD_MAGIC: [u8; 5] = *b"BSNP\x01";
@@ -597,7 +602,7 @@ pub fn check_startup_wal_divergence(
 // `.bwal` deduplicated batch codec
 // ---------------------------------------------------------------------------
 
-/// Decoded contents of an authenticated incremental `.bwal` batch.
+/// Decoded contents of an authenticated incremental `.bwal` batch (v1 or v2).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecodedBwal {
     pub page_size: u32,
@@ -608,10 +613,28 @@ pub struct DecodedBwal {
     pub wal_salt2: u32,
     /// Deduplicated `(pgno, page_bytes)` pairs sorted by `pgno` ascending.
     pub pages: Vec<(u32, Vec<u8>)>,
+    /// Canonically sorted `PackId`s authenticated inside `.bwal` v2 (`None` for legacy v1).
+    pub referenced_pack_ids: Option<Vec<PackId>>,
+}
+
+/// Authenticated metadata and optional `referenced_pack_ids` decoded from a `.bwal` batch
+/// without copying per-page payloads (used by `Pack` GC Step 6 and orphan sweeps).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedBwalHeader {
+    pub page_size: u32,
+    pub db_size_after_commit: u32,
+    pub first_frame: u32,
+    pub last_frame: u32,
+    pub wal_salt1: u32,
+    pub wal_salt2: u32,
+    pub page_count: usize,
+    /// Canonically sorted `PackId`s authenticated inside `.bwal` v2 (`None` for legacy v1).
+    pub referenced_pack_ids: Option<Vec<PackId>>,
 }
 
 /// Deduplicate pages in `frames` (keeping the latest page image per `pgno`), compress with
-/// Zstd level 3, and AEAD-encrypt with the full contextual `.bwal` AAD (`is_eof = 1`).
+/// Zstd level 3, and AEAD-encrypt as a legacy `.bwal` v1 object (`BWAL\x01` contextual AAD,
+/// `is_eof = 1`).
 #[allow(clippy::too_many_arguments)]
 pub fn encode_bwal(
     keys: &VolumeKeys,
@@ -623,6 +646,64 @@ pub fn encode_bwal(
     header: &WalHeader,
     frames: &[WalFrame<'_>],
     db_size_after_commit: u32,
+) -> Result<(Vec<u8>, usize), ReplicatorError> {
+    encode_bwal_inner(
+        keys,
+        volume_id,
+        epoch,
+        holder_id,
+        snap_gen,
+        bwal_seq,
+        header,
+        frames,
+        db_size_after_commit,
+        None,
+    )
+}
+
+/// Deduplicate pages in `frames` (keeping the latest page image per `pgno`), embed canonically
+/// sorted `referenced_pack_ids`, compress with Zstd level 3, and AEAD-encrypt as a `.bwal` v2
+/// object prefixed with `BWAL\x02` and authenticated under the 66-byte `BWAL\x02` contextual AAD
+/// (`ADR-0002`, `OPT-17`).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_bwal_v2(
+    keys: &VolumeKeys,
+    volume_id: &VolumeId,
+    epoch: u64,
+    holder_id: &Uuid,
+    snap_gen: u64,
+    bwal_seq: u64,
+    header: &WalHeader,
+    frames: &[WalFrame<'_>],
+    db_size_after_commit: u32,
+    referenced_pack_ids: &[PackId],
+) -> Result<(Vec<u8>, usize), ReplicatorError> {
+    encode_bwal_inner(
+        keys,
+        volume_id,
+        epoch,
+        holder_id,
+        snap_gen,
+        bwal_seq,
+        header,
+        frames,
+        db_size_after_commit,
+        Some(referenced_pack_ids),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_bwal_inner(
+    keys: &VolumeKeys,
+    volume_id: &VolumeId,
+    epoch: u64,
+    holder_id: &Uuid,
+    snap_gen: u64,
+    bwal_seq: u64,
+    header: &WalHeader,
+    frames: &[WalFrame<'_>],
+    db_size_after_commit: u32,
+    referenced_pack_ids: Option<&[PackId]>,
 ) -> Result<(Vec<u8>, usize), ReplicatorError> {
     if frames.is_empty() {
         return Err(ReplicatorError::InvalidBwal(
@@ -648,7 +729,15 @@ pub fn encode_bwal(
     }
 
     let dedup_count = dedup.len();
-    let mut plaintext = Vec::with_capacity(28 + dedup_count * (4 + page_size));
+    let canonical_packs: Option<Vec<PackId>> = referenced_pack_ids.map(|ids| {
+        let unique: BTreeSet<PackId> = ids.iter().copied().collect();
+        unique.into_iter().collect()
+    });
+    let pack_section_len = canonical_packs
+        .as_ref()
+        .map_or(0, |ids| 4 + ids.len().saturating_mul(16));
+
+    let mut plaintext = Vec::with_capacity(28 + pack_section_len + dedup_count * (4 + page_size));
     plaintext.extend_from_slice(&header.page_size.to_le_bytes());
     plaintext.extend_from_slice(&db_size_after_commit.to_le_bytes());
     plaintext.extend_from_slice(&first_frame.to_le_bytes());
@@ -656,6 +745,17 @@ pub fn encode_bwal(
     plaintext.extend_from_slice(&header.salt1.to_le_bytes());
     plaintext.extend_from_slice(&header.salt2.to_le_bytes());
     plaintext.extend_from_slice(&(dedup_count as u32).to_le_bytes());
+
+    if let Some(ref pack_ids) = canonical_packs {
+        let pack_count = u32::try_from(pack_ids.len()).map_err(|_| {
+            ReplicatorError::InvalidBwal("referenced_pack_ids count overflow".into())
+        })?;
+        plaintext.extend_from_slice(&pack_count.to_le_bytes());
+        for pid in pack_ids {
+            plaintext.extend_from_slice(pid.as_bytes());
+        }
+    }
+
     for (pgno, page_bytes) in dedup {
         plaintext.extend_from_slice(&pgno.to_le_bytes());
         plaintext.extend_from_slice(page_bytes);
@@ -663,21 +763,40 @@ pub fn encode_bwal(
 
     let compressed = compress_replication_zstd(&plaintext)
         .map_err(|e| ReplicatorError::InvalidBwal(format!("zstd compress failed: {e}")))?;
-    let aad = build_replication_aad(
-        &BWAL_AAD_MAGIC,
-        volume_id,
-        epoch,
-        holder_id,
-        snap_gen,
-        bwal_seq,
-        0,
-        1,
-    );
-    let encrypted = encrypt_aead(keys.meta_enc_key(), &aad, &compressed)?;
-    Ok((encrypted, dedup_count))
+
+    if canonical_packs.is_some() {
+        let aad = build_replication_aad(
+            &BWAL_V2_AAD_MAGIC,
+            volume_id,
+            epoch,
+            holder_id,
+            snap_gen,
+            bwal_seq,
+            0,
+            1,
+        );
+        let aead_bytes = encrypt_aead(keys.meta_enc_key(), &aad, &compressed)?;
+        let mut wire = Vec::with_capacity(BWAL_V2_AAD_MAGIC.len() + aead_bytes.len());
+        wire.extend_from_slice(&BWAL_V2_AAD_MAGIC);
+        wire.extend_from_slice(&aead_bytes);
+        Ok((wire, dedup_count))
+    } else {
+        let aad = build_replication_aad(
+            &BWAL_AAD_MAGIC,
+            volume_id,
+            epoch,
+            holder_id,
+            snap_gen,
+            bwal_seq,
+            0,
+            1,
+        );
+        let encrypted = encrypt_aead(keys.meta_enc_key(), &aad, &compressed)?;
+        Ok((encrypted, dedup_count))
+    }
 }
 
-/// Authenticate, decrypt, decompress (bounded), and parse an incremental `.bwal` batch.
+/// Authenticate, decrypt, decompress (bounded), and parse an incremental `.bwal` batch (v1 or v2).
 #[allow(clippy::too_many_arguments)]
 pub fn decode_bwal(
     keys: &VolumeKeys,
@@ -688,21 +807,106 @@ pub fn decode_bwal(
     bwal_seq: u64,
     ciphertext: &[u8],
 ) -> Result<DecodedBwal, ReplicatorError> {
-    let aad = build_replication_aad(
-        &BWAL_AAD_MAGIC,
-        volume_id,
-        epoch,
-        holder_id,
-        snap_gen,
-        bwal_seq,
-        0,
-        1,
-    );
-    let compressed = decrypt_aead(keys.meta_enc_key(), &aad, ciphertext)?;
+    let (hdr, pages) = decode_bwal_inner(
+        keys, volume_id, epoch, holder_id, snap_gen, bwal_seq, ciphertext, true,
+    )?;
+    Ok(DecodedBwal {
+        page_size: hdr.page_size,
+        db_size_after_commit: hdr.db_size_after_commit,
+        first_frame: hdr.first_frame,
+        last_frame: hdr.last_frame,
+        wal_salt1: hdr.wal_salt1,
+        wal_salt2: hdr.wal_salt2,
+        pages,
+        referenced_pack_ids: hdr.referenced_pack_ids,
+    })
+}
+
+/// Authenticate, decrypt, validate, and extract header metadata plus optional
+/// `referenced_pack_ids` from a `.bwal` batch (v1 or v2) without copying per-page payloads.
+#[allow(clippy::too_many_arguments)]
+pub fn decode_bwal_header(
+    keys: &VolumeKeys,
+    volume_id: &VolumeId,
+    epoch: u64,
+    holder_id: &Uuid,
+    snap_gen: u64,
+    bwal_seq: u64,
+    ciphertext: &[u8],
+) -> Result<DecodedBwalHeader, ReplicatorError> {
+    let (hdr, _) = decode_bwal_inner(
+        keys, volume_id, epoch, holder_id, snap_gen, bwal_seq, ciphertext, false,
+    )?;
+    Ok(hdr)
+}
+
+type DecodedBwalPages = Vec<(u32, Vec<u8>)>;
+
+#[allow(clippy::too_many_arguments)]
+fn decode_bwal_inner(
+    keys: &VolumeKeys,
+    volume_id: &VolumeId,
+    epoch: u64,
+    holder_id: &Uuid,
+    snap_gen: u64,
+    bwal_seq: u64,
+    ciphertext: &[u8],
+    include_pages: bool,
+) -> Result<(DecodedBwalHeader, DecodedBwalPages), ReplicatorError> {
+    let (is_v2, compressed) = if let Some(v2_payload) = ciphertext.strip_prefix(&BWAL_V2_AAD_MAGIC)
+    {
+        let aad_v2 = build_replication_aad(
+            &BWAL_V2_AAD_MAGIC,
+            volume_id,
+            epoch,
+            holder_id,
+            snap_gen,
+            bwal_seq,
+            0,
+            1,
+        );
+        match decrypt_aead(keys.meta_enc_key(), &aad_v2, v2_payload) {
+            Ok(c) => (true, c),
+            Err(v2_err) => {
+                // Only fall back to v1 in the 1-in-2^40 case where a legacy v1 random 24-byte
+                // nonce happened to begin with `BWAL\x02`. Any tampered or downgraded v2 object
+                // also fails v1 AEAD authentication (`aad_v1 != aad_v2`).
+                let aad_v1 = build_replication_aad(
+                    &BWAL_AAD_MAGIC,
+                    volume_id,
+                    epoch,
+                    holder_id,
+                    snap_gen,
+                    bwal_seq,
+                    0,
+                    1,
+                );
+                match decrypt_aead(keys.meta_enc_key(), &aad_v1, ciphertext) {
+                    Ok(c) => (false, c),
+                    Err(_) => return Err(ReplicatorError::Crypto(v2_err)),
+                }
+            }
+        }
+    } else {
+        let aad_v1 = build_replication_aad(
+            &BWAL_AAD_MAGIC,
+            volume_id,
+            epoch,
+            holder_id,
+            snap_gen,
+            bwal_seq,
+            0,
+            1,
+        );
+        let c = decrypt_aead(keys.meta_enc_key(), &aad_v1, ciphertext)?;
+        (false, c)
+    };
+
     let plaintext = decompress_zstd_bounded(&compressed, MAX_BWAL_DECOMPRESSED_BYTES)
         .map_err(ReplicatorError::InvalidBwal)?;
 
-    if plaintext.len() < 28 {
+    let min_header_len = if is_v2 { 32 } else { 28 };
+    if plaintext.len() < min_header_len {
         return Err(ReplicatorError::InvalidBwal(format!(
             "truncated .bwal header: {} bytes",
             plaintext.len()
@@ -728,10 +932,42 @@ pub fn decode_bwal(
     let page_count =
         u32::from_le_bytes([plaintext[24], plaintext[25], plaintext[26], plaintext[27]]) as usize;
 
+    let mut pos = 28usize;
+    let referenced_pack_ids = if is_v2 {
+        let pack_id_count =
+            u32::from_le_bytes([plaintext[28], plaintext[29], plaintext[30], plaintext[31]])
+                as usize;
+        pos = 32;
+        let pack_bytes_len = pack_id_count
+            .checked_mul(16)
+            .ok_or_else(|| ReplicatorError::InvalidBwal("pack_id_count overflow".into()))?;
+        let pack_end = pos
+            .checked_add(pack_bytes_len)
+            .ok_or_else(|| ReplicatorError::InvalidBwal("pack_id section overflow".into()))?;
+        if pack_end > plaintext.len() {
+            return Err(ReplicatorError::InvalidBwal(format!(
+                "truncated .bwal v2 referenced_pack_ids: need {pack_end}, got {}",
+                plaintext.len()
+            )));
+        }
+        let mut pack_ids = Vec::with_capacity(pack_id_count);
+        let (chunks, _) = plaintext[pos..pack_end].as_chunks::<16>();
+        for &arr in chunks {
+            pack_ids.push(PackId::from_bytes(arr));
+        }
+        pos = pack_end;
+        Some(pack_ids)
+    } else {
+        None
+    };
+
     let stride = 4 + page_size as usize;
-    let expected_len = 28usize
-        .checked_add(page_count.saturating_mul(stride))
+    let pages_bytes_len = page_count
+        .checked_mul(stride)
         .ok_or_else(|| ReplicatorError::InvalidBwal("page_count overflow".into()))?;
+    let expected_len = pos
+        .checked_add(pages_bytes_len)
+        .ok_or_else(|| ReplicatorError::InvalidBwal("page section overflow".into()))?;
     if plaintext.len() != expected_len {
         return Err(ReplicatorError::InvalidBwal(format!(
             ".bwal payload size mismatch: expected {expected_len}, got {}",
@@ -739,8 +975,11 @@ pub fn decode_bwal(
         )));
     }
 
-    let mut pages = Vec::with_capacity(page_count);
-    let mut pos = 28usize;
+    let mut pages = if include_pages {
+        Vec::with_capacity(page_count)
+    } else {
+        Vec::new()
+    };
     for _ in 0..page_count {
         let pgno = u32::from_le_bytes([
             plaintext[pos],
@@ -754,20 +993,26 @@ pub fn decode_bwal(
             ));
         }
         pos += 4;
-        let page_bytes = plaintext[pos..pos + page_size as usize].to_vec();
+        if include_pages {
+            let page_bytes = plaintext[pos..pos + page_size as usize].to_vec();
+            pages.push((pgno, page_bytes));
+        }
         pos += page_size as usize;
-        pages.push((pgno, page_bytes));
     }
 
-    Ok(DecodedBwal {
-        page_size,
-        db_size_after_commit,
-        first_frame,
-        last_frame,
-        wal_salt1,
-        wal_salt2,
+    Ok((
+        DecodedBwalHeader {
+            page_size,
+            db_size_after_commit,
+            first_frame,
+            last_frame,
+            wal_salt1,
+            wal_salt2,
+            page_count,
+            referenced_pack_ids,
+        },
         pages,
-    })
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -786,6 +1031,10 @@ pub struct SnapshotManifest {
     pub frame_count: u32,
     pub bsnap_blake3_hex: String,
     pub created_at_ns: i64,
+    /// Optional AEAD-authenticated, canonically sorted set of `PackId`s referenced by the
+    /// snapshotted `meta.db` (`packs` UNION `chunks`). `None` for legacy manifests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub referenced_pack_ids: Option<Vec<PackId>>,
 }
 
 impl SnapshotManifest {
@@ -830,12 +1079,7 @@ struct BsnapFrameSpec {
 }
 
 /// Stream a frozen `meta.db` file into 1 MiB Zstd-3 compressed, AEAD-framed `.bsnap` bytes
-/// with full contextual AAD binding and a BLAKE3 stream digest manifest.
-///
-/// Reads bounded windows of 1 MiB frames (at most `min(2 * codec_pool_workers, 16)` frames at a
-/// time so raw RAM remains bounded even on multi-hundred-MiB databases), compresses and
-/// AEAD-encrypts frames in parallel on the persistent [`crate::codec_pool::codec_pool`], and feeds
-/// the BLAKE3 hasher and output buffer strictly in ascending `frame_idx` order (`ADR-0002`).
+/// with full contextual AAD binding and a BLAKE3 stream digest manifest (legacy `referenced_pack_ids: None`).
 #[allow(clippy::too_many_arguments)]
 pub fn encode_bsnap_from_file(
     meta_db_path: &Path,
@@ -845,6 +1089,37 @@ pub fn encode_bsnap_from_file(
     holder_id: Uuid,
     snap_gen: u64,
     created_at_ns: i64,
+) -> Result<EncodedSnapshot, ReplicatorError> {
+    encode_bsnap_from_file_with_pack_ids(
+        meta_db_path,
+        keys,
+        volume_id,
+        epoch,
+        holder_id,
+        snap_gen,
+        created_at_ns,
+        None,
+    )
+}
+
+/// Stream a frozen `meta.db` file into 1 MiB Zstd-3 compressed, AEAD-framed `.bsnap` bytes
+/// with full contextual AAD binding, a BLAKE3 stream digest manifest, and optional
+/// AEAD-authenticated `referenced_pack_ids` (`OPT-17`, `ADR-0002`).
+///
+/// Reads bounded windows of 1 MiB frames (at most `min(2 * codec_pool_workers, 16)` frames at a
+/// time so raw RAM remains bounded even on multi-hundred-MiB databases), compresses and
+/// AEAD-encrypts frames in parallel on the persistent [`crate::codec_pool::codec_pool`], and feeds
+/// the BLAKE3 hasher and output buffer strictly in ascending `frame_idx` order (`ADR-0002`).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_bsnap_from_file_with_pack_ids(
+    meta_db_path: &Path,
+    keys: &VolumeKeys,
+    volume_id: VolumeId,
+    epoch: u64,
+    holder_id: Uuid,
+    snap_gen: u64,
+    created_at_ns: i64,
+    referenced_pack_ids: Option<Vec<PackId>>,
 ) -> Result<EncodedSnapshot, ReplicatorError> {
     let mut file = File::open(meta_db_path)?;
     let db_size_bytes = file.metadata()?.len();
@@ -945,6 +1220,11 @@ pub fn encode_bsnap_from_file(
     }
 
     let bsnap_blake3_hex = hasher.finalize().to_hex().to_string();
+    let canonical_pack_ids = referenced_pack_ids.map(|mut ids| {
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    });
     let manifest = SnapshotManifest {
         volume_id,
         epoch,
@@ -954,6 +1234,7 @@ pub fn encode_bsnap_from_file(
         frame_count: frame_idx,
         bsnap_blake3_hex,
         created_at_ns,
+        referenced_pack_ids: canonical_pack_ids,
     };
     let (manifest_path, manifest_bytes) = manifest.encrypt(keys)?;
     let data_path = snapshot_data_path(epoch, holder_id, snap_gen);
@@ -1295,6 +1576,8 @@ struct ParsedWalOwned {
     new_frames_buf: Arc<Vec<u8>>,
     /// Frame metadata for committed frames strictly after `state.last_shipped_frame`.
     new_frames: Vec<ParsedWalFrameRef>,
+    /// Canonically sorted `PackId`s referenced in `meta.db` at the exact synced WAL prefix.
+    referenced_pack_ids: Vec<PackId>,
 }
 
 impl ParsedWalOwned {
@@ -1338,6 +1621,7 @@ fn build_owned_from_incremental(
     header: WalHeader,
     tail_buf: Vec<u8>,
     cursor: &WalParseCursor,
+    referenced_pack_ids: Vec<PackId>,
 ) -> Option<ParsedWalOwned> {
     let parsed = parse_sqlite_wal_from_cursor(header, &tail_buf, cursor)?;
     let mx_committed_frame = parsed.mx_committed_frame;
@@ -1354,6 +1638,7 @@ fn build_owned_from_incremental(
             last_commit_checksum,
             new_frames_buf: Arc::new(Vec::new()),
             new_frames: Vec::new(),
+            referenced_pack_ids,
         });
     }
 
@@ -1379,12 +1664,14 @@ fn build_owned_from_incremental(
         last_commit_checksum,
         new_frames_buf: Arc::new(tail_buf),
         new_frames,
+        referenced_pack_ids,
     })
 }
 
 fn build_owned_from_full(
     wal_bytes: Vec<u8>,
     state: &LocalReplicationState,
+    referenced_pack_ids: Vec<PackId>,
 ) -> Result<Option<ParsedWalOwned>, ReplicatorError> {
     let Some(parsed) = parse_sqlite_wal(&wal_bytes)? else {
         return Ok(None);
@@ -1408,6 +1695,7 @@ fn build_owned_from_full(
             last_commit_checksum,
             new_frames_buf: Arc::new(Vec::new()),
             new_frames: Vec::new(),
+            referenced_pack_ids,
         }));
     }
 
@@ -1437,6 +1725,7 @@ fn build_owned_from_full(
             last_commit_checksum,
             new_frames_buf: Arc::new(wal_bytes),
             new_frames,
+            referenced_pack_ids,
         }))
     } else {
         // Copy only the contiguous tail covering newly shipped frames `> last_shipped_frame`
@@ -1461,6 +1750,7 @@ fn build_owned_from_full(
             last_commit_checksum,
             new_frames_buf: Arc::new(tail_buf),
             new_frames,
+            referenced_pack_ids,
         }))
     }
 }
@@ -1472,7 +1762,7 @@ fn read_and_parse_wal_blocking(
     state: &LocalReplicationState,
     cached_cursor: Option<WalParseCursor>,
 ) -> Result<WalReadParseOutput, ReplicatorError> {
-    let synced_len = vfs.meta_store().fsync_wal()?;
+    let (synced_len, referenced_pack_ids) = vfs.meta_store().fsync_wal_with_pack_refs()?;
     if synced_len == 0 {
         return Ok(WalReadParseOutput {
             synced_len: 0,
@@ -1528,6 +1818,7 @@ fn read_and_parse_wal_blocking(
                         last_commit_checksum: (cursor.s0, cursor.s1),
                         new_frames_buf: Arc::new(Vec::new()),
                         new_frames: Vec::new(),
+                        referenced_pack_ids,
                     };
                     return Ok(WalReadParseOutput {
                         synced_len,
@@ -1544,7 +1835,12 @@ fn read_and_parse_wal_blocking(
                 prior_bytes_read = prior_bytes_read.saturating_add(tail_buf.len() as u64);
 
                 if tail_buf.len() as u64 == tail_expected
-                    && let Some(owned) = build_owned_from_incremental(header, tail_buf, &cursor)
+                    && let Some(owned) = build_owned_from_incremental(
+                        header,
+                        tail_buf,
+                        &cursor,
+                        referenced_pack_ids.clone(),
+                    )
                 {
                     return Ok(WalReadParseOutput {
                         synced_len,
@@ -1566,7 +1862,7 @@ fn read_and_parse_wal_blocking(
     let read_len = wal_bytes.len() as u64;
     let total_bytes_read = prior_bytes_read.saturating_add(read_len);
 
-    let parse_res = build_owned_from_full(wal_bytes, state);
+    let parse_res = build_owned_from_full(wal_bytes, state, referenced_pack_ids);
 
     Ok(WalReadParseOutput {
         synced_len: read_len,
@@ -2499,7 +2795,7 @@ impl Replicator {
                             [f.page_offset..f.page_offset + page_size],
                     })
                     .collect();
-                let (encrypted, dedup_pages) = encode_bwal(
+                let (encrypted, dedup_pages) = encode_bwal_v2(
                     vfs.keys(),
                     &volume_id,
                     epoch,
@@ -2509,6 +2805,7 @@ impl Replicator {
                     &parsed_for_encode.header,
                     &new_frames,
                     parsed_for_encode.last_commit_db_size,
+                    &parsed_for_encode.referenced_pack_ids,
                 )?;
                 let meta = BwalStageMeta {
                     snap_gen,
@@ -2620,7 +2917,7 @@ impl Replicator {
         // snapshot stream/upload forces a full WAL parse on the next eligible pass.
         let pre_checkpoint_commits = self.vfs.meta_store().commit_batches();
         let vfs = self.vfs.clone();
-        let checkpoint_ts_ns =
+        let (checkpoint_ts_ns, referenced_pack_ids) =
             spawn_blocking_rep(move || checkpoint_truncate_and_reset_wal(&vfs, "online")).await?;
         *checkpointed = true;
         {
@@ -2633,12 +2930,13 @@ impl Replicator {
         // Step 4: Stream frozen `meta.db` into 1 MiB AEAD frames (`wal_autocheckpoint = 0` + `run_lock`
         // keeps `meta.db` untouched while concurrent writes go into a fresh `meta.db-wal`).
         // Stamp `SnapshotManifest.created_at_ns` with the exact monotonic writer-thread
-        // `checkpoint_ts_ns` so every snapshot is strictly totally ordered against Pack GC cutovers.
+        // `checkpoint_ts_ns` so every snapshot is strictly totally ordered against Pack GC cutovers,
+        // and embed AEAD-authenticated `referenced_pack_ids` captured at the exact checkpoint point.
         let volume_id = self.vfs.meta_store().volume_id();
         let vfs = self.vfs.clone();
 
         let encoded = spawn_blocking_rep(move || {
-            encode_bsnap_from_file(
+            encode_bsnap_from_file_with_pack_ids(
                 vfs.meta_store().meta_db_path(),
                 vfs.keys(),
                 volume_id,
@@ -2646,6 +2944,7 @@ impl Replicator {
                 holder_id,
                 next_snap_gen,
                 checkpoint_ts_ns,
+                Some(referenced_pack_ids),
             )
         })
         .await?;
@@ -3039,7 +3338,10 @@ where
         .map_err(|e| ReplicatorError::Vfs(VfsError::Io(format!("blocking task failed: {e}"))))?
 }
 
-fn checkpoint_truncate_and_reset_wal(vfs: &LocalVfs, mode: &str) -> Result<i64, ReplicatorError> {
+fn checkpoint_truncate_and_reset_wal(
+    vfs: &LocalVfs,
+    mode: &str,
+) -> Result<(i64, Vec<PackId>), ReplicatorError> {
     let cp = vfs.meta_store().checkpoint_truncate_quiesced()?;
     let pause = cp.exclusive_pause;
     vfs.metrics().record_wal_checkpoint_pause(pause);
@@ -3052,5 +3354,5 @@ fn checkpoint_truncate_and_reset_wal(vfs: &LocalVfs, mode: &str) -> Result<i64, 
     vfs.local_cache()
         .reset_wal_progress_keep_needs_snapshot(cp.checkpoint_ts_ns)?;
     sweep_wal_stage_dir(vfs.local_cache().data_dir());
-    Ok(cp.checkpoint_ts_ns)
+    Ok((cp.checkpoint_ts_ns, cp.referenced_pack_ids))
 }

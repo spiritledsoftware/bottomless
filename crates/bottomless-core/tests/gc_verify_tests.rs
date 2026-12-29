@@ -21,7 +21,8 @@ use bottomless_core::remote::{
     BackendProfile, FaultInjectingRemoteStore, OpenDalRemoteStore, RemoteError, RemoteStore,
 };
 use bottomless_core::replicator::{
-    Replicator, ReplicatorConfig, SnapshotManifest, snapshot_manifest_path, snapshots_prefix,
+    Replicator, ReplicatorConfig, SnapshotManifest, bwal_remote_path, decode_bwal, encode_bwal,
+    parse_sqlite_wal, snapshot_data_path, snapshot_manifest_path, snapshots_prefix,
 };
 use bottomless_core::restore::{RestoreOptions, restore_volume};
 use bottomless_core::space_manager::SpaceManagerConfig;
@@ -1935,4 +1936,491 @@ async fn repack_local_reads_bypass_ram_cache_with_zero_hot_eviction() {
     let got = vfs.read_async(fh, 0, kept_data.len() as u32).await.unwrap();
     vfs.release(fh).unwrap();
     assert_eq!(got, kept_data);
+}
+
+struct TrackingRemoteStore {
+    inner: Arc<FaultInjectingRemoteStore>,
+    get_paths: parking_lot::Mutex<Vec<String>>,
+}
+
+impl TrackingRemoteStore {
+    fn new(inner: Arc<FaultInjectingRemoteStore>) -> Self {
+        Self {
+            inner,
+            get_paths: parking_lot::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn take_get_paths(&self) -> Vec<String> {
+        std::mem::take(&mut *self.get_paths.lock())
+    }
+}
+
+#[async_trait::async_trait]
+impl RemoteStore for TrackingRemoteStore {
+    fn profile(&self) -> BackendProfile {
+        self.inner.profile()
+    }
+
+    async fn create_dir(&self, path: &str) -> Result<(), RemoteError> {
+        self.inner.create_dir(path).await
+    }
+
+    async fn put(&self, path: &str, data: Vec<u8>) -> Result<(), RemoteError> {
+        self.inner.put(path, data).await
+    }
+
+    async fn put_if_not_exists(&self, path: &str, data: Vec<u8>) -> Result<bool, RemoteError> {
+        self.inner.put_if_not_exists(path, data).await
+    }
+
+    async fn get(&self, path: &str) -> Result<Vec<u8>, RemoteError> {
+        self.get_paths.lock().push(path.to_string());
+        self.inner.get(path).await
+    }
+
+    async fn get_range(
+        &self,
+        path: &str,
+        range: std::ops::Range<u64>,
+    ) -> Result<Vec<u8>, RemoteError> {
+        self.inner.get_range(path, range).await
+    }
+
+    async fn exists(&self, path: &str) -> Result<bool, RemoteError> {
+        self.inner.exists(path).await
+    }
+
+    async fn list(&self, prefix: &str) -> Result<Vec<String>, RemoteError> {
+        self.inner.list(prefix).await
+    }
+
+    async fn delete(&self, path: &str) -> Result<(), RemoteError> {
+        self.inner.delete(path).await
+    }
+}
+
+#[tokio::test]
+async fn gc_step6_and_orphan_sweep_zero_replay_authenticated_pack_refs_and_local_cache() {
+    let env = setup_env("gc-opt17-zero-replay").await;
+    let e1_holder;
+    let p_snap;
+    let p_bwal;
+
+    // 1. Epoch 1: write `P_snap` -> snapshot S1, then write `P_bwal` -> `.bwal` v2 #1.
+    {
+        let (vfs, lm, packer, rep, _gc) = open_services(&env);
+        e1_holder = lm.local_holder_id();
+        write_chunked_file(&vfs, "keep_snap.bin", 201, 64 * 1024);
+        write_chunked_file(&vfs, "drop_snap.bin", 202, 128 * 1024);
+        packer.flush().await.unwrap();
+        let packs = vfs.meta_store().list_packs().unwrap();
+        assert_eq!(packs.len(), 1);
+        p_snap = packs[0];
+        assert_eq!(
+            rep.force_snapshot().await.unwrap().snapshot_uploaded,
+            Some(1)
+        );
+
+        write_chunked_file(&vfs, "bwal_only.bin", 203, 64 * 1024);
+        packer.flush().await.unwrap();
+        let packs2 = vfs.meta_store().list_packs().unwrap();
+        assert_eq!(packs2.len(), 2);
+        p_bwal = packs2
+            .into_iter()
+            .find(|p| p.pack_id != p_snap.pack_id)
+            .unwrap();
+        assert_eq!(rep.flush().await.unwrap().bwal_uploaded, Some(1));
+    }
+
+    // 2. Restore into Epoch 2 so Epoch 1's snapshot S1 + `.bwal` #1 remain retained as an
+    //    older-epoch generation that Step 6 MUST inspect without downloading `.db.zst.enc`.
+    let restore_tmp = tempdir().unwrap();
+    let e2_data = restore_tmp.path().join("e2-data");
+    let mut r_opts =
+        RestoreOptions::new("gc-opt17-e2", "memory://").with_recovery_key(env.recovery_key.clone());
+    r_opts.config_dir = Some(restore_tmp.path().join("cfg"));
+    r_opts.data_dir = Some(e2_data.clone());
+    r_opts.settle_window = Duration::ZERO;
+    let r_rep = restore_volume(r_opts, env.remote.as_ref(), None, env.clock.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(r_rep.new_epoch, 2);
+
+    let tracking = Arc::new(TrackingRemoteStore::new(Arc::clone(&env.remote)));
+    let vfs2 =
+        Arc::new(LocalVfs::open_with_keys(&e2_data, env.keys.clone(), env.clock.clone()).unwrap());
+    let lm2 = Arc::new(
+        LeaseManager::open(
+            &e2_data,
+            tracking.clone(),
+            env.volume_id,
+            env.keys.clone(),
+            env.clock.clone(),
+        )
+        .unwrap(),
+    );
+    let rep2 = Arc::new(Replicator::new(
+        vfs2.clone(),
+        tracking.clone(),
+        lm2.clone(),
+        ReplicatorConfig {
+            retry_base_backoff: Duration::ZERO,
+            online_checkpoint_interval_ns: i64::MAX,
+            // Retain 3 so Epoch 1 snapshots are not pruned yet when we take 1 extra Epoch 2 snapshot.
+            retain_snapshots: 3,
+            ..Default::default()
+        },
+    ));
+    let gc2 = Arc::new(PackGc::new(
+        vfs2.clone(),
+        tracking.clone(),
+        lm2.clone(),
+        rep2.clone(),
+        GcConfig {
+            retry_base_backoff: Duration::ZERO,
+            ..Default::default()
+        },
+    ));
+
+    // Delete `drop_snap.bin`, compact `p_snap` in Epoch 2, advance past 24h grace, and take an
+    // Epoch 2 snapshot post-dating cutover while Epoch 1's S1 still retains `p_snap`.
+    vfs2.unlink(ROOT_INODE, b"drop_snap.bin").unwrap();
+    env.clock
+        .advance_ns(DEFAULT_GC_MIN_PACK_AGE_NS + 2_000_000_000);
+    let r_compact = gc2.run(false).await.unwrap();
+    assert_eq!(r_compact.packs_compacted, 1);
+
+    // Take Epoch 2 snapshot S2 (gen 2) and prune only Epoch 2 gen 1 (leaving Epoch 1 S1 intact)
+    // by deleting Epoch 2 gen 1's manifest so current-epoch snapshots strictly post-date cutover.
+    rep2.force_snapshot().await.unwrap();
+    env.remote
+        .delete(&snapshot_manifest_path(2, r_rep.new_holder_id, 1))
+        .await
+        .unwrap();
+
+    env.clock.advance_ns(DEFAULT_GC_GRACE_NS + 2_000_000_000);
+
+    // 3. Step 6 Run 1: MUST defer `p_snap` because Epoch 1 S1 references it, with ZERO `.bsnap`
+    //    downloads (authenticated manifest + `.bwal` v2 #1 downloaded once and cached in local.db).
+    tracking.take_get_paths();
+    let r_s6_1 = gc2.run(false).await.unwrap();
+    let gets_run1 = tracking.take_get_paths();
+    assert_eq!(r_s6_1.packs_deleted, 0);
+    assert!(r_s6_1.packs_deferred_by_snapshot_barrier >= 1);
+    assert!(
+        env.remote
+            .exists(&pack_remote_path(p_snap.created_epoch, p_snap.pack_id))
+            .await
+            .unwrap(),
+        "P_snap referenced by Epoch 1 S1 must not be deleted"
+    );
+    assert!(
+        !gets_run1.iter().any(|p| p.ends_with(".db.zst.enc")),
+        "Step 6 fast path must not download retained .bsnap payloads: {gets_run1:?}"
+    );
+    let e1_bwal_path = bwal_remote_path(1, e1_holder, 1, 1);
+    assert_eq!(
+        gets_run1
+            .iter()
+            .filter(|p| p.as_str() == e1_bwal_path)
+            .count(),
+        1,
+        "uncached Epoch 1 .bwal v2 #1 should be downloaded once on first inspection"
+    );
+
+    // 4. Step 6 Run 2: MUST reuse `local.db` cache with ZERO `.bsnap` AND ZERO `.bwal` downloads!
+    let r_s6_2 = gc2.run(false).await.unwrap();
+    let gets_run2 = tracking.take_get_paths();
+    assert_eq!(r_s6_2.packs_deleted, 0);
+    assert!(r_s6_2.packs_deferred_by_snapshot_barrier >= 1);
+    assert!(
+        !gets_run2.iter().any(|p| p.ends_with(".db.zst.enc")),
+        "cached Step 6 must not download .bsnap: {gets_run2:?}"
+    );
+    assert!(
+        !gets_run2.iter().any(|p| p.ends_with(".bwal")),
+        "cached Step 6 must not re-download immutable .bwal objects: {gets_run2:?}"
+    );
+
+    // 5. Orphan sweep: remove `p_bwal` from Epoch 2 local `meta.db` and plant an aged orphan;
+    //    `p_bwal` MUST be preserved (via cached Epoch 1 `.bwal` v2 #1) with ZERO `.bsnap` downloads,
+    //    while `p_orphan` is swept.
+    {
+        let meta_conn = open_meta_db(&e2_data.join("meta.db")).unwrap();
+        meta_conn
+            .execute(
+                "DELETE FROM chunks WHERE pack_id = ?1",
+                [p_bwal.pack_id.as_bytes().as_slice()],
+            )
+            .unwrap();
+        meta_conn
+            .execute(
+                "DELETE FROM packs WHERE pack_id = ?1",
+                [p_bwal.pack_id.as_bytes().as_slice()],
+            )
+            .unwrap();
+    }
+    let orphan_id = PackId::new_v7_at_ns(env.clock.now_ns() - DEFAULT_GC_MIN_PACK_AGE_NS - 10_000);
+    let orphan_path = pack_remote_path(2, orphan_id);
+    let dummy = vec![7u8; 4096];
+    let enc_orphan =
+        encode_pack(&env.keys, orphan_id, &[(env.keys.chunk_id(&dummy), &dummy)]).unwrap();
+    env.remote
+        .put(&orphan_path, enc_orphan.bytes)
+        .await
+        .unwrap();
+
+    tracking.take_get_paths();
+    let r_sweep = gc2.run(true).await.unwrap();
+    let gets_sweep = tracking.take_get_paths();
+    assert_eq!(r_sweep.orphans_swept, 1);
+    assert!(
+        !env.remote.exists(&orphan_path).await.unwrap(),
+        "unreferenced aged orphan must be swept"
+    );
+    assert!(
+        env.remote
+            .exists(&pack_remote_path(p_bwal.created_epoch, p_bwal.pack_id))
+            .await
+            .unwrap(),
+        "P_bwal referenced by Epoch 1 .bwal v2 must be preserved"
+    );
+    assert!(
+        !gets_sweep.iter().any(|p| p.ends_with(".db.zst.enc")),
+        "orphan sweep fast path must not download .bsnap: {gets_sweep:?}"
+    );
+    assert!(
+        !gets_sweep.iter().any(|p| p.ends_with(".bwal")),
+        "orphan sweep must reuse cached .bwal entries from local.db: {gets_sweep:?}"
+    );
+
+    // 6. Once Epoch 1 snapshot S1 is removed remotely, Step 6 prunes obsolete Epoch 1 rows from
+    //    `local.db`'s `retained_snapshot_packs` and unblocks deletion of `p_snap`.
+    env.remote
+        .delete(&snapshot_manifest_path(1, e1_holder, 1))
+        .await
+        .unwrap();
+    let r_final = gc2.run(false).await.unwrap();
+    assert_eq!(r_final.packs_deleted, 1);
+    assert!(
+        !env.remote
+            .exists(&pack_remote_path(p_snap.created_epoch, p_snap.pack_id))
+            .await
+            .unwrap()
+    );
+
+    let local_conn = open_local_db(&e2_data.join("local.db")).unwrap();
+    let e1_cached_rows: i64 = local_conn
+        .query_row(
+            "SELECT COUNT(*) FROM retained_snapshot_packs WHERE epoch = 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        e1_cached_rows, 0,
+        "obsolete Epoch 1 cache rows must be pruned from local.db"
+    );
+}
+
+#[tokio::test]
+async fn gc_legacy_manifest_and_legacy_bwal_v1_fallback_and_tampered_bwal_v2_abort() {
+    let env = setup_env("gc-opt17-legacy-fallback").await;
+    let tracking = Arc::new(TrackingRemoteStore::new(Arc::clone(&env.remote)));
+    let vfs = Arc::new(
+        LocalVfs::open_with_keys(&env.data_dir, env.keys.clone(), env.clock.clone()).unwrap(),
+    );
+    let lm = Arc::new(
+        LeaseManager::open(
+            &env.data_dir,
+            tracking.clone(),
+            env.volume_id,
+            env.keys.clone(),
+            env.clock.clone(),
+        )
+        .unwrap(),
+    );
+    let packer = Arc::new(
+        Packer::new(
+            vfs.clone(),
+            tracking.clone(),
+            PackerConfig {
+                retry_base_backoff: Duration::ZERO,
+                ..Default::default()
+            },
+        )
+        .with_lease_manager(lm.clone()),
+    );
+    let rep = Arc::new(Replicator::new(
+        vfs.clone(),
+        tracking.clone(),
+        lm.clone(),
+        ReplicatorConfig {
+            retry_base_backoff: Duration::ZERO,
+            online_checkpoint_interval_ns: i64::MAX,
+            ..Default::default()
+        },
+    ));
+    let pack_gc = Arc::new(PackGc::new(
+        vfs.clone(),
+        tracking.clone(),
+        lm.clone(),
+        rep.clone(),
+        GcConfig {
+            retry_base_backoff: Duration::ZERO,
+            ..Default::default()
+        },
+    ));
+
+    // 1. Create S1 (`P_base`) and `.bwal` #1 (`P_bwal`), then rewrite both remote objects into
+    //    genuine legacy format (manifest with `referenced_pack_ids = None`, `.bwal` v1).
+    write_chunked_file(&vfs, "base.bin", 211, 64 * 1024);
+    packer.flush().await.unwrap();
+    rep.force_snapshot().await.unwrap();
+
+    write_chunked_file(&vfs, "wal_pack.bin", 212, 64 * 1024);
+    packer.flush().await.unwrap();
+    rep.flush().await.unwrap();
+
+    let epoch = lm.local_epoch();
+    let holder = lm.local_holder_id();
+    let m1_path = snapshot_manifest_path(epoch, holder, 1);
+    let m1_raw = env.remote.get(&m1_path).await.unwrap();
+    let mut legacy_manifest = SnapshotManifest::decrypt(&m1_path, &m1_raw, &env.keys).unwrap();
+    legacy_manifest.referenced_pack_ids = None;
+    let (_, legacy_m1_bytes) = legacy_manifest.encrypt(&env.keys).unwrap();
+    env.remote.put(&m1_path, legacy_m1_bytes).await.unwrap();
+
+    // Re-encode `.bwal` #1 as legacy v1 from the exact committed WAL frames on disk.
+    let wal_bytes = std::fs::read(env.data_dir.join("meta.db-wal")).unwrap();
+    let parsed_wal = parse_sqlite_wal(&wal_bytes).unwrap().unwrap();
+    let (legacy_bwal1, _) = encode_bwal(
+        &env.keys,
+        &env.volume_id,
+        epoch,
+        &holder,
+        1,
+        1,
+        &parsed_wal.header,
+        &parsed_wal.committed_frames,
+        parsed_wal.last_commit_db_size,
+    )
+    .unwrap();
+    let bwal1_path = bwal_remote_path(epoch, holder, 1, 1);
+    env.remote.put(&bwal1_path, legacy_bwal1).await.unwrap();
+    assert_eq!(
+        decode_bwal(
+            &env.keys,
+            &env.volume_id,
+            epoch,
+            &holder,
+            1,
+            1,
+            &env.remote.get(&bwal1_path).await.unwrap()
+        )
+        .unwrap()
+        .referenced_pack_ids,
+        None
+    );
+
+    let packs = vfs.meta_store().list_packs().unwrap();
+    assert_eq!(packs.len(), 2);
+    let p_bwal = packs[1];
+    let p_bwal_path = pack_remote_path(p_bwal.created_epoch, p_bwal.pack_id);
+
+    // Drop `p_bwal` from local `meta.db` and age > 24h so ONLY retained S1's legacy `.bwal` v1
+    // references `p_bwal`.
+    {
+        let meta_conn = open_meta_db(&env.data_dir.join("meta.db")).unwrap();
+        meta_conn
+            .execute(
+                "DELETE FROM chunks WHERE pack_id = ?1",
+                [p_bwal.pack_id.as_bytes().as_slice()],
+            )
+            .unwrap();
+        meta_conn
+            .execute(
+                "DELETE FROM packs WHERE pack_id = ?1",
+                [p_bwal.pack_id.as_bytes().as_slice()],
+            )
+            .unwrap();
+    }
+    env.clock
+        .advance_ns(DEFAULT_GC_MIN_PACK_AGE_NS + 3600 * 1_000_000_000);
+
+    let plant_orphan = |seed: u8, now_ns: i64| {
+        let oid = PackId::new_v7_at_ns(now_ns - DEFAULT_GC_MIN_PACK_AGE_NS - 10_000);
+        let opath = pack_remote_path(epoch, oid);
+        let data = vec![seed; 4096];
+        let enc = encode_pack(&env.keys, oid, &[(env.keys.chunk_id(&data), &data)]).unwrap();
+        (opath, enc.bytes)
+    };
+
+    // 2. First orphan sweep MUST fall back to full `.bsnap` + `.bwal` v1 replay, preserve
+    //    `p_bwal`, sweep `orphan1`, and persist immutable results into `local.db`.
+    let (orphan1_path, orphan1_bytes) = plant_orphan(1, env.clock.now_ns());
+    env.remote.put(&orphan1_path, orphan1_bytes).await.unwrap();
+
+    tracking.take_get_paths();
+    let r1 = pack_gc.run(true).await.unwrap();
+    let gets_r1 = tracking.take_get_paths();
+    assert_eq!(r1.orphans_swept, 1);
+    assert!(!env.remote.exists(&orphan1_path).await.unwrap());
+    assert!(
+        env.remote.exists(&p_bwal_path).await.unwrap(),
+        "legacy fallback replay must preserve Pack referenced only by legacy .bwal v1"
+    );
+    let bsnap1_path = snapshot_data_path(epoch, holder, 1);
+    assert!(
+        gets_r1.iter().any(|p| p == &bsnap1_path),
+        "legacy manifest without referenced_pack_ids must fall back to .bsnap download: {gets_r1:?}"
+    );
+    assert!(
+        gets_r1.iter().any(|p| p == &bwal1_path),
+        "legacy fallback must replay legacy .bwal v1: {gets_r1:?}"
+    );
+
+    // 3. Second orphan sweep MUST reuse cached legacy results from `local.db` with ZERO `.bsnap`
+    //    and ZERO `.bwal` downloads while still preserving `p_bwal` and sweeping `orphan2`.
+    let (orphan2_path, orphan2_bytes) = plant_orphan(2, env.clock.now_ns());
+    env.remote.put(&orphan2_path, orphan2_bytes).await.unwrap();
+
+    tracking.take_get_paths();
+    let r2 = pack_gc.run(true).await.unwrap();
+    let gets_r2 = tracking.take_get_paths();
+    assert_eq!(r2.orphans_swept, 1);
+    assert!(!env.remote.exists(&orphan2_path).await.unwrap());
+    assert!(env.remote.exists(&p_bwal_path).await.unwrap());
+    assert!(
+        !gets_r2
+            .iter()
+            .any(|p| p.ends_with(".db.zst.enc") || p.ends_with(".bwal")),
+        "second sweep must serve cached legacy snapshot & .bwal from local.db: {gets_r2:?}"
+    );
+
+    // 4. Ship a new `.bwal` v2 (#2), tamper its ciphertext remotely, plant `orphan3`, and verify
+    //    orphan sweep aborts conservatively with `RetainedSnapshotError` and ZERO remote DELETEs.
+    write_chunked_file(&vfs, "after_v2.bin", 213, 64 * 1024);
+    packer.flush().await.unwrap();
+    let w2 = rep.flush().await.unwrap();
+    let bwal2_seq = w2.bwal_uploaded.unwrap();
+    assert_eq!(bwal2_seq, 2);
+    let bwal2_path = bwal_remote_path(epoch, holder, 1, bwal2_seq);
+    let mut bad_bwal2 = env.remote.get(&bwal2_path).await.unwrap();
+    let tail_idx = bad_bwal2.len() - 1;
+    bad_bwal2[tail_idx] ^= 0xFF;
+    env.remote.put(&bwal2_path, bad_bwal2).await.unwrap();
+
+    let (orphan3_path, orphan3_bytes) = plant_orphan(3, env.clock.now_ns());
+    env.remote.put(&orphan3_path, orphan3_bytes).await.unwrap();
+
+    let deletes_before = env.remote.counts().delete;
+    let err = pack_gc.run(true).await.unwrap_err();
+    assert!(
+        matches!(err, GcError::RetainedSnapshotError(_)),
+        "tampered .bwal v2 must abort GC conservatively with RetainedSnapshotError, got {err:?}"
+    );
+    assert_eq!(env.remote.counts().delete, deletes_before);
+    assert!(env.remote.exists(&orphan3_path).await.unwrap());
 }
