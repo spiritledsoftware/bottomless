@@ -1481,14 +1481,13 @@ final class BottomlessVolume: FSVolume,
             pageSize: DirectoryEnumerator.defaultPageSize,
             fetchPage: { offset, maxEntries, consume in
                 var packedBuf = BottomlessByteBuf(ptr: nil, len: 0, cap: 0)
-                var entryCount: Int = 0
                 let pageRc = bottomless_vfs_readdirplus_limited(
                     active.session,
                     dirItem.inode,
                     offset,
                     maxEntries,
                     &packedBuf,
-                    &entryCount
+                    nil
                 )
                 defer {
                     bottomless_byte_buf_free(packedBuf)
@@ -1503,7 +1502,6 @@ final class BottomlessVolume: FSVolume,
                 return 0
             },
             onEntry: { entryCookie, entryAttr, nameBytes in
-                recordParent(child: entryAttr.inode, kind: entryAttr.kind, parent: dirItem.inode)
                 let fsName = FSFileName(data: Data(nameBytes))
                 let itemType = toFSItemType(entryAttr.kind)
                 let itemID = fsItemIdentifier(forCoreInode: entryAttr.inode)

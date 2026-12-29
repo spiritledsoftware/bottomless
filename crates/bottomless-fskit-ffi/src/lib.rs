@@ -672,20 +672,17 @@ pub unsafe extern "C" fn bottomless_vfs_setattr(
 }
 
 fn pack_readdirplus(
-    session: *const BottomlessSession,
+    s: &BottomlessSession,
     dir_inode: u64,
     offset: u64,
     limit: Option<usize>,
-    out_packed: *mut BottomlessByteBuf,
-    out_entry_count: *mut usize,
+    packed_out: &mut BottomlessByteBuf,
+    cnt_out: Option<&mut usize>,
 ) -> i32 {
-    let (Some(s), Some(packed_out)) = (unsafe { session.as_ref() }, unsafe { out_packed.as_mut() })
-    else {
-        return libc::EINVAL;
-    };
     *packed_out = BottomlessByteBuf::empty();
-    if let Some(cnt_out) = unsafe { out_entry_count.as_mut() } {
-        *cnt_out = 0;
+    let mut cnt_out = cnt_out;
+    if let Some(cnt) = cnt_out.as_deref_mut() {
+        *cnt = 0;
     }
     let entries = match s.vfs.readdirplus_limited(InodeId(dir_inode), offset, limit) {
         Ok(e) => e,
@@ -721,8 +718,8 @@ fn pack_readdirplus(
     }
     let count = entries.len();
     *packed_out = BottomlessByteBuf::from_vec(buf);
-    if let Some(cnt_out) = unsafe { out_entry_count.as_mut() } {
-        *cnt_out = count;
+    if let Some(cnt) = cnt_out {
+        *cnt = count;
     }
     0
 }
@@ -736,14 +733,14 @@ pub unsafe extern "C" fn bottomless_vfs_readdirplus(
     out_entry_count: *mut usize,
 ) -> i32 {
     ffi_guard(|| {
-        pack_readdirplus(
-            session,
-            dir_inode,
-            offset,
-            None,
-            out_packed,
-            out_entry_count,
-        )
+        let (Some(s), Some(packed_out)) =
+            (unsafe { session.as_ref() }, unsafe { out_packed.as_mut() })
+        else {
+            return libc::EINVAL;
+        };
+        pack_readdirplus(s, dir_inode, offset, None, packed_out, unsafe {
+            out_entry_count.as_mut()
+        })
     })
 }
 
@@ -757,13 +754,18 @@ pub unsafe extern "C" fn bottomless_vfs_readdirplus_limited(
     out_entry_count: *mut usize,
 ) -> i32 {
     ffi_guard(|| {
+        let (Some(s), Some(packed_out)) =
+            (unsafe { session.as_ref() }, unsafe { out_packed.as_mut() })
+        else {
+            return libc::EINVAL;
+        };
         pack_readdirplus(
-            session,
+            s,
             dir_inode,
             offset,
             Some(max_entries),
-            out_packed,
-            out_entry_count,
+            packed_out,
+            unsafe { out_entry_count.as_mut() },
         )
     })
 }

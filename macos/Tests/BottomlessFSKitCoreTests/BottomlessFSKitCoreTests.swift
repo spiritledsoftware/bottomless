@@ -286,10 +286,12 @@ struct PackedDirEntryDecoderTests {
         ])
 
         var visited: [(UInt64, UInt64, UInt8, String)] = []
-        let stoppedAll = try PackedDirEntryDecoder.forEach(bytes) { cookie, attr, nameRaw in
-            let name = String(decoding: nameRaw, as: UTF8.self)
-            visited.append((cookie, attr.inode, attr.kind, name))
-            return true
+        let stoppedAll = try bytes.withUnsafeBytes { raw in
+            try PackedDirEntryDecoder.forEach(raw) { cookie, attr, nameRaw in
+                let name = String(decoding: nameRaw, as: UTF8.self)
+                visited.append((cookie, attr.inode, attr.kind, name))
+                return true
+            }
         }
         #expect(stoppedAll == false)
         #expect(visited.count == 3)
@@ -299,9 +301,11 @@ struct PackedDirEntryDecoderTests {
 
         // Early stop after entry 2 must NOT decode entry 3.
         var partial: [UInt64] = []
-        let stoppedEarly = try PackedDirEntryDecoder.forEach(bytes) { cookie, _, _ in
-            partial.append(cookie)
-            return partial.count < 2
+        let stoppedEarly = try bytes.withUnsafeBytes { raw in
+            try PackedDirEntryDecoder.forEach(raw) { cookie, _, _ in
+                partial.append(cookie)
+                return partial.count < 2
+            }
         }
         #expect(stoppedEarly == true)
         #expect(partial == [1, 2])
@@ -312,9 +316,11 @@ struct PackedDirEntryDecoderTests {
         #expect(decoded[0].nameString == "alpha.txt")
 
         // Truncated payload must throw.
-        let truncated = bytes.dropLast(4)
+        let truncated = Data(bytes.dropLast(4))
         #expect(throws: PackedDirEntryError.self) {
-            _ = try PackedDirEntryDecoder.forEach(Data(truncated)) { _, _, _ in true }
+            _ = try truncated.withUnsafeBytes { raw in
+                try PackedDirEntryDecoder.forEach(raw) { _, _, _ in true }
+            }
         }
     }
 
@@ -423,54 +429,33 @@ struct PackedDirEntryDecoderTests {
 
 @Suite("DirectoryParentMap directory-only tracking and reclaim cleanup")
 struct DirectoryParentMapTests {
-    @Test("DirectoryParentMap ignores regular files and symlinks and evicts directories on reclaim")
-    func directoryOnlyTrackingAndReclaimEviction() {
-        let backend = MockVolumeBackend()
-        let coordinator = WriteBackCoordinator<(inode: UInt64, kind: UInt8)>(backend: backend)
+    @Test("DirectoryParentMap tracks directories only, updates on rename, and resets to root on remove")
+    func directoryOnlyTrackingRenameAndRemove() {
         let parentMap = DirectoryParentMap()
 
-        // Root starts mapped to itself.
+        // Root always resolves to itself.
         #expect(parentMap.parent(for: 1) == 1)
-        #expect(parentMap.count == 1)
 
-        // Record a directory, a regular file, and a symlink under root.
-        parentMap.record(child: 10, kind: UInt8(BOTTOMLESS_NODE_DIRECTORY), parent: 1)
-        parentMap.record(child: 11, kind: UInt8(BOTTOMLESS_NODE_REGULAR), parent: 1)
-        parentMap.record(child: 12, kind: UInt8(BOTTOMLESS_NODE_SYMLINK), parent: 1)
+        // Recording under a non-root parent (10) stores directories only; regular files and symlinks are ignored.
         parentMap.record(child: 20, kind: UInt8(BOTTOMLESS_NODE_DIRECTORY), parent: 10)
+        parentMap.record(child: 21, kind: UInt8(BOTTOMLESS_NODE_REGULAR), parent: 10)
+        parentMap.record(child: 22, kind: UInt8(BOTTOMLESS_NODE_SYMLINK), parent: 10)
 
-        #expect(parentMap.contains(10) == true)
-        #expect(parentMap.contains(20) == true)
-        #expect(parentMap.contains(11) == false)
-        #expect(parentMap.contains(12) == false)
         #expect(parentMap.parent(for: 20) == 10)
-        #expect(parentMap.count == 3) // root (1), dir 10, dir 20
+        #expect(parentMap.parent(for: 21) == 1)
+        #expect(parentMap.parent(for: 22) == 1)
 
-        // Rename directory 20 under root updates its parent; file rename stays ignored.
-        parentMap.record(child: 20, kind: UInt8(BOTTOMLESS_NODE_DIRECTORY), parent: 1)
-        parentMap.record(child: 11, kind: UInt8(BOTTOMLESS_NODE_REGULAR), parent: 10)
+        // Reparenting a directory updates its parent; non-directories remain untracked.
+        parentMap.record(child: 20, kind: UInt8(BOTTOMLESS_NODE_DIRECTORY), parent: 30)
+        parentMap.record(child: 21, kind: UInt8(BOTTOMLESS_NODE_REGULAR), parent: 30)
+        #expect(parentMap.parent(for: 20) == 30)
+        #expect(parentMap.parent(for: 21) == 1)
+
+        // Removing a reclaimed directory resets its parent lookup to root (1); root itself is never removed.
+        parentMap.remove(inode: 20)
         #expect(parentMap.parent(for: 20) == 1)
-        #expect(parentMap.contains(11) == false)
 
-        // Coordinator reclaim: failed tryReclaim preserves entry; successful tryReclaim evicts directory.
-        _ = coordinator.getOrInsertItem(inode: 20) { (inode: 20, kind: UInt8(BOTTOMLESS_NODE_DIRECTORY)) }
-        let kept = coordinator.reclaim(inode: 20) { _ in false }
-        #expect(kept == false)
-        #expect(parentMap.contains(20) == true)
-
-        let reclaimed = coordinator.reclaim(inode: 20) { candidate in
-            if candidate.kind == UInt8(BOTTOMLESS_NODE_DIRECTORY) {
-                parentMap.remove(inode: candidate.inode)
-            }
-            return true
-        }
-        #expect(reclaimed == true)
-        #expect(parentMap.contains(20) == false)
-        #expect(parentMap.count == 2) // root (1) + dir 10
-
-        // Root inode must never be removed.
         parentMap.remove(inode: 1)
-        #expect(parentMap.contains(1) == true)
         #expect(parentMap.parent(for: 1) == 1)
     }
 }

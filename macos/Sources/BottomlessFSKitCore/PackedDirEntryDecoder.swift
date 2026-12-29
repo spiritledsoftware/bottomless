@@ -30,7 +30,7 @@ public enum PackedDirEntryError: Error, Equatable, Sendable {
 public enum PackedDirEntryDecoder {
     /// Returns `true` if `nameBytes` is `"."` or `".."` without allocating a `String`.
     @inline(__always)
-    public static func isDotOrDotDot(_ nameBytes: UnsafeRawBufferPointer) -> Bool {
+    static func isDotOrDotDot(_ nameBytes: UnsafeRawBufferPointer) -> Bool {
         if nameBytes.count == 1 {
             return nameBytes[0] == 0x2E
         }
@@ -97,17 +97,6 @@ public enum PackedDirEntryDecoder {
         }
 
         return false
-    }
-
-    /// Convenience overload iterating over a `Data` buffer without allocating an intermediate array.
-    @discardableResult
-    public static func forEach(
-        _ data: Data,
-        _ body: (_ cookie: UInt64, _ attr: BottomlessFileAttr, _ nameBytes: UnsafeRawBufferPointer) throws -> Bool
-    ) throws -> Bool {
-        try data.withUnsafeBytes { raw in
-            try forEach(raw, body)
-        }
     }
 
     public static func decode(_ raw: UnsafeRawBufferPointer) throws -> [DecodedDirEntry] {

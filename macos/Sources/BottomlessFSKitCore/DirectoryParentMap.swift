@@ -8,7 +8,7 @@ import os
 /// and symlinks never need entries. Reclaimed directory inodes are evicted via `remove(inode:)`
 /// (always preserving the root inode mapping `1 -> 1`) to prevent unbounded memory growth.
 public final class DirectoryParentMap: @unchecked Sendable {
-    public static let rootInode: UInt64 = 1
+    private static let rootInode: UInt64 = 1
 
     private let lock: OSAllocatedUnfairLock<[UInt64: UInt64]>
 
@@ -25,7 +25,7 @@ public final class DirectoryParentMap: @unchecked Sendable {
         lock.withLock { $0[child] = parent }
     }
 
-    /// Returns the recorded parent inode for `inode`, defaulting to `rootInode`.
+    /// Returns the recorded parent inode for `inode`, defaulting to root (`1`).
     public func parent(for inode: UInt64) -> UInt64 {
         if inode == Self.rootInode {
             return Self.rootInode
@@ -33,19 +33,9 @@ public final class DirectoryParentMap: @unchecked Sendable {
         return lock.withLock { $0[inode] ?? Self.rootInode }
     }
 
-    /// Evicts `inode` on `reclaimItem` (never removing `rootInode`).
+    /// Evicts `inode` on `reclaimItem` (never removing root `1`).
     public func remove(inode: UInt64) {
         guard inode != Self.rootInode else { return }
         lock.withLock { _ = $0.removeValue(forKey: inode) }
-    }
-
-    /// Returns `true` if `inode` currently has an entry in the map.
-    public func contains(_ inode: UInt64) -> Bool {
-        lock.withLock { $0[inode] != nil }
-    }
-
-    /// Total number of tracked directory entries (always at least `1` for `rootInode`).
-    public var count: Int {
-        lock.withLock { $0.count }
     }
 }

@@ -624,6 +624,9 @@ fn readdirplus_limited_populates_hot_cache_and_respects_epoch_invalidation() {
         .unwrap();
     vfs.release(h_uni.fh).unwrap();
     let sub_attr = vfs.mkdir(ROOT_INODE, b"SubDir", 0o750, owner).unwrap();
+    let sym_attr = vfs
+        .symlink(ROOT_INODE, b"Link.SYM", b"AlphaFile.TXT", owner)
+        .unwrap();
 
     // Additional entries for multi-page `readdirplus_limited` pagination.
     for i in 0..80usize {
@@ -640,7 +643,7 @@ fn readdirplus_limited_populates_hot_cache_and_respects_epoch_invalidation() {
     }
 
     let expected = vfs.readdirplus(ROOT_INODE, 0).unwrap();
-    assert_eq!(expected.len(), 84);
+    assert_eq!(expected.len(), 85);
 
     // Cold scan via bounded `readdirplus_limited` pages must populate both `inode_shards`
     // and `dentry_shards` (with canonical names, xattr presence, and chunked extent safety).
@@ -706,6 +709,13 @@ fn readdirplus_limited_populates_hot_cache_and_respects_epoch_invalidation() {
         vfs.getxattr(uni_attr.inode, b"user.tag"),
         Err(VfsError::NoData)
     ));
+
+    // Inline file and symlink populated via `readdirplus_limited` read back cleanly.
+    let open_inline = vfs.open(inline_attr.inode, OpenFlags::READ).unwrap();
+    let inline_bytes = vfs.read(open_inline.fh, 0, 64).unwrap();
+    vfs.release(open_inline.fh).unwrap();
+    assert_eq!(inline_bytes, b"inline-body");
+    assert_eq!(vfs.readlink(sym_attr.inode).unwrap(), b"AlphaFile.TXT");
 
     // Chunked file populated via `readdirplus_limited` reads back its exact full payload
     // (proving `inline_extents: None` falls back to extent lookup instead of returning zeros/EOF).
