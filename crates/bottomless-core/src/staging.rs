@@ -576,7 +576,8 @@ impl StagedFile {
 
     /// Exact number of bytes in `[offset, end)` not yet covered by `dirty_ranges`.
     #[inline]
-    pub fn uncovered_bytes(&self, offset: u64, end: u64) -> u64 {
+    #[allow(dead_code)] // Shared seam for SpaceManager overwrite fast-path (#96).
+    pub(crate) fn uncovered_bytes(&self, offset: u64, end: u64) -> u64 {
         uncovered_dirty_bytes(&self.dirty_ranges, offset, end)
     }
 
@@ -678,10 +679,11 @@ pub fn compute_sealed_extents(
 }
 
 /// Like [`compute_sealed_extents`], but invokes `ensure_chunks(&chunk_ids)` to hydrate missing
-/// base `Chunk`s. Pre-collects all evicted base `Chunk`s overlapping `rechunk_ranges` into a
-/// single batched call before `StreamCDC` runs, while retaining a single-`Chunk` fallback inside
-/// `StreamCDC` for rare FastCDC non-resync overshoot past the pre-collected window. Untouched
-/// spliced prefix/suffix extents are never hydrated.
+/// base `Chunk`s. Pre-collects all evicted base `Chunk`s overlapping `rechunk_ranges` (plus
+/// FastCDC's contiguous non-hole `CHUNK_MAX_BYTES` lookahead window) into a single batched call
+/// before `StreamCDC` runs, while retaining a single-`Chunk` fallback inside `StreamCDC` for rare
+/// FastCDC non-resync overshoot past the pre-collected window. Untouched spliced prefix extents and
+/// suffix extents beyond FastCDC's lookahead window are never hydrated.
 pub fn compute_sealed_extents_with_hydrate<F>(
     stage: &StagedFile,
     local_cache: &LocalCache,
@@ -770,8 +772,9 @@ where
     // Pre-collect all evicted base `Chunk`s overlapping `rechunk_ranges` (plus any pure-append
     // tail `Chunk`) that have at least one uncovered byte, and hydrate them in ONE batched/coalesced
     // call before running `StreamCDC`. Guards prevent concurrent eviction between batch hydration
-    // and `StreamCDC`; if tight host free space returns `NoSpace` on a multi-`Chunk` batch, release
-    // the upfront guards and let `StagedWindowReader` stream one `Chunk` at a time.
+    // and `StreamCDC`; if tight host free space returns `NoSpace` while multiple `Chunk`s are
+    // guarded, release the upfront guards so `Evictor` can reclaim Clean `Chunk`s as
+    // `StagedWindowReader` streams one `Chunk` at a time.
     let mut pre_guards: Vec<ChunkReadGuard<'_>> = Vec::new();
     let mut missing_base: Vec<ChunkId> = Vec::new();
     collect_rechunk_base_chunks(
@@ -785,7 +788,7 @@ where
     if !missing_base.is_empty()
         && let Err(err) = ensure_chunks(&missing_base)
     {
-        if matches!(err, VfsError::NoSpace) && missing_base.len() > 1 {
+        if matches!(err, VfsError::NoSpace) && pre_guards.len() > 1 {
             pre_guards.clear();
         } else {
             return Err(err);
@@ -1328,7 +1331,7 @@ fn push_extent(out: &mut Vec<FileExtent>, ext: FileExtent) {
 ///
 /// Runs in O(1) for tail appends and tail overlaps, and O(log R) binary search + in-place
 /// merge/`drain` for interior ranges without sorting or reallocating the vector.
-pub fn insert_dirty_range(ranges: &mut Vec<(u64, u64)>, start: u64, end: u64) -> u64 {
+fn insert_dirty_range(ranges: &mut Vec<(u64, u64)>, start: u64, end: u64) -> u64 {
     if start >= end {
         return 0;
     }
@@ -1385,7 +1388,7 @@ pub fn insert_dirty_range(ranges: &mut Vec<(u64, u64)>, start: u64, end: u64) ->
 ///
 /// Runs in O(1) for empty or tail ranges and O(log R + k) for interior ranges overlapping
 /// `k` intervals.
-pub fn uncovered_dirty_bytes(ranges: &[(u64, u64)], start: u64, end: u64) -> u64 {
+fn uncovered_dirty_bytes(ranges: &[(u64, u64)], start: u64, end: u64) -> u64 {
     if start >= end {
         return 0;
     }
@@ -1440,7 +1443,7 @@ fn coalesce_dirty_ranges(ranges: &mut Vec<(u64, u64)>) {
 
 /// Clip sorted, non-overlapping `ranges` to `[0, max_len)` in O(log R) and return the exact
 /// number of dirty bytes removed.
-pub fn clip_dirty_ranges(ranges: &mut Vec<(u64, u64)>, max_len: u64) -> u64 {
+fn clip_dirty_ranges(ranges: &mut Vec<(u64, u64)>, max_len: u64) -> u64 {
     let cut = ranges.partition_point(|&(s, _)| s < max_len);
     let mut removed = 0u64;
     for &(s, e) in &ranges[cut..] {
@@ -1559,4 +1562,115 @@ fn find_nonzero_runs(
         runs.push((s, last_nonzero_end));
     }
     Ok(runs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dirty_range_insert_clip_and_uncovered_match_reference_oracle() {
+        const DOMAIN: usize = 4096;
+        let mut ranges: Vec<(u64, u64)> = Vec::new();
+        let mut dirty_total: u64 = 0;
+        let mut oracle = vec![false; DOMAIN];
+
+        let check_invariants = |ranges: &[(u64, u64)], dirty_total: u64, oracle: &[bool]| {
+            for pair in ranges.windows(2) {
+                assert!(
+                    pair[0].0 < pair[0].1 && pair[1].0 < pair[1].1,
+                    "empty/inverted range in {ranges:?}"
+                );
+                assert!(
+                    pair[0].1 < pair[1].0,
+                    "unsorted or uncoalesced ranges in {ranges:?}"
+                );
+            }
+            if let Some(&(s, e)) = ranges.first() {
+                assert!(s < e);
+            }
+            let sum: u64 = ranges.iter().map(|&(s, e)| e - s).sum();
+            let oracle_count = oracle.iter().filter(|&&b| b).count() as u64;
+            assert_eq!(dirty_total, sum, "incremental total != range sum");
+            assert_eq!(dirty_total, oracle_count, "incremental total != oracle");
+            for (idx, &is_dirty) in oracle.iter().enumerate() {
+                let pos = idx as u64;
+                let in_ranges = ranges.iter().any(|&(s, e)| s <= pos && pos < e);
+                assert_eq!(in_ranges, is_dirty, "mismatch at byte {pos}");
+            }
+        };
+
+        let apply_insert = |ranges: &mut Vec<(u64, u64)>,
+                            dirty_total: &mut u64,
+                            oracle: &mut [bool],
+                            start: u64,
+                            end: u64| {
+            let predicted = uncovered_dirty_bytes(ranges, start, end);
+            let added = insert_dirty_range(ranges, start, end);
+            assert_eq!(predicted, added, "uncovered_dirty_bytes != insert delta");
+            *dirty_total += added;
+            let mut oracle_added = 0u64;
+            for b in &mut oracle[start as usize..end as usize] {
+                if !*b {
+                    *b = true;
+                    oracle_added += 1;
+                }
+            }
+            assert_eq!(added, oracle_added, "insert delta != oracle delta");
+            check_invariants(ranges, *dirty_total, oracle);
+        };
+
+        let apply_clip = |ranges: &mut Vec<(u64, u64)>,
+                          dirty_total: &mut u64,
+                          oracle: &mut [bool],
+                          max_len: u64| {
+            let removed = clip_dirty_ranges(ranges, max_len);
+            *dirty_total -= removed;
+            let mut oracle_removed = 0u64;
+            for b in &mut oracle[max_len as usize..] {
+                if *b {
+                    *b = false;
+                    oracle_removed += 1;
+                }
+            }
+            assert_eq!(removed, oracle_removed, "clip delta != oracle delta");
+            check_invariants(ranges, *dirty_total, oracle);
+        };
+
+        assert_eq!(uncovered_dirty_bytes(&ranges, 10, 10), 0);
+        assert_eq!(insert_dirty_range(&mut ranges, 10, 10), 0);
+        apply_insert(&mut ranges, &mut dirty_total, &mut oracle, 100, 200);
+        apply_insert(&mut ranges, &mut dirty_total, &mut oracle, 200, 250);
+        apply_insert(&mut ranges, &mut dirty_total, &mut oracle, 220, 300);
+        apply_insert(&mut ranges, &mut dirty_total, &mut oracle, 150, 280);
+        apply_insert(&mut ranges, &mut dirty_total, &mut oracle, 400, 500);
+        apply_insert(&mut ranges, &mut dirty_total, &mut oracle, 10, 50);
+        apply_insert(&mut ranges, &mut dirty_total, &mut oracle, 50, 100);
+        apply_insert(&mut ranges, &mut dirty_total, &mut oracle, 350, 380);
+        apply_insert(&mut ranges, &mut dirty_total, &mut oracle, 290, 410);
+        apply_clip(&mut ranges, &mut dirty_total, &mut oracle, 450);
+        apply_clip(&mut ranges, &mut dirty_total, &mut oracle, 450);
+        apply_clip(&mut ranges, &mut dirty_total, &mut oracle, 0);
+
+        let mut state: u64 = 0x5eed_cafe_1234_5678;
+        let mut next_u64 = || {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+
+        for step in 0..400 {
+            if step % 37 == 36 {
+                let cut = next_u64() % (DOMAIN as u64 + 1);
+                apply_clip(&mut ranges, &mut dirty_total, &mut oracle, cut);
+            } else {
+                let a = next_u64() % DOMAIN as u64;
+                let len = (next_u64() % 256) + 1;
+                let b = (a + len).min(DOMAIN as u64);
+                apply_insert(&mut ranges, &mut dirty_total, &mut oracle, a, b);
+            }
+        }
+    }
 }

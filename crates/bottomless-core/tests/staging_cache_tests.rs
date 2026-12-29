@@ -797,115 +797,6 @@ fn over_4gib_sparse_file_splices_holes_without_u32_overflow() {
 }
 
 #[test]
-fn dirty_range_insert_clip_and_uncovered_match_reference_oracle() {
-    use bottomless_core::staging::{clip_dirty_ranges, insert_dirty_range, uncovered_dirty_bytes};
-
-    const DOMAIN: usize = 4096;
-    let mut ranges: Vec<(u64, u64)> = Vec::new();
-    let mut dirty_total: u64 = 0;
-    let mut oracle = vec![false; DOMAIN];
-
-    let check_invariants = |ranges: &[(u64, u64)], dirty_total: u64, oracle: &[bool]| {
-        for pair in ranges.windows(2) {
-            assert!(
-                pair[0].0 < pair[0].1 && pair[1].0 < pair[1].1,
-                "empty/inverted range in {ranges:?}"
-            );
-            assert!(
-                pair[0].1 < pair[1].0,
-                "unsorted or uncoalesced ranges in {ranges:?}"
-            );
-        }
-        if let Some(&(s, e)) = ranges.first() {
-            assert!(s < e);
-        }
-        let sum: u64 = ranges.iter().map(|&(s, e)| e - s).sum();
-        let oracle_count = oracle.iter().filter(|&&b| b).count() as u64;
-        assert_eq!(dirty_total, sum, "incremental total != range sum");
-        assert_eq!(dirty_total, oracle_count, "incremental total != oracle");
-        for (idx, &is_dirty) in oracle.iter().enumerate() {
-            let pos = idx as u64;
-            let in_ranges = ranges.iter().any(|&(s, e)| s <= pos && pos < e);
-            assert_eq!(in_ranges, is_dirty, "mismatch at byte {pos}");
-        }
-    };
-
-    let apply_insert = |ranges: &mut Vec<(u64, u64)>,
-                        dirty_total: &mut u64,
-                        oracle: &mut [bool],
-                        start: u64,
-                        end: u64| {
-        let predicted = uncovered_dirty_bytes(ranges, start, end);
-        let added = insert_dirty_range(ranges, start, end);
-        assert_eq!(predicted, added, "uncovered_dirty_bytes != insert delta");
-        *dirty_total += added;
-        let mut oracle_added = 0u64;
-        for b in &mut oracle[start as usize..end as usize] {
-            if !*b {
-                *b = true;
-                oracle_added += 1;
-            }
-        }
-        assert_eq!(added, oracle_added, "insert delta != oracle delta");
-        check_invariants(ranges, *dirty_total, oracle);
-    };
-
-    let apply_clip =
-        |ranges: &mut Vec<(u64, u64)>, dirty_total: &mut u64, oracle: &mut [bool], max_len: u64| {
-            let removed = clip_dirty_ranges(ranges, max_len);
-            *dirty_total -= removed;
-            let mut oracle_removed = 0u64;
-            for b in &mut oracle[max_len as usize..] {
-                if *b {
-                    *b = false;
-                    oracle_removed += 1;
-                }
-            }
-            assert_eq!(removed, oracle_removed, "clip delta != oracle delta");
-            check_invariants(ranges, *dirty_total, oracle);
-        };
-
-    // Explicit edge cases: empty, tail append, tail adjacent, tail overlap, tail full-cover,
-    // interior front insert, interior bridge merge, adjacent-both-sides merge, clips.
-    assert_eq!(uncovered_dirty_bytes(&ranges, 10, 10), 0);
-    assert_eq!(insert_dirty_range(&mut ranges, 10, 10), 0);
-    apply_insert(&mut ranges, &mut dirty_total, &mut oracle, 100, 200);
-    apply_insert(&mut ranges, &mut dirty_total, &mut oracle, 200, 250); // tail adjacent
-    apply_insert(&mut ranges, &mut dirty_total, &mut oracle, 220, 300); // tail overlap
-    apply_insert(&mut ranges, &mut dirty_total, &mut oracle, 150, 280); // tail full-cover
-    apply_insert(&mut ranges, &mut dirty_total, &mut oracle, 400, 500); // disjoint tail
-    apply_insert(&mut ranges, &mut dirty_total, &mut oracle, 10, 50); // interior front
-    apply_insert(&mut ranges, &mut dirty_total, &mut oracle, 50, 100); // adjacent both sides
-    apply_insert(&mut ranges, &mut dirty_total, &mut oracle, 350, 380); // interior gap
-    apply_insert(&mut ranges, &mut dirty_total, &mut oracle, 290, 410); // multi-interval bridge
-    apply_clip(&mut ranges, &mut dirty_total, &mut oracle, 450); // clip mid-last-range
-    apply_clip(&mut ranges, &mut dirty_total, &mut oracle, 450); // no-op clip
-    apply_clip(&mut ranges, &mut dirty_total, &mut oracle, 0); // clip to zero
-
-    // Deterministic randomized property sweep against reference byte bitmap.
-    let mut state: u64 = 0x5eed_cafe_1234_5678;
-    let mut next_u64 = || {
-        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
-    };
-
-    for step in 0..400 {
-        if step % 37 == 36 {
-            let cut = next_u64() % (DOMAIN as u64 + 1);
-            apply_clip(&mut ranges, &mut dirty_total, &mut oracle, cut);
-        } else {
-            let a = next_u64() % DOMAIN as u64;
-            let len = (next_u64() % 256) + 1;
-            let b = (a + len).min(DOMAIN as u64);
-            apply_insert(&mut ranges, &mut dirty_total, &mut oracle, a, b);
-        }
-    }
-}
-
-#[test]
 fn vfs_total_staged_bytes_tracks_overlaps_merges_and_truncates_incrementally() {
     let (_dir, _clock, _keys, vfs) = setup_volume();
     let owner = PrincipalId { uid: 501, gid: 20 };
@@ -1048,6 +939,32 @@ fn compute_sealed_extents_batch_hydrates_and_falls_back_to_single_chunk_on_nospa
         call_sizes[1..].iter().all(|&n| n == 1) && call_sizes.len() >= 3,
         "expected single-Chunk fallback calls after batch NoSpace, got {call_sizes:?}"
     );
-    assert!(matches!(plan, SealPlan::Chunks { .. }));
+    let SealPlan::Chunks {
+        extents: sealed_extents,
+        new_chunks,
+    } = plan
+    else {
+        panic!("expected SealPlan::Chunks");
+    };
+    let new_map: HashMap<ChunkId, &[u8]> = new_chunks
+        .iter()
+        .map(|(cid, bytes)| (*cid, bytes.as_slice()))
+        .collect();
+    let mut reconstructed = vec![0u8; data.len()];
+    for ext in &sealed_extents {
+        let start = ext.logical_offset as usize;
+        let len = ext.length as usize;
+        if let Some(cid) = ext.chunk_id {
+            if let Some(bytes) = new_map.get(&cid) {
+                let off = ext.chunk_offset as usize;
+                reconstructed[start..start + len].copy_from_slice(&bytes[off..off + len]);
+            } else {
+                let base_bytes = saved.get(&cid).expect("untouched base chunk bytes");
+                let off = ext.chunk_offset as usize;
+                reconstructed[start..start + len].copy_from_slice(&base_bytes[off..off + len]);
+            }
+        }
+    }
+    assert_eq!(reconstructed, data);
     stage.remove_work_file();
 }
