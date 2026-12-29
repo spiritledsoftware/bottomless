@@ -60,6 +60,16 @@ pub fn estimate_pin_budget(
         ..PinBudgetEstimate::default()
     };
 
+    let packed_unpinned_ids: Vec<ChunkId> = chunks
+        .iter()
+        .filter(|c| !c.is_pinned && c.is_packed)
+        .map(|c| c.chunk_id)
+        .collect();
+    let evicted_ids: HashSet<ChunkId> = local_cache
+        .filter_uncached_chunks_db(&packed_unpinned_ids)?
+        .into_iter()
+        .collect();
+
     for chunk in chunks {
         if chunk.is_pinned {
             continue;
@@ -67,12 +77,12 @@ pub fn estimate_pin_budget(
         est.unpinned_chunks += 1;
         if !chunk.is_packed {
             est.dirty_unpinned_bytes = est.dirty_unpinned_bytes.saturating_add(chunk.raw_len);
-        } else if local_cache.is_chunk_cached(&chunk.chunk_id) {
+        } else if evicted_ids.contains(&chunk.chunk_id) {
+            est.evicted_unpinned_bytes = est.evicted_unpinned_bytes.saturating_add(chunk.raw_len);
+        } else {
             est.cached_clean_unpinned_bytes = est
                 .cached_clean_unpinned_bytes
                 .saturating_add(chunk.raw_len);
-        } else {
-            est.evicted_unpinned_bytes = est.evicted_unpinned_bytes.saturating_add(chunk.raw_len);
         }
     }
 
@@ -249,11 +259,10 @@ impl PinPropagator {
             .meta
             .pin_inode(inode, original_path.into(), self.clock.now_ns())?;
 
-        let chunks_queued_hydrate = outcome
-            .newly_pinned_chunks
-            .iter()
-            .filter(|cid| !self.local_cache.is_chunk_cached(cid))
-            .count();
+        let chunks_queued_hydrate = self
+            .local_cache
+            .filter_uncached_chunks_db(&outcome.newly_pinned_chunks)?
+            .len();
 
         if !outcome.pending_propagation {
             let _ = self.flush_deferred_hydrates();
@@ -416,10 +425,26 @@ impl PinPropagator {
 }
 
 /// Non-blocking helper that spawns background [`Hydrator::hydrate_chunks`] for deduplicated,
-/// currently-evicted `ChunkId`s without blocking the caller (safe to invoke from hooks).
-pub(crate) fn spawn_background_pin_hydrate(
+/// currently-uncached `ChunkId`s checked via `local.db` (zero `stat(2)` syscalls).
+fn spawn_background_pin_hydrate(
     hydrator: &Arc<Hydrator>,
     local_cache: &LocalCache,
+    chunk_ids: Vec<ChunkId>,
+) -> usize {
+    if chunk_ids.is_empty() {
+        return 0;
+    }
+    let evicted = local_cache
+        .filter_uncached_chunks_db(&chunk_ids)
+        .unwrap_or(chunk_ids);
+    spawn_background_pin_hydrate_uncached(hydrator, evicted)
+}
+
+/// Non-blocking helper that spawns background [`Hydrator::hydrate_chunks`] for `ChunkId`s already
+/// identified as uncached by `LocalCache::sync_chunk_pin_states` (zero `stat(2)` and zero extra
+/// `local.db` queries on the `MetaStore` writer thread).
+pub(crate) fn spawn_background_pin_hydrate_uncached(
+    hydrator: &Arc<Hydrator>,
     chunk_ids: Vec<ChunkId>,
 ) -> usize {
     if chunk_ids.is_empty() {
@@ -428,7 +453,7 @@ pub(crate) fn spawn_background_pin_hydrate(
     let mut seen = HashSet::with_capacity(chunk_ids.len());
     let evicted: Vec<ChunkId> = chunk_ids
         .into_iter()
-        .filter(|cid| seen.insert(*cid) && !local_cache.is_chunk_cached(cid))
+        .filter(|cid| seen.insert(*cid))
         .collect();
     if evicted.is_empty() {
         return 0;

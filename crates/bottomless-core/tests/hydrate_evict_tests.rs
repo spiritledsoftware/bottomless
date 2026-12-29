@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use bottomless_core::circuit_breaker::BREAKER_MAX_PROBE_BACKOFF_NS;
-use bottomless_core::clock::ManualClock;
+use bottomless_core::clock::{Clock, ManualClock};
 use bottomless_core::crypto::{MasterKey, VolumeId, VolumeKeys};
 use bottomless_core::db::{init_local_db, init_meta_db};
 use bottomless_core::local_vfs::{DEFAULT_SEAL_DEBOUNCE_NS, LocalVfs};
@@ -2359,4 +2359,302 @@ async fn prefetch_uses_background_lane_respects_budget_and_yields_to_foreground(
         vfs.release(open.fh).unwrap();
         assert_eq!(read_back, payloads[idx]);
     }
+}
+
+/// OPT-31: Verify that `StagedCleanBatch` reuses staged temp files across `pin_sync_gen` retries
+/// without rewriting disk bytes, installs atomically via `RENAME_EXCL`/`RENAME_NOREPLACE`
+/// (preserving existing immutable Chunk files on `EEXIST`), cleans up all unconsumed temp files
+/// on drop, and remains race-free under concurrent `Pin`/`Unpin` storms during multi-chunk
+/// `Hydrate`.
+#[tokio::test]
+async fn hydrate_reuses_staged_temp_files_across_pin_gen_retries_and_cleans_up() {
+    use std::collections::BTreeMap;
+    use std::os::unix::fs::MetadataExt;
+    use std::sync::atomic::AtomicBool;
+
+    let env = setup_runtime_env(
+        1_700_000_000 * SEC_NS,
+        BackendProfile::S3,
+        default_space_config(128 * 1024 * 1024),
+    );
+    let vfs = &env.vfs;
+    let lc = vfs.local_cache();
+    let tmp_dir = env._tmp.path().join("tmp");
+
+    let list_tmp_inodes = || -> BTreeMap<String, u64> {
+        let mut out = BTreeMap::new();
+        for entry in std::fs::read_dir(&tmp_dir).unwrap() {
+            let entry = entry.unwrap();
+            let meta = entry.metadata().unwrap();
+            out.insert(entry.file_name().to_string_lossy().into_owned(), meta.ino());
+        }
+        out
+    };
+
+    // Create a multi-chunk file (~1.5 MiB) and a sibling file for concurrent Pin/Unpin races.
+    let payload = deterministic_bytes(31_001, 1536 * 1024);
+    let file_ino = write_and_seal(vfs, b"retry_stage.bin", &payload);
+    let sibling_data = deterministic_bytes(31_002, 128 * 1024);
+    let sibling_ino = write_and_seal(vfs, b"sibling_pin.bin", &sibling_data);
+    env.packer.flush().await.unwrap();
+
+    let cids: Vec<_> = vfs
+        .meta_store()
+        .read_extents(file_ino)
+        .unwrap()
+        .into_iter()
+        .filter_map(|e| e.chunk_id)
+        .collect();
+    assert!(
+        cids.len() >= 2,
+        "expected multi-chunk file, got {}",
+        cids.len()
+    );
+
+    // Capture plaintext bytes before evicting so we can test StagedCleanBatch directly.
+    let mut chunk_payloads: Vec<(_, Arc<[u8]>)> = Vec::with_capacity(cids.len());
+    for &cid in &cids {
+        let bytes = std::fs::read(lc.chunk_path(&cid)).unwrap();
+        chunk_payloads.push((cid, Arc::from(bytes)));
+    }
+
+    let evictor = vfs.evictor().unwrap();
+    let _ = evictor.evict_to_target(0).unwrap();
+    for cid in &cids {
+        assert!(!lc.is_chunk_cached(cid));
+    }
+
+    // --- Part 1: StagedCleanBatch preserves exact staged temp files across pin_sync_gen retries ---
+    let mut staged = lc.stage_clean_chunks_batch(&chunk_payloads).unwrap();
+    let tmp_before_retry = list_tmp_inodes();
+    assert_eq!(
+        tmp_before_retry.len(),
+        cids.len(),
+        "each unique chunk should be staged once in tmp/"
+    );
+
+    let stale_gen = lc.pin_sync_gen().unwrap();
+    let _ = lc.sync_chunk_pin_states(&cids, &[]).unwrap();
+
+    // Commit with stale pin_sync_gen must return Ok(None) WITHOUT touching or rewriting tmp files.
+    let first_attempt = lc
+        .commit_staged_clean_chunks_if_pin_gen_matches(
+            &mut staged,
+            |_| Some(false),
+            Some(stale_gen),
+            env.clock.now_ns(),
+        )
+        .unwrap();
+    assert_eq!(first_attempt, None);
+    assert_eq!(
+        list_tmp_inodes(),
+        tmp_before_retry,
+        "stale pin_sync_gen retry must reuse exact staged temp files without rewriting disk bytes"
+    );
+    for cid in &cids {
+        assert!(
+            !lc.is_chunk_cached(cid),
+            "stale pin_sync_gen abort must not publish untracked chunk files"
+        );
+    }
+
+    // Retry with fresh pin_sync_gen succeeds and consumes all staged temp files.
+    let fresh_gen = lc.pin_sync_gen().unwrap();
+    let second_attempt = lc
+        .commit_staged_clean_chunks_if_pin_gen_matches(
+            &mut staged,
+            |_| Some(false),
+            Some(fresh_gen),
+            env.clock.now_ns(),
+        )
+        .unwrap();
+    assert_eq!(second_attempt, Some(cids.len()));
+    assert!(
+        list_tmp_inodes().is_empty(),
+        "all staged temp files must be consumed after commit"
+    );
+
+    // Record installed chunk inodes and SpaceManager accounting.
+    let installed_inodes: Vec<u64> = cids
+        .iter()
+        .map(|cid| {
+            let meta = std::fs::metadata(lc.chunk_path(cid)).unwrap();
+            assert_eq!(meta.permissions().mode() & 0o777, 0o400);
+            meta.ino()
+        })
+        .collect();
+    let snap_after_install = vfs.space_manager().unwrap().snapshot();
+
+    // --- Part 2: EEXIST via RENAME_EXCL/RENAME_NOREPLACE keeps existing files & cleans tmp/ ---
+    let mut dup_staged = lc.stage_clean_chunks_batch(&chunk_payloads).unwrap();
+    let dup_gen = lc.pin_sync_gen().unwrap();
+    let dup_res = lc
+        .commit_staged_clean_chunks_if_pin_gen_matches(
+            &mut dup_staged,
+            |_| Some(false),
+            Some(dup_gen),
+            env.clock.now_ns(),
+        )
+        .unwrap();
+    assert_eq!(
+        dup_res,
+        Some(0),
+        "duplicate chunks must not re-insert DB rows"
+    );
+    assert!(
+        list_tmp_inodes().is_empty(),
+        "EEXIST must unlink staged temp files with zero leaks"
+    );
+    let post_eexist_inodes: Vec<u64> = cids
+        .iter()
+        .map(|cid| std::fs::metadata(lc.chunk_path(cid)).unwrap().ino())
+        .collect();
+    assert_eq!(
+        post_eexist_inodes, installed_inodes,
+        "RENAME_EXCL/RENAME_NOREPLACE must preserve existing immutable Chunk files on EEXIST"
+    );
+    assert_eq!(
+        vfs.space_manager().unwrap().snapshot().clean_unpinned_bytes,
+        snap_after_install.clean_unpinned_bytes,
+        "EEXIST must not double-count SpaceManager bytes"
+    );
+
+    // --- Part 3: Dropping uncommitted StagedCleanBatch cleans up ALL temp files ---
+    {
+        let _abandoned = lc.stage_clean_chunks_batch(&chunk_payloads).unwrap();
+        assert_eq!(list_tmp_inodes().len(), cids.len());
+    }
+    assert!(
+        list_tmp_inodes().is_empty(),
+        "dropping uncommitted StagedCleanBatch must leave zero temp files"
+    );
+
+    // --- Part 4: Concurrent Pin/Unpin storm during multi-chunk Hydrate ---
+    let stop = Arc::new(AtomicBool::new(false));
+    let pin_prop = vfs.pin_propagator();
+    let pin_thread = {
+        let stop = stop.clone();
+        std::thread::spawn(move || {
+            let mut pinned = false;
+            while !stop.load(Ordering::Relaxed) {
+                if pinned {
+                    let _ = pin_prop.unpin_inode(sibling_ino);
+                } else {
+                    let _ = pin_prop.pin_inode(sibling_ino, "/sibling_pin.bin");
+                }
+                pinned = !pinned;
+            }
+            if pinned {
+                let _ = pin_prop.unpin_inode(sibling_ino);
+            }
+        })
+    };
+
+    let hydrator = vfs.hydrator().unwrap();
+    for _round in 0..8 {
+        let _ = evictor.evict_to_target(0).unwrap();
+        let res = hydrator.hydrate_chunks(&cids).await;
+        // Under an extreme Pin/Unpin storm, WouldBlock is the only acceptable retry-exhaustion
+        // outcome; any other error is a bug.
+        match res {
+            Ok(()) => {
+                let open = vfs.open(file_ino, OpenFlags::READ).unwrap();
+                let read_back = vfs
+                    .read_async(open.fh, 0, payload.len() as u32)
+                    .await
+                    .unwrap();
+                vfs.release(open.fh).unwrap();
+                assert_eq!(read_back, payload);
+            }
+            Err(bottomless_core::hydrate::HydrateError::Vfs(VfsError::WouldBlock)) => {}
+            Err(other) => panic!("unexpected hydrate error during Pin/Unpin storm: {other}"),
+        }
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    pin_thread.join().unwrap();
+
+    assert!(
+        list_tmp_inodes().is_empty(),
+        "concurrent Pin/Unpin + Hydrate storm must leave zero temp files in tmp/"
+    );
+    // Final hydrate after storm must succeed cleanly and read back intact.
+    hydrator.hydrate_chunks(&cids).await.unwrap();
+    let open = vfs.open(file_ino, OpenFlags::READ).unwrap();
+    let final_read = vfs
+        .read_async(open.fh, 0, payload.len() as u32)
+        .await
+        .unwrap();
+    vfs.release(open.fh).unwrap();
+    assert_eq!(final_read, payload);
+}
+
+/// OPT-33: Verify stale-DB fallback when `local.db` still records a `Chunk` as cached, RAM cache
+/// is cold, and the backing disk file was externally removed (`ENOENT`). Both `LocalVfs::read_async`
+/// and `Hydrator::hydrate_chunks` must fall back to hydrating cleanly from remote.
+#[tokio::test]
+async fn hydrate_stale_db_row_recovers_cleanly_on_missing_disk_file() {
+    let env = setup_runtime_env(
+        1_700_000_000 * SEC_NS,
+        BackendProfile::S3,
+        default_space_config(64 * 1024 * 1024),
+    );
+    let vfs = &env.vfs;
+    let lc = vfs.local_cache();
+
+    let payload = deterministic_bytes(33_001, 4 * 1024 * 1024);
+    let file_ino = write_and_seal(vfs, b"stale_db.bin", &payload);
+    env.packer.flush().await.unwrap();
+
+    let cids: Vec<_> = vfs
+        .meta_store()
+        .read_extents(file_ino)
+        .unwrap()
+        .into_iter()
+        .filter_map(|e| e.chunk_id)
+        .collect();
+    assert!(
+        cids.len() >= 4,
+        "expected >= 4 chunks for multi-chunk stale-DB recovery test, got {}",
+        cids.len()
+    );
+
+    // Evict RAM + FD caches while keeping `local_chunks` DB rows intact, then delete 3 chunk files
+    // externally to simulate >= 3 stale `local.db` rows in a single read (`MAX_HYDRATE_ATTEMPTS = 3`).
+    lc.trim_memory(true);
+    let stale_cids = &cids[..3];
+    for cid in stale_cids {
+        assert!(lc.is_chunk_cached_db(cid).unwrap());
+        std::fs::remove_file(lc.chunk_path(cid)).unwrap();
+        assert!(!lc.is_chunk_cached(cid));
+    }
+
+    // A single LocalVfs read must discover and hydrate ALL >= 3 stale-DB chunks without hitting
+    // `MAX_HYDRATE_ATTEMPTS` ("chunk repeatedly evicted during read hydration").
+    let open = vfs.open(file_ino, OpenFlags::READ).unwrap();
+    let read_back = vfs
+        .read_async(open.fh, 0, payload.len() as u32)
+        .await
+        .unwrap();
+    vfs.release(open.fh).unwrap();
+    assert_eq!(read_back, payload);
+    for cid in stale_cids {
+        assert!(
+            lc.is_chunk_cached(cid),
+            "stale-DB chunk file must be re-materialized on disk after fallback hydrate"
+        );
+    }
+
+    // Also verify batch `Hydrator::hydrate_chunks` directly recovers a stale-DB row.
+    lc.trim_memory(true);
+    let stale_cid_batch = cids[3];
+    std::fs::remove_file(lc.chunk_path(&stale_cid_batch)).unwrap();
+    assert!(lc.is_chunk_cached_db(&stale_cid_batch).unwrap());
+    assert!(!lc.is_chunk_cached(&stale_cid_batch));
+
+    vfs.hydrator().unwrap().hydrate_chunks(&cids).await.unwrap();
+    assert!(
+        lc.is_chunk_cached(&stale_cid_batch),
+        "hydrate_chunks must probe disk on DB-present cold chunks and recover stale-DB ENOENT"
+    );
 }

@@ -526,21 +526,35 @@ impl Hydrator {
         budget_mode: HydrateBudgetMode,
     ) -> Result<(), HydrateError> {
         for attempt in 0..2 {
-            // Check local disk outside `in_flight` lock.
-            if self.local_cache.is_chunk_cached(&chunk_id) {
+            // Fast path 1: hot RAM cache hit (zero locks on `in_flight`/`local_db`, zero `stat`).
+            if self.local_cache.has_chunk_in_ram(&chunk_id) {
                 return Ok(());
             }
 
-            // Resolve the Tokio runtime handle BEFORE acquiring `self.in_flight.lock()` so we never
-            // hold `in_flight` across runtime handle resolution or `spawn`.
-            let spawn_handle = self.resolve_runtime_handle().ok_or_else(|| {
-                HydrateError::Vfs(VfsError::Io(
-                    "no Tokio runtime handle available for Hydrate".into(),
-                ))
-            })?;
+            // Fast path 2: join an already-in-flight singleflight without touching `local.db` or disk.
+            let existing_rx = { self.in_flight.lock().get(&chunk_id).cloned() };
+            let (mut rx, joined_existing) = if let Some(rx) = existing_rx {
+                (rx, true)
+            } else {
+                // Fast path 3: check `local.db` presence before probing disk.
+                // - Absent from `local_chunks` -> definitely uncached (zero `stat(2)`).
+                // - Present in `local_chunks` -> verify on disk for stale-DB fallback (if the
+                //   disk file was removed externally / `ENOENT`, fall through to hydrate cleanly).
+                if self.local_cache.is_chunk_cached_db(&chunk_id)?
+                    && self.local_cache.is_chunk_cached(&chunk_id)
+                {
+                    return Ok(());
+                }
 
-            // Fast-path: join an already-in-flight singleflight or register a new one atomically.
-            let (mut rx, joined_existing) = {
+                // Resolve the Tokio runtime handle BEFORE acquiring `self.in_flight.lock()` so we
+                // never hold `in_flight` across runtime handle resolution or `spawn`.
+                let spawn_handle = self.resolve_runtime_handle().ok_or_else(|| {
+                    HydrateError::Vfs(VfsError::Io(
+                        "no Tokio runtime handle available for Hydrate".into(),
+                    ))
+                })?;
+
+                // Re-check `in_flight` and register a new singleflight atomically.
                 let mut map = self.in_flight.lock();
                 if let Some(existing_rx) = map.get(&chunk_id) {
                     (existing_rx.clone(), true)
@@ -655,19 +669,60 @@ impl Hydrator {
                     .await;
             }
 
-            let mut unique_missing = Vec::with_capacity(current_ids.len());
+            // Deduplicate and skip hot RAM-cache hits first (zero `stat(2)`, zero DB).
+            let mut candidates = Vec::with_capacity(current_ids.len());
             let mut seen = HashSet::with_capacity(current_ids.len());
             for &cid in &current_ids {
-                if seen.insert(cid) && !self.local_cache.is_chunk_cached(&cid) {
-                    unique_missing.push(cid);
+                if seen.insert(cid) && !self.local_cache.has_chunk_in_ram(&cid) {
+                    candidates.push(cid);
                 }
             }
-            if unique_missing.is_empty() {
+            if candidates.is_empty() {
                 return Ok(());
             }
-            if unique_missing.len() == 1 {
+
+            // Split already-in-flight chunks (join existing singleflight) from candidates needing
+            // DB/disk presence checks.
+            let mut receivers: Vec<(ChunkId, watch::Receiver<Option<SharedOutcome>>)> =
+                Vec::with_capacity(candidates.len());
+            let mut joined_existing: HashSet<ChunkId> = HashSet::new();
+            let mut not_in_flight: Vec<ChunkId> = Vec::with_capacity(candidates.len());
+            {
+                let map = self.in_flight.lock();
+                for cid in candidates {
+                    if let Some(existing) = map.get(&cid) {
+                        joined_existing.insert(cid);
+                        receivers.push((cid, existing.clone()));
+                    } else {
+                        not_in_flight.push(cid);
+                    }
+                }
+            }
+
+            // Batch-check `local.db` presence before probing disk:
+            // - Absent from `local_chunks` -> definitely uncached (zero `stat(2)`).
+            // - Present in `local_chunks` -> probe disk only for stale-DB fallback (`ENOENT`).
+            let mut to_lookup: Vec<ChunkId> = Vec::new();
+            if !not_in_flight.is_empty() {
+                let uncached_db: HashSet<ChunkId> = self
+                    .local_cache
+                    .filter_uncached_chunks_db(&not_in_flight)?
+                    .into_iter()
+                    .collect();
+                to_lookup.reserve(not_in_flight.len());
+                for cid in not_in_flight {
+                    if uncached_db.contains(&cid) || !self.local_cache.is_chunk_cached(&cid) {
+                        to_lookup.push(cid);
+                    }
+                }
+            }
+
+            if receivers.is_empty() && to_lookup.is_empty() {
+                return Ok(());
+            }
+            if receivers.is_empty() && to_lookup.len() == 1 {
                 return self
-                    .hydrate_chunk_with_budget(unique_missing[0], budget_mode)
+                    .hydrate_chunk_with_budget(to_lookup[0], budget_mode)
                     .await;
             }
 
@@ -676,23 +731,6 @@ impl Hydrator {
                     "no Tokio runtime handle available for Hydrate".into(),
                 ))
             })?;
-
-            // Split already-in-flight chunks (join existing singleflight) from newly needed chunks.
-            let mut receivers: Vec<(ChunkId, watch::Receiver<Option<SharedOutcome>>)> =
-                Vec::with_capacity(unique_missing.len());
-            let mut joined_existing: HashSet<ChunkId> = HashSet::new();
-            let mut to_lookup: Vec<ChunkId> = Vec::with_capacity(unique_missing.len());
-            {
-                let map = self.in_flight.lock();
-                for cid in unique_missing {
-                    if let Some(existing) = map.get(&cid) {
-                        joined_existing.insert(cid);
-                        receivers.push((cid, existing.clone()));
-                    } else {
-                        to_lookup.push(cid);
-                    }
-                }
-            }
 
             if !to_lookup.is_empty() {
                 // Look up all Pack locations in ONE SQLite read transaction.
@@ -892,7 +930,8 @@ impl Hydrator {
 
         let read_end = read_offset.saturating_add(read_len);
         let start_idx = extents.partition_point(|e| e.end() <= read_end);
-        let mut upcoming: Vec<ChunkId> = Vec::with_capacity(window);
+        let scan_limit = window.saturating_mul(8).max(32);
+        let mut raw_candidates: Vec<ChunkId> = Vec::with_capacity(window);
         let mut seen = HashSet::with_capacity(window);
         for ext in &extents[start_idx..] {
             let Some(cid) = ext.chunk_id else {
@@ -901,25 +940,43 @@ impl Hydrator {
             if !seen.insert(cid) {
                 continue;
             }
-            if self.local_cache.is_chunk_cached(&cid) {
+            if self.local_cache.has_chunk_in_ram(&cid) {
                 continue;
             }
-            upcoming.push(cid);
-            if upcoming.len() >= window {
+            raw_candidates.push(cid);
+            if raw_candidates.len() >= scan_limit {
                 break;
             }
         }
+        if raw_candidates.is_empty() {
+            return 0;
+        }
 
+        let not_in_flight: Vec<ChunkId> = {
+            let map = self.in_flight.lock();
+            raw_candidates
+                .into_iter()
+                .filter(|cid| !map.contains_key(cid))
+                .collect()
+        };
+        if not_in_flight.is_empty() {
+            return 0;
+        }
+
+        let mut upcoming = self
+            .local_cache
+            .filter_uncached_chunks_db(&not_in_flight)
+            .unwrap_or(not_in_flight);
+        upcoming.truncate(window);
         if upcoming.is_empty() {
             return 0;
         }
 
-        self.spawn_coalesced_prefetch(upcoming)
+        self.spawn_coalesced_prefetch_filtered(upcoming)
     }
 
-    /// Explicitly schedule coalesced same-`Pack` background prefetch for `chunk_ids`, offloading
-    /// SQLite location lookup to `spawn_blocking` and never calling `Path::exists()` under
-    /// `in_flight.lock()`.
+    /// Explicitly schedule coalesced same-`Pack` background prefetch for `chunk_ids`, checking
+    /// RAM cache, `in_flight`, and `local.db` presence without per-chunk `stat(2)` syscalls.
     pub fn spawn_coalesced_prefetch(self: &Arc<Self>, chunk_ids: Vec<ChunkId>) -> usize {
         if chunk_ids.is_empty()
             || !matches!(self.circuit_breaker.state(), BreakerState::Closed)
@@ -928,29 +985,41 @@ impl Hydrator {
             return 0;
         }
 
-        let Some(handle) = self.resolve_runtime_handle() else {
-            return 0;
-        };
-
-        // Filter disk hits BEFORE acquiring `in_flight.lock()` (no FS syscalls under mutex).
-        let uncached: Vec<ChunkId> = chunk_ids
+        // Skip RAM-cached chunks before locking `in_flight` or `local.db`.
+        let non_ram: Vec<ChunkId> = chunk_ids
             .into_iter()
-            .filter(|cid| !self.local_cache.is_chunk_cached(cid))
+            .filter(|cid| !self.local_cache.has_chunk_in_ram(cid))
             .collect();
-        if uncached.is_empty() {
+        if non_ram.is_empty() {
             return 0;
         }
 
-        let candidates: Vec<ChunkId> = {
+        let not_in_flight: Vec<ChunkId> = {
             let map = self.in_flight.lock();
-            uncached
+            non_ram
                 .into_iter()
                 .filter(|cid| !map.contains_key(cid))
                 .collect()
         };
+        if not_in_flight.is_empty() {
+            return 0;
+        }
+
+        let candidates = self
+            .local_cache
+            .filter_uncached_chunks_db(&not_in_flight)
+            .unwrap_or(not_in_flight);
         if candidates.is_empty() {
             return 0;
         }
+
+        self.spawn_coalesced_prefetch_filtered(candidates)
+    }
+
+    fn spawn_coalesced_prefetch_filtered(self: &Arc<Self>, candidates: Vec<ChunkId>) -> usize {
+        let Some(handle) = self.resolve_runtime_handle() else {
+            return 0;
+        };
 
         let count = candidates.len();
         let this = self.clone();
@@ -1008,11 +1077,15 @@ impl Hydrator {
                 break;
             }
 
-            // Re-check disk outside `in_flight.lock()`.
+            // Re-check RAM + `local.db` presence outside `in_flight.lock()` (zero `stat(2)`).
+            let uncached_set = filter_uncached_non_ram_db(
+                &self.local_cache,
+                run.chunks.iter().map(|l| l.chunk_id),
+            );
             let uncached_locs: Vec<ChunkLocation> = run
                 .chunks
                 .into_iter()
-                .filter(|l| !self.local_cache.is_chunk_cached(&l.chunk_id))
+                .filter(|l| uncached_set.contains(&l.chunk_id))
                 .collect();
             if uncached_locs.is_empty() {
                 drop(prefetch_permit);
@@ -1104,6 +1177,26 @@ impl Hydrator {
     }
 }
 
+/// Filter `chunk_ids` down to those absent from both RAM `ChunkDataCache` and `local.db`'s
+/// `local_chunks` table (zero `stat(2)` syscalls).
+fn filter_uncached_non_ram_db(
+    local_cache: &LocalCache,
+    chunk_ids: impl IntoIterator<Item = ChunkId>,
+) -> HashSet<ChunkId> {
+    let non_ram: Vec<ChunkId> = chunk_ids
+        .into_iter()
+        .filter(|cid| !local_cache.has_chunk_in_ram(cid))
+        .collect();
+    if non_ram.is_empty() {
+        return HashSet::new();
+    }
+    local_cache
+        .filter_uncached_chunks_db(&non_ram)
+        .unwrap_or(non_ram)
+        .into_iter()
+        .collect()
+}
+
 /// Enforce dual-guard budget before writing a hydrated `Chunk` to `Local Cache` (reclaiming
 /// synchronously at `98%` / `host_free_floor_bytes`, returning `VfsError::NoSpace` if unable).
 ///
@@ -1159,6 +1252,10 @@ const PIN_SYNC_GEN_MAX_RETRIES: usize = 16;
 
 /// Write a hydrated `Chunk` to `Local Cache` while closing the `meta.db` -> `local.db`
 /// `is_pinned` TOCTOU using `local_state.pin_sync_gen` without any lock inversion.
+///
+/// Stages the temp file ONCE before the `pin_sync_gen` retry loop so concurrent `Pin`/`Unpin`
+/// races reuse the staged file without rewriting disk bytes; dropping the batch cleans up any
+/// unconsumed temp file on error, panic, or retry exhaustion.
 #[allow(clippy::too_many_arguments)]
 fn write_hydrated_chunk_pin_safe(
     meta: &MetaStore,
@@ -1171,26 +1268,20 @@ fn write_hydrated_chunk_pin_safe(
     budget_mode: HydrateBudgetMode,
 ) -> Result<(), VfsError> {
     admit_hydrated_bytes(space_manager, evictor, plaintext.len() as u64, budget_mode)?;
+    let mut staged = local_cache.stage_clean_chunks_batch(&[(chunk_id, Arc::from(plaintext))])?;
     // Capture `pin_sync_gen` before querying `meta.db`, then verify it is unchanged under
-    // `local_db.lock()` on insert. Retry up to `PIN_SYNC_GEN_MAX_RETRIES` times without ever
-    // falling back to an unguarded insert; retries reuse the already-written chunk file on disk.
-    for attempt in 0..PIN_SYNC_GEN_MAX_RETRIES {
+    // `local_db.lock()` on commit. Retry up to `PIN_SYNC_GEN_MAX_RETRIES` times reusing the
+    // already-staged temp file without rewriting disk bytes.
+    for _attempt in 0..PIN_SYNC_GEN_MAX_RETRIES {
         let gen_before = local_cache.pin_sync_gen()?;
-        let fresh_loc = match meta.get_chunk_location(&chunk_id)? {
-            Some(l) => l,
-            None => {
-                if attempt > 0 {
-                    let _ = local_cache.remove_untracked_orphan_chunk(&chunk_id);
-                }
-                return Err(VfsError::NotFound);
-            }
+        let Some(fresh_loc) = meta.get_chunk_location(&chunk_id)? else {
+            return Err(VfsError::NotFound);
         };
         if local_cache
-            .write_clean_chunk_if_pin_gen_matches(
-                chunk_id,
-                plaintext,
-                fresh_loc.is_pinned,
-                gen_before,
+            .commit_staged_clean_chunks_if_pin_gen_matches(
+                &mut staged,
+                |_| Some(fresh_loc.is_pinned),
+                Some(gen_before),
                 now_ns,
             )?
             .is_some()
@@ -1198,12 +1289,14 @@ fn write_hydrated_chunk_pin_safe(
             return Ok(());
         }
     }
-    let _ = local_cache.remove_untracked_orphan_chunk(&chunk_id);
     Err(VfsError::WouldBlock)
 }
 
 /// Write a batch of hydrated `Chunks` to `Local Cache` in one batched transaction while closing
 /// the `meta.db` -> `local.db` `is_pinned` TOCTOU via `local_state.pin_sync_gen`.
+///
+/// Stages all temp files ONCE before the `pin_sync_gen` retry loop so retries never rewrite up
+/// to 16 MiB of clean `Chunk`s on disk; RAII drop cleans up all unconsumed temp files.
 #[allow(clippy::too_many_arguments)]
 fn write_hydrated_chunks_batch_pin_safe(
     meta: &MetaStore,
@@ -1263,13 +1356,20 @@ fn write_hydrated_chunks_batch_pin_safe(
         .collect();
     let all_ids: Vec<ChunkId> = arc_chunks.iter().map(|(cid, _)| *cid).collect();
 
-    for attempt in 0..PIN_SYNC_GEN_MAX_RETRIES {
+    let mut staged = match local_cache.stage_clean_chunks_batch(&arc_chunks) {
+        Ok(s) => s,
+        Err(e) => {
+            return all_ids
+                .into_iter()
+                .map(|cid| (cid, Err(e.clone())))
+                .collect();
+        }
+    };
+
+    for _attempt in 0..PIN_SYNC_GEN_MAX_RETRIES {
         let gen_before = match local_cache.pin_sync_gen() {
             Ok(g) => g,
             Err(e) => {
-                for cid in &all_ids {
-                    let _ = local_cache.remove_untracked_orphan_chunk(cid);
-                }
                 return all_ids
                     .into_iter()
                     .map(|cid| (cid, Err(e.clone())))
@@ -1279,9 +1379,6 @@ fn write_hydrated_chunks_batch_pin_safe(
         let loc_map = match meta.get_chunk_locations_batch(&all_ids) {
             Ok(m) => m,
             Err(e) => {
-                for cid in &all_ids {
-                    let _ = local_cache.remove_untracked_orphan_chunk(cid);
-                }
                 return all_ids
                     .into_iter()
                     .map(|cid| (cid, Err(e.clone())))
@@ -1289,21 +1386,9 @@ fn write_hydrated_chunks_batch_pin_safe(
             }
         };
 
-        let mut present: Vec<(ChunkId, Arc<[u8]>, bool)> = Vec::with_capacity(arc_chunks.len());
-        let mut missing_ids: HashSet<ChunkId> = HashSet::new();
-        for (cid, data) in &arc_chunks {
-            if let Some(loc) = loc_map.get(cid) {
-                present.push((*cid, data.clone(), loc.is_pinned));
-            } else {
-                if attempt > 0 {
-                    let _ = local_cache.remove_untracked_orphan_chunk(cid);
-                }
-                missing_ids.insert(*cid);
-            }
-        }
-
-        match local_cache.write_clean_chunks_batch_if_pin_gen_matches(
-            &present,
+        match local_cache.commit_staged_clean_chunks_if_pin_gen_matches(
+            &mut staged,
+            |cid| loc_map.get(cid).map(|loc| loc.is_pinned),
             Some(gen_before),
             now_ns,
         ) {
@@ -1311,19 +1396,16 @@ fn write_hydrated_chunks_batch_pin_safe(
                 return all_ids
                     .into_iter()
                     .map(|cid| {
-                        if missing_ids.contains(&cid) {
-                            (cid, Err(VfsError::NotFound))
-                        } else {
+                        if loc_map.contains_key(&cid) {
                             (cid, Ok(()))
+                        } else {
+                            (cid, Err(VfsError::NotFound))
                         }
                     })
                     .collect();
             }
             Ok(None) => continue,
             Err(e) => {
-                for cid in &all_ids {
-                    let _ = local_cache.remove_untracked_orphan_chunk(cid);
-                }
                 return all_ids
                     .into_iter()
                     .map(|cid| (cid, Err(e.clone())))
@@ -1332,9 +1414,6 @@ fn write_hydrated_chunks_batch_pin_safe(
         }
     }
 
-    for cid in &all_ids {
-        let _ = local_cache.remove_untracked_orphan_chunk(cid);
-    }
     all_ids
         .into_iter()
         .map(|cid| (cid, Err(VfsError::WouldBlock)))
@@ -1418,13 +1497,18 @@ async fn execute_single_hydrate(
     let mut extra_cleanup: Option<InFlightCleanup> = None;
 
     if !candidate_neighbors.is_empty() {
+        let uncached_neighbors = filter_uncached_non_ram_db(
+            &local_cache,
+            candidate_neighbors
+                .iter()
+                .filter(|nloc| nloc.chunk_id != chunk_id)
+                .map(|nloc| nloc.chunk_id),
+        );
+
         let mut eligible = Vec::new();
         let mut cur_end = range_end;
         for nloc in candidate_neighbors {
-            if nloc.chunk_id == chunk_id {
-                continue;
-            }
-            if local_cache.is_chunk_cached(&nloc.chunk_id) {
+            if nloc.chunk_id == chunk_id || !uncached_neighbors.contains(&nloc.chunk_id) {
                 continue;
             }
             let gap = nloc.pack_offset.saturating_sub(cur_end);

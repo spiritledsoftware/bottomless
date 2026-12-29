@@ -27,7 +27,7 @@ use crate::local_cache::{
 use crate::locks::LockManager;
 use crate::meta_store::{HandleHooks, MetaStore, WriteOp, WriteOutcome};
 use crate::metrics::VolumeMetrics;
-use crate::pin::{PinPropagator, spawn_background_pin_hydrate};
+use crate::pin::{PinPropagator, spawn_background_pin_hydrate_uncached};
 use crate::remote::RemoteStore;
 use crate::space_manager::{DirtyReservation, SpaceManager, SpaceManagerConfig};
 use crate::staging::{
@@ -402,7 +402,6 @@ impl LocalVfs {
         let notify_for_pins = pin_wake_notify.clone();
         let ev_for_state = evictor.clone();
         let hyd_for_state = hydrator.clone();
-        let lc_for_state = local_cache.clone();
         let deferred_for_state = deferred_pin_hydrates.clone();
         let notify_for_state = pin_wake_notify.clone();
         let handle_hooks = HandleHooks {
@@ -423,28 +422,25 @@ impl LocalVfs {
                 });
             }),
             on_chunk_pins_changed: Arc::new(move |newly_pinned, newly_unpinned| {
-                run_local_cache_hook("on_chunk_pins_changed", &lc_pins, &hook_err_pins, || {
-                    lc_pins.sync_chunk_pin_states(&newly_pinned, &newly_unpinned)
-                });
-                if !newly_pinned.is_empty() {
-                    let evicted: Vec<ChunkId> = newly_pinned
-                        .into_iter()
-                        .filter(|cid| !lc_pins.is_chunk_cached(cid))
-                        .collect();
-                    if !evicted.is_empty() {
-                        let is_paused = ev_for_pins
-                            .read()
-                            .as_ref()
-                            .is_some_and(|ev| ev.is_paused_for_pin_propagation());
-                        if !is_paused
-                            && let Some(ref hyd) = *hyd_for_pins.read()
-                            && spawn_background_pin_hydrate(hyd, &lc_pins, evicted.clone()) > 0
-                        {
-                            return;
-                        }
-                        deferred_for_pins.lock().extend(evicted);
-                        notify_for_pins.notify_one();
+                let evicted =
+                    run_local_cache_hook("on_chunk_pins_changed", &lc_pins, &hook_err_pins, || {
+                        lc_pins.sync_chunk_pin_states(&newly_pinned, &newly_unpinned)
+                    })
+                    .map(|outcome| outcome.newly_pinned_uncached)
+                    .unwrap_or(newly_pinned);
+                if !evicted.is_empty() {
+                    let is_paused = ev_for_pins
+                        .read()
+                        .as_ref()
+                        .is_some_and(|ev| ev.is_paused_for_pin_propagation());
+                    if !is_paused
+                        && let Some(ref hyd) = *hyd_for_pins.read()
+                        && spawn_background_pin_hydrate_uncached(hyd, evicted.clone()) > 0
+                    {
+                        return;
                     }
+                    deferred_for_pins.lock().extend(evicted);
+                    notify_for_pins.notify_one();
                 }
             }),
             on_pending_pin_state_changed: Arc::new(move |has_any, has_positive| {
@@ -469,7 +465,7 @@ impl LocalVfs {
                         if !queued.is_empty()
                             && let Some(ref hyd) = hyd_opt
                         {
-                            let _ = spawn_background_pin_hydrate(hyd, &lc_for_state, queued);
+                            let _ = spawn_background_pin_hydrate_uncached(hyd, queued);
                         }
                     } else if !deferred_for_state.lock().is_empty() {
                         notify_for_state.notify_one();
@@ -3638,6 +3634,7 @@ fn try_read_from_extents_inline_into(
     let to_read = (file_size - offset).min(buf.remaining() as u64) as usize;
     let mut missing: Vec<ChunkId> = Vec::new();
     let mut missing_seen: HashSet<ChunkId> = HashSet::new();
+    let mut extra_candidates: Vec<ChunkId> = Vec::new();
 
     let mut pos = offset;
     let end = offset + to_read as u64;
@@ -3655,11 +3652,10 @@ fn try_read_from_extents_inline_into(
                         missing.push(chunk_id);
                     }
                 } else if !missing_seen.contains(&chunk_id)
-                    && local_cache.get_cached_chunk_arc(&chunk_id).is_none()
-                    && !local_cache.is_chunk_cached(&chunk_id)
+                    && !local_cache.has_chunk_in_ram(&chunk_id)
                 {
                     missing_seen.insert(chunk_id);
-                    missing.push(chunk_id);
+                    extra_candidates.push(chunk_id);
                 }
             } else if missing.is_empty() {
                 put_zeros_read_buf(buf, take);
@@ -3682,6 +3678,17 @@ fn try_read_from_extents_inline_into(
     if missing.is_empty() {
         Ok(ReadIntoOutcome::Ready(to_read))
     } else {
+        if !extra_candidates.is_empty() {
+            let uncached_db: HashSet<ChunkId> = local_cache
+                .filter_uncached_chunks_db(&extra_candidates)?
+                .into_iter()
+                .collect();
+            for cid in extra_candidates {
+                if uncached_db.contains(&cid) || !local_cache.is_chunk_cached(&cid) {
+                    missing.push(cid);
+                }
+            }
+        }
         Ok(ReadIntoOutcome::NeedsHydrate(missing))
     }
 }
@@ -3699,6 +3706,7 @@ fn try_read_staged_inline_into(
     let to_read = (stage.staged_size - offset).min(buf.remaining() as u64) as usize;
     let mut missing: Vec<ChunkId> = Vec::new();
     let mut missing_seen: HashSet<ChunkId> = HashSet::new();
+    let mut extra_candidates: Vec<ChunkId> = Vec::new();
 
     let mut pos = offset;
     let end = offset + to_read as u64;
@@ -3733,11 +3741,10 @@ fn try_read_staged_inline_into(
                             missing.push(chunk_id);
                         }
                     } else if !missing_seen.contains(&chunk_id)
-                        && local_cache.get_cached_chunk_arc(&chunk_id).is_none()
-                        && !local_cache.is_chunk_cached(&chunk_id)
+                        && !local_cache.has_chunk_in_ram(&chunk_id)
                     {
                         missing_seen.insert(chunk_id);
-                        missing.push(chunk_id);
+                        extra_candidates.push(chunk_id);
                     }
                 } else if missing.is_empty() {
                     put_zeros_read_buf(buf, ext_take);
@@ -3769,6 +3776,17 @@ fn try_read_staged_inline_into(
     if missing.is_empty() {
         Ok(ReadIntoOutcome::Ready(to_read))
     } else {
+        if !extra_candidates.is_empty() {
+            let uncached_db: HashSet<ChunkId> = local_cache
+                .filter_uncached_chunks_db(&extra_candidates)?
+                .into_iter()
+                .collect();
+            for cid in extra_candidates {
+                if uncached_db.contains(&cid) || !local_cache.is_chunk_cached(&cid) {
+                    missing.push(cid);
+                }
+            }
+        }
         Ok(ReadIntoOutcome::NeedsHydrate(missing))
     }
 }
