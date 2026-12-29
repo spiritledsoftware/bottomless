@@ -24,6 +24,7 @@ pub mod locks;
 pub mod macos_sandbox;
 pub mod manifest;
 pub mod meta_store;
+pub mod metrics;
 pub mod packer;
 pub mod pin;
 pub mod remote;

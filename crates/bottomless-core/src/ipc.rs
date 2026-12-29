@@ -34,6 +34,7 @@ use crate::circuit_breaker::BreakerState;
 use crate::gc::{GcError, PackGc};
 use crate::lease::{LeaseError, LeaseManager, read_local_lease_state};
 use crate::local_vfs::LocalVfs;
+use crate::metrics::VolumeMetricsSnapshot;
 use crate::packer::{Packer, PackerError};
 use crate::pin::PinPropagator;
 use crate::remote::RemoteError;
@@ -195,6 +196,8 @@ pub struct StatusReport {
     pub pins: PinStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metrics: Option<VolumeMetricsSnapshot>,
 }
 
 /// Structured report returned by `IpcRequest::Pin`.
@@ -525,6 +528,7 @@ impl IpcHandler for VolumeIpcHandler {
 
 impl VolumeIpcHandler {
     async fn handle_status(&self) -> Result<serde_json::Value, IpcHandlerError> {
+        let span = tracing::debug_span!("ipc.status", volume = %self.volume_name);
         let vfs = self.vfs.clone();
         let lease_manager = self.lease_manager.clone();
         let volume_name = self.volume_name.clone();
@@ -534,109 +538,114 @@ impl VolumeIpcHandler {
 
         let report =
             tokio::task::spawn_blocking(move || -> Result<StatusReport, IpcHandlerError> {
-                let cache = if let Some(sm) = vfs.space_manager() {
-                    sm.refresh_host_free_if_due(0);
-                    let snap = sm.snapshot();
-                    let cfg = sm.config();
-                    CacheStatus {
-                        clean_unpinned_bytes: snap.clean_unpinned_bytes,
-                        clean_pinned_bytes: snap.clean_pinned_bytes,
-                        dirty_bytes: snap.dirty_bytes,
-                        total_cache_bytes: snap.total_cache_bytes,
-                        cache_max_bytes: cfg.cache_max_bytes,
-                        host_free_bytes: snap.host_free_bytes,
-                        host_free_floor_bytes: cfg.host_free_floor_bytes,
-                    }
-                } else {
-                    let (cu, cp, d) = vfs
-                        .local_cache()
-                        .local_chunk_byte_totals()
-                        .map_err(IpcHandlerError::from_vfs)?;
-                    CacheStatus {
-                        clean_unpinned_bytes: cu,
-                        clean_pinned_bytes: cp,
-                        dirty_bytes: d,
-                        total_cache_bytes: cu.saturating_add(cp).saturating_add(d),
-                        cache_max_bytes: 0,
-                        host_free_bytes: 0,
-                        host_free_floor_bytes: 0,
-                    }
-                };
-
-                let circuit_breaker = if let Some(hyd) = vfs.hydrator() {
-                    let cb = hyd.circuit_breaker();
-                    let (state_str, next_probe_at_ns) = match cb.state() {
-                        BreakerState::Closed => ("closed".to_owned(), None),
-                        BreakerState::Open {
-                            next_probe_at_ns, ..
-                        } => ("open".to_owned(), Some(next_probe_at_ns)),
-                        BreakerState::HalfOpen => ("half_open".to_owned(), None),
+                span.in_scope(|| -> Result<StatusReport, IpcHandlerError> {
+                    let cache = if let Some(sm) = vfs.space_manager() {
+                        sm.refresh_host_free_if_due(0);
+                        let snap = sm.snapshot();
+                        let cfg = sm.config();
+                        CacheStatus {
+                            clean_unpinned_bytes: snap.clean_unpinned_bytes,
+                            clean_pinned_bytes: snap.clean_pinned_bytes,
+                            dirty_bytes: snap.dirty_bytes,
+                            total_cache_bytes: snap.total_cache_bytes,
+                            cache_max_bytes: cfg.cache_max_bytes,
+                            host_free_bytes: snap.host_free_bytes,
+                            host_free_floor_bytes: cfg.host_free_floor_bytes,
+                        }
+                    } else {
+                        let (cu, cp, d) = vfs
+                            .local_cache()
+                            .local_chunk_byte_totals()
+                            .map_err(IpcHandlerError::from_vfs)?;
+                        CacheStatus {
+                            clean_unpinned_bytes: cu,
+                            clean_pinned_bytes: cp,
+                            dirty_bytes: d,
+                            total_cache_bytes: cu.saturating_add(cp).saturating_add(d),
+                            cache_max_bytes: 0,
+                            host_free_bytes: 0,
+                            host_free_floor_bytes: 0,
+                        }
                     };
-                    BreakerStatus {
-                        state: state_str,
-                        consecutive_transport_failures: cb.consecutive_transport_failures(),
-                        next_probe_at_ns,
-                    }
-                } else {
-                    BreakerStatus {
-                        state: "closed".to_owned(),
-                        consecutive_transport_failures: 0,
-                        next_probe_at_ns: None,
-                    }
-                };
 
-                let local_db_path = vfs.local_cache().data_dir().join("local.db");
-                let lease = match read_local_lease_state(&local_db_path) {
-                    Ok(st) => LeaseStatus {
-                        epoch: lease_manager
-                            .as_ref()
-                            .map_or(st.lease_epoch, |lm| lm.local_epoch()),
-                        holder_id: lease_manager
-                            .as_ref()
-                            .map_or(st.lease_holder_id, |lm| lm.local_holder_id())
-                            .to_string(),
-                        verified_at_ns: st.lease_verified_at_ns,
-                        fenced: lease_manager
-                            .as_ref()
-                            .map_or(st.lease_fenced, |lm| lm.is_fenced() || st.lease_fenced),
-                    },
-                    Err(_) => LeaseStatus {
-                        epoch: lease_manager.as_ref().map_or(1, |lm| lm.local_epoch()),
-                        holder_id: lease_manager.as_ref().map_or_else(
-                            || "unknown".to_owned(),
-                            |lm| lm.local_holder_id().to_string(),
-                        ),
-                        verified_at_ns: 0,
-                        fenced: lease_manager.as_ref().is_some_and(|lm| lm.is_fenced()),
-                    },
-                };
+                    let circuit_breaker = if let Some(hyd) = vfs.hydrator() {
+                        let cb = hyd.circuit_breaker();
+                        let (state_str, next_probe_at_ns) = match cb.state() {
+                            BreakerState::Closed => ("closed".to_owned(), None),
+                            BreakerState::Open {
+                                next_probe_at_ns, ..
+                            } => ("open".to_owned(), Some(next_probe_at_ns)),
+                            BreakerState::HalfOpen => ("half_open".to_owned(), None),
+                        };
+                        BreakerStatus {
+                            state: state_str,
+                            consecutive_transport_failures: cb.consecutive_transport_failures(),
+                            next_probe_at_ns,
+                        }
+                    } else {
+                        BreakerStatus {
+                            state: "closed".to_owned(),
+                            consecutive_transport_failures: 0,
+                            next_probe_at_ns: None,
+                        }
+                    };
 
-                let direct_pins = vfs
-                    .meta_store()
-                    .count_direct_pins()
-                    .map_err(IpcHandlerError::from_vfs)?;
-                let pending_propagations = vfs
-                    .meta_store()
-                    .count_pending_pin_propagations()
-                    .map_err(IpcHandlerError::from_vfs)?;
-                let pin_sync_gen = vfs
-                    .local_cache()
-                    .pin_sync_gen()
-                    .map_err(IpcHandlerError::from_vfs)?;
+                    let local_db_path = vfs.local_cache().data_dir().join("local.db");
+                    let lease = match read_local_lease_state(&local_db_path) {
+                        Ok(st) => LeaseStatus {
+                            epoch: lease_manager
+                                .as_ref()
+                                .map_or(st.lease_epoch, |lm| lm.local_epoch()),
+                            holder_id: lease_manager
+                                .as_ref()
+                                .map_or(st.lease_holder_id, |lm| lm.local_holder_id())
+                                .to_string(),
+                            verified_at_ns: st.lease_verified_at_ns,
+                            fenced: lease_manager
+                                .as_ref()
+                                .map_or(st.lease_fenced, |lm| lm.is_fenced() || st.lease_fenced),
+                        },
+                        Err(_) => LeaseStatus {
+                            epoch: lease_manager.as_ref().map_or(1, |lm| lm.local_epoch()),
+                            holder_id: lease_manager.as_ref().map_or_else(
+                                || "unknown".to_owned(),
+                                |lm| lm.local_holder_id().to_string(),
+                            ),
+                            verified_at_ns: 0,
+                            fenced: lease_manager.as_ref().is_some_and(|lm| lm.is_fenced()),
+                        },
+                    };
 
-                Ok(StatusReport {
-                    volume_name,
-                    mountpoint,
-                    read_only,
-                    cache,
-                    circuit_breaker,
-                    lease,
-                    pins: PinStatus {
-                        direct_pins,
-                        pending_propagations,
-                        pin_sync_gen,
-                    },
-                    auth_error,
+                    let direct_pins = vfs
+                        .meta_store()
+                        .count_direct_pins()
+                        .map_err(IpcHandlerError::from_vfs)?;
+                    let pending_propagations = vfs
+                        .meta_store()
+                        .count_pending_pin_propagations()
+                        .map_err(IpcHandlerError::from_vfs)?;
+                    let pin_sync_gen = vfs
+                        .local_cache()
+                        .pin_sync_gen()
+                        .map_err(IpcHandlerError::from_vfs)?;
+
+                    let metrics = Some(vfs.metrics().snapshot());
+
+                    Ok(StatusReport {
+                        volume_name,
+                        mountpoint,
+                        read_only,
+                        cache,
+                        circuit_breaker,
+                        lease,
+                        pins: PinStatus {
+                            direct_pins,
+                            pending_propagations,
+                            pin_sync_gen,
+                        },
+                        auth_error,
+                        metrics,
+                    })
                 })
             })
             .await

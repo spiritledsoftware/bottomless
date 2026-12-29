@@ -11,6 +11,7 @@ use parking_lot::RwLock;
 use smallvec::SmallVec;
 
 use crate::db::{STORAGE_KIND_CHUNKS, STORAGE_KIND_INLINE};
+use crate::metrics::VolumeMetrics;
 use crate::vfs::{DirEntry, FileAttr, FileExtent, InodeId, NodeKind};
 
 /// Number of cache shards and matching per-shard seqlock epochs.
@@ -213,6 +214,7 @@ pub struct HotCache {
     dir_epochs: Box<[AtomicU64]>,
     /// Sampled LRU promotion counter so read-heavy paths stay on shared `read()` locks 15/16 times.
     promote_tick: AtomicU64,
+    metrics: Arc<VolumeMetrics>,
 }
 
 impl std::fmt::Debug for HotCache {
@@ -234,8 +236,30 @@ impl HotCache {
         Self::with_shard_capacities(INODE_CACHE_PER_SHARD, DENTRY_CACHE_PER_SHARD)
     }
 
+    /// Construct a `HotCache` sharing an existing [`VolumeMetrics`] handle.
+    pub fn with_metrics(metrics: Arc<VolumeMetrics>) -> Self {
+        Self::with_shard_capacities_and_metrics(
+            INODE_CACHE_PER_SHARD,
+            DENTRY_CACHE_PER_SHARD,
+            metrics,
+        )
+    }
+
     /// Construct a `HotCache` with custom per-shard LRU capacities (clamped to `>= 1`).
     pub fn with_shard_capacities(inode_per_shard: usize, dentry_per_shard: usize) -> Self {
+        Self::with_shard_capacities_and_metrics(
+            inode_per_shard,
+            dentry_per_shard,
+            Arc::new(VolumeMetrics::new()),
+        )
+    }
+
+    /// Construct a `HotCache` with custom per-shard LRU capacities and a shared [`VolumeMetrics`].
+    pub fn with_shard_capacities_and_metrics(
+        inode_per_shard: usize,
+        dentry_per_shard: usize,
+        metrics: Arc<VolumeMetrics>,
+    ) -> Self {
         let inode_cap = NonZeroUsize::new(inode_per_shard.max(1)).expect("clamped >= 1");
         let dentry_cap = NonZeroUsize::new(dentry_per_shard.max(1)).expect("clamped >= 1");
         let extent_cap = NonZeroUsize::new(EXTENT_CACHE_PER_SHARD).expect("non-zero");
@@ -291,7 +315,18 @@ impl HotCache {
             dir_shards,
             dir_epochs,
             promote_tick: AtomicU64::new(0),
+            metrics,
         }
+    }
+
+    #[inline]
+    fn record_lookup<T>(&self, hit: Option<T>) -> Option<T> {
+        if hit.is_some() {
+            self.metrics.record_hot_cache_hit();
+        } else {
+            self.metrics.record_hot_cache_miss();
+        }
+        hit
     }
 
     #[inline]
@@ -310,12 +345,14 @@ impl HotCache {
     #[inline]
     pub fn get_inode(&self, inode: InodeId) -> Option<CachedInode> {
         let shard = &self.inode_shards[inode_shard(inode)];
-        if self.should_promote()
+        let res = if self.should_promote()
             && let Some(mut guard) = shard.try_write()
         {
-            return guard.get(&inode).cloned();
-        }
-        shard.read().peek(&inode).cloned()
+            guard.get(&inode).cloned()
+        } else {
+            shard.read().peek(&inode).cloned()
+        };
+        self.record_lookup(res)
     }
 
     /// Insert `entry` into `inode_cache` only if `inode`'s shard epoch still equals `expected_epoch`.
@@ -374,7 +411,7 @@ impl HotCache {
     #[inline]
     pub fn get_extents(&self, inode: InodeId) -> Option<Arc<[FileExtent]>> {
         let shard = &self.extent_shards[inode_shard(inode)];
-        shard.read().peek(&inode).cloned()
+        self.record_lookup(shard.read().peek(&inode).cloned())
     }
 
     /// Insert multi-chunk extents into `extent_cache` if `inode`'s shard epoch still matches.
@@ -400,7 +437,7 @@ impl HotCache {
     #[inline]
     pub fn get_inline_payload(&self, inode: InodeId) -> Option<Arc<[u8]>> {
         let shard = &self.inline_payload_shards[inode_shard(inode)];
-        shard.read().peek(&inode).cloned()
+        self.record_lookup(shard.read().peek(&inode).cloned())
     }
 
     /// Insert inline payload bytes if `inode`'s shard epoch matches.
@@ -429,7 +466,7 @@ impl HotCache {
     #[inline]
     pub fn get_symlink(&self, inode: InodeId) -> Option<Arc<[u8]>> {
         let shard = &self.symlink_shards[inode_shard(inode)];
-        shard.read().peek(&inode).cloned()
+        self.record_lookup(shard.read().peek(&inode).cloned())
     }
 
     /// Insert symlink target bytes if `inode`'s shard epoch matches.
@@ -458,7 +495,7 @@ impl HotCache {
     #[inline]
     pub fn get_dir_listing(&self, dir: InodeId) -> Option<Arc<[DirEntry]>> {
         let shard = &self.dir_shards[inode_shard(dir)];
-        shard.read().peek(&dir).cloned()
+        self.record_lookup(shard.read().peek(&dir).cloned())
     }
 
     /// Insert a full directory listing into `dir_cache` if `dir`'s shard epoch still matches.
@@ -502,14 +539,15 @@ impl HotCache {
         f: impl FnOnce(&CachedDentry) -> R,
     ) -> Option<R> {
         let shard = &self.dentry_shards[dentry_shard(parent, name_folded)];
-        with_dentry_key_slice(parent, name_folded, |key| {
+        let res = with_dentry_key_slice(parent, name_folded, |key| {
             if self.should_promote()
                 && let Some(mut guard) = shard.try_write()
             {
                 return guard.get(key).map(f);
             }
             shard.read().peek(key).map(f)
-        })
+        });
+        self.record_lookup(res)
     }
 
     /// Look up `(parent, name_folded)` in `dentry_cache` with zero heap allocation on the hot path.

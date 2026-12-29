@@ -11,7 +11,7 @@ use bottomless_core::crypto::{MasterKey, VolumeId, VolumeKeys};
 use bottomless_core::db::{init_local_db, init_meta_db, open_meta_db};
 use bottomless_core::ipc::{
     CancellationToken, IpcClient, IpcError, IpcHandler, IpcHandlerError, IpcRequest, IpcServer,
-    ProgressSender,
+    ProgressSender, StatusReport, VolumeIpcHandler,
 };
 use bottomless_core::local_vfs::LocalVfs;
 use bottomless_core::macos_sandbox::{
@@ -661,4 +661,133 @@ fn bootstrap_server_and_client_round_trip_wrong_nonce_and_drop_cleanup() {
         !sock_path2.exists(),
         "socket must be unlinked on error Drop"
     );
+}
+
+#[tokio::test]
+async fn ipc_status_reports_live_volume_metrics_across_remote_cache_and_ipc() {
+    let tmp = tempdir().unwrap();
+    let mut cfg = SpaceManagerConfig::for_data_dir(tmp.path());
+    cfg.cache_max_bytes = 64 * 1024 * 1024;
+    cfg.host_free_floor_bytes = 0;
+
+    let (vfs, remote, clock) = setup_volume(tmp.path(), cfg);
+    let packer = Arc::new(Packer::new(
+        vfs.clone(),
+        remote.clone(),
+        PackerConfig::default(),
+    ));
+
+    // Create a file larger than the 4 KiB Inline Payload limit so it produces a Chunk & Pack.
+    let (file_attr, open_res) = vfs
+        .create(
+            ROOT_INODE,
+            b"metrics.bin",
+            0o644,
+            OpenFlags(OpenFlags::READ.bits() | OpenFlags::WRITE.bits() | OpenFlags::CREATE.bits()),
+            OWNER,
+        )
+        .unwrap();
+    let payload = vec![0x5Au8; 16 * 1024];
+    vfs.write(open_res.fh, 0, &payload).unwrap();
+    vfs.release(open_res.fh).unwrap();
+
+    // Trigger a HotCache miss (uncached negative lookup) plus repeated hits via lookup + getattr.
+    let _ = vfs.lookup(ROOT_INODE, b"absent-metrics-probe.bin");
+    let _ = vfs.lookup(ROOT_INODE, b"metrics.bin").unwrap();
+    let _ = vfs.lookup(ROOT_INODE, b"metrics.bin").unwrap();
+    let _ = vfs.getattr(file_attr.inode).unwrap();
+    let _ = vfs.getattr(file_attr.inode).unwrap();
+
+    // Advance past seal debounce and flush into remote Pack (increments remote_put_count).
+    clock.advance_ns(5_000_000_000);
+    let flush_res = packer.flush().await.unwrap();
+    assert!(flush_res.packs_uploaded >= 1);
+
+    // Evict Clean Chunks from Local Cache and read back to exercise remote Range-GET + RAM cache.
+    let evictor = vfs.evictor().unwrap();
+    let evict_res = evictor.evict_to_target(0).unwrap();
+    assert!(evict_res.chunks_evicted >= 1);
+
+    let read_open = vfs.open(file_attr.inode, OpenFlags::READ).unwrap();
+    let vfs_r1 = vfs.clone();
+    let first_read = tokio::task::spawn_blocking(move || vfs_r1.read(read_open.fh, 0, 16 * 1024))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first_read.len(), payload.len());
+    let vfs_r2 = vfs.clone();
+    let second_read = tokio::task::spawn_blocking(move || vfs_r2.read(read_open.fh, 0, 16 * 1024))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(second_read, payload);
+    vfs.release(read_open.fh).unwrap();
+
+    // Query StatusReport over the real Unix stream IPC socket.
+    let sock_dir = tempdir().unwrap();
+    let sock_path = sock_dir.path().join("metrics.sock");
+    let handler = Arc::new(VolumeIpcHandler::new(
+        "metrics-vol",
+        None,
+        false,
+        vfs.clone(),
+        vfs.pin_propagator(),
+        Some(packer),
+        None,
+        None,
+    ));
+    let server = IpcServer::bind(&sock_path, handler).unwrap();
+    let client = IpcClient::new(&sock_path);
+
+    let data = client
+        .request(&IpcRequest::Status, |_| {})
+        .await
+        .expect("IPC status must succeed");
+    let report: StatusReport = serde_json::from_value(data).expect("parse StatusReport");
+    let m = report
+        .metrics
+        .expect("StatusReport must include live VolumeMetricsSnapshot");
+
+    assert!(
+        m.remote_put_count >= 1,
+        "expected remote_put_count >= 1, got {}",
+        m.remote_put_count
+    );
+    assert!(
+        m.remote_put_ms.count >= 1,
+        "expected remote_put_ms histogram count >= 1, got {}",
+        m.remote_put_ms.count
+    );
+    assert!(
+        m.remote_range_get_count >= 1,
+        "expected remote_range_get_count >= 1, got {}",
+        m.remote_range_get_count
+    );
+    assert!(
+        m.remote_range_get_ms.count >= 1,
+        "expected remote_range_get_ms histogram count >= 1, got {}",
+        m.remote_range_get_ms.count
+    );
+    assert!(
+        m.hot_cache_hits >= 1,
+        "expected hot_cache_hits >= 1, got {}",
+        m.hot_cache_hits
+    );
+    assert!(
+        m.hot_cache_misses >= 1,
+        "expected hot_cache_misses >= 1, got {}",
+        m.hot_cache_misses
+    );
+    assert!(
+        m.ram_cache_hits >= 1,
+        "expected ram_cache_hits >= 1, got {}",
+        m.ram_cache_hits
+    );
+    assert!(
+        m.ram_cache_misses >= 1,
+        "expected ram_cache_misses >= 1, got {}",
+        m.ram_cache_misses
+    );
+
+    server.shutdown().await;
 }

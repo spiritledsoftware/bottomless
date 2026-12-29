@@ -8,6 +8,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -24,6 +25,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use url::form_urlencoded;
 
 use crate::gdrive_auth::{GdriveCredentials, is_invalid_grant_error};
+use crate::metrics::VolumeMetrics;
 use crate::remote::{
     BypassTransportRetries, GdriveErrorClass, PriorityLimiterConfig, RemoteError, RemoteLane,
     classify_gdrive_error_body, compute_jittered_backoff, mark_transport_retries_exhausted,
@@ -152,6 +154,7 @@ pub(crate) struct DirectGdriveClient {
     id_refill_lock: AsyncMutex<()>,
     /// Latched to `false` when the endpoint does not support `files.generateIds` (clean fallback).
     generate_ids_supported: AtomicBool,
+    metrics: Arc<VolumeMetrics>,
 }
 
 impl std::fmt::Debug for DirectGdriveClient {
@@ -305,6 +308,7 @@ impl DirectGdriveClient {
         credentials: GdriveCredentials,
         transport: HttpTransporter,
         limiter_config: PriorityLimiterConfig,
+        metrics: Arc<VolumeMetrics>,
     ) -> Self {
         let (root_display, root_segments) = normalize_root(root);
         let mut initial_cache = HashMap::new();
@@ -323,7 +327,19 @@ impl DirectGdriveClient {
             id_pool: Mutex::new(VecDeque::new()),
             id_refill_lock: AsyncMutex::new(()),
             generate_ids_supported: AtomicBool::new(true),
+            metrics,
         }
+    }
+
+    #[inline]
+    fn lookup_path_cache(&self, key: &str) -> Option<String> {
+        let hit = self.path_cache.read().get(key).cloned();
+        if hit.is_some() {
+            self.metrics.record_path_cache_hit();
+        } else {
+            self.metrics.record_path_cache_miss();
+        }
+        hit
     }
 
     pub(crate) fn root(&self) -> &str {
@@ -574,7 +590,7 @@ impl DirectGdriveClient {
     }
 
     async fn resolve_existing_root(&self) -> Result<Option<String>, RemoteError> {
-        if let Some(id) = self.path_cache.read().get("").cloned() {
+        if let Some(id) = self.lookup_path_cache("") {
             return Ok(Some(id));
         }
         let mut cur_id = "root".to_string();
@@ -592,7 +608,7 @@ impl DirectGdriveClient {
     }
 
     async fn ensure_root_locked(&self) -> Result<String, RemoteError> {
-        if let Some(id) = self.path_cache.read().get("").cloned() {
+        if let Some(id) = self.lookup_path_cache("") {
             return Ok(id);
         }
         let mut cur_id = "root".to_string();
@@ -612,7 +628,7 @@ impl DirectGdriveClient {
 
     async fn resolve_existing_folder(&self, rel_dir: &str) -> Result<Option<String>, RemoteError> {
         let rel = normalize_rel_path(rel_dir);
-        if let Some(id) = self.path_cache.read().get(&rel).cloned() {
+        if let Some(id) = self.lookup_path_cache(&rel) {
             return Ok(Some(id));
         }
         let Some(mut cur_id) = self.resolve_existing_root().await? else {
@@ -646,7 +662,7 @@ impl DirectGdriveClient {
 
     async fn ensure_folder(&self, rel_dir: &str) -> Result<String, RemoteError> {
         let rel = normalize_rel_path(rel_dir);
-        if let Some(id) = self.path_cache.read().get(&rel).cloned() {
+        if let Some(id) = self.lookup_path_cache(&rel) {
             return Ok(id);
         }
         let _guard = self.dir_lock.lock().await;
@@ -686,7 +702,7 @@ impl DirectGdriveClient {
         rel_path: &str,
         bypass_cache: bool,
     ) -> Result<Option<String>, RemoteError> {
-        if !bypass_cache && let Some(id) = self.path_cache.read().get(rel_path).cloned() {
+        if !bypass_cache && let Some(id) = self.lookup_path_cache(rel_path) {
             return Ok(Some(id));
         }
         let (parent, name) = split_parent_name(rel_path);
@@ -1604,7 +1620,7 @@ impl DirectGdriveClient {
     pub(crate) async fn exists(&self, path: &str) -> Result<bool, RemoteError> {
         with_default_remote_lane(RemoteLane::Foreground, async {
             let rel = normalize_rel_path(path);
-            let cached_id = self.path_cache.read().get(&rel).cloned();
+            let cached_id = self.lookup_path_cache(&rel);
             if let Some(cached_id) = cached_id {
                 let uri = format!(
                     "{DRIVE_FILES_API}/{cached_id}?fields=id,trashed&supportsAllDrives=true"

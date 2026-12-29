@@ -28,6 +28,7 @@ use rand::RngExt;
 use serde::Deserialize;
 use thiserror::Error;
 use tokio::sync::{Notify, oneshot};
+use tracing::Instrument;
 use url::Url;
 use zeroize::Zeroize;
 
@@ -38,6 +39,7 @@ use crate::gdrive_auth::{
 };
 use crate::gdrive_direct::DirectGdriveClient;
 use crate::keystore::KeyStore;
+use crate::metrics::VolumeMetrics;
 use crate::tls::{TlsPolicy, build_fast_http_transporter, ensure_aws_lc_crypto_provider};
 
 /// Ensure OpenDAL's global registry and `aws-lc-rs` default crypto provider are installed.
@@ -852,6 +854,7 @@ pub struct PriorityHttpTransport {
     inner: HttpTransporter,
     scheduler: Arc<PriorityScheduler>,
     config: PriorityLimiterConfig,
+    metrics: Arc<VolumeMetrics>,
 }
 
 impl fmt::Debug for PriorityHttpTransport {
@@ -866,6 +869,15 @@ impl PriorityHttpTransport {
     /// Wrap an inner [`HttpTransporter`] with a two-lane quota-weighted priority token bucket
     /// and retry policy.
     pub fn new(inner: HttpTransporter, config: PriorityLimiterConfig) -> Self {
+        Self::with_metrics(inner, config, Arc::new(VolumeMetrics::new()))
+    }
+
+    /// Wrap an inner [`HttpTransporter`] with a shared [`VolumeMetrics`] handle.
+    pub fn with_metrics(
+        inner: HttpTransporter,
+        config: PriorityLimiterConfig,
+        metrics: Arc<VolumeMetrics>,
+    ) -> Self {
         Self {
             inner,
             scheduler: PriorityScheduler::new(
@@ -874,6 +886,7 @@ impl PriorityHttpTransport {
                 config.recovery_rate_per_sec,
             ),
             config,
+            metrics,
         }
     }
 
@@ -1089,6 +1102,9 @@ impl HttpTransport for PriorityHttpTransport {
         loop {
             let attempt_req = clone_request(&req)?;
             self.scheduler.acquire(lane, cost).await;
+            if self.config.cost_model == QuotaCostModel::GdriveQuotaUnits {
+                self.metrics.add_drive_quota_units(u64::from(cost));
+            }
 
             let resp = match self.inner.fetch(attempt_req).await {
                 Ok(r) => r,
@@ -1114,6 +1130,7 @@ impl HttpTransport for PriorityHttpTransport {
                 let bytes = match body.to_buffer().await {
                     Ok(buf) => buf.to_bytes(),
                     Err(err) => {
+                        self.metrics.record_rate_limit_429();
                         if bypass_retries {
                             let delay = self.compute_backoff(retry_after, attempt);
                             self.scheduler.on_rate_limit(delay);
@@ -1135,6 +1152,7 @@ impl HttpTransport for PriorityHttpTransport {
                 ) {
                     return Ok(replay_response(parts, bytes));
                 }
+                self.metrics.record_rate_limit_429();
                 if bypass_retries {
                     let delay = self.compute_backoff(retry_after, attempt);
                     self.scheduler.on_rate_limit(delay);
@@ -1170,6 +1188,7 @@ impl HttpTransport for PriorityHttpTransport {
                 };
                 match classify_gdrive_error_body(&bytes) {
                     GdriveErrorClass::RateLimit(_) => {
+                        self.metrics.record_rate_limit_429();
                         if bypass_retries {
                             let delay = self.compute_backoff(retry_after, attempt);
                             self.scheduler.on_rate_limit(delay);
@@ -1189,6 +1208,7 @@ impl HttpTransport for PriorityHttpTransport {
                             if let Some(delay) =
                                 self.try_consume_retry(&mut attempt, retry_after, true)
                             {
+                                self.metrics.record_retry_5xx();
                                 if !delay.is_zero() {
                                     tokio::time::sleep(delay).await;
                                 }
@@ -1220,6 +1240,7 @@ impl HttpTransport for PriorityHttpTransport {
                             && let Some(delay) =
                                 self.try_consume_retry(&mut attempt, retry_after, apply_aimd)
                         {
+                            self.metrics.record_retry_5xx();
                             if !delay.is_zero() {
                                 tokio::time::sleep(delay).await;
                             }
@@ -1244,6 +1265,7 @@ impl HttpTransport for PriorityHttpTransport {
                     if let Some(delay) =
                         self.try_consume_retry(&mut attempt, retry_after, apply_aimd)
                     {
+                        self.metrics.record_retry_5xx();
                         if !delay.is_zero() {
                             tokio::time::sleep(delay).await;
                         }
@@ -1363,6 +1385,11 @@ pub trait RemoteStore: Send + Sync {
     async fn exists(&self, path: &str) -> Result<bool, RemoteError>;
     async fn list(&self, prefix: &str) -> Result<Vec<String>, RemoteError>;
     async fn delete(&self, path: &str) -> Result<(), RemoteError>;
+
+    /// Optional shared [`VolumeMetrics`] handle attached to this remote store.
+    fn metrics(&self) -> Option<Arc<VolumeMetrics>> {
+        None
+    }
 }
 
 /// High-speed direct POSIX `file://` backend avoiding OpenDAL `services::Fs` multi-hop async
@@ -1635,6 +1662,7 @@ pub struct OpenDalRemoteStore {
     backend: RemoteBackend,
     profile: BackendProfile,
     if_not_exists_latched_off: Arc<AtomicBool>,
+    metrics: Arc<VolumeMetrics>,
 }
 
 impl fmt::Debug for OpenDalRemoteStore {
@@ -1824,6 +1852,7 @@ impl OpenDalRemoteStore {
                 ..BackendProfile::LOCAL_OR_MEMORY
             },
             if_not_exists_latched_off: Arc::new(AtomicBool::new(false)),
+            metrics: Arc::new(VolumeMetrics::new()),
         })
     }
 
@@ -1840,6 +1869,7 @@ impl OpenDalRemoteStore {
                 ..BackendProfile::LOCAL_OR_MEMORY
             },
             if_not_exists_latched_off: Arc::new(AtomicBool::new(false)),
+            metrics: Arc::new(VolumeMetrics::new()),
         })
     }
 
@@ -1889,6 +1919,7 @@ impl OpenDalRemoteStore {
                 ..cfg.profile
             },
             if_not_exists_latched_off: Arc::new(AtomicBool::new(false)),
+            metrics: Arc::new(VolumeMetrics::new()),
         })
     }
 
@@ -1897,24 +1928,30 @@ impl OpenDalRemoteStore {
     pub fn from_gdrive_config(cfg: GdriveStoreConfig) -> Result<Self, RemoteError> {
         ensure_opendal_defaults();
         let _ = GDRIVE_SCOPE;
+        let metrics = Arc::new(VolumeMetrics::new());
         let base_transport = match cfg.custom_transport {
             Some(t) => t,
             None => build_fast_http_transporter(cfg.tls_policy)
                 .map_err(|e| RemoteError::Backend(e.to_string()))?,
         };
-        let priority_transport =
-            HttpTransporter::new(PriorityHttpTransport::new(base_transport, cfg.limiter));
+        let priority_transport = HttpTransporter::new(PriorityHttpTransport::with_metrics(
+            base_transport,
+            cfg.limiter,
+            metrics.clone(),
+        ));
         let client = Arc::new(DirectGdriveClient::new(
             &cfg.root,
             cfg.credentials,
             priority_transport,
             cfg.limiter,
+            metrics.clone(),
         ));
 
         Ok(Self {
             backend: RemoteBackend::Gdrive(client),
             profile: BackendProfile::GDRIVE,
             if_not_exists_latched_off: Arc::new(AtomicBool::new(true)),
+            metrics,
         })
     }
 
@@ -2171,6 +2208,11 @@ impl OpenDalRemoteStore {
         )))
     }
 
+    /// Shared lock-free [`VolumeMetrics`] handle for this remote store.
+    pub fn metrics(&self) -> Arc<VolumeMetrics> {
+        self.metrics.clone()
+    }
+
     /// Returns `true` if `if_not_exists` has been permanently latched off due to an HTTP `501` response.
     pub fn is_if_not_exists_latched_off(&self) -> bool {
         self.if_not_exists_latched_off.load(Ordering::Acquire)
@@ -2232,101 +2274,143 @@ impl RemoteStore for OpenDalRemoteStore {
     }
 
     async fn put_bytes(&self, path: &str, data: Bytes) -> Result<(), RemoteError> {
-        match &self.backend {
-            RemoteBackend::OpenDal(op) => {
-                with_default_remote_lane(
+        let span = tracing::debug_span!("remote.put", path = %path, bytes = data.len());
+        async {
+            let start = Instant::now();
+            let res = match &self.backend {
+                RemoteBackend::OpenDal(op) => with_default_remote_lane(
                     RemoteLane::Background,
                     op.write(path, Buffer::from(data)),
                 )
-                .await?;
-                Ok(())
-            }
-            RemoteBackend::Gdrive(gd) => gd.put_bytes(path, data).await,
-            RemoteBackend::LocalFs(fs) => {
-                let fs = fs.clone();
-                let p = path.to_string();
-                tokio::task::spawn_blocking(move || fs.put_sync(&p, &data))
-                    .await
-                    .map_err(|e| RemoteError::Backend(format!("fs put join failed: {e}")))?
-            }
+                .await
+                .map(|_| ())
+                .map_err(RemoteError::from),
+                RemoteBackend::Gdrive(gd) => gd.put_bytes(path, data).await,
+                RemoteBackend::LocalFs(fs) => {
+                    let fs = fs.clone();
+                    let p = path.to_string();
+                    tokio::task::spawn_blocking(move || fs.put_sync(&p, &data))
+                        .await
+                        .map_err(|e| RemoteError::Backend(format!("fs put join failed: {e}")))?
+                }
+            };
+            self.metrics.record_remote_put(start.elapsed());
+            res
         }
+        .instrument(span)
+        .await
     }
 
     async fn put_if_not_exists(&self, path: &str, data: Vec<u8>) -> Result<bool, RemoteError> {
-        if !self.profile().if_not_exists {
-            return Err(RemoteError::Unsupported(
-                "backend does not support conditional if_not_exists writes".into(),
-            ));
-        }
-        match &self.backend {
-            RemoteBackend::Gdrive(_) => Err(RemoteError::Unsupported(
-                "backend does not support conditional if_not_exists writes".into(),
-            )),
-            RemoteBackend::LocalFs(fs) => {
-                let fs = fs.clone();
-                let p = path.to_string();
-                tokio::task::spawn_blocking(move || fs.put_if_not_exists_sync(&p, &data))
-                    .await
-                    .map_err(|e| {
-                        RemoteError::Backend(format!("fs put_if_not_exists join failed: {e}"))
-                    })?
+        let span =
+            tracing::debug_span!("remote.put_if_not_exists", path = %path, bytes = data.len());
+        async {
+            if !self.profile().if_not_exists {
+                return Err(RemoteError::Unsupported(
+                    "backend does not support conditional if_not_exists writes".into(),
+                ));
             }
-            RemoteBackend::OpenDal(op) => {
-                match with_default_remote_lane(RemoteLane::Background, async {
-                    op.write_with(path, data).if_not_exists(true).await
-                })
-                .await
-                {
-                    Ok(_) => Ok(true),
-                    Err(e) if is_conditional_conflict(&e) => Ok(false),
-                    Err(e) if is_http_501_not_implemented(&e) => {
-                        self.if_not_exists_latched_off
-                            .store(true, Ordering::Release);
-                        Err(RemoteError::Unsupported(format!(
-                            "backend returned 501/Unsupported for if_not_exists (latched off): {e}"
-                        )))
-                    }
-                    Err(e) => Err(e.into()),
+            let start = Instant::now();
+            let res = match &self.backend {
+                RemoteBackend::Gdrive(_) => Err(RemoteError::Unsupported(
+                    "backend does not support conditional if_not_exists writes".into(),
+                )),
+                RemoteBackend::LocalFs(fs) => {
+                    let fs = fs.clone();
+                    let p = path.to_string();
+                    tokio::task::spawn_blocking(move || fs.put_if_not_exists_sync(&p, &data))
+                        .await
+                        .map_err(|e| {
+                            RemoteError::Backend(format!("fs put_if_not_exists join failed: {e}"))
+                        })?
                 }
-            }
+                RemoteBackend::OpenDal(op) => {
+                    match with_default_remote_lane(RemoteLane::Background, async {
+                        op.write_with(path, data).if_not_exists(true).await
+                    })
+                    .await
+                    {
+                        Ok(_) => Ok(true),
+                        Err(e) if is_conditional_conflict(&e) => Ok(false),
+                        Err(e) if is_http_501_not_implemented(&e) => {
+                            self.if_not_exists_latched_off
+                                .store(true, Ordering::Release);
+                            Err(RemoteError::Unsupported(format!(
+                                "backend returned 501/Unsupported for if_not_exists (latched off): {e}"
+                            )))
+                        }
+                        Err(e) => Err(e.into()),
+                    }
+                }
+            };
+            self.metrics.record_remote_put(start.elapsed());
+            res
         }
+        .instrument(span)
+        .await
     }
 
     async fn get(&self, path: &str) -> Result<Vec<u8>, RemoteError> {
-        match &self.backend {
-            RemoteBackend::OpenDal(op) => {
-                let buf = with_default_remote_lane(RemoteLane::Foreground, op.read(path)).await?;
-                Ok(buf.to_vec())
-            }
-            RemoteBackend::Gdrive(gd) => gd.get(path).await,
-            RemoteBackend::LocalFs(fs) => {
-                let fs = fs.clone();
-                let p = path.to_string();
-                tokio::task::spawn_blocking(move || fs.get_sync(&p))
-                    .await
-                    .map_err(|e| RemoteError::Backend(format!("fs get join failed: {e}")))?
-            }
+        let span = tracing::debug_span!("remote.get", path = %path);
+        async {
+            let start = Instant::now();
+            let res = match &self.backend {
+                RemoteBackend::OpenDal(op) => {
+                    with_default_remote_lane(RemoteLane::Foreground, op.read(path))
+                        .await
+                        .map(|buf| buf.to_vec())
+                        .map_err(RemoteError::from)
+                }
+                RemoteBackend::Gdrive(gd) => gd.get(path).await,
+                RemoteBackend::LocalFs(fs) => {
+                    let fs = fs.clone();
+                    let p = path.to_string();
+                    tokio::task::spawn_blocking(move || fs.get_sync(&p))
+                        .await
+                        .map_err(|e| RemoteError::Backend(format!("fs get join failed: {e}")))?
+                }
+            };
+            self.metrics.record_remote_get(start.elapsed());
+            res
         }
+        .instrument(span)
+        .await
     }
 
     async fn get_range(&self, path: &str, range: Range<u64>) -> Result<Vec<u8>, RemoteError> {
-        match &self.backend {
-            RemoteBackend::OpenDal(op) => {
-                let buf = with_default_remote_lane(RemoteLane::Foreground, async {
-                    op.read_with(path).range(range).await
-                })
-                .await?;
-                Ok(buf.to_vec())
-            }
-            RemoteBackend::Gdrive(gd) => gd.get_range(path, range).await,
-            RemoteBackend::LocalFs(fs) => {
-                let fs = fs.clone();
-                let p = path.to_string();
-                tokio::task::spawn_blocking(move || fs.get_range_sync(&p, range))
+        let span = tracing::debug_span!(
+            "remote.get_range",
+            path = %path,
+            start = range.start,
+            end = range.end
+        );
+        async {
+            let start = Instant::now();
+            let res = match &self.backend {
+                RemoteBackend::OpenDal(op) => {
+                    with_default_remote_lane(RemoteLane::Foreground, async {
+                        op.read_with(path).range(range).await
+                    })
                     .await
-                    .map_err(|e| RemoteError::Backend(format!("fs get_range join failed: {e}")))?
-            }
+                    .map(|buf| buf.to_vec())
+                    .map_err(RemoteError::from)
+                }
+                RemoteBackend::Gdrive(gd) => gd.get_range(path, range).await,
+                RemoteBackend::LocalFs(fs) => {
+                    let fs = fs.clone();
+                    let p = path.to_string();
+                    tokio::task::spawn_blocking(move || fs.get_range_sync(&p, range))
+                        .await
+                        .map_err(|e| {
+                            RemoteError::Backend(format!("fs get_range join failed: {e}"))
+                        })?
+                }
+            };
+            self.metrics.record_remote_range_get(start.elapsed());
+            res
         }
+        .instrument(span)
+        .await
     }
 
     async fn exists(&self, path: &str) -> Result<bool, RemoteError> {
@@ -2346,42 +2430,58 @@ impl RemoteStore for OpenDalRemoteStore {
     }
 
     async fn list(&self, prefix: &str) -> Result<Vec<String>, RemoteError> {
-        match &self.backend {
-            RemoteBackend::OpenDal(op) => {
-                let entries =
-                    with_default_remote_lane(RemoteLane::Foreground, op.list(prefix)).await?;
-                Ok(entries
-                    .into_iter()
-                    .filter(|e| e.metadata().is_file())
-                    .map(|e| e.path().to_string())
-                    .collect())
-            }
-            RemoteBackend::Gdrive(gd) => gd.list(prefix).await,
-            RemoteBackend::LocalFs(fs) => {
-                let fs = fs.clone();
-                let p = prefix.to_string();
-                tokio::task::spawn_blocking(move || fs.list_sync(&p))
-                    .await
-                    .map_err(|e| RemoteError::Backend(format!("fs list join failed: {e}")))?
+        let span = tracing::debug_span!("remote.list", prefix = %prefix);
+        async {
+            self.metrics.record_remote_list();
+            match &self.backend {
+                RemoteBackend::OpenDal(op) => {
+                    let entries =
+                        with_default_remote_lane(RemoteLane::Foreground, op.list(prefix)).await?;
+                    Ok(entries
+                        .into_iter()
+                        .filter(|e| e.metadata().is_file())
+                        .map(|e| e.path().to_string())
+                        .collect())
+                }
+                RemoteBackend::Gdrive(gd) => gd.list(prefix).await,
+                RemoteBackend::LocalFs(fs) => {
+                    let fs = fs.clone();
+                    let p = prefix.to_string();
+                    tokio::task::spawn_blocking(move || fs.list_sync(&p))
+                        .await
+                        .map_err(|e| RemoteError::Backend(format!("fs list join failed: {e}")))?
+                }
             }
         }
+        .instrument(span)
+        .await
     }
 
     async fn delete(&self, path: &str) -> Result<(), RemoteError> {
-        match &self.backend {
-            RemoteBackend::OpenDal(op) => {
-                with_default_remote_lane(RemoteLane::Background, op.delete(path)).await?;
-                Ok(())
-            }
-            RemoteBackend::Gdrive(gd) => gd.delete(path).await,
-            RemoteBackend::LocalFs(fs) => {
-                let fs = fs.clone();
-                let p = path.to_string();
-                tokio::task::spawn_blocking(move || fs.delete_sync(&p))
-                    .await
-                    .map_err(|e| RemoteError::Backend(format!("fs delete join failed: {e}")))?
+        let span = tracing::debug_span!("remote.delete", path = %path);
+        async {
+            self.metrics.record_remote_delete();
+            match &self.backend {
+                RemoteBackend::OpenDal(op) => {
+                    with_default_remote_lane(RemoteLane::Background, op.delete(path)).await?;
+                    Ok(())
+                }
+                RemoteBackend::Gdrive(gd) => gd.delete(path).await,
+                RemoteBackend::LocalFs(fs) => {
+                    let fs = fs.clone();
+                    let p = path.to_string();
+                    tokio::task::spawn_blocking(move || fs.delete_sync(&p))
+                        .await
+                        .map_err(|e| RemoteError::Backend(format!("fs delete join failed: {e}")))?
+                }
             }
         }
+        .instrument(span)
+        .await
+    }
+
+    fn metrics(&self) -> Option<Arc<VolumeMetrics>> {
+        Some(self.metrics.clone())
     }
 }
 
@@ -2571,6 +2671,10 @@ impl RemoteStore for FaultInjectingRemoteStore {
         self.profile_override
             .lock()
             .unwrap_or_else(|| self.inner.profile())
+    }
+
+    fn metrics(&self) -> Option<Arc<VolumeMetrics>> {
+        self.inner.metrics()
     }
 
     async fn create_dir(&self, path: &str) -> Result<(), RemoteError> {
