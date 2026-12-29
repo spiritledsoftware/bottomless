@@ -294,7 +294,7 @@ final class BottomlessVolume: FSVolume,
     private let mountUid: UInt32
     private let mountGid: UInt32
     private let sessionLock: OSAllocatedUnfairLock<LifecycleState>
-    private let parentMap = OSAllocatedUnfairLock<[UInt64: UInt64]>(initialState: [1: 1])
+    private let parentMap = DirectoryParentMap()
 
     init(
         fileSystem: BottomlessFileSystem,
@@ -322,16 +322,12 @@ final class BottomlessVolume: FSVolume,
         }
     }
 
-    private func recordParent(child: UInt64, parent: UInt64) {
-        guard child != 0, parent != 0 else { return }
-        parentMap.withLock { $0[child] = parent }
+    private func recordParent(child: UInt64, kind: UInt8, parent: UInt64) {
+        parentMap.record(child: child, kind: kind, parent: parent)
     }
 
     private func parentInode(for inode: UInt64) -> UInt64 {
-        if inode == Self.rootCoreInode {
-            return Self.rootCoreInode
-        }
-        return parentMap.withLock { $0[inode] ?? Self.rootCoreInode }
+        parentMap.parent(for: inode)
     }
 
     // MARK: - Cache Control & Memory Pressure Entrypoints
@@ -845,10 +841,10 @@ final class BottomlessVolume: FSVolume,
             return
         }
 
-        recordParent(child: rawAttr.inode, parent: dirItem.inode)
         let foundItem = active.coordinator.getOrInsertItem(inode: rawAttr.inode) {
             BottomlessFSItem(inode: rawAttr.inode, kind: rawAttr.kind)
         }
+        recordParent(child: rawAttr.inode, kind: rawAttr.kind, parent: dirItem.inode)
         let canonicalName: FSFileName
         if let ptr = canonicalBuf.ptr, canonicalBuf.len > 0 {
             canonicalName = FSFileName(data: Data(bytes: ptr, count: canonicalBuf.len))
@@ -885,6 +881,9 @@ final class BottomlessVolume: FSVolume,
         _ = active.coordinator.reclaim(inode: fsItem.inode) { candidate in
             candidate.tryReclaim {
                 // Cleanup runs atomically while itemTable lock prevents concurrent lookup.
+                if candidate.kind == UInt8(BOTTOMLESS_NODE_DIRECTORY) {
+                    self.parentMap.remove(inode: candidate.inode)
+                }
             }
         }
         onceReply.callOnce(nil)
@@ -959,10 +958,10 @@ final class BottomlessVolume: FSVolume,
         }
         newAttributes.consumedAttributes = consumed
 
-        recordParent(child: rawAttr.inode, parent: dirItem.inode)
         let newItem = active.coordinator.getOrInsertItem(inode: rawAttr.inode) {
             BottomlessFSItem(inode: rawAttr.inode, kind: rawAttr.kind)
         }
+        recordParent(child: rawAttr.inode, kind: rawAttr.kind, parent: dirItem.inode)
         let itemAttrs = makeFSAttributes(
             from: rawAttr,
             mountUid: mountUid,
@@ -1045,7 +1044,6 @@ final class BottomlessVolume: FSVolume,
         if newAttributes.isValid(.gid) { consumed.insert(.gid) }
         newAttributes.consumedAttributes = consumed
 
-        recordParent(child: rawAttr.inode, parent: dirItem.inode)
         let newItem = active.coordinator.getOrInsertItem(inode: rawAttr.inode) {
             BottomlessFSItem(inode: rawAttr.inode, kind: rawAttr.kind)
         }
@@ -1186,7 +1184,7 @@ final class BottomlessVolume: FSVolume,
             return
         }
 
-        recordParent(child: fsItem.inode, parent: dstDir.inode)
+        recordParent(child: fsItem.inode, kind: fsItem.kind, parent: dstDir.inode)
 
         var itemRaw = BottomlessFileAttr()
         let itemRc = bottomless_vfs_getattr(active.session, fsItem.inode, &itemRaw)
@@ -1473,68 +1471,65 @@ final class BottomlessVolume: FSVolume,
             }
         }
 
-        let vfsOffset: UInt64 = includeDots ? (startCookie > 2 ? startCookie - 2 : 0) : startCookie
-
-        var packedBuf = BottomlessByteBuf(ptr: nil, len: 0, cap: 0)
-        var entryCount: Int = 0
-        let rc = bottomless_vfs_readdirplus(
-            active.session,
-            dirItem.inode,
-            vfsOffset,
-            &packedBuf,
-            &entryCount
+        let vfsOffset = DirectoryEnumerator.initialVfsOffset(
+            startCookie: startCookie,
+            includeDots: includeDots
         )
-        defer {
-            bottomless_byte_buf_free(packedBuf)
-        }
+
+        let rc = DirectoryEnumerator.streamPages(
+            startOffset: vfsOffset,
+            pageSize: DirectoryEnumerator.defaultPageSize,
+            fetchPage: { offset, maxEntries, consume in
+                var packedBuf = BottomlessByteBuf(ptr: nil, len: 0, cap: 0)
+                let pageRc = bottomless_vfs_readdirplus_limited(
+                    active.session,
+                    dirItem.inode,
+                    offset,
+                    maxEntries,
+                    &packedBuf,
+                    nil
+                )
+                defer {
+                    bottomless_byte_buf_free(packedBuf)
+                }
+                if pageRc != 0 {
+                    return pageRc
+                }
+                if let ptr = packedBuf.ptr, packedBuf.len > 0 {
+                    let raw = UnsafeRawBufferPointer(start: ptr, count: packedBuf.len)
+                    try consume(raw)
+                }
+                return 0
+            },
+            onEntry: { entryCookie, entryAttr, nameBytes in
+                let fsName = FSFileName(data: Data(nameBytes))
+                let itemType = toFSItemType(entryAttr.kind)
+                let itemID = fsItemIdentifier(forCoreInode: entryAttr.inode)
+                let nextCookieRaw = DirectoryEnumerator.nextFSCookie(
+                    entryCookie: entryCookie,
+                    includeDots: includeDots
+                )
+                let nextCookie = FSDirectoryCookie(rawValue: nextCookieRaw)
+                let entryAttrs: FSItem.Attributes? = attributes != nil
+                    ? makeFSAttributes(
+                        from: entryAttr,
+                        mountUid: mountUid,
+                        mountGid: mountGid,
+                        parentCoreInode: dirItem.inode
+                    )
+                    : nil
+                return packer.packEntry(
+                    name: fsName,
+                    itemType: itemType,
+                    itemID: itemID,
+                    nextCookie: nextCookie,
+                    attributes: entryAttrs
+                )
+            }
+        )
         if rc != 0 {
             onceReply.fail(PosixErrno(rc).nsError)
             return
-        }
-
-        let entries: [DecodedDirEntry]
-        if let ptr = packedBuf.ptr, packedBuf.len > 0 {
-            let raw = UnsafeRawBufferPointer(start: ptr, count: packedBuf.len)
-            do {
-                entries = try PackedDirEntryDecoder.decode(raw)
-            } catch {
-                onceReply.fail(PosixErrno(EIO).nsError)
-                return
-            }
-        } else {
-            entries = []
-        }
-
-        for entry in entries {
-            if let nameStr = entry.nameString, (nameStr == "." || nameStr == "..") {
-                continue
-            }
-            recordParent(child: entry.attr.inode, parent: dirItem.inode)
-            let fsName = FSFileName(data: entry.nameBytes)
-            let itemType = toFSItemType(entry.attr.kind)
-            let itemID = fsItemIdentifier(forCoreInode: entry.attr.inode)
-            let nextCookieRaw: UInt64 = includeDots
-                ? (entry.cookie <= UInt64.max - 2 ? entry.cookie + 2 : UInt64.max)
-                : entry.cookie
-            let nextCookie = FSDirectoryCookie(rawValue: nextCookieRaw)
-            let entryAttrs: FSItem.Attributes? = attributes != nil
-                ? makeFSAttributes(
-                    from: entry.attr,
-                    mountUid: mountUid,
-                    mountGid: mountGid,
-                    parentCoreInode: dirItem.inode
-                )
-                : nil
-            let packed = packer.packEntry(
-                name: fsName,
-                itemType: itemType,
-                itemID: itemID,
-                nextCookie: nextCookie,
-                attributes: entryAttrs
-            )
-            if !packed {
-                break
-            }
         }
 
         guard let result = FSEnumerateDirectoryResult(verifier: dirVerifier) else {

@@ -340,6 +340,16 @@ impl HotCache {
         self.inode_epochs[inode_shard(inode)].load(Ordering::Acquire)
     }
 
+    /// Snapshot all 64 `inode_epochs` with `Acquire` ordering before a multi-inode SQLite scan.
+    #[inline]
+    pub fn snapshot_inode_epochs(&self) -> [u64; CACHE_SHARDS] {
+        let mut epochs = [0u64; CACHE_SHARDS];
+        for (dst, src) in epochs.iter_mut().zip(self.inode_epochs.iter()) {
+            *dst = src.load(Ordering::Acquire);
+        }
+        epochs
+    }
+
     /// Look up `inode` in `inode_cache`, using shared `read()` locks on the fast path and
     /// sampled `try_write()` LRU promotion to avoid write-lock bouncing across FUSE threads.
     #[inline]
@@ -357,16 +367,32 @@ impl HotCache {
 
     /// Insert `entry` into `inode_cache` only if `inode`'s shard epoch still equals `expected_epoch`.
     /// Returns `true` if inserted, `false` if aborted due to a concurrent write in that shard.
+    ///
+    /// When `entry.inline_extents` is `None` (e.g., populated from a `readdirplus` scan that did
+    /// not query per-file extent rows), preserves an already-cached `inline_extents` if the
+    /// existing entry has matching `write_generation`, `has_pending`, and `committed_storage_kind`.
     pub fn insert_inode_if_epoch_matches(
         &self,
         inode: InodeId,
-        entry: CachedInode,
+        mut entry: CachedInode,
         expected_epoch: u64,
     ) -> bool {
         let shard = inode_shard(inode);
+        if self.inode_epochs[shard].load(Ordering::Acquire) != expected_epoch {
+            return false;
+        }
         let mut guard = self.inode_shards[shard].write();
         if self.inode_epochs[shard].load(Ordering::Acquire) != expected_epoch {
             return false;
+        }
+        if entry.inline_extents.is_none()
+            && let Some(existing) = guard.peek(&inode)
+            && existing.inline_extents.is_some()
+            && existing.write_generation == entry.write_generation
+            && existing.has_pending == entry.has_pending
+            && existing.committed_storage_kind == entry.committed_storage_kind
+        {
+            entry.inline_extents = existing.inline_extents.clone();
         }
         guard.put(inode, entry);
         true
@@ -531,6 +557,16 @@ impl HotCache {
         self.dentry_epochs[dentry_shard(parent, name_folded)].load(Ordering::Acquire)
     }
 
+    /// Snapshot all 64 `dentry_epochs` with `Acquire` ordering before a multi-dentry SQLite scan.
+    #[inline]
+    pub fn snapshot_dentry_epochs(&self) -> [u64; CACHE_SHARDS] {
+        let mut epochs = [0u64; CACHE_SHARDS];
+        for (dst, src) in epochs.iter_mut().zip(self.dentry_epochs.iter()) {
+            *dst = src.load(Ordering::Acquire);
+        }
+        epochs
+    }
+
     #[inline]
     fn with_dentry_ref<R>(
         &self,
@@ -587,6 +623,9 @@ impl HotCache {
         expected_epoch: u64,
     ) -> bool {
         let shard = dentry_shard(parent, name_folded);
+        if self.dentry_epochs[shard].load(Ordering::Acquire) != expected_epoch {
+            return false;
+        }
         let key = DentryKey::from_parts(parent, name_folded);
         let mut guard = self.dentry_shards[shard].write();
         if self.dentry_epochs[shard].load(Ordering::Acquire) != expected_epoch {

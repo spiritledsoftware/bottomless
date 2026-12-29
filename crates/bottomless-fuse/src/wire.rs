@@ -1482,6 +1482,16 @@ impl DirEntryList {
         false
     }
 
+    /// Remaining wire buffer capacity in bytes.
+    pub fn remaining_bytes(&self) -> usize {
+        self.max_size.saturating_sub(self.buf.len())
+    }
+
+    /// Lower bound on the wire size of a single `fuse_dirent` entry (24-byte header).
+    pub fn min_entry_bytes(&self) -> usize {
+        24
+    }
+
     pub fn into_bytes(self) -> Vec<u8> {
         self.buf
     }
