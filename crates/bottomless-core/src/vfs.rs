@@ -616,11 +616,11 @@ pub trait Vfs: Send + Sync {
         let opened = self.open(inode, OpenFlags::READ)?;
         let res = self.try_read_inline_into(opened.fh, offset, buf);
         let attr = match &res {
-            Ok(ReadIntoOutcome::Ready(_)) => Some(self.getattr(inode)?),
-            _ => None,
+            Ok(ReadIntoOutcome::Ready(_)) => self.getattr(inode).map(Some),
+            _ => Ok(None),
         };
         let _ = self.release(opened.fh);
-        Ok((res?, attr))
+        Ok((res?, attr?))
     }
 
     /// Asynchronously `Hydrate` any missing `Chunks` for `(fh, offset, size)` and read the bytes.

@@ -1,4 +1,4 @@
-import BottomlessFSKitCore
+@testable import BottomlessFSKitCore
 import CBottomlessFSKit
 import Darwin
 import Foundation
@@ -595,7 +595,15 @@ struct ConcurrencyAndFenceHardeningTests {
 
         let pushed = OSAllocatedUnfairLock(initialState: [UInt64]())
         controller.onSetCacheState = { call in
-            #expect(coordinator.isTableLockHeld == false)
+            // Verify lock-freedom behaviorally via re-entrant coordinator calls during cache push/drain.
+            let reentrantWrite = coordinator.write(
+                inode: call.inode,
+                offset: 0,
+                data: Data("flush".utf8)
+            )
+            if case .failure(let err) = reentrantWrite {
+                Issue.record("Unexpected re-entrant write error during \(call.action) on inode \(call.inode): \(err)")
+            }
             if call.action == .push {
                 pushed.withLock { $0.append(call.inode) }
             }
@@ -651,16 +659,21 @@ struct ConcurrencyAndFenceHardeningTests {
         let pushedSet = Set(pushed.withLock { $0 })
         #expect(pushedSet == Set(UInt64(41)...UInt64(80)))
 
-        // Fencing drains and clears all remaining writable inodes; a follow-up push sees 0 inodes.
+        // Fencing drains and clears all remaining writable inodes; a follow-up push sees 0 inodes,
+        // writes fail with EROFS, and open handles remain pinned & readable.
         coordinator.handleLeaseFenced()
         pushed.withLock { $0.removeAll() }
         #expect(coordinator.pushAllDirtyCaches() == 0)
         #expect(pushed.withLock { $0 }.isEmpty)
         for inode in UInt64(41)...UInt64(80) {
-            if case .openRead = coordinator.state(for: inode) {
-                // Expected.
-            } else {
-                Issue.record("Expected .openRead for fenced inode \(inode), got \(String(describing: coordinator.state(for: inode)))")
+            #expect(
+                coordinator.write(inode: inode, offset: 0, data: Data("post".utf8))
+                    == .failure(PosixErrno(EROFS))
+            )
+            let pinnedFh = coordinator.acquireReadHandle(for: inode)
+            #expect(pinnedFh != nil)
+            if let pinnedFh {
+                coordinator.releaseReadHandle(fh: pinnedFh)
             }
         }
     }

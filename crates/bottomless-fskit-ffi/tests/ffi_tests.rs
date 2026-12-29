@@ -462,7 +462,7 @@ fn full_c_abi_round_trip_lifecycle() {
     assert_eq!(inline_read_attr.size as usize, payload.len());
     assert_eq!(inline_read_attr.mtime_ns, explicit_mtime);
 
-    // Handle-less warm read returns exact bytes + inline FileAttr without opening a handle.
+    // Handle-less inline Local Cache read returns exact bytes + inline FileAttr without opening a handle.
     let mut inode_read_buf = vec![0u8; payload.len()];
     let mut inode_bytes_read = 0usize;
     let mut inode_read_attr = BottomlessFileAttr::default();

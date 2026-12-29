@@ -3248,21 +3248,24 @@ fn try_read_inline_detailed_parts(
     // DESIGN.md §9: allow reads on any valid open regular-file handle (including O_WRONLY)
     // to support Linux FUSE_WRITEBACK_CACHE read-modify-write page fills.
     let payload = meta.read_inline_payload_arc(inode)?;
+    let attr = if payload.len() as u64 != entry.attr.size {
+        meta.get_inode(inode).map(|e| e.attr).unwrap_or(entry.attr)
+    } else {
+        entry.attr
+    };
+    let readable_len = payload
+        .len()
+        .min(usize::try_from(attr.size).unwrap_or(usize::MAX));
     let start = usize::try_from(offset).unwrap_or(usize::MAX);
-    if start >= payload.len() || size == 0 {
-        return Ok((
-            InlineReadResult::Ready(Vec::new()),
-            inode,
-            None,
-            Some(entry.attr),
-        ));
+    if start >= readable_len || size == 0 {
+        return Ok((InlineReadResult::Ready(Vec::new()), inode, None, Some(attr)));
     }
-    let end = start.saturating_add(size as usize).min(payload.len());
+    let end = start.saturating_add(size as usize).min(readable_len);
     Ok((
         InlineReadResult::Ready(payload[start..end].to_vec()),
         inode,
         None,
-        Some(entry.attr),
+        Some(attr),
     ))
 }
 
@@ -3512,14 +3515,22 @@ fn try_read_inline_into_parts(
     }
 
     let payload = meta.read_inline_payload_arc(inode)?;
+    let attr = if payload.len() as u64 != entry.attr.size {
+        meta.get_inode(inode).map(|e| e.attr).unwrap_or(entry.attr)
+    } else {
+        entry.attr
+    };
+    let readable_len = payload
+        .len()
+        .min(usize::try_from(attr.size).unwrap_or(usize::MAX));
     let start = usize::try_from(offset).unwrap_or(usize::MAX);
-    if start >= payload.len() || buf.remaining() == 0 {
-        return Ok((ReadIntoOutcome::Ready(0), inode, None, Some(entry.attr)));
+    if start >= readable_len || buf.remaining() == 0 {
+        return Ok((ReadIntoOutcome::Ready(0), inode, None, Some(attr)));
     }
-    let end = start.saturating_add(buf.remaining()).min(payload.len());
+    let end = start.saturating_add(buf.remaining()).min(readable_len);
     let n = end - start;
     buf.put_slice(&payload[start..end]);
-    Ok((ReadIntoOutcome::Ready(n), inode, None, Some(entry.attr)))
+    Ok((ReadIntoOutcome::Ready(n), inode, None, Some(attr)))
 }
 
 fn try_read_from_extents_inline_into(

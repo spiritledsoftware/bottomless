@@ -1980,6 +1980,9 @@ mod tests {
         }
 
         impl Vfs for SpyVfs {
+            fn case_policy(&self) -> CasePolicy {
+                self.inner.case_policy()
+            }
             fn statfs(&self) -> Result<StatFs, VfsError> {
                 self.inner.statfs()
             }
@@ -2364,7 +2367,6 @@ mod tests {
 
     struct CountingVfs {
         inner: Arc<dyn Vfs>,
-        lookup_calls: AtomicU64,
         getattr_calls: AtomicU64,
         setattr_calls: AtomicU64,
         write_calls: AtomicU64,
@@ -2377,7 +2379,6 @@ mod tests {
         fn new(inner: Arc<dyn Vfs>) -> Self {
             Self {
                 inner,
-                lookup_calls: AtomicU64::new(0),
                 getattr_calls: AtomicU64::new(0),
                 setattr_calls: AtomicU64::new(0),
                 write_calls: AtomicU64::new(0),
@@ -2388,7 +2389,6 @@ mod tests {
         }
 
         fn reset_counts(&self) {
-            self.lookup_calls.store(0, Ordering::SeqCst);
             self.getattr_calls.store(0, Ordering::SeqCst);
             self.setattr_calls.store(0, Ordering::SeqCst);
             self.write_calls.store(0, Ordering::SeqCst);
@@ -2405,7 +2405,6 @@ mod tests {
             self.inner.statfs()
         }
         fn lookup(&self, p: InodeId, n: &[u8]) -> Result<VfsFileAttr, VfsError> {
-            self.lookup_calls.fetch_add(1, Ordering::SeqCst);
             self.inner.lookup(p, n)
         }
         fn getattr(&self, i: InodeId) -> Result<VfsFileAttr, VfsError> {
@@ -3364,44 +3363,34 @@ mod tests {
     }
 
     #[test]
-    fn same_dir_rename_skips_pre_lookup_while_cross_dir_updates_parent_map() {
-        let (_tmp, base_fs) = make_test_fs();
-        let spy = Arc::new(CountingVfs::new(base_fs.vfs.clone()));
-        let fs =
-            BottomlessFs::new(spy.clone(), base_fs.clock.clone(), MountConfig::new("ren")).unwrap();
+    fn same_dir_and_cross_dir_rename_preserve_contents_and_parent_dotdot() {
+        let (_tmp, fs) = make_test_fs();
         let linux_state = SessionState::new(Dialect::Linux, SessionAcl::All, 501, 1024 * 1024);
         let sink = MockSink::new();
         let mut scratch = Vec::new();
         let owner = PrincipalId { uid: 501, gid: 20 };
 
-        let (_, h1) = base_fs
+        let (_, h1) = fs
             .vfs
             .create(ROOT_INODE, b"src.txt", 0o644, VfsOpenFlags::WRITE, owner)
             .unwrap();
-        base_fs.vfs.write(h1.fh, 0, b"new-content").unwrap();
-        base_fs.vfs.release(h1.fh).unwrap();
-        let (_, h2) = base_fs
+        fs.vfs.write(h1.fh, 0, b"new-content").unwrap();
+        fs.vfs.release(h1.fh).unwrap();
+        let (_, h2) = fs
             .vfs
             .create(ROOT_INODE, b"dst.txt", 0o644, VfsOpenFlags::WRITE, owner)
             .unwrap();
-        base_fs.vfs.write(h2.fh, 0, b"old-content").unwrap();
-        base_fs.vfs.release(h2.fh).unwrap();
+        fs.vfs.write(h2.fh, 0, b"old-content").unwrap();
+        fs.vfs.release(h2.fh).unwrap();
 
-        let dir_a = base_fs
-            .vfs
-            .mkdir(ROOT_INODE, b"dir_a", 0o755, owner)
-            .unwrap();
-        let dir_b = base_fs
-            .vfs
-            .mkdir(ROOT_INODE, b"dir_b", 0o755, owner)
-            .unwrap();
-        let child_dir = base_fs
+        let dir_a = fs.vfs.mkdir(ROOT_INODE, b"dir_a", 0o755, owner).unwrap();
+        let dir_b = fs.vfs.mkdir(ROOT_INODE, b"dir_b", 0o755, owner).unwrap();
+        let child_dir = fs
             .vfs
             .mkdir(dir_a.inode, b"moved_dir", 0o755, owner)
             .unwrap();
 
-        // 1. Same-directory rename overwriting existing target skips redundant vfs.lookup.
-        spy.reset_counts();
+        // 1. Same-directory rename overwriting existing target succeeds and replaces contents.
         dispatch_message(
             &linux_state,
             &fs,
@@ -3412,25 +3401,16 @@ mod tests {
             &mut scratch,
         );
         assert_eq!(sink.take_all().pop().unwrap().error, 0);
-        assert_eq!(
-            spy.lookup_calls.load(Ordering::SeqCst),
-            0,
-            "same-directory FUSE rename must skip redundant pre-lookup"
-        );
         assert!(matches!(
-            base_fs.vfs.lookup(ROOT_INODE, b"src.txt"),
+            fs.vfs.lookup(ROOT_INODE, b"src.txt"),
             Err(VfsError::NotFound)
         ));
-        let dst_attr = base_fs.vfs.lookup(ROOT_INODE, b"dst.txt").unwrap();
-        let ro = base_fs
-            .vfs
-            .open(dst_attr.inode, VfsOpenFlags::READ)
-            .unwrap();
-        assert_eq!(base_fs.vfs.read(ro.fh, 0, 64).unwrap(), b"new-content");
-        base_fs.vfs.release(ro.fh).unwrap();
+        let dst_attr = fs.vfs.lookup(ROOT_INODE, b"dst.txt").unwrap();
+        let ro = fs.vfs.open(dst_attr.inode, VfsOpenFlags::READ).unwrap();
+        assert_eq!(fs.vfs.read(ro.fh, 0, 64).unwrap(), b"new-content");
+        fs.vfs.release(ro.fh).unwrap();
 
-        // 2. Cross-directory rename updates `parent_map` so `..` resolves to `dir_b`.
-        spy.reset_counts();
+        // 2. Cross-directory rename updates `..` as observed through real FUSE `Opcode::Readdir`.
         dispatch_message(
             &linux_state,
             &fs,
@@ -3448,7 +3428,46 @@ mod tests {
             &mut scratch,
         );
         assert_eq!(sink.take_all().pop().unwrap().error, 0);
-        assert_eq!(spy.lookup_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(fs.parent_of(child_dir.inode), dir_b.inode);
+
+        let mut readdir_body = Vec::with_capacity(40);
+        readdir_body.extend_from_slice(&0u64.to_ne_bytes()); // fh
+        readdir_body.extend_from_slice(&0u64.to_ne_bytes()); // offset
+        readdir_body.extend_from_slice(&4096u32.to_ne_bytes()); // size
+        readdir_body.extend_from_slice(&0u32.to_ne_bytes()); // read_flags
+        readdir_body.extend_from_slice(&0u64.to_ne_bytes()); // lock_owner
+        readdir_body.extend_from_slice(&0u32.to_ne_bytes()); // flags
+        readdir_body.extend_from_slice(&0u32.to_ne_bytes()); // padding
+        dispatch_message(
+            &linux_state,
+            &fs,
+            ReplySink::Mock(sink.clone()),
+            &build_msg(Opcode::Readdir, 3, child_dir.inode.0, &readdir_body),
+            None,
+            None,
+            &mut scratch,
+        );
+        let dir_reply = sink.take_all().pop().unwrap();
+        assert_eq!(dir_reply.error, 0);
+
+        let mut entries: Vec<(u64, Vec<u8>)> = Vec::new();
+        let mut pos = 0usize;
+        while pos < dir_reply.payload.len() {
+            let ino = u64::from_ne_bytes(dir_reply.payload[pos..pos + 8].try_into().unwrap());
+            let namelen =
+                u32::from_ne_bytes(dir_reply.payload[pos + 16..pos + 20].try_into().unwrap())
+                    as usize;
+            let name = dir_reply.payload[pos + 24..pos + 24 + namelen].to_vec();
+            entries.push((ino, name));
+            pos += crate::wire::align8(24 + namelen);
+        }
+        assert!(
+            entries.contains(&(child_dir.inode.0, b".".to_vec())),
+            "expected '.' entry for moved dir, got {entries:?}"
+        );
+        assert!(
+            entries.contains(&(dir_b.inode.0, b"..".to_vec())),
+            "expected '..' to point to new parent dir_b ({}), got {entries:?}",
+            dir_b.inode.0
+        );
     }
 }

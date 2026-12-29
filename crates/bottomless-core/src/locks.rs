@@ -152,7 +152,7 @@ impl LockManager {
     }
 
     /// Unregister `fh`, release any `flock` held by it, and wake blocked waiters.
-    pub fn release_flock_handle(&self, fh: FileHandle) {
+    fn release_flock_handle(&self, fh: FileHandle) {
         let mut state = self.state.lock();
         let was_open = state.open_handles.remove(&fh);
         let removed_lock = if let Some(inode) = state.flock_handles.get(&fh).copied() {

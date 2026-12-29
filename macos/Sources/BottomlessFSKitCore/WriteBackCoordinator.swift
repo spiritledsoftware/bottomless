@@ -189,8 +189,8 @@ public final class WriteBackCoordinator<ItemRef: Sendable>: @unchecked Sendable 
     }
 
     /// Returns `true` if any internal item-table, writable-set, or reader-pin lock is currently held.
-    /// Used in tests to assert `setCacheState` and `downgradeReadonly` are never invoked while holding locks.
-    public var isTableLockHeld: Bool {
+    /// Internal test helper for pre-existing lock-free callback assertions.
+    var isTableLockHeld: Bool {
         for shard in tableShards {
             if (shard.withLockIfAvailable { _ in false } ?? true) {
                 return true
@@ -228,13 +228,8 @@ public final class WriteBackCoordinator<ItemRef: Sendable>: @unchecked Sendable 
     }
 
     /// Returns the current handle state for `inode`, or `nil` if not tracked.
-    public func state(for inode: UInt64) -> FSItemHandleState? {
+    func state(for inode: UInt64) -> FSItemHandleState? {
         tableShards[Self.shardIndex(inode)].withLock { $0.table[inode]?.state }
-    }
-
-    /// Returns the currently open file handle for `inode`, if any.
-    public func activeHandle(for inode: UInt64) -> UInt64? {
-        tableShards[Self.shardIndex(inode)].withLock { $0.table[inode]?.state.fileHandle }
     }
 
     /// Pins the currently open handle for `inode` for an in-flight read (inline or async cold `Hydrate`).
