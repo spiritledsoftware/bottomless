@@ -822,3 +822,134 @@ fn concurrent_hydration_pin_sync_and_eviction_preserves_disk_db_and_space_invari
     assert_eq!(sm.clean_pinned_bytes(), clean_pinned);
     assert_eq!(sm.dirty_bytes(), dirty);
 }
+
+/// Concurrent `local_state` (`PRAGMA synchronous = FULL` on `local_state_db`) and `local_chunks`
+/// (`PRAGMA synchronous = NORMAL` on `local_db`) writes must produce zero `SQLITE_BUSY` errors
+/// and durably persist all `local_state` mutations across close + reopen.
+#[test]
+fn concurrent_local_state_full_and_local_chunks_normal_zero_busy_and_durable() {
+    use bottomless_core::local_cache::ChunkSyncMode;
+
+    let (dir, local_cache, sm, now_ns) = setup_local_cache();
+    let stop = Arc::new(AtomicBool::new(false));
+
+    let chunk_pool: Vec<(ChunkId, Vec<u8>)> = (0u8..64)
+        .map(|i| {
+            let cid = ChunkId::from_bytes([i.wrapping_add(0x40); 32]);
+            (cid, vec![i; 4096])
+        })
+        .collect();
+
+    // Thread 1: hammer `local_state` (`synchronous = FULL`) replication + lease durability writes.
+    let state_writer = {
+        let lc = local_cache.clone();
+        std::thread::spawn(move || {
+            for seq in 1u64..=120 {
+                lc.set_needs_full_snapshot(seq % 2 == 1)
+                    .expect("set_needs_full_snapshot");
+                lc.advance_bwal_progress(seq, (seq * 3) as u32, 0x1111, 0x2222)
+                    .expect("advance_bwal_progress");
+                lc.set_lease_verified_at(now_ns + seq as i64)
+                    .expect("set_lease_verified_at");
+                if seq % 20 == 0 {
+                    lc.reset_wal_progress_keep_needs_snapshot(now_ns + seq as i64)
+                        .expect("reset_wal_progress_keep_needs_snapshot");
+                    lc.complete_snapshot(seq / 20).expect("complete_snapshot");
+                }
+            }
+            // Final deterministic durable state to verify across reopen.
+            lc.reset_wal_progress_keep_needs_snapshot(now_ns + 999_000)
+                .expect("final reset_wal_progress");
+            lc.advance_bwal_progress(77, 42, 0xAAAA, 0xBBBB)
+                .expect("final advance_bwal_progress");
+            lc.set_lease_fenced().expect("final set_lease_fenced");
+        })
+    };
+
+    // Thread 2: hammer `local_chunks` (`synchronous = NORMAL`) dirty/clean writes & active_write_files.
+    let chunks_writer = {
+        let lc = local_cache.clone();
+        let stop = stop.clone();
+        let pool = chunk_pool.clone();
+        std::thread::spawn(move || {
+            let mut round = 0usize;
+            while !stop.load(Ordering::Relaxed) {
+                let idx = round % 32;
+                let (cid, data) = &pool[idx];
+                lc.write_dirty_chunks_batch(
+                    &[(*cid, data.as_slice())],
+                    ChunkSyncMode::Barrier,
+                    now_ns + round as i64,
+                )
+                .expect("write_dirty_chunks_batch");
+                lc.sync_chunk_states(&[], &[*cid], now_ns + round as i64)
+                    .expect("sync_chunk_states");
+                lc.upsert_active_write_file(
+                    InodeId(100 + (idx as u64)),
+                    &LocalCache::work_rel_path(InodeId(100 + (idx as u64))),
+                    now_ns + round as i64,
+                    None,
+                )
+                .expect("upsert_active_write_file");
+                lc.remove_active_write_file(InodeId(100 + (idx as u64)))
+                    .expect("remove_active_write_file");
+                round += 1;
+            }
+        })
+    };
+
+    // Thread 3: hammer batched eviction + pin sync + `local_state` reads concurrently.
+    let evict_and_read = {
+        let lc = local_cache.clone();
+        let stop = stop.clone();
+        let pool = chunk_pool.clone();
+        std::thread::spawn(move || {
+            let mut round = 0usize;
+            while !stop.load(Ordering::Relaxed) {
+                let _ = lc.replication_state().expect("replication_state");
+                let _ = lc.is_lease_fenced().expect("is_lease_fenced");
+                let cands = lc
+                    .list_eviction_candidates_after(None, 64)
+                    .expect("list_evict");
+                let ids: Vec<ChunkId> = cands.into_iter().map(|c| c.chunk_id).collect();
+                if !ids.is_empty() {
+                    let _ = lc
+                        .evict_clean_chunks_batch(&ids, None, || false)
+                        .expect("evict_clean_chunks_batch");
+                }
+                let (cid, data) = &pool[32 + (round % 32)];
+                let _ = lc
+                    .write_clean_chunk(*cid, data, false, now_ns + round as i64)
+                    .expect("write_clean_chunk");
+                round += 1;
+            }
+        })
+    };
+
+    state_writer.join().expect("state_writer panicked");
+    stop.store(true, Ordering::Relaxed);
+    chunks_writer.join().expect("chunks_writer panicked");
+    evict_and_read.join().expect("evict_and_read panicked");
+
+    // Verify SpaceManager parity before closing.
+    let (db_unpinned, db_pinned, db_dirty) = local_cache.local_chunk_byte_totals().unwrap();
+    assert_eq!(sm.clean_unpinned_bytes(), db_unpinned);
+    assert_eq!(sm.clean_pinned_bytes(), db_pinned);
+    assert_eq!(sm.dirty_bytes(), db_dirty);
+
+    // Drop and reopen `LocalCache` to verify clean shutdown (no leaked locks) and durable
+    // `local_state` persistence across reopen.
+    drop(sm);
+    drop(local_cache);
+
+    let reopened = LocalCache::open(dir.path(), now_ns + 1_000_000).unwrap();
+    let repl = reopened.replication_state().unwrap();
+    assert!(repl.needs_full_snapshot);
+    assert_eq!(repl.active_snap_gen, 6);
+    assert_eq!(repl.last_shipped_bwal_seq, 77);
+    assert_eq!(repl.last_shipped_frame, 42);
+    assert_eq!(repl.last_shipped_wal_salt1, 0xAAAA);
+    assert_eq!(repl.last_shipped_wal_salt2, 0xBBBB);
+    assert_eq!(repl.last_checkpoint_ts_ns, now_ns + 999_000);
+    assert!(reopened.is_lease_fenced().unwrap());
+}

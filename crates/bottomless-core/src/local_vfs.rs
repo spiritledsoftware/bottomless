@@ -879,9 +879,20 @@ impl LocalVfs {
         let mut guard = slot.lock();
 
         if let Some(stage) = guard.stage_mut() {
-            let before_dirty = stage.dirty_bytes_total();
-            let reservation = self.admit_write_bytes(data.len() as u64)?;
             let effective_offset = if append { stage.staged_size } else { offset };
+            let end = effective_offset
+                .checked_add(data.len() as u64)
+                .ok_or(VfsError::FileTooLarge)?;
+            // Compute exact uncovered dirty bytes BEFORE acquiring `SpaceManager::write_admit_lock`:
+            // pure overwrites of already-dirty ranges (`uncovered == 0`) bypass admission/reservation
+            // completely and succeed even when the cache is at its dirty budget limit.
+            let uncovered = stage.uncovered_bytes(effective_offset, end);
+            let before_dirty = stage.dirty_bytes_total();
+            let reservation = if uncovered > 0 {
+                self.admit_write_bytes(uncovered)?
+            } else {
+                None
+            };
             stage.write_at_with_options(effective_offset, data, now_ns, preserve_mtime)?;
             let after_dirty = stage.dirty_bytes_total();
             let (staged_size, mtime_ns, ctime_ns) =
