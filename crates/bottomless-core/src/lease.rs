@@ -648,6 +648,9 @@ impl LeaseManager {
                         if e.is_transport_or_availability() {
                             self.invalidate_verify_cache();
                         }
+                        if self.is_fenced() {
+                            return Err(self.fenced_error());
+                        }
                         return Err(LeaseError::Remote(e));
                     }
                 }

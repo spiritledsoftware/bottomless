@@ -706,19 +706,6 @@ impl DirectGdriveClient {
             .insert(rel, CachedDriveEntry::folder(id));
     }
 
-    fn cache_file_ids_from_scan(
-        &self,
-        rel: String,
-        scanned_ids: SmallVec<[String; 1]>,
-        scan_is_complete: bool,
-    ) {
-        if is_lease_path(&rel) || scanned_ids.is_empty() {
-            return;
-        }
-        let mut cache = self.path_cache.write();
-        Self::merge_scanned_file_ids_locked(&mut cache, rel, scanned_ids, scan_is_complete);
-    }
-
     fn merge_scanned_file_ids_locked(
         cache: &mut HashMap<String, CachedDriveEntry>,
         rel: String,
@@ -913,10 +900,10 @@ impl DirectGdriveClient {
         let found = self
             .find_child_in_parent(&parent_id, name, Some(false))
             .await?;
-        let scan_is_complete = self.scan_had_no_overlapping_puts(put_before);
         if found.is_empty() {
-            if scan_is_complete {
-                self.path_cache.write().remove(rel_path);
+            let mut cache = self.path_cache.write();
+            if self.scan_had_no_overlapping_puts(put_before) {
+                cache.remove(rel_path);
             }
             return Ok(None);
         }
@@ -927,7 +914,16 @@ impl DirectGdriveClient {
             }
         }
         let first_id = ids[0].clone();
-        self.cache_file_ids_from_scan(rel_path.to_string(), ids, scan_is_complete);
+        if !is_lease_path(rel_path) {
+            let mut cache = self.path_cache.write();
+            let scan_is_complete = self.scan_had_no_overlapping_puts(put_before);
+            Self::merge_scanned_file_ids_locked(
+                &mut cache,
+                rel_path.to_string(),
+                ids,
+                scan_is_complete,
+            );
+        }
         Ok(Some(first_id))
     }
 
@@ -988,6 +984,9 @@ impl DirectGdriveClient {
         with_default_remote_lane(RemoteLane::Background, async {
             let _put_guard = PutGenerationGuard::enter(&self.in_flight_puts, &self.put_generation);
             let rel = normalize_rel_path(path);
+            if let Some(entry) = self.path_cache.write().get_mut(&rel) {
+                entry.complete_for_delete = false;
+            }
             let (parent, name) = split_parent_name(&rel);
             if name.is_empty() {
                 return Err(RemoteError::Permanent(format!(
@@ -1968,8 +1967,8 @@ impl DirectGdriveClient {
                 }
 
                 if !listed_entries.is_empty() {
-                    let scan_is_complete = self.scan_had_no_overlapping_puts(put_before);
                     let mut cache = self.path_cache.write();
+                    let scan_is_complete = self.scan_had_no_overlapping_puts(put_before);
                     for (child_rel, entry) in listed_entries {
                         match entry {
                             ListedChild::Folder(id) => {

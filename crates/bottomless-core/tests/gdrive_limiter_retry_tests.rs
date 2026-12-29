@@ -2338,4 +2338,123 @@ async fn gdrive_list_caches_duplicate_ids_delete_consumes_without_list_and_bypas
             vec!["race-list-id".to_string(), "race-put-id".to_string()]
         );
     }
+
+    // 9. When `path_cache` holds `complete_for_delete: true` (populated via `list()`), a subsequent
+    //    `put_bytes()` that fails (e.g. HTTP 500 after server-side persistence of a duplicate) MUST
+    //    have downgraded `complete_for_delete = false` at entry so `delete()` falls back to
+    //    `files.list` and deletes both the original and failed-PUT duplicate IDs.
+    {
+        #[derive(Default)]
+        struct FailedPutState {
+            list_queries: Vec<String>,
+            deleted_ids: Vec<String>,
+        }
+        let fp_state = Arc::new(Mutex::new(FailedPutState::default()));
+        let fp_cb = Arc::clone(&fp_state);
+
+        let fp_transport = ScriptedHttpTransport::new(move |req| {
+            let method = req.method().clone();
+            let uri = req.uri().to_string();
+            if uri.contains("oauth2.googleapis.com/token") {
+                return Ok(json_response(
+                    StatusCode::OK,
+                    r#"{"access_token":"tok-fp","expires_in":3600}"#,
+                    None,
+                ));
+            }
+            if method == Method::POST && uri.contains("upload/drive/v3/files") {
+                // Simulate server persisting a duplicate before returning HTTP 500.
+                return Ok(json_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    r#"{"error":{"code":500,"message":"internal error after commit"}}"#,
+                    None,
+                ));
+            }
+            if method == Method::DELETE {
+                let id = req
+                    .uri()
+                    .path()
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                fp_cb.lock().deleted_ids.push(id);
+                return Ok(bytes_response(StatusCode::NO_CONTENT, Vec::new()));
+            }
+            let query = req.uri().query().unwrap_or("");
+            let mut q_param = String::new();
+            for (k, v) in url::form_urlencoded::parse(query.as_bytes()) {
+                if k == "q" {
+                    q_param = v.into_owned();
+                }
+            }
+            fp_cb.lock().list_queries.push(q_param.clone());
+            if q_param.contains("name = 'packs'")
+                && q_param.contains("mimeType = 'application/vnd.google-apps.folder'")
+            {
+                return Ok(json_response(
+                    StatusCode::OK,
+                    r#"{"files":[{"id":"folder-packs","name":"packs","mimeType":"application/vnd.google-apps.folder"}]}"#,
+                    None,
+                ));
+            }
+            if q_param == "'folder-packs' in parents and trashed = false" {
+                return Ok(json_response(
+                    StatusCode::OK,
+                    r#"{"files":[{"id":"orig-id-1","name":"dup_after_err.bpack","mimeType":"application/octet-stream"}]}"#,
+                    None,
+                ));
+            }
+            if q_param.contains("name = 'dup_after_err.bpack'") {
+                return Ok(json_response(
+                    StatusCode::OK,
+                    r#"{"files":[{"id":"orig-id-1","name":"dup_after_err.bpack","mimeType":"application/octet-stream"},{"id":"failed-put-dup-id","name":"dup_after_err.bpack","mimeType":"application/octet-stream"}]}"#,
+                    None,
+                ));
+            }
+            Ok(json_response(StatusCode::OK, r#"{"files":[]}"#, None))
+        });
+
+        let fp_store = OpenDalRemoteStore::from_gdrive_config(GdriveStoreConfig {
+            root: "/".to_string(),
+            credentials: test_gdrive_credentials(),
+            limiter: PriorityLimiterConfig {
+                max_retries: 0,
+                ..PriorityLimiterConfig::GDRIVE_DEFAULT
+            },
+            tls_policy: TlsPolicy::PreferPq,
+            custom_transport: Some(HttpTransporter::new(fp_transport)),
+        })
+        .unwrap();
+
+        // Populate `path_cache` with `complete_for_delete: true`.
+        let listed_fp = fp_store.list("packs/").await.unwrap();
+        assert_eq!(listed_fp, vec!["packs/dup_after_err.bpack".to_string()]);
+
+        // Subsequent `put_bytes()` fails after server-side persistence -> must downgrade cache entry.
+        let put_err = fp_store
+            .put_bytes(
+                "packs/dup_after_err.bpack",
+                Bytes::from_static(b"failed-dup"),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(put_err, RemoteError::Backend(_)));
+
+        fp_state.lock().list_queries.clear();
+        fp_state.lock().deleted_ids.clear();
+        fp_store.delete("packs/dup_after_err.bpack").await.unwrap();
+        let st = fp_state.lock();
+        assert!(
+            st.list_queries
+                .iter()
+                .any(|q| q.contains("name = 'dup_after_err.bpack'")),
+            "failed put_bytes must downgrade complete_for_delete so delete falls back to files.list; queries={:?}",
+            st.list_queries
+        );
+        assert_eq!(
+            st.deleted_ids,
+            vec!["orig-id-1".to_string(), "failed-put-dup-id".to_string()]
+        );
+    }
 }
