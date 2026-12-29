@@ -216,6 +216,54 @@ impl CodecPool {
             .collect())
     }
 
+    /// Fallibly consume each owned `T` in `items` and map it to `U` in parallel, preserving input
+    /// order.
+    ///
+    /// Taking ownership lets callers release large input buffers (such as plaintext Chunk
+    /// payloads) as soon as each item finishes processing rather than retaining all inputs until
+    /// the entire batch completes. Short-circuits unclaimed higher-index items once any item
+    /// returns `Err`, returning the lowest-index error deterministically.
+    pub fn par_try_map_owned<T, U, E, F>(&self, items: Vec<T>, f: F) -> Result<Vec<U>, E>
+    where
+        T: Send,
+        U: Send,
+        E: Send,
+        F: Fn(T) -> Result<U, E> + Sync,
+    {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        if items.len() == 1 || self.worker_count <= 1 || is_codec_pool_worker() {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(f(item)?);
+            }
+            return Ok(out);
+        }
+
+        let len = items.len();
+        let in_slots: Vec<Mutex<Option<T>>> =
+            items.into_iter().map(|v| Mutex::new(Some(v))).collect();
+        let out_slots: Vec<Mutex<Option<U>>> = (0..len).map(|_| Mutex::new(None)).collect();
+        self.dispatch_try_indices(len, |idx| {
+            let item = in_slots[idx]
+                .lock()
+                .take()
+                .expect("each index claimed by at most one worker");
+            let value = f(item)?;
+            *out_slots[idx].lock() = Some(value);
+            Ok(())
+        })?;
+
+        Ok(out_slots
+            .into_iter()
+            .map(|slot| {
+                slot.into_inner()
+                    .expect("every par_try_map_owned slot populated on Ok")
+            })
+            .collect())
+    }
+
     /// Fallibly consume each owned `T` in `items` in parallel (ideal for disjoint `&mut [u8]` work
     /// groups such as in-place `.bpack` AEAD encryption).
     pub fn par_try_for_each_owned<T, E, F>(&self, items: Vec<T>, f: F) -> Result<(), E>

@@ -11,10 +11,12 @@ use std::time::Duration;
 use bytes::Bytes;
 use parking_lot::RwLock;
 use thiserror::Error;
-use tokio::sync::{Mutex as AsyncMutex, Notify, watch};
+use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
-use crate::bpack::{BpackError, PackId, encode_pack, pack_remote_path};
+use crate::bpack::{
+    BpackError, ChunkPayload, PACK_ENCODE_WAVE_MAX_BYTES, PackEncoder, PackId, pack_remote_path,
+};
 use crate::circuit_breaker::CircuitBreaker;
 use crate::crypto::ChunkId;
 use crate::lease::{LeaseError, LeaseManager};
@@ -43,6 +45,12 @@ pub const DEFAULT_RETRY_BASE_BACKOFF: Duration = Duration::from_millis(100);
 
 /// Default poll interval for the background packer task.
 pub const DEFAULT_PACKER_POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Default maximum concurrent `.bpack` Pack encode operations (`OPT-20`).
+///
+/// Bounding Pack encoding separately from concurrent remote uploads caps peak heap memory while
+/// keeping all remote upload slots saturated.
+pub const DEFAULT_MAX_CONCURRENT_ENCODES: usize = 2;
 
 /// Initial exponential backoff on consecutive background `tick()` failures (`500ms`).
 const BG_ERROR_BACKOFF_MIN: Duration = Duration::from_millis(500);
@@ -82,6 +90,7 @@ pub struct PackerConfig {
     pub max_upload_retries: usize,
     pub retry_base_backoff: Duration,
     pub poll_interval: Duration,
+    pub max_concurrent_encodes: usize,
     pub host_free_bytes_override: Option<HostFreeSpaceFn>,
 }
 
@@ -95,6 +104,7 @@ impl std::fmt::Debug for PackerConfig {
             .field("max_upload_retries", &self.max_upload_retries)
             .field("retry_base_backoff", &self.retry_base_backoff)
             .field("poll_interval", &self.poll_interval)
+            .field("max_concurrent_encodes", &self.max_concurrent_encodes)
             .finish_non_exhaustive()
     }
 }
@@ -109,6 +119,7 @@ impl Default for PackerConfig {
             max_upload_retries: DEFAULT_MAX_UPLOAD_RETRIES,
             retry_base_backoff: DEFAULT_RETRY_BASE_BACKOFF,
             poll_interval: DEFAULT_PACKER_POLL_INTERVAL,
+            max_concurrent_encodes: DEFAULT_MAX_CONCURRENT_ENCODES,
             host_free_bytes_override: None,
         }
     }
@@ -171,6 +182,8 @@ pub struct Packer {
     circuit_breaker: Option<Arc<CircuitBreaker>>,
     auth_error: Option<Arc<RwLock<Option<String>>>>,
     pack_commit_notify: Option<Arc<Notify>>,
+    /// Bounds simultaneous `.bpack` Pack encode passes independently of remote upload concurrency.
+    encode_semaphore: Arc<Semaphore>,
     /// Serializes `tick()` / `flush()` passes so concurrent callers do not duplicate-pack
     /// the same Dirty Chunks. Never blocks `LocalVfs` reads, writes, or unlinks.
     run_lock: AsyncMutex<()>,
@@ -187,6 +200,7 @@ impl std::fmt::Debug for Packer {
 
 impl Packer {
     pub fn new(vfs: Arc<LocalVfs>, remote: Arc<dyn RemoteStore>, config: PackerConfig) -> Self {
+        let encode_permits = config.max_concurrent_encodes.max(1);
         Self {
             vfs,
             remote,
@@ -195,6 +209,7 @@ impl Packer {
             circuit_breaker: None,
             auth_error: None,
             pack_commit_notify: None,
+            encode_semaphore: Arc::new(Semaphore::new(encode_permits)),
             run_lock: AsyncMutex::new(()),
         }
     }
@@ -645,10 +660,26 @@ impl Packer {
                 let lease_manager = self.lease_manager.clone();
                 let circuit_breaker = self.circuit_breaker.clone();
                 let auth_error = self.auth_error.clone();
+                let encode_semaphore = Arc::clone(&self.encode_semaphore);
 
                 join_set.spawn(async move {
-                    let prepared =
-                        spawn_blocking_packer(move || prepare_encoded_pack(&vfs, &batch)).await?;
+                    let encode_permit = encode_semaphore
+                        .acquire_owned()
+                        .await
+                        .map_err(|_| PackerError::Cancelled)?;
+                    if let Some(lm) = lease_manager.as_ref()
+                        && lm.is_fenced()
+                    {
+                        return Err(PackerError::LeaseFenced);
+                    }
+                    // Move the encode permit into the blocking closure so it is held strictly
+                    // until Pack encoding finishes (even if the async task is aborted) and is
+                    // released immediately before remote upload starts.
+                    let prepared = spawn_blocking_packer(move || {
+                        let _encode_permit = encode_permit;
+                        prepare_encoded_pack(&vfs, &batch)
+                    })
+                    .await?;
                     let Some((epoch, encoded)) = prepared else {
                         return Ok(None);
                     };
@@ -775,8 +806,16 @@ impl Packer {
         batch: Vec<DirtyCandidate>,
         summary: &mut PackerRunSummary,
     ) -> Result<(), PackerError> {
+        let encode_permit = Arc::clone(&self.encode_semaphore)
+            .acquire_owned()
+            .await
+            .map_err(|_| PackerError::Cancelled)?;
         let vfs = self.vfs.clone();
-        let prepared = spawn_blocking_packer(move || prepare_encoded_pack(&vfs, &batch)).await?;
+        let prepared = spawn_blocking_packer(move || {
+            let _encode_permit = encode_permit;
+            prepare_encoded_pack(&vfs, &batch)
+        })
+        .await?;
         let Some((epoch, encoded)) = prepared else {
             return Ok(());
         };
@@ -841,42 +880,57 @@ fn prepare_encoded_pack(
     vfs: &LocalVfs,
     batch: &[DirtyCandidate],
 ) -> Result<Option<(u64, crate::bpack::EncodedPack)>, PackerError> {
-    let mut loaded: Vec<(ChunkId, Arc<[u8]>)> = Vec::with_capacity(batch.len());
-    for c in batch {
-        if let Some(cached) = vfs.local_cache().get_cached_chunk_arc(&c.chunk_id) {
-            loaded.push((c.chunk_id, cached));
-        } else if let Some(bytes) = vfs.local_cache().read_chunk_all(&c.chunk_id)? {
-            loaded.push((c.chunk_id, Arc::from(bytes)));
-        }
-    }
-    if loaded.is_empty() {
+    if batch.is_empty() {
         return Ok(None);
     }
 
-    // Verify keyed BLAKE3 digests across the persistent codec pool before encoding.
+    let estimated_raw_bytes: u64 = batch.iter().map(|c| c.raw_len).sum();
+    let wave_max_chunks = (crate::codec_pool::codec_pool().worker_count() * 2).max(4);
     let keys = vfs.keys();
-    let pool = crate::codec_pool::codec_pool();
-    if pool.worker_count() >= 2 && loaded.len() >= 4 {
-        pool.par_try_for_each(&loaded, |(cid, bytes)| {
-            if keys.chunk_id(bytes) != *cid {
-                return Err(PackerError::ChunkDigestMismatch(*cid));
-            }
-            Ok(())
-        })?;
-    } else {
-        for (cid, bytes) in &loaded {
-            if keys.chunk_id(bytes) != *cid {
-                return Err(PackerError::ChunkDigestMismatch(*cid));
+    let mut encoder: Option<PackEncoder<'_>> = None;
+    let mut idx = 0usize;
+
+    while idx < batch.len() {
+        let mut wave: Vec<(ChunkId, ChunkPayload)> = Vec::with_capacity(wave_max_chunks);
+        let mut wave_bytes = 0usize;
+        while idx < batch.len() {
+            let c = batch[idx];
+            idx += 1;
+            let payload = if let Some(cached) = vfs.local_cache().get_cached_chunk_arc(&c.chunk_id)
+            {
+                ChunkPayload::Shared(cached)
+            } else if let Some(bytes) = vfs.local_cache().read_chunk_all(&c.chunk_id)? {
+                ChunkPayload::Owned(bytes)
+            } else {
+                continue;
+            };
+            wave_bytes = wave_bytes.saturating_add(payload.len());
+            wave.push((c.chunk_id, payload));
+            if wave.len() >= wave_max_chunks || wave_bytes >= PACK_ENCODE_WAVE_MAX_BYTES {
+                break;
             }
         }
+
+        if wave.is_empty() {
+            continue;
+        }
+
+        let enc = encoder.get_or_insert_with(|| {
+            let pack_id = PackId::new_v7_at_ns(vfs.clock().now_ns());
+            PackEncoder::new(keys, pack_id, batch.len(), estimated_raw_bytes)
+        });
+        enc.push_chunks_verified(wave).map_err(|err| match err {
+            BpackError::ChunkDigestMismatch { expected } => {
+                PackerError::ChunkDigestMismatch(expected)
+            }
+            other => PackerError::Bpack(other),
+        })?;
     }
 
-    let pack_id = PackId::new_v7_at_ns(vfs.clock().now_ns());
-    let slices: Vec<(ChunkId, &[u8])> = loaded
-        .iter()
-        .map(|(cid, bytes)| (*cid, bytes.as_ref()))
-        .collect();
-    let encoded = encode_pack(vfs.keys(), pack_id, &slices)?;
+    let Some(enc) = encoder else {
+        return Ok(None);
+    };
+    let encoded = enc.finish()?;
     let epoch = vfs.local_cache().lease_epoch()?;
     Ok(Some((epoch, encoded)))
 }

@@ -4,9 +4,9 @@ use std::time::Duration;
 
 use bottomless_core::bpack::{
     BPACK_CIPHER_SUITE, BPACK_HEADER_LEN, BPACK_HEADER_MAGIC, BPACK_TRAILER_LEN,
-    BPACK_TRAILER_MAGIC, BpackError, COMPRESSION_NONE, COMPRESSION_ZSTD, PackId, chunk_record_aad,
-    compress_chunk_payload, decode_chunk_record, decode_chunk_records_parallel, decode_pack_footer,
-    encode_pack,
+    BPACK_TRAILER_MAGIC, BpackError, COMPRESSION_NONE, COMPRESSION_ZSTD, ChunkPayload, PackEncoder,
+    PackId, chunk_record_aad, compress_chunk_payload, decode_chunk_record,
+    decode_chunk_records_parallel, decode_pack_footer, encode_pack, encode_pack_owned,
 };
 use bottomless_core::chunker::CHUNK_MAX_BYTES;
 use bottomless_core::clock::{Clock, ManualClock};
@@ -17,7 +17,7 @@ use bottomless_core::db::{
 };
 use bottomless_core::local_vfs::{DEFAULT_SEAL_DEBOUNCE_NS, LocalVfs};
 use bottomless_core::meta_store::CommitPackRequest;
-use bottomless_core::packer::{Packer, PackerConfig};
+use bottomless_core::packer::{Packer, PackerConfig, PackerError};
 use bottomless_core::remote::{
     BackendProfile, FaultInjectingRemoteStore, OpenDalRemoteStore, RemoteStore,
 };
@@ -1220,4 +1220,340 @@ async fn packer_fails_fast_on_permanent_errors_and_retries_only_transport_failur
     );
     assert_eq!(breaker.state(), BreakerState::Closed);
     assert!(auth_error.read().is_none());
+}
+
+#[test]
+fn bpack_streaming_encoder_and_owned_roundtrip_releases_plaintext_and_verifies_digests() {
+    let keys = test_keys(0x94);
+    let pack_id = PackId::new_v7();
+
+    // Build 16 Chunks of 384 KiB each (6 MiB total > 4 MiB wave bound), alternating compressible
+    // and incompressible payloads so both Zstd and raw paths exercise incremental release.
+    let mut expected_chunks: Vec<(bottomless_core::crypto::ChunkId, Vec<u8>, u8)> =
+        Vec::with_capacity(16);
+    for i in 0u64..16 {
+        let (data, expected_codec) = if i % 2 == 0 {
+            let pattern = format!("streaming-pack-wave-chunk-{i:02}-repeat-payload\n");
+            let buf: Vec<u8> = pattern
+                .into_bytes()
+                .into_iter()
+                .cycle()
+                .take(384 * 1024)
+                .collect();
+            (buf, COMPRESSION_ZSTD)
+        } else {
+            (
+                deterministic_random_bytes(9400 + i, 384 * 1024),
+                COMPRESSION_NONE,
+            )
+        };
+        let cid = keys.chunk_id(&data);
+        expected_chunks.push((cid, data, expected_codec));
+    }
+
+    let total_raw: u64 = expected_chunks.iter().map(|(_, d, _)| d.len() as u64).sum();
+    let mut encoder = PackEncoder::new(&keys, pack_id, expected_chunks.len(), total_raw);
+
+    // Feed 4 waves of 4 Chunks via `ChunkPayload::Shared(Arc<[u8]>)` and assert that every
+    // plaintext `Arc` in each wave has dropped to 0 strong refs as soon as the wave finishes
+    // (before `finish()` is called).
+    for wave_slice in expected_chunks.chunks(4) {
+        let mut wave = Vec::with_capacity(wave_slice.len());
+        let mut weaks = Vec::with_capacity(wave_slice.len());
+        for (cid, data, _) in wave_slice {
+            let shared: Arc<[u8]> = Arc::from(data.as_slice());
+            weaks.push(Arc::downgrade(&shared));
+            wave.push((*cid, ChunkPayload::Shared(shared)));
+        }
+        encoder.push_chunks_verified(wave).unwrap();
+        for (idx, weak) in weaks.iter().enumerate() {
+            assert_eq!(
+                weak.strong_count(),
+                0,
+                "plaintext Chunk {idx} in wave must be released immediately after wave encode"
+            );
+        }
+    }
+
+    let encoded = encoder.finish().unwrap();
+    let index = decode_pack_footer(&keys, &encoded.bytes).unwrap();
+    assert_eq!(index.pack_id, pack_id);
+    assert_eq!(index.entries.len(), expected_chunks.len());
+    assert_eq!(encoded.payload_raw_bytes, total_raw);
+
+    for ((exp_cid, exp_plain, exp_codec), entry) in expected_chunks.iter().zip(index.entries.iter())
+    {
+        assert_eq!(entry.chunk_id, *exp_cid);
+        assert_eq!(entry.compression, *exp_codec);
+        let start = entry.pack_offset as usize;
+        let end = start + entry.pack_enc_len as usize;
+        let decoded = decode_chunk_record(
+            &keys,
+            pack_id,
+            entry.chunk_id,
+            entry.pack_offset,
+            &encoded.bytes[start..end],
+        )
+        .unwrap();
+        assert_eq!(&decoded, exp_plain);
+    }
+
+    // Verify `encode_pack_owned` produces bit-exact round-trip decoding across multiple waves.
+    let owned_pack_id = PackId::new_v7();
+    let owned_inputs: Vec<(bottomless_core::crypto::ChunkId, ChunkPayload)> = expected_chunks
+        .iter()
+        .map(|(cid, data, _)| (*cid, ChunkPayload::Owned(data.clone())))
+        .collect();
+    let owned_encoded = encode_pack_owned(&keys, owned_pack_id, owned_inputs).unwrap();
+    let owned_index = decode_pack_footer(&keys, &owned_encoded.bytes).unwrap();
+    let records: Vec<(bottomless_core::crypto::ChunkId, u64, &[u8])> = owned_index
+        .entries
+        .iter()
+        .map(|e| {
+            let start = e.pack_offset as usize;
+            let end = start + e.pack_enc_len as usize;
+            (e.chunk_id, e.pack_offset, &owned_encoded.bytes[start..end])
+        })
+        .collect();
+    let decoded_all = decode_chunk_records_parallel(&keys, owned_pack_id, &records).unwrap();
+    for ((exp_cid, exp_plain, _), (got_cid, got_plain)) in
+        expected_chunks.iter().zip(decoded_all.iter())
+    {
+        assert_eq!(got_cid, exp_cid);
+        assert_eq!(got_plain, exp_plain);
+    }
+
+    // ADR-0002: `push_chunks_verified` must reject a Chunk whose payload mismatches its ChunkId.
+    let mut bad_encoder = PackEncoder::new(&keys, PackId::new_v7(), 1, 64 * 1024);
+    let expected_cid = expected_chunks[0].0;
+    let mut tampered = expected_chunks[0].1.clone();
+    tampered[123] ^= 0x5A;
+    let err = bad_encoder
+        .push_chunks_verified(vec![(expected_cid, ChunkPayload::Owned(tampered))])
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        BpackError::ChunkDigestMismatch { expected } if expected == expected_cid
+    ));
+}
+
+#[tokio::test]
+async fn packer_bounds_concurrent_encodes_allows_concurrent_uploads_and_verifies_blake3() {
+    use async_trait::async_trait;
+    use bottomless_core::remote::RemoteError;
+    use std::ops::Range;
+    use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize};
+    use tokio::sync::Barrier;
+
+    struct EncodeTrackingClock {
+        now_ns: AtomicI64,
+        track_encodes: AtomicBool,
+        active_encodes: AtomicUsize,
+        max_active_encodes: AtomicUsize,
+    }
+
+    impl Clock for EncodeTrackingClock {
+        fn now_ns(&self) -> i64 {
+            let ts = self.now_ns.fetch_add(1_000, Ordering::AcqRel);
+            if self.track_encodes.load(Ordering::Acquire) {
+                let active = self.active_encodes.fetch_add(1, Ordering::AcqRel) + 1;
+                self.max_active_encodes.fetch_max(active, Ordering::AcqRel);
+                std::thread::sleep(Duration::from_millis(40));
+                self.active_encodes.fetch_sub(1, Ordering::AcqRel);
+            }
+            ts
+        }
+    }
+
+    struct BarrierPutRemote {
+        inner: Arc<dyn RemoteStore>,
+        profile: BackendProfile,
+        barrier: Arc<Barrier>,
+        barrier_slots: usize,
+        arrived_puts: AtomicUsize,
+        in_flight_puts: AtomicUsize,
+        max_in_flight_puts: AtomicUsize,
+        clock: Arc<EncodeTrackingClock>,
+    }
+
+    #[async_trait]
+    impl RemoteStore for BarrierPutRemote {
+        fn profile(&self) -> BackendProfile {
+            self.profile
+        }
+        async fn create_dir(&self, path: &str) -> Result<(), RemoteError> {
+            self.inner.create_dir(path).await
+        }
+        async fn put(&self, path: &str, data: Vec<u8>) -> Result<(), RemoteError> {
+            let in_flight = self.in_flight_puts.fetch_add(1, Ordering::AcqRel) + 1;
+            self.max_in_flight_puts
+                .fetch_max(in_flight, Ordering::AcqRel);
+            let slot = self.arrived_puts.fetch_add(1, Ordering::AcqRel);
+            if slot < self.barrier_slots {
+                if slot + 1 == self.barrier_slots {
+                    // Stop sleeping on clock once all 6 concurrent uploads have reached the barrier.
+                    self.clock.track_encodes.store(false, Ordering::Release);
+                }
+                let _ = tokio::time::timeout(Duration::from_secs(5), self.barrier.wait())
+                    .await
+                    .expect("all 6 uploads must run concurrently and reach the barrier");
+            }
+            let res = self.inner.put(path, data).await;
+            self.in_flight_puts.fetch_sub(1, Ordering::AcqRel);
+            res
+        }
+        async fn put_if_not_exists(&self, path: &str, data: Vec<u8>) -> Result<bool, RemoteError> {
+            self.inner.put_if_not_exists(path, data).await
+        }
+        async fn get(&self, path: &str) -> Result<Vec<u8>, RemoteError> {
+            self.inner.get(path).await
+        }
+        async fn get_range(&self, path: &str, range: Range<u64>) -> Result<Vec<u8>, RemoteError> {
+            self.inner.get_range(path, range).await
+        }
+        async fn exists(&self, path: &str) -> Result<bool, RemoteError> {
+            self.inner.exists(path).await
+        }
+        async fn list(&self, prefix: &str) -> Result<Vec<String>, RemoteError> {
+            self.inner.list(prefix).await
+        }
+        async fn delete(&self, path: &str) -> Result<(), RemoteError> {
+            self.inner.delete(path).await
+        }
+    }
+
+    let tmp = tempdir().unwrap();
+    let vol_id = VolumeId::new_v4();
+    let master = MasterKey::generate();
+    let keys = VolumeKeys::derive(&master, &vol_id);
+    let clock = Arc::new(EncodeTrackingClock {
+        now_ns: AtomicI64::new(20_000 * SEC_NS),
+        track_encodes: AtomicBool::new(false),
+        active_encodes: AtomicUsize::new(0),
+        max_active_encodes: AtomicUsize::new(0),
+    });
+
+    init_meta_db(
+        &tmp.path().join("meta.db"),
+        vol_id,
+        CasePolicy::Sensitive,
+        20_000 * SEC_NS,
+        true,
+    )
+    .unwrap();
+    init_local_db(
+        &tmp.path().join("local.db"),
+        Uuid::new_v4(),
+        20_000 * SEC_NS,
+    )
+    .unwrap();
+
+    let vfs = Arc::new(LocalVfs::open_with_keys(tmp.path(), keys.clone(), clock.clone()).unwrap());
+
+    // Write 8 distinct 256 KiB files so `pack_target = 200 KiB` produces >= 8 Packs.
+    for i in 0u64..8 {
+        let data = deterministic_random_bytes(9500 + i, 256 * 1024);
+        let name = format!("concurrent_pack_{i}.bin");
+        write_and_seal_file(&vfs, name.as_bytes(), &data);
+    }
+
+    let inner_remote: Arc<dyn RemoteStore> = Arc::new(OpenDalRemoteStore::in_memory().unwrap());
+    let remote = Arc::new(BarrierPutRemote {
+        inner: inner_remote.clone(),
+        profile: BackendProfile {
+            pack_target_bytes: 200 * 1024,
+            max_uploads: 6,
+            ..BackendProfile::GDRIVE
+        },
+        barrier: Arc::new(Barrier::new(6)),
+        barrier_slots: 6,
+        arrived_puts: AtomicUsize::new(0),
+        in_flight_puts: AtomicUsize::new(0),
+        max_in_flight_puts: AtomicUsize::new(0),
+        clock: clock.clone(),
+    });
+
+    let packer = Packer::new(vfs.clone(), remote.clone(), stable_packer_config());
+
+    // Enable encode concurrency tracking only during `flush()`.
+    clock.track_encodes.store(true, Ordering::Release);
+    let summary = packer.flush().await.unwrap();
+    clock.track_encodes.store(false, Ordering::Release);
+
+    assert!(
+        summary.packs_uploaded >= 8,
+        "expected >= 8 packs uploaded, got {}",
+        summary.packs_uploaded
+    );
+    let peak_encodes = clock.max_active_encodes.load(Ordering::Acquire);
+    assert!(
+        (1..=2).contains(&peak_encodes),
+        "Packer must bound concurrent encodes to <= 2, observed {peak_encodes}"
+    );
+    assert_eq!(
+        peak_encodes, 2,
+        "Packer should utilize both encode permits concurrently"
+    );
+    assert_eq!(
+        remote.max_in_flight_puts.load(Ordering::Acquire),
+        6,
+        "Packer must allow up to 6 concurrent remote uploads"
+    );
+
+    // Verify every uploaded `.bpack` decodes cleanly end-to-end.
+    let remote_packs = inner_remote.list("packs/").await.unwrap();
+    assert_eq!(remote_packs.len(), summary.packs_uploaded);
+    for path in &remote_packs {
+        let bytes = inner_remote.get(path).await.unwrap();
+        let index = decode_pack_footer(&keys, &bytes).unwrap();
+        for entry in &index.entries {
+            let start = entry.pack_offset as usize;
+            let end = start + entry.pack_enc_len as usize;
+            let _plain = decode_chunk_record(
+                &keys,
+                index.pack_id,
+                entry.chunk_id,
+                entry.pack_offset,
+                &bytes[start..end],
+            )
+            .unwrap();
+        }
+    }
+
+    // ADR-0002 pre-upload keyed BLAKE3 verification: corrupt a Dirty Chunk on disk, reopen
+    // `LocalVfs` so it is read from disk rather than RAM cache, and verify `Packer::flush()`
+    // aborts with `PackerError::ChunkDigestMismatch` without uploading any Pack.
+    let victim_data = deterministic_random_bytes(9600, 128 * 1024);
+    write_and_seal_file(&vfs, b"corrupt_victim.bin", &victim_data);
+    let dirty_chunks = vfs.meta_store().list_dirty_chunks().unwrap();
+    assert_eq!(dirty_chunks.len(), 1);
+    let corrupt_cid = dirty_chunks[0].0;
+    let chunk_path = vfs.local_cache().chunk_path(&corrupt_cid);
+    let mut on_disk = std::fs::read(&chunk_path).unwrap();
+    on_disk[42] ^= 0xFF;
+    let mut perms = std::fs::metadata(&chunk_path).unwrap().permissions();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        perms.set_mode(0o600);
+    }
+    std::fs::set_permissions(&chunk_path, perms).unwrap();
+    std::fs::write(&chunk_path, &on_disk).unwrap();
+
+    drop(packer);
+    drop(vfs);
+
+    let vfs_reopened = Arc::new(LocalVfs::open_with_keys(tmp.path(), keys, clock.clone()).unwrap());
+    let fault_remote = Arc::new(FaultInjectingRemoteStore::new(inner_remote));
+    let packer2 = Packer::new(vfs_reopened, fault_remote.clone(), stable_packer_config());
+    let err = packer2.flush().await.unwrap_err();
+    assert!(
+        matches!(err, PackerError::ChunkDigestMismatch(cid) if cid == corrupt_cid),
+        "expected ChunkDigestMismatch({corrupt_cid}), got {err:?}"
+    );
+    assert_eq!(
+        fault_remote.counts().put,
+        0,
+        "corrupted Dirty Chunk must never be uploaded to remote storage"
+    );
 }
