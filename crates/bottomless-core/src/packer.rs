@@ -743,6 +743,7 @@ impl Packer {
                                 RemoteError::InvalidGrant(_)
                                     | RemoteError::Unsupported(_)
                                     | RemoteError::PermissionDenied(_)
+                                    | RemoteError::NotFound(_)
                                     | RemoteError::Permanent(_)
                             )
                     );

@@ -973,7 +973,7 @@ async fn gdrive_resumable_recovery_pregen_ids_308_dropped_200_404_409_and_no_amp
         }
 
         // Verify pre-generated file metadata on 409 conflict
-        if method == Method::GET && uri.contains("fields=id,size,trashed") {
+        if method == Method::GET && uri.contains("fields=id,name,parents,size,trashed") {
             let id = uri
                 .split("/files/")
                 .nth(1)
@@ -983,7 +983,9 @@ async fn gdrive_resumable_recovery_pregen_ids_308_dropped_200_404_409_and_no_amp
             let size = s.files.get(&id).map(|v| v.len()).unwrap_or(0);
             return Ok(json_response(
                 StatusCode::OK,
-                &format!(r#"{{"id":"{id}","size":"{size}","trashed":false}}"#),
+                &format!(
+                    r#"{{"id":"{id}","name":"000001_s4.bpack","parents":["packs-folder"],"size":"{size}","trashed":false}}"#
+                ),
                 None,
             ));
         }
@@ -1055,11 +1057,12 @@ async fn gdrive_resumable_recovery_pregen_ids_308_dropped_200_404_409_and_no_amp
                             .unwrap());
                     }
                     2 => {
-                        // Scenario 2: dropped-200 recovery -> probe confirms 200 OK with ID!
+                        // Scenario 2: dropped-200 recovery -> probe confirms 200 OK with ID + size!
                         let id = s.active_session_id.clone();
+                        let size = s.files.get(&id).map(|v| v.len()).unwrap_or(0);
                         return Ok(json_response(
                             StatusCode::OK,
-                            &format!(r#"{{"id":"{id}"}}"#),
+                            &format!(r#"{{"id":"{id}","size":"{size}"}}"#),
                             None,
                         ));
                     }
@@ -1114,10 +1117,11 @@ async fn gdrive_resumable_recovery_pregen_ids_308_dropped_200_404_409_and_no_amp
                         s.active_session_buf.extend_from_slice(&body);
                         let id = s.active_session_id.clone();
                         let committed = s.active_session_buf.clone();
+                        let size = committed.len();
                         s.files.insert(id.clone(), committed);
                         return Ok(json_response(
                             StatusCode::OK,
-                            &format!(r#"{{"id":"{id}"}}"#),
+                            &format!(r#"{{"id":"{id}","size":"{size}"}}"#),
                             None,
                         ));
                     }
@@ -1141,10 +1145,11 @@ async fn gdrive_resumable_recovery_pregen_ids_308_dropped_200_404_409_and_no_amp
                             ));
                         }
                         let id = s.active_session_id.clone();
+                        let size = body.len();
                         s.files.insert(id.clone(), body.to_vec());
                         return Ok(json_response(
                             StatusCode::OK,
-                            &format!(r#"{{"id":"{id}"}}"#),
+                            &format!(r#"{{"id":"{id}","size":"{size}"}}"#),
                             None,
                         ));
                     }
@@ -1163,10 +1168,11 @@ async fn gdrive_resumable_recovery_pregen_ids_308_dropped_200_404_409_and_no_amp
                     }
                     5 => {
                         let id = s.active_session_id.clone();
+                        let size = body.len();
                         s.files.insert(id.clone(), body.to_vec());
                         return Ok(json_response(
                             StatusCode::OK,
-                            &format!(r#"{{"id":"{id}"}}"#),
+                            &format!(r#"{{"id":"{id}","size":"{size}"}}"#),
                             None,
                         ));
                     }
@@ -1221,6 +1227,11 @@ async fn gdrive_resumable_recovery_pregen_ids_308_dropped_200_404_409_and_no_amp
             "expected exactly 1 initial PUT + 1 offset-resumed PUT (zero blind 429 replay)"
         );
         assert_eq!(s.put_data_calls[0].2, PAYLOAD_LEN);
+        assert_eq!(
+            s.put_data_calls[0].1.as_deref(),
+            Some(&format!("bytes 0-{}/{PAYLOAD_LEN}", PAYLOAD_LEN - 1) as &str),
+            "initial resumable PUT at offset 0 must include Content-Range"
+        );
         assert_eq!(s.put_data_calls[1].2, PAYLOAD_LEN - 524_288);
         assert_eq!(s.probe_calls.len(), 1);
         assert_eq!(
@@ -1449,5 +1460,425 @@ async fn gdrive_resumable_recovery_pregen_ids_308_dropped_200_404_409_and_no_amp
             3,
             "expected exactly max_retries=3 0-byte status probes"
         );
+    }
+}
+
+#[tokio::test]
+async fn gdrive_resumable_negative_409_strict_2xx_308_no_range_401_refresh_and_shared_drive() {
+    use http::header::{AUTHORIZATION, CONTENT_RANGE, LOCATION};
+
+    const PAYLOAD_LEN: usize = 5 * 1024 * 1024 + 256 * 1024; // 5.25 MiB (> 5 MiB multipart cap)
+    let payload = Bytes::from(vec![0x5Au8; PAYLOAD_LEN]);
+
+    #[derive(Clone, Copy)]
+    enum Mode {
+        ConflictMissingSize,
+        ConflictWrongSize,
+        ConflictTrashed,
+        ConflictWrongName,
+        ConflictWrongParent,
+        Upload409TransientNotFoundThenProbe200,
+        Resume308WithoutRangeHeader,
+        Ok200NonJsonHtml,
+        Ok200MismatchedSize,
+        MidUpload401Refresh,
+        SharedDrive400Fallback,
+    }
+
+    struct NegState {
+        mode: Mode,
+        step: usize,
+        token_fetches: usize,
+        generate_ids_calls: usize,
+        init_ids_seen: Vec<Option<String>>,
+        init_auth_headers: Vec<Option<String>>,
+        put_content_ranges: Vec<Option<String>>,
+        probe_count: usize,
+        active_id: String,
+        session_seq: usize,
+    }
+
+    let state = Arc::new(Mutex::new(NegState {
+        mode: Mode::ConflictMissingSize,
+        step: 0,
+        token_fetches: 0,
+        generate_ids_calls: 0,
+        init_ids_seen: Vec::new(),
+        init_auth_headers: Vec::new(),
+        put_content_ranges: Vec::new(),
+        probe_count: 0,
+        active_id: String::new(),
+        session_seq: 0,
+    }));
+    let st = state.clone();
+
+    let transport = ScriptedHttpTransport::new(move |req| {
+        let method = req.method().clone();
+        let uri = req.uri().to_string();
+        let headers = req.headers().clone();
+        let body = req.into_body().to_bytes();
+
+        let mut s = st.lock();
+
+        if uri.contains("oauth2.googleapis.com/token") {
+            s.token_fetches += 1;
+            let tok = format!("tok-{}", s.token_fetches);
+            return Ok(json_response(
+                StatusCode::OK,
+                &format!(r#"{{"access_token":"{tok}","expires_in":3600}}"#),
+                None,
+            ));
+        }
+
+        if method == Method::GET && uri.contains("/files/generateIds") {
+            s.generate_ids_calls += 1;
+            return Ok(json_response(
+                StatusCode::OK,
+                r#"{"ids":["ng-1","ng-2","ng-3","ng-4","ng-5","ng-6","ng-7","ng-8","ng-9","ng-10","ng-11","ng-12"]}"#,
+                None,
+            ));
+        }
+
+        if method == Method::GET && uri.contains("/drive/v3/files?") {
+            return Ok(json_response(
+                StatusCode::OK,
+                r#"{"files":[{"id":"packs-folder","name":"packs","mimeType":"application/vnd.google-apps.folder"}]}"#,
+                None,
+            ));
+        }
+
+        if method == Method::GET && uri.contains("fields=id,name,parents,size,trashed") {
+            let id = uri
+                .split("/files/")
+                .nth(1)
+                .and_then(|r| r.split('?').next())
+                .unwrap_or("")
+                .to_string();
+            return match s.mode {
+                Mode::ConflictMissingSize => Ok(json_response(
+                    StatusCode::OK,
+                    &format!(
+                        r#"{{"id":"{id}","name":"neg.bpack","parents":["packs-folder"],"trashed":false}}"#
+                    ),
+                    None,
+                )),
+                Mode::ConflictWrongSize => Ok(json_response(
+                    StatusCode::OK,
+                    &format!(
+                        r#"{{"id":"{id}","name":"neg.bpack","parents":["packs-folder"],"size":"123","trashed":false}}"#
+                    ),
+                    None,
+                )),
+                Mode::ConflictTrashed => Ok(json_response(
+                    StatusCode::OK,
+                    &format!(
+                        r#"{{"id":"{id}","name":"neg.bpack","parents":["packs-folder"],"size":"{PAYLOAD_LEN}","trashed":true}}"#
+                    ),
+                    None,
+                )),
+                Mode::ConflictWrongName => Ok(json_response(
+                    StatusCode::OK,
+                    &format!(
+                        r#"{{"id":"{id}","name":"other.bpack","parents":["packs-folder"],"size":"{PAYLOAD_LEN}","trashed":false}}"#
+                    ),
+                    None,
+                )),
+                Mode::ConflictWrongParent => Ok(json_response(
+                    StatusCode::OK,
+                    &format!(
+                        r#"{{"id":"{id}","name":"neg.bpack","parents":["wrong-folder"],"size":"{PAYLOAD_LEN}","trashed":false}}"#
+                    ),
+                    None,
+                )),
+                Mode::Upload409TransientNotFoundThenProbe200 => Ok(json_response(
+                    StatusCode::NOT_FOUND,
+                    r#"{"error":{"code":404,"message":"not yet finalized"}}"#,
+                    None,
+                )),
+                _ => panic!("unexpected pregen verify GET"),
+            };
+        }
+
+        if method == Method::POST && uri.contains("uploadType=resumable") {
+            let meta: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let req_id = meta.get("id").and_then(|v| v.as_str()).map(str::to_string);
+            s.init_ids_seen.push(req_id.clone());
+            s.init_auth_headers.push(
+                headers
+                    .get(AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string),
+            );
+
+            match s.mode {
+                Mode::ConflictMissingSize
+                | Mode::ConflictWrongSize
+                | Mode::ConflictTrashed
+                | Mode::ConflictWrongName
+                | Mode::ConflictWrongParent => {
+                    return Ok(json_response(
+                        StatusCode::CONFLICT,
+                        r#"{"error":{"code":409,"message":"already exists"}}"#,
+                        None,
+                    ));
+                }
+                Mode::SharedDrive400Fallback if req_id.is_some() => {
+                    return Ok(json_response(
+                        StatusCode::BAD_REQUEST,
+                        r#"{"error":{"code":400,"message":"Pre-generated IDs not supported on Shared Drives"}}"#,
+                        None,
+                    ));
+                }
+                _ => {}
+            }
+
+            s.session_seq += 1;
+            s.active_id = req_id.unwrap_or_else(|| format!("sd-server-{}", s.session_seq));
+            let loc = format!(
+                "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&upload_id=neg-{}",
+                s.session_seq
+            );
+            let resp_body = HttpBody::new(
+                futures::stream::iter(std::iter::once(Ok(Buffer::new()))),
+                Some(0),
+            );
+            return Ok(Response::builder()
+                .status(StatusCode::OK)
+                .header(LOCATION, loc)
+                .body(resp_body)
+                .unwrap());
+        }
+
+        if method == Method::PUT && uri.contains("upload_id=") {
+            let cr = headers
+                .get(CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            let is_probe =
+                body.is_empty() && cr.as_deref().is_some_and(|v| v.starts_with("bytes */"));
+
+            if is_probe {
+                s.probe_count += 1;
+                return match s.mode {
+                    Mode::Upload409TransientNotFoundThenProbe200 => {
+                        let id = s.active_id.clone();
+                        Ok(json_response(
+                            StatusCode::OK,
+                            &format!(r#"{{"id":"{id}","size":"{PAYLOAD_LEN}"}}"#),
+                            None,
+                        ))
+                    }
+                    Mode::Resume308WithoutRangeHeader => {
+                        let resp_body = HttpBody::new(
+                            futures::stream::iter(std::iter::once(Ok(Buffer::new()))),
+                            Some(0),
+                        );
+                        Ok(Response::builder()
+                            .status(StatusCode::from_u16(308).unwrap())
+                            .body(resp_body)
+                            .unwrap())
+                    }
+                    _ => panic!("unexpected probe"),
+                };
+            }
+
+            s.put_content_ranges.push(cr);
+            let id = s.active_id.clone();
+            return match s.mode {
+                Mode::Upload409TransientNotFoundThenProbe200 => Ok(json_response(
+                    StatusCode::CONFLICT,
+                    r#"{"error":{"code":409,"message":"scotty in-flight lock"}}"#,
+                    None,
+                )),
+                Mode::Resume308WithoutRangeHeader => {
+                    if s.step == 0 {
+                        s.step = 1;
+                        return Ok(json_response(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            r#"{"error":{"code":503,"errors":[{"reason":"backendError"}]}}"#,
+                            None,
+                        ));
+                    }
+                    Ok(json_response(
+                        StatusCode::OK,
+                        &format!(r#"{{"id":"{id}","size":"{PAYLOAD_LEN}"}}"#),
+                        None,
+                    ))
+                }
+                Mode::Ok200NonJsonHtml => Ok(bytes_response(
+                    StatusCode::OK,
+                    b"<html>captive portal</html>".to_vec(),
+                )),
+                Mode::Ok200MismatchedSize => Ok(json_response(
+                    StatusCode::OK,
+                    &format!(r#"{{"id":"{id}","size":"999"}}"#),
+                    None,
+                )),
+                Mode::MidUpload401Refresh => {
+                    if s.step == 0 {
+                        s.step = 1;
+                        return Ok(json_response(
+                            StatusCode::UNAUTHORIZED,
+                            r#"{"error":{"code":401,"message":"Invalid Credentials"}}"#,
+                            None,
+                        ));
+                    }
+                    Ok(json_response(
+                        StatusCode::OK,
+                        &format!(r#"{{"id":"{id}","size":"{PAYLOAD_LEN}"}}"#),
+                        None,
+                    ))
+                }
+                Mode::SharedDrive400Fallback => Ok(json_response(
+                    StatusCode::OK,
+                    &format!(r#"{{"id":"{id}","size":"{PAYLOAD_LEN}"}}"#),
+                    None,
+                )),
+                _ => panic!("unexpected PUT"),
+            };
+        }
+
+        panic!("unexpected request: {method} {uri}");
+    });
+
+    let store = OpenDalRemoteStore::from_gdrive_config(GdriveStoreConfig {
+        root: "/".to_string(),
+        credentials: test_gdrive_credentials(),
+        limiter: PriorityLimiterConfig {
+            requests_per_sec: 100_000.0,
+            burst_capacity: 100_000.0,
+            max_retries: 3,
+            base_backoff: Duration::from_millis(2),
+            max_backoff: Duration::from_millis(10),
+            cost_model: QuotaCostModel::GdriveQuotaUnits,
+            recovery_rate_per_sec: 0.04,
+        },
+        tls_policy: TlsPolicy::PreferPq,
+        custom_transport: Some(HttpTransporter::new(transport)),
+    })
+    .unwrap();
+
+    // (a1) Strict 409 verification: missing size, wrong size, trashed, wrong name, wrong parent -> AlreadyExists.
+    for mode in [
+        Mode::ConflictMissingSize,
+        Mode::ConflictWrongSize,
+        Mode::ConflictTrashed,
+        Mode::ConflictWrongName,
+        Mode::ConflictWrongParent,
+    ] {
+        state.lock().mode = mode;
+        let err = store
+            .put_bytes("packs/neg.bpack", payload.clone())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, RemoteError::AlreadyExists(_)),
+            "strict 409 verification must reject mismatched/missing metadata with AlreadyExists, got {err:?}"
+        );
+    }
+
+    // (a2) Upload 409 with 404 lookup (Scotty in-flight lock) -> retries via Probe -> 200 OK.
+    {
+        let mut s = state.lock();
+        s.mode = Mode::Upload409TransientNotFoundThenProbe200;
+        s.step = 0;
+        s.probe_count = 0;
+    }
+    store
+        .put_bytes("packs/neg_409_transient.bpack", payload.clone())
+        .await
+        .unwrap();
+    assert_eq!(state.lock().probe_count, 1);
+
+    // (b) 308 with no Range header resumes from offset 0 (`Content-Range: bytes 0-<last>/<total>`).
+    {
+        let mut s = state.lock();
+        s.mode = Mode::Resume308WithoutRangeHeader;
+        s.step = 0;
+        s.probe_count = 0;
+        s.put_content_ranges.clear();
+    }
+    store
+        .put_bytes("packs/neg_308_no_range.bpack", payload.clone())
+        .await
+        .unwrap();
+    {
+        let s = state.lock();
+        let expected_cr = format!("bytes 0-{}/{PAYLOAD_LEN}", PAYLOAD_LEN - 1);
+        assert_eq!(s.probe_count, 1);
+        assert_eq!(
+            s.put_content_ranges,
+            vec![Some(expected_cr.clone()), Some(expected_cr)]
+        );
+    }
+
+    // (c) 200 OK non-JSON HTML or mismatched size MUST fail even when pregen_id is present!
+    for mode in [Mode::Ok200NonJsonHtml, Mode::Ok200MismatchedSize] {
+        state.lock().mode = mode;
+        let err = store
+            .put_bytes("packs/neg_bad_200.bpack", payload.clone())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, RemoteError::Backend(_)),
+            "malformed/mismatched 200 OK must fail with Backend even with pregen_id, got {err:?}"
+        );
+    }
+
+    // (d) Mid-upload 401 refreshes OAuth token, re-inits reusing SAME pregen_id, and completes.
+    {
+        let mut s = state.lock();
+        s.mode = Mode::MidUpload401Refresh;
+        s.step = 0;
+        s.init_ids_seen.clear();
+        s.init_auth_headers.clear();
+    }
+    let tokens_before = state.lock().token_fetches;
+    store
+        .put_bytes("packs/neg_401.bpack", payload.clone())
+        .await
+        .unwrap();
+    {
+        let s = state.lock();
+        assert_eq!(s.token_fetches, tokens_before + 1);
+        assert_eq!(s.init_ids_seen.len(), 2);
+        assert!(s.init_ids_seen[0].is_some());
+        assert_eq!(
+            s.init_ids_seen[0], s.init_ids_seen[1],
+            "401 re-init must reuse the exact same pregen_id"
+        );
+        assert_ne!(
+            s.init_auth_headers[0], s.init_auth_headers[1],
+            "401 re-init must use freshly refreshed Bearer token"
+        );
+    }
+
+    // (e) Shared Drive 400 on pregen_id retries once with pregen_id=None, latches off
+    //     generateIds, clears pool, and subsequent upload sends pregen_id=None directly.
+    {
+        let mut s = state.lock();
+        s.mode = Mode::SharedDrive400Fallback;
+        s.step = 0;
+        s.init_ids_seen.clear();
+    }
+    let gen_calls_before = state.lock().generate_ids_calls;
+    store
+        .put_bytes("packs/neg_sd_1.bpack", payload.clone())
+        .await
+        .unwrap();
+    store
+        .put_bytes("packs/neg_sd_2.bpack", payload.clone())
+        .await
+        .unwrap();
+    {
+        let s = state.lock();
+        assert_eq!(
+            s.generate_ids_calls, gen_calls_before,
+            "Shared Drive fallback must latch off generateIds"
+        );
+        assert_eq!(s.init_ids_seen.len(), 3);
+        assert!(s.init_ids_seen[0].is_some());
+        assert_eq!(s.init_ids_seen[1], None);
+        assert_eq!(s.init_ids_seen[2], None);
     }
 }

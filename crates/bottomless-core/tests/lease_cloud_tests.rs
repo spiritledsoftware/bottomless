@@ -890,7 +890,7 @@ async fn lease_verify_singleflight_coalescing_invalidation_generation_debounce_a
             let call_num = self.list_calls.fetch_add(1, Ordering::SeqCst) + 1;
             let entries = self.inner.list(prefix).await?;
             if self.pause_on_list_call.load(Ordering::SeqCst) == call_num {
-                self.list_entered.notify_waiters();
+                self.list_entered.notify_one();
                 self.list_release.notified().await;
             }
             Ok(entries)
