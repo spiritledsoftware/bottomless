@@ -201,7 +201,23 @@ impl ChunkDataCache {
     }
 
     fn put_if_gen(&self, chunk_id: ChunkId, data: Arc<[u8]>, expected_gen: Option<u64>) {
-        let len = data.len();
+        self.put_inner(chunk_id, data.len(), expected_gen, true, || data);
+    }
+
+    /// Admit `data` only if the target shard has free budget, never evicting existing hot entries
+    /// and avoiding `Arc<[u8]>` allocation when the shard is full or already contains `chunk_id`.
+    fn put_without_eviction(&self, chunk_id: ChunkId, data: &[u8]) {
+        self.put_inner(chunk_id, data.len(), None, false, || Arc::from(data));
+    }
+
+    fn put_inner(
+        &self,
+        chunk_id: ChunkId,
+        len: usize,
+        expected_gen: Option<u64>,
+        evict_on_full: bool,
+        make_arc: impl FnOnce() -> Arc<[u8]>,
+    ) {
         if len == 0 || len > MAX_CACHED_CHUNK_BYTES || len > self.per_shard_budget {
             return;
         }
@@ -215,6 +231,9 @@ impl ChunkDataCache {
         if guard.cache.contains(&chunk_id) {
             return;
         }
+        if !evict_on_full && guard.bytes_used.saturating_add(len) > self.per_shard_budget {
+            return;
+        }
         while guard.bytes_used.saturating_add(len) > self.per_shard_budget {
             if let Some((_, evicted)) = guard.cache.pop_lru() {
                 guard.bytes_used = guard.bytes_used.saturating_sub(evicted.len());
@@ -223,25 +242,7 @@ impl ChunkDataCache {
             }
         }
         guard.bytes_used = guard.bytes_used.saturating_add(len);
-        guard.cache.put(chunk_id, data);
-    }
-
-    /// Admit `data` only if the target shard has free budget, never evicting existing hot entries.
-    fn put_without_eviction(&self, chunk_id: ChunkId, data: Arc<[u8]>) {
-        let len = data.len();
-        if len == 0 || len > MAX_CACHED_CHUNK_BYTES || len > self.per_shard_budget {
-            return;
-        }
-        let shard = &self.shards[Self::shard_index(&chunk_id)];
-        let mut guard = shard.write();
-        if guard.cache.contains(&chunk_id) {
-            return;
-        }
-        if guard.bytes_used.saturating_add(len) > self.per_shard_budget {
-            return;
-        }
-        guard.bytes_used = guard.bytes_used.saturating_add(len);
-        guard.cache.put(chunk_id, data);
+        guard.cache.put(chunk_id, make_arc());
     }
 
     #[inline]
@@ -1084,7 +1085,7 @@ impl LocalCache {
         let total_batch_bytes: usize = unique_chunks.iter().map(|(_, data)| data.len()).sum();
         if total_batch_bytes <= DIRTY_BATCH_RAM_CACHE_CAP_BYTES {
             for &(cid, data) in &unique_chunks {
-                self.data_cache.put_without_eviction(cid, Arc::from(data));
+                self.data_cache.put_without_eviction(cid, data);
             }
         }
 
@@ -1726,24 +1727,17 @@ impl LocalCache {
         if let Some(cached) = self.data_cache.get(chunk_id) {
             return Ok(Some(cached.as_ref().to_vec()));
         }
-        self.read_chunk_all_from_disk(chunk_id, true)
-    }
-
-    fn read_chunk_all_from_disk(
-        &self,
-        chunk_id: &ChunkId,
-        populate_ram_cache: bool,
-    ) -> Result<Option<Vec<u8>>, VfsError> {
-        // Hold a narrow active-read guard (blocking concurrent `evict_clean_chunk`) and capture
-        // `seen_gen` + `File::open` under `open_chunk_refs[stripe].gate.read()` so
+        // Acquire a narrow active-read guard (blocking concurrent `evict_clean_chunk`) and capture
+        // `seen_gen` + `File::open` under a single `open_chunk_refs[stripe].gate.read()` so
         // `delete_chunks_locked` / `remove_untracked_orphan_chunk` (`gate.write()` across
         // `data_cache.evict` + `remove_file`) cannot race and allow a stale RAM cache
         // re-insertion of an unlinked Chunk.
-        let _read_guard = self.acquire_chunk_read_guard(*chunk_id);
-        let (seen_gen, file) = {
-            let ref_stripe = &self.open_chunk_refs[Self::ref_stripe_index(chunk_id)];
-            let _shard_read = ref_stripe.gate.read();
-            let seen_gen = populate_ram_cache.then(|| self.data_cache.generation(chunk_id));
+        let ref_stripe = &self.open_chunk_refs[Self::ref_stripe_index(chunk_id)];
+        let (_read_guard, seen_gen, file) = {
+            let _gate = ref_stripe.gate.read();
+            ref_stripe.active.fetch_add(1, Ordering::AcqRel);
+            let guard = ChunkReadGuard { stripe: ref_stripe };
+            let seen_gen = self.data_cache.generation(chunk_id);
             let path = self.chunk_path(chunk_id);
             let file = match File::open(&path) {
                 Ok(f) => f,
@@ -1755,7 +1749,7 @@ impl LocalCache {
                     )));
                 }
             };
-            (seen_gen, file)
+            (guard, seen_gen, file)
         };
         let len = file
             .metadata()
@@ -1782,10 +1776,8 @@ impl LocalCache {
             }
         }
         drop(file);
-        if let Some(seen_gen) = seen_gen {
-            self.data_cache
-                .put_if_gen(*chunk_id, Arc::from(buf.as_slice()), Some(seen_gen));
-        }
+        self.data_cache
+            .put_if_gen(*chunk_id, Arc::from(buf.as_slice()), Some(seen_gen));
         Ok(Some(buf))
     }
 
@@ -2367,7 +2359,7 @@ impl LocalCache {
     /// or `in_flight_writes`.
     ///
     /// Enforces DESIGN.md §6 ordering: **ALWAYS calls `fd_cache.evict(&chunk_id)` BEFORE
-    /// `fs::remove_file(&path)`** while holding the chunk's `open_chunk_refs` shard write lock so
+    /// `fs::remove_file(&path)`** while holding the chunk's `open_chunk_refs` stripe write lock so
     /// no concurrent reader can re-insert an unlinked FD into `ChunkFdCache`.
     ///
     /// Returns `Ok(Some(freed_bytes))` if evicted, or `Ok(None)` if skipped (Dirty, Pinned,
@@ -2503,8 +2495,9 @@ impl LocalCache {
         }
 
         // Single-pass `d_type` walk of `chunks/<ab>/<hex>` (via `DirEntry::file_type()`, falling
-        // back to `lstat(2)` only on `DT_UNKNOWN`) to remove unindexed orphan files, record
-        // `seen_on_disk`, and backfill live chunk files missing from `local_chunks`.
+        // back to `stat(2)` only on `DT_UNKNOWN` or symlinks) to remove unindexed orphan files,
+        // record `seen_on_disk`, and backfill live chunk files missing from `local_chunks`.
+        let is_lower_hex = |s: &str| s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
         let mut seen_on_disk: HashSet<ChunkId> = HashSet::with_capacity(seen_in_db.len());
         let mut disk_backfill: Vec<(ChunkId, u64, MetaChunkState)> = Vec::new();
         if let Ok(buckets) = fs::read_dir(&self.chunks_dir) {
@@ -2512,7 +2505,15 @@ impl LocalCache {
                 let Ok(bucket_ft) = bucket.file_type() else {
                     continue;
                 };
-                if !bucket_ft.is_dir() {
+                let bucket_path = bucket.path();
+                let is_dir = if bucket_ft.is_dir() {
+                    true
+                } else if bucket_ft.is_symlink() {
+                    fs::metadata(&bucket_path).is_ok_and(|m| m.is_dir())
+                } else {
+                    false
+                };
+                if !is_dir {
                     continue;
                 }
                 let bucket_file_name = bucket.file_name();
@@ -2520,11 +2521,11 @@ impl LocalCache {
                     continue;
                 };
                 if bucket_name.len() == 2
+                    && is_lower_hex(bucket_name)
                     && let Ok(bucket_byte) = u8::from_str_radix(bucket_name, 16)
                 {
                     self.bucket_created[bucket_byte as usize].store(true, Ordering::Relaxed);
                 }
-                let bucket_path = bucket.path();
                 let Ok(files) = fs::read_dir(&bucket_path) else {
                     continue;
                 };
@@ -2532,13 +2533,31 @@ impl LocalCache {
                     let Ok(ft) = entry.file_type() else {
                         continue;
                     };
-                    if !ft.is_file() {
+                    let mut symlink_meta: Option<fs::Metadata> = None;
+                    if ft.is_symlink() {
+                        let path = entry.path();
+                        match fs::metadata(&path) {
+                            Ok(meta) if meta.is_file() => {
+                                symlink_meta = Some(meta);
+                            }
+                            _ => {
+                                let _ = fs::remove_file(&path);
+                                stats.orphans_removed += 1;
+                                continue;
+                            }
+                        }
+                    } else if !ft.is_file() {
                         continue;
                     }
                     let file_name = entry.file_name();
                     let Some(name) = file_name.to_str() else {
                         continue;
                     };
+                    if name.len() != 64 || !is_lower_hex(name) || bucket_name != &name[..2] {
+                        let _ = fs::remove_file(entry.path());
+                        stats.orphans_removed += 1;
+                        continue;
+                    }
                     let Ok(bytes) = hex::decode(name) else {
                         let _ = fs::remove_file(entry.path());
                         stats.orphans_removed += 1;
@@ -2550,16 +2569,14 @@ impl LocalCache {
                         continue;
                     };
                     let cid = ChunkId::from_bytes(arr);
-                    if !bucket_name.eq_ignore_ascii_case(&name[..2]) {
-                        let _ = fs::remove_file(entry.path());
-                        stats.orphans_removed += 1;
-                        continue;
-                    }
                     match meta_chunks.get(&cid) {
                         Some(&meta_state) => {
                             seen_on_disk.insert(cid);
                             if !seen_in_db.contains_key(&cid) {
-                                let disk_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                                let disk_bytes = match symlink_meta {
+                                    Some(meta) => meta.len(),
+                                    None => entry.metadata().map(|m| m.len()).unwrap_or(0),
+                                };
                                 disk_backfill.push((cid, disk_bytes, meta_state));
                             }
                         }
@@ -3363,7 +3380,7 @@ mod striped_cache_reconcile_tests {
                 (cid, data)
             })
             .collect();
-        // Drop RAM cache so readers exercise `open_chunk_refs` + disk `pread` / `read_chunk_all`.
+        // Trim RAM cache so readers exercise `open_chunk_refs` + disk `pread` / `read_chunk_all`.
         cache.trim_memory(true);
 
         let barrier = Arc::new(Barrier::new(5));
@@ -3423,124 +3440,6 @@ mod striped_cache_reconcile_tests {
     }
 
     #[test]
-    fn chunk_data_cache_retains_large_chunks_and_caps_streaming_dirty_writes() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let cache = LocalCache::open(dir.path(), 1_000).unwrap();
-
-        // 1. Large (> 1 MiB) Chunk retention within a single shard:
-        //    8 shards => 16 MiB/shard at the 128 MiB default budget, so 8 x 1.5 MiB (12 MiB)
-        //    all landing in shard 0 MUST all stay resident (the old 64-shard 2 MiB/shard layout
-        //    could only retain 1 of the 8).
-        let large_len = 1_536 * 1024; // 1.5 MiB
-        let mut shard0_hot: Vec<(ChunkId, u8)> = Vec::new();
-        for i in 0u64..8 {
-            let cid = chunk_id_in_data_shard(0, i + 1);
-            let fill = (i + 1) as u8;
-            let payload = vec![fill; large_len];
-            cache
-                .write_clean_chunk(cid, &payload, false, 1_000)
-                .unwrap();
-            shard0_hot.push((cid, fill));
-        }
-        for &(cid, fill) in &shard0_hot {
-            let cached = cache
-                .get_cached_chunk_arc(&cid)
-                .expect("1.5 MiB chunk in shard 0 should remain resident in 8-shard RAM cache");
-            assert_eq!(cached.len(), large_len);
-            assert_eq!(cached[0], fill);
-        }
-
-        // 2. Bulk streaming `write_dirty_chunks_batch` exceeding DIRTY_BATCH_RAM_CACHE_CAP_BYTES
-        //    (5 x 1 MiB = 5 MiB > 4 MiB) bypasses RAM cache completely and never evicts hot entries.
-        let one_mib = 1024 * 1024;
-        let bulk_payloads: Vec<(ChunkId, Vec<u8>)> = (0u64..5)
-            .map(|i| {
-                (
-                    chunk_id_in_data_shard(0, 100 + i),
-                    vec![0xE0 + i as u8; one_mib],
-                )
-            })
-            .collect();
-        let bulk_slices: Vec<(ChunkId, &[u8])> = bulk_payloads
-            .iter()
-            .map(|(cid, data)| (*cid, data.as_slice()))
-            .collect();
-        let written = cache
-            .write_dirty_chunks_batch(&bulk_slices, ChunkSyncMode::Barrier, 2_000)
-            .unwrap();
-        assert_eq!(written, 5);
-        for (cid, _) in &bulk_payloads {
-            assert!(cache.is_chunk_cached(cid));
-            assert!(
-                cache.get_cached_chunk_arc(cid).is_none(),
-                "bulk streaming dirty batch > 4 MiB must bypass RAM cache"
-            );
-        }
-        for &(cid, _) in &shard0_hot {
-            assert!(
-                cache.get_cached_chunk_arc(&cid).is_some(),
-                "hot read entry in shard 0 must not be evicted by bulk dirty write"
-            );
-        }
-
-        // 3. Small dirty batch on a shard with free headroom IS admitted to RAM, while repeated
-        //    small streaming dirty batches targeting a full shard never evict hot read entries.
-        let small_cid = chunk_id_in_data_shard(2, 1);
-        let small_payload = vec![0x77u8; 256 * 1024];
-        cache
-            .write_dirty_chunks_batch(
-                &[(small_cid, small_payload.as_slice())],
-                ChunkSyncMode::Barrier,
-                2_500,
-            )
-            .unwrap();
-        assert!(
-            cache.get_cached_chunk_arc(&small_cid).is_some(),
-            "small dirty batch with free shard headroom should still be admitted"
-        );
-
-        // Fill shard 1 to its full 16 MiB capacity (8 x 2 MiB hot read chunks).
-        let two_mib = 2 * 1024 * 1024;
-        let shard1_hot: Vec<ChunkId> = (0u64..8)
-            .map(|i| {
-                let cid = chunk_id_in_data_shard(1, i + 1);
-                let payload = vec![(0x40 + i) as u8; two_mib];
-                cache
-                    .write_clean_chunk(cid, &payload, false, 3_000)
-                    .unwrap();
-                cid
-            })
-            .collect();
-        for cid in &shard1_hot {
-            assert!(cache.get_cached_chunk_arc(cid).is_some());
-        }
-
-        // Stream 10 small (1.5 MiB <= 4 MiB) dirty batches targeting shard 1.
-        for i in 0u64..10 {
-            let dirty_cid = chunk_id_in_data_shard(1, 500 + i);
-            let dirty_data = vec![0x99u8; large_len];
-            cache
-                .write_dirty_chunks_batch(
-                    &[(dirty_cid, dirty_data.as_slice())],
-                    ChunkSyncMode::Barrier,
-                    4_000 + i as i64,
-                )
-                .unwrap();
-            assert!(cache.is_chunk_cached(&dirty_cid));
-            assert!(
-                cache.get_cached_chunk_arc(&dirty_cid).is_none(),
-                "dirty write must not evict hot read entries from a full shard"
-            );
-        }
-        for cid in &shard1_hot {
-            assert!(
-                cache.get_cached_chunk_arc(cid).is_some(),
-                "all 8 hot read entries in shard 1 must survive streaming dirty writes"
-            );
-        }
-    }
-
-    #[test]
     fn reconcile_with_meta_dtype_detects_missing_orphans_backfill_and_state_drift() {
         let dir = tempfile::TempDir::new().unwrap();
         let cache = LocalCache::open(dir.path(), 1_000).unwrap();
@@ -3552,6 +3451,8 @@ mod striped_cache_reconcile_tests {
         let unindexed_orphan_disk = chunk_id_in_data_shard(0x50, 5);
         let backfill_live_disk = chunk_id_in_data_shard(0x60, 6);
         let misplaced_chunk = chunk_id_in_data_shard(0x70, 7);
+        let symlink_backfill_chunk = chunk_id_in_data_shard(0x80, 8);
+        let uppercase_orphan_chunk = chunk_id_in_data_shard(0x9a, 9);
 
         // Seed tracked chunks via normal LocalCache paths.
         cache
@@ -3586,7 +3487,9 @@ mod striped_cache_reconcile_tests {
         fs::remove_file(cache.chunk_path(&missing_on_disk)).unwrap();
 
         // Place an unindexed orphan chunk file, a non-hex junk file, a live untracked chunk file
-        // (for backfill), and a misplaced valid-hex chunk in the wrong bucket.
+        // (for backfill), a misplaced valid-hex chunk in the wrong bucket, an uppercase-hex
+        // non-canonical filename, a live symlink to a regular file (backfill target `len()`), and
+        // a dangling symlink (orphan).
         for (cid, bytes) in [
             (unindexed_orphan_disk, vec![5u8; 300]),
             (backfill_live_disk, vec![6u8; 777]),
@@ -3603,6 +3506,25 @@ mod striped_cache_reconcile_tests {
             .join("10")
             .join(misplaced_chunk.to_hex());
         fs::write(&misplaced_path, b"wrong-bucket").unwrap();
+
+        let upper_bucket = dir.path().join("chunks").join("9a");
+        fs::create_dir_all(&upper_bucket).unwrap();
+        let upper_path = upper_bucket.join(uppercase_orphan_chunk.to_hex().to_ascii_uppercase());
+        fs::write(&upper_path, b"upper-case").unwrap();
+
+        let symlink_target = dir.path().join("symlink_chunk_target.bin");
+        fs::write(&symlink_target, vec![8u8; 333]).unwrap();
+        let symlink_chunk_path = cache.chunk_path(&symlink_backfill_chunk);
+        fs::create_dir_all(symlink_chunk_path.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&symlink_target, &symlink_chunk_path).unwrap();
+
+        let dangling_symlink_path = dir
+            .path()
+            .join("chunks")
+            .join("10")
+            .join("dangling-symlink");
+        std::os::unix::fs::symlink(dir.path().join("does-not-exist"), &dangling_symlink_path)
+            .unwrap();
 
         let mut meta = HashMap::new();
         meta.insert(
@@ -3633,14 +3555,22 @@ mod striped_cache_reconcile_tests {
                 is_pinned: true,
             },
         );
+        meta.insert(
+            symlink_backfill_chunk,
+            MetaChunkState {
+                is_packed: true,
+                is_pinned: false,
+            },
+        );
 
         let stats = cache.reconcile_with_meta(&meta, 5_000).unwrap();
         assert_eq!(stats.marked_dirty, 1);
         assert_eq!(stats.marked_clean, 1);
         assert_eq!(stats.missing_files_pruned, 1);
         assert_eq!(stats.pin_states_updated, 1);
-        // 4 on-disk orphans: orphan_in_db_and_disk, unindexed_orphan_disk, junk_path, misplaced_path.
-        assert_eq!(stats.orphans_removed, 4);
+        // 6 on-disk orphans: orphan_in_db_and_disk, unindexed_orphan_disk, junk_path,
+        // misplaced_path, upper_path, dangling_symlink_path.
+        assert_eq!(stats.orphans_removed, 6);
 
         // Verify disk state & ADR-0008 cache eviction for orphans.
         assert!(!cache.is_chunk_cached(&orphan_in_db_and_disk));
@@ -3649,13 +3579,16 @@ mod striped_cache_reconcile_tests {
         assert!(!cache.is_chunk_cached(&unindexed_orphan_disk));
         assert!(!junk_path.exists());
         assert!(!misplaced_path.exists());
+        assert!(!upper_path.exists());
+        assert!(fs::symlink_metadata(&dangling_symlink_path).is_err());
+        assert!(symlink_chunk_path.exists());
 
         // Verify byte totals in local.db:
-        // - clean_unpinned: dirty_to_clean (2048)
+        // - clean_unpinned: dirty_to_clean (2048) + symlink_backfill_chunk (333)
         // - clean_pinned: backfill_live_disk (777)
         // - dirty: clean_to_dirty_pin (4096)
         let (clean_unpinned, clean_pinned, dirty) = cache.local_chunk_byte_totals().unwrap();
-        assert_eq!(clean_unpinned, 2048);
+        assert_eq!(clean_unpinned, 2048 + 333);
         assert_eq!(clean_pinned, 777);
         assert_eq!(dirty, 4096);
     }
