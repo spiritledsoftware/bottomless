@@ -22,7 +22,7 @@ use crate::evictor::Evictor;
 use crate::hot_cache::HotCache;
 use crate::hydrate::{HydrateBudgetMode, HydrateError, Hydrator};
 use crate::local_cache::{
-    ChunkSyncMode, InFlightChunkGuard, LocalCache, MetaChunkState, pread_exact_into_read_buf,
+    ChunkSyncMode, InFlightChunkGuard, LocalCache, pread_exact_into_read_buf,
 };
 use crate::locks::LockManager;
 use crate::meta_store::{HandleHooks, MetaStore, WriteOp, WriteOutcome};
@@ -988,10 +988,14 @@ impl LocalVfs {
     ) -> Result<&'a mut StagedFile, VfsError> {
         if guard.stage().is_none() {
             let entry = self.meta.get_inode(inode)?;
-            let mtime_ns = initial_mtime_ns.unwrap_or(now_ns);
+            // Seed with the committed pre-mutation `(mtime_ns, ctime_ns)` so `guard.set_stage`
+            // never publishes a transient `(old_size, now_ns, now_ns)` tuple before the caller's
+            // mutation completes and `guard.sync_overlay()` publishes the post-mutation tuple.
+            let mtime_ns = initial_mtime_ns.unwrap_or(entry.attr.mtime_ns);
+            let ctime_ns = entry.attr.ctime_ns;
             if entry.is_chunked() {
                 let base_extents = self.meta.read_extents(inode)?;
-                let mut stage = StagedFile::create_with_mtime(
+                let mut stage = StagedFile::create_with_times(
                     &self.local_cache,
                     inode,
                     entry.attr.size,
@@ -999,12 +1003,13 @@ impl LocalVfs {
                     None,
                     now_ns,
                     mtime_ns,
+                    ctime_ns,
                 )?;
                 stage.guard_base_chunks(&self.local_cache);
                 guard.set_stage(stage);
             } else {
                 let inline = self.meta.read_inline_payload(inode)?;
-                let stage = StagedFile::create_with_mtime(
+                let stage = StagedFile::create_with_times(
                     &self.local_cache,
                     inode,
                     inline.len() as u64,
@@ -1012,6 +1017,7 @@ impl LocalVfs {
                     Some(&inline),
                     now_ns,
                     mtime_ns,
+                    ctime_ns,
                 )?;
                 guard.set_stage(stage);
             }
@@ -1049,11 +1055,11 @@ struct SealCandidate {
 /// when a live staged inode's `seal_gen` advances during unlocked Phase 2.
 const FORCE_SEAL_MAX_RETRIES: usize = 3;
 
-/// Release `guard`, delete any `cleanup_cids` that are unreferenced in `meta.db` and not
-/// in-flight for another seal, and reconcile surviving referenced `cleanup_cids` against
-/// `meta.db`'s `(pack_id IS NOT NULL, pinned_refcount > 0)` so an aborted Phase-3 seal never
-/// strands a deduplicated already-packed (or pinned) `Chunk` as `Dirty` in `local.db` or leaks
-/// `SpaceManager::dirty_bytes`. Marks `local_cache` desynced on any cleanup error.
+/// Reconcile surviving referenced `cleanup_cids` ON the [`MetaStore`] writer thread while
+/// `guard` is still held (so pack/pin state updates serialize strictly with `CommitPack`,
+/// `SealChunks`, `Unlink`, and `Pin` commits), then release `guard` and delete any unreferenced
+/// `cleanup_cids` not in-flight for another seal. Caller must hold no `InodeStageSlot` or
+/// `local_db` locks. Marks `local_cache` desynced on any cleanup error.
 fn cleanup_aborted_seal_chunks(
     meta: &MetaStore,
     local_cache: &LocalCache,
@@ -1074,59 +1080,19 @@ fn cleanup_aborted_seal_chunks(
         }
     }
 
-    // Query `meta.db` pack/pin states while `in_flight_writes` is locked so we only delete or
-    // reconcile chunks that have no other concurrent in-flight seal.
-    let mut surviving_states: Vec<(ChunkId, MetaChunkState)> = Vec::new();
-    let delete_res = local_cache.release_guard_and_delete_unreferenced(guard, &unique, |cands| {
-        let states = meta.chunk_pack_states_for(cands)?;
-        let mut unreferenced = Vec::new();
-        for &cid in cands {
-            if let Some(&st) = states.get(&cid) {
-                surviving_states.push((cid, st));
-            } else {
-                unreferenced.push(cid);
-            }
-        }
-        Ok(unreferenced)
-    });
-    if let Err(err) = delete_res {
+    if let Err(err) = meta.submit(WriteOp::ReconcileLocalChunks {
+        chunk_ids: unique.clone(),
+        now_ns,
+    }) {
+        local_cache.mark_desynced();
+        eprintln!("bottomless: aborted-seal writer reconciliation failed: {err}");
+    }
+
+    if let Err(err) = local_cache.release_guard_and_delete_unreferenced(guard, &unique, |cands| {
+        meta.filter_unreferenced_chunks(cands)
+    }) {
         local_cache.mark_desynced();
         eprintln!("bottomless: aborted-seal chunk cleanup failed: {err}");
-        return;
-    }
-
-    if surviving_states.is_empty() {
-        return;
-    }
-
-    let mut dirty = Vec::new();
-    let mut clean = Vec::new();
-    let mut pinned = Vec::new();
-    let mut unpinned = Vec::new();
-    for (cid, st) in surviving_states {
-        if st.is_packed {
-            clean.push(cid);
-        } else {
-            dirty.push(cid);
-        }
-        if st.is_pinned {
-            pinned.push(cid);
-        } else {
-            unpinned.push(cid);
-        }
-    }
-
-    // Reconcile `is_pinned` BEFORE transitioning `Dirty -> Clean` so a pinned already-packed
-    // Chunk is never briefly observable as Clean + unpinned to `Evictor`, and `SpaceManager`
-    // transitions `dirty_bytes -> pinned_clean_bytes` accurately.
-    if let Err(err) = local_cache.sync_chunk_pin_states(&pinned, &unpinned) {
-        local_cache.mark_desynced();
-        eprintln!("bottomless: aborted-seal pin reconciliation failed: {err}");
-        return;
-    }
-    if let Err(err) = local_cache.sync_chunk_states(&dirty, &clean, now_ns) {
-        local_cache.mark_desynced();
-        eprintln!("bottomless: aborted-seal state reconciliation failed: {err}");
     }
 }
 
