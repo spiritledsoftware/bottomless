@@ -27,7 +27,9 @@ use bottomless_core::ipc::{
 use bottomless_core::keystore::{
     InMemoryKeyStore, KeyStore, KeyStoreError, OsKeychainKeyStore, RECOVERY_KEY_ENV_VAR,
 };
-use bottomless_core::lease::{LeaseError, LeaseManager};
+use bottomless_core::lease::{
+    LeaseError, LeaseManager, fetch_winning_lease, persist_fence_if_superseded,
+};
 use bottomless_core::local_vfs::{DEFAULT_SEAL_DEBOUNCE_NS, LocalVfs};
 use bottomless_core::macos_sandbox::{BootstrapClient, BootstrapSecretPayload};
 use bottomless_core::manifest::{MANIFEST_REMOTE_PATH, VolumeManifest};
@@ -483,62 +485,135 @@ impl BottomlessSession {
             .build()
             .map_err(|_| libc::ENOMEM)?;
 
-        // Verify remote manifest key_check_tag (fail loud on MAC mismatch; allow offline start).
-        remote_rt.block_on(async {
-            match remote.get(MANIFEST_REMOTE_PATH).await {
-                Ok(raw) => {
-                    let manifest: VolumeManifest =
-                        serde_json::from_slice(&raw).map_err(|_| libc::EIO)?;
-                    manifest.verify(&keys).map_err(|_| libc::EACCES)?;
-                    Ok(())
-                }
-                Err(err) if err.is_transport_or_availability() => Ok(()),
-                Err(_) => Err(libc::EIO),
-            }
-        })?;
-
         let clock = Arc::new(SystemClock::new());
-        let lease_manager = Arc::new(
-            LeaseManager::open(
-                data_dir,
-                remote.clone(),
-                volume_id,
-                keys.clone(),
-                clock.clone(),
-            )
-            .map_err(|_| libc::EIO)?,
-        );
+        let (local_vfs, lease_manager, effective_readonly, initial_offline_err) = remote_rt
+            .block_on(async {
+                let remote_for_net = remote.clone();
+                let keys_for_net = keys.clone();
+                let check_remote_lease = !requested_readonly;
+                let remote_fut = async move {
+                    if let Err(err) = remote_for_net.prime_auth().await {
+                        if err.is_transport_or_availability() {
+                            let lease_res = if check_remote_lease {
+                                Some(Err(LeaseError::Remote(err)))
+                            } else {
+                                None
+                            };
+                            return (Ok(()), lease_res);
+                        }
+                        return (Err(libc::EIO), None);
+                    }
 
-        let mut effective_readonly = requested_readonly;
-        let mut initial_offline_err = None;
-        if lease_manager.is_fenced() {
-            effective_readonly = true;
-        } else if !effective_readonly {
-            let lease_res = remote_rt.block_on(lease_manager.verify_lease_uncached());
-            match lease_res {
-                Ok(_) => {}
-                Err(LeaseError::Fenced { .. }) => {
+                    // Verify remote manifest key_check_tag (fail loud on MAC mismatch; allow offline start).
+                    let manifest_fut = async {
+                        match remote_for_net.get(MANIFEST_REMOTE_PATH).await {
+                            Ok(raw) => {
+                                let manifest: VolumeManifest =
+                                    serde_json::from_slice(&raw).map_err(|_| libc::EIO)?;
+                                manifest.verify(&keys_for_net).map_err(|_| libc::EACCES)?;
+                                Ok(())
+                            }
+                            Err(err) if err.is_transport_or_availability() => Ok(()),
+                            Err(_) => Err(libc::EIO),
+                        }
+                    };
+                    let lease_fut = async {
+                        if check_remote_lease {
+                            Some(
+                                fetch_winning_lease(
+                                    remote_for_net.as_ref(),
+                                    volume_id,
+                                    &keys_for_net,
+                                )
+                                .await,
+                            )
+                        } else {
+                            None
+                        }
+                    };
+                    tokio::join!(manifest_fut, lease_fut)
+                };
+
+                let data_dir_for_open = data_dir.to_path_buf();
+                let keys_for_open = keys.clone();
+                let clock_for_open = clock.clone();
+                let remote_for_open = remote.clone();
+                let local_vfs_fut = tokio::task::spawn_blocking(move || {
+                    LocalVfs::open_with_runtime_deferred_recovery(
+                        &data_dir_for_open,
+                        keys_for_open,
+                        clock_for_open,
+                        DEFAULT_SEAL_DEBOUNCE_NS,
+                        remote_for_open,
+                        SpaceManagerConfig::for_data_dir(&data_dir_for_open),
+                    )
+                });
+
+                let ((manifest_res, lease_winner_res), local_vfs_join) =
+                    tokio::join!(remote_fut, local_vfs_fut);
+
+                let local_vfs = match local_vfs_join {
+                    Ok(Ok(vfs)) => Arc::new(vfs),
+                    _ => {
+                        if let Some(Ok(ref winner)) = lease_winner_res {
+                            let _ = persist_fence_if_superseded(data_dir, winner).await;
+                        }
+                        return Err(libc::EIO);
+                    }
+                };
+
+                let lease_manager = Arc::new(
+                    LeaseManager::from_local_cache(
+                        local_vfs.local_cache(),
+                        remote.clone(),
+                        volume_id,
+                        keys,
+                        clock,
+                    )
+                    .map_err(|_| libc::EIO)?,
+                );
+
+                if let Err(errno) = manifest_res {
+                    if let Some(Ok(winner)) = lease_winner_res {
+                        let _ = lease_manager.apply_live_verify_winner(winner).await;
+                    }
+                    return Err(errno);
+                }
+
+                let mut effective_readonly = requested_readonly;
+                let mut initial_offline_err = None;
+                if lease_manager.is_fenced() {
                     effective_readonly = true;
+                } else if !effective_readonly {
+                    match lease_winner_res.expect("checked when !requested_readonly") {
+                        Ok(winner) => match lease_manager.apply_live_verify_winner(winner).await {
+                            Ok(_) => {}
+                            Err(LeaseError::Fenced { .. }) => {
+                                effective_readonly = true;
+                            }
+                            Err(_) => return Err(libc::EIO),
+                        },
+                        Err(LeaseError::Remote(err)) if err.is_transport_or_availability() => {
+                            initial_offline_err = Some(err);
+                        }
+                        Err(_) => return Err(libc::EIO),
+                    }
                 }
-                Err(LeaseError::Remote(err)) if err.is_transport_or_availability() => {
-                    initial_offline_err = Some(err);
-                }
-                Err(_) => return Err(libc::EIO),
-            }
-        }
 
-        let local_vfs = Arc::new(
-            LocalVfs::open_with_runtime(
-                data_dir,
-                keys,
-                clock,
-                DEFAULT_SEAL_DEBOUNCE_NS,
-                remote.clone(),
-                SpaceManagerConfig::for_data_dir(data_dir),
-            )
-            .map_err(|_| libc::EIO)?,
-        );
-        lease_manager.attach_local_cache(local_vfs.local_cache());
+                let vfs_for_recovery = local_vfs.clone();
+                tokio::task::spawn_blocking(move || vfs_for_recovery.run_startup_recovery())
+                    .await
+                    .map_err(|_| libc::EIO)?
+                    .map_err(|_| libc::EIO)?;
+
+                Ok((
+                    local_vfs,
+                    lease_manager,
+                    effective_readonly,
+                    initial_offline_err,
+                ))
+            })?;
+
         let case_policy = local_vfs.meta_store().case_policy();
         local_vfs.attach_remote_runtime(remote_rt.handle().clone());
 

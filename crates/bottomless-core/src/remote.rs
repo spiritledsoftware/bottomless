@@ -1440,6 +1440,13 @@ pub trait RemoteStore: Send + Sync {
         Ok(deleted)
     }
 
+    /// Eagerly prime authentication state (e.g., Google Drive OAuth2 access token refresh)
+    /// once before fanning out concurrent startup requests so parallel manifest and `Lease`
+    /// verification share the warmed token without duplicate refreshes or mutex serialization.
+    async fn prime_auth(&self) -> Result<(), RemoteError> {
+        Ok(())
+    }
+
     /// Optional shared [`VolumeMetrics`] handle attached to this remote store.
     fn metrics(&self) -> Option<Arc<VolumeMetrics>> {
         None
@@ -2292,6 +2299,13 @@ impl RemoteStore for OpenDalRemoteStore {
         }
     }
 
+    async fn prime_auth(&self) -> Result<(), RemoteError> {
+        match &self.backend {
+            RemoteBackend::Gdrive(gd) => gd.prime_auth().await,
+            RemoteBackend::OpenDal(_) | RemoteBackend::LocalFs(_) => Ok(()),
+        }
+    }
+
     async fn create_dir(&self, path: &str) -> Result<(), RemoteError> {
         match &self.backend {
             RemoteBackend::OpenDal(op) => {
@@ -2862,6 +2876,10 @@ impl RemoteStore for FaultInjectingRemoteStore {
 
     fn metrics(&self) -> Option<Arc<VolumeMetrics>> {
         self.inner.metrics()
+    }
+
+    async fn prime_auth(&self) -> Result<(), RemoteError> {
+        self.inner.prime_auth().await
     }
 
     async fn create_dir(&self, path: &str) -> Result<(), RemoteError> {

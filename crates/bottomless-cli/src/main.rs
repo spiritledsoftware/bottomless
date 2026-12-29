@@ -30,7 +30,7 @@ use bottomless_core::clock::SystemClock;
 use bottomless_core::config::{
     AppConfig, KeyStoreConfig, MountBackend, PlatformPaths, VolumeConfig, resolve_app_group_id,
 };
-use bottomless_core::crypto::VolumeKeys;
+use bottomless_core::crypto::{VolumeId, VolumeKeys};
 use bottomless_core::gc::{GcConfig, GcReport, PackGc};
 use bottomless_core::gdrive_auth::{
     DEFAULT_OAUTH_CALLBACK_TIMEOUT, GDRIVE_AUTH_ENDPOINT, GDRIVE_TOKEN_ENDPOINT,
@@ -43,10 +43,13 @@ use bottomless_core::ipc::{
 use bottomless_core::keystore::{
     EnvKeyStore, KeyStore, KeyfileKeyStore, OsKeychainKeyStore, RECOVERY_KEY_ENV_VAR,
 };
-use bottomless_core::lease::{DEFAULT_LEASE_SETTLE_WINDOW, LeaseError, LeaseManager};
+use bottomless_core::lease::{
+    DEFAULT_LEASE_SETTLE_WINDOW, LeaseError, LeaseManager, fetch_winning_lease,
+    persist_fence_if_superseded, read_local_lease_state_readonly,
+};
 use bottomless_core::local_vfs::{DEFAULT_SEAL_DEBOUNCE_NS, LocalVfs};
 use bottomless_core::macos_sandbox::has_fskit_cli_entitlements;
-use bottomless_core::manifest::{MANIFEST_REMOTE_PATH, VolumeManifest};
+use bottomless_core::manifest::{LeaseRecord, MANIFEST_REMOTE_PATH, VolumeManifest};
 use bottomless_core::packer::{Packer, PackerConfig};
 use bottomless_core::remote::{OpenDalRemoteStore, RemoteStore};
 use bottomless_core::replicator::{Replicator, ReplicatorConfig};
@@ -1207,6 +1210,109 @@ async fn run_init(args: InitArgs) -> Result<(), String> {
     Ok(())
 }
 
+/// Parallel cold-start helper for `mount` and standalone `flush`:
+/// primes OAuth2 once, then overlaps remote manifest verification, live uncached `Lease`
+/// verification, and `LocalVfs::open_with_runtime` concurrently with zero throwaway `local.db`
+/// opens. Uses `tokio::join!` so the local VFS open always settles cleanly before returning,
+/// and durably persists `lease_fenced = 1` immediately whenever a superseded epoch is observed
+/// (`ADR-0001`/`0007`), even if local VFS open or manifest verification fails.
+#[allow(clippy::too_many_arguments)]
+async fn parallel_cold_start(
+    data_dir: &Path,
+    volume_id: VolumeId,
+    keys: VolumeKeys,
+    clock: Arc<SystemClock>,
+    remote: Arc<OpenDalRemoteStore>,
+    allow_offline: bool,
+    check_remote_lease: bool,
+) -> Result<
+    (
+        Arc<LocalVfs>,
+        Arc<LeaseManager>,
+        Option<Result<LeaseRecord, LeaseError>>,
+    ),
+    String,
+> {
+    let remote_for_net = remote.clone();
+    let keys_for_net = keys.clone();
+    let remote_fut = async move {
+        if let Err(err) = remote_for_net.prime_auth().await {
+            if allow_offline && err.is_transport_or_availability() {
+                eprintln!(
+                    "warning: unable to reach remote auth endpoint (starting offline): {err}"
+                );
+                let lease_res = if check_remote_lease {
+                    Some(Err(LeaseError::Remote(err)))
+                } else {
+                    None
+                };
+                return (Ok(()), lease_res);
+            }
+            return (
+                Err(format!("failed to authenticate with remote storage: {err}")),
+                None,
+            );
+        }
+
+        let manifest_fut =
+            verify_remote_manifest(remote_for_net.as_ref(), &keys_for_net, allow_offline);
+        let lease_fut = async {
+            if check_remote_lease {
+                Some(fetch_winning_lease(remote_for_net.as_ref(), volume_id, &keys_for_net).await)
+            } else {
+                None
+            }
+        };
+        tokio::join!(manifest_fut, lease_fut)
+    };
+
+    let data_dir_for_open = data_dir.to_path_buf();
+    let keys_for_open = keys.clone();
+    let clock_for_open = clock.clone();
+    let remote_for_open = remote.clone();
+    let local_vfs_fut = tokio::task::spawn_blocking(move || {
+        LocalVfs::open_with_runtime_deferred_recovery(
+            &data_dir_for_open,
+            keys_for_open,
+            clock_for_open,
+            DEFAULT_SEAL_DEBOUNCE_NS,
+            remote_for_open,
+            SpaceManagerConfig::for_data_dir(&data_dir_for_open),
+        )
+    });
+
+    let ((manifest_res, lease_winner_res), local_vfs_join) =
+        tokio::join!(remote_fut, local_vfs_fut);
+
+    let local_vfs_res = local_vfs_join
+        .map_err(|e| format!("local VFS startup task failed: {e}"))
+        .and_then(|res| res.map_err(|e| e.to_string()));
+
+    let local_vfs = match local_vfs_res {
+        Ok(vfs) => Arc::new(vfs),
+        Err(vfs_err) => {
+            if let Some(Ok(ref winner)) = lease_winner_res {
+                let _ = persist_fence_if_superseded(data_dir, winner).await;
+            }
+            return Err(vfs_err);
+        }
+    };
+
+    let lease_manager = Arc::new(
+        LeaseManager::from_local_cache(local_vfs.local_cache(), remote, volume_id, keys, clock)
+            .map_err(|e| e.to_string())?,
+    );
+
+    if let Err(manifest_err) = manifest_res {
+        if let Some(Ok(winner)) = lease_winner_res {
+            let _ = lease_manager.apply_live_verify_winner(winner).await;
+        }
+        return Err(manifest_err);
+    }
+
+    Ok((local_vfs, lease_manager, lease_winner_res))
+}
+
 async fn run_mount(args: MountArgs) -> Result<(), String> {
     let mountpoint = absolutize_path(&args.resolved_mountpoint()?)?;
     let config_dir = args
@@ -1297,19 +1403,17 @@ async fn run_mount(args: MountArgs) -> Result<(), String> {
         )
         .map_err(|e| e.to_string())?,
     );
-    verify_remote_manifest(remote.as_ref(), &keys, true).await?;
-
     let clock = Arc::new(SystemClock::new());
-    let lease_manager = Arc::new(
-        LeaseManager::open(
-            &vol_cfg.data_dir,
-            remote.clone(),
-            vol_cfg.volume_id,
-            keys.clone(),
-            clock.clone(),
-        )
-        .map_err(|e| e.to_string())?,
-    );
+    let (local_vfs, lease_manager, lease_winner_res) = parallel_cold_start(
+        &vol_cfg.data_dir,
+        vol_cfg.volume_id,
+        keys,
+        clock.clone(),
+        remote.clone(),
+        true,
+        !args.readonly,
+    )
+    .await?;
 
     let mut effective_readonly = args.readonly;
     let mut initial_offline_err: Option<bottomless_core::remote::RemoteError> = None;
@@ -1320,19 +1424,22 @@ async fn run_mount(args: MountArgs) -> Result<(), String> {
         );
         effective_readonly = true;
     } else if !effective_readonly {
-        match lease_manager.verify_lease_uncached().await {
-            Ok(_) => {}
-            Err(LeaseError::Fenced {
-                local_epoch,
-                winner_epoch,
-                winner_holder,
-            }) => {
-                eprintln!(
-                    "warning: Volume '{}' Lease (epoch {local_epoch}) was fenced by epoch {winner_epoch} (holder {winner_holder}); mounting read-only",
-                    args.volume
-                );
-                effective_readonly = true;
-            }
+        match lease_winner_res.expect("checked when !args.readonly") {
+            Ok(winner) => match lease_manager.apply_live_verify_winner(winner).await {
+                Ok(_) => {}
+                Err(LeaseError::Fenced {
+                    local_epoch,
+                    winner_epoch,
+                    winner_holder,
+                }) => {
+                    eprintln!(
+                        "warning: Volume '{}' Lease (epoch {local_epoch}) was fenced by epoch {winner_epoch} (holder {winner_holder}); mounting read-only",
+                        args.volume
+                    );
+                    effective_readonly = true;
+                }
+                Err(err) => return Err(format!("failed to verify remote Lease: {err}")),
+            },
             Err(LeaseError::Remote(err)) if err.is_transport_or_availability() => {
                 eprintln!("warning: unable to verify Lease with remote (starting offline): {err}");
                 initial_offline_err = Some(err);
@@ -1341,18 +1448,15 @@ async fn run_mount(args: MountArgs) -> Result<(), String> {
         }
     }
 
-    let local_vfs = Arc::new(
-        LocalVfs::open_with_runtime(
-            &vol_cfg.data_dir,
-            keys,
-            clock.clone(),
-            DEFAULT_SEAL_DEBOUNCE_NS,
-            remote.clone(),
-            SpaceManagerConfig::for_data_dir(&vol_cfg.data_dir),
-        )
-        .map_err(|e| e.to_string())?,
-    );
-    lease_manager.attach_local_cache(local_vfs.local_cache());
+    // Remote manifest MAC verification (or offline fallback) and Lease check have now settled,
+    // so run key-dependent crash recovery (`recover_surviving_work_files` + `reconcile_with_meta`)
+    // safely before mounting.
+    let vfs_for_recovery = local_vfs.clone();
+    tokio::task::spawn_blocking(move || vfs_for_recovery.run_startup_recovery())
+        .await
+        .map_err(|e| format!("startup recovery task failed: {e}"))?
+        .map_err(|e| e.to_string())?;
+
     let vfs: Arc<dyn Vfs> = local_vfs.clone();
 
     let hydrator = local_vfs.hydrator();
@@ -1983,37 +2087,37 @@ async fn run_flush(args: FlushArgs) -> Result<(), String> {
         keystore.as_ref(),
         args.tls_policy,
     )?);
-    verify_remote_manifest(remote.as_ref(), &keys, false).await?;
-
     let clock = Arc::new(SystemClock::new());
-    let lease_manager = Arc::new(
-        LeaseManager::open(
-            &vol_cfg.data_dir,
-            remote.clone(),
-            vol_cfg.volume_id,
-            keys.clone(),
-            clock.clone(),
-        )
-        .map_err(|e| e.to_string())?,
-    );
-    lease_manager
-        .verify_lease_uncached()
+    let (vfs, lease_manager, lease_winner_res) = parallel_cold_start(
+        &vol_cfg.data_dir,
+        vol_cfg.volume_id,
+        keys,
+        clock,
+        remote.clone(),
+        false,
+        true,
+    )
+    .await?;
+    if lease_manager.is_fenced() {
+        lease_manager
+            .verify_lease_uncached()
+            .await
+            .map_err(|e| e.to_string())?;
+    } else {
+        let winner = lease_winner_res
+            .expect("flush always checks remote Lease")
+            .map_err(|e| e.to_string())?;
+        lease_manager
+            .apply_live_verify_winner(winner)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    let vfs_for_recovery = vfs.clone();
+    tokio::task::spawn_blocking(move || vfs_for_recovery.run_startup_recovery())
         .await
+        .map_err(|e| format!("startup recovery task failed: {e}"))?
         .map_err(|e| e.to_string())?;
-
-    let vfs = Arc::new(
-        LocalVfs::open_with_runtime(
-            &vol_cfg.data_dir,
-            keys,
-            clock,
-            DEFAULT_SEAL_DEBOUNCE_NS,
-            remote.clone(),
-            SpaceManagerConfig::for_data_dir(&vol_cfg.data_dir),
-        )
-        .map_err(|e| e.to_string())?,
-    );
     vfs.attach_remote_runtime(tokio::runtime::Handle::current());
-    lease_manager.attach_local_cache(vfs.local_cache());
 
     let packer = Packer::new(
         vfs.clone(),
@@ -2219,38 +2323,58 @@ async fn run_gc(args: GcArgs) -> Result<(), String> {
         keystore.as_ref(),
         args.tls_policy,
     )?);
-    verify_remote_manifest(remote.as_ref(), &keys, false).await?;
-
     let clock = Arc::new(SystemClock::new());
-    let lease_manager = Arc::new(
-        LeaseManager::open(
-            &vol_cfg.data_dir,
-            remote.clone(),
-            vol_cfg.volume_id,
-            keys.clone(),
-            clock.clone(),
-        )
-        .map_err(|e| e.to_string())?,
-    );
-    // Verify remote Lease (uncached) BEFORE opening `LocalVfs` so a fenced host never mutates
-    // `meta.db` via mount-time recovery or GC.
-    lease_manager
-        .verify_lease_uncached()
-        .await
+    let local_state = read_local_lease_state_readonly(&vol_cfg.data_dir.join("local.db"))
         .map_err(|e| e.to_string())?;
-    let vfs = Arc::new(
-        LocalVfs::open_with_runtime(
-            &vol_cfg.data_dir,
+    let lease_manager = Arc::new(LeaseManager::from_local_state_deferred(
+        &vol_cfg.data_dir,
+        local_state,
+        remote.clone(),
+        vol_cfg.volume_id,
+        keys.clone(),
+        clock.clone(),
+    ));
+    if lease_manager.is_fenced() {
+        lease_manager
+            .verify_lease_uncached()
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+
+    // Prime OAuth2 once, then overlap read-only remote manifest verification and live uncached
+    // Lease verification strictly BEFORE opening `LocalVfs` so a fenced host never mutates
+    // `meta.db` via mount-time recovery or GC (ADR-0001/0007).
+    remote
+        .prime_auth()
+        .await
+        .map_err(|e| format!("failed to authenticate with remote storage: {e}"))?;
+    let (manifest_res, lease_res) = tokio::join!(
+        verify_remote_manifest(remote.as_ref(), &keys, false),
+        lease_manager.verify_lease_uncached(),
+    );
+    lease_res.map_err(|e| e.to_string())?;
+    manifest_res?;
+
+    let data_dir_for_open = vol_cfg.data_dir.clone();
+    let remote_for_open = remote.clone();
+    let lm_for_attach = Arc::clone(&lease_manager);
+    let vfs = tokio::task::spawn_blocking(move || {
+        let vfs = LocalVfs::open_with_runtime(
+            &data_dir_for_open,
             keys,
             clock,
             DEFAULT_SEAL_DEBOUNCE_NS,
-            remote.clone(),
-            SpaceManagerConfig::for_data_dir(&vol_cfg.data_dir),
-        )
-        .map_err(|e| e.to_string())?,
-    );
+            remote_for_open,
+            SpaceManagerConfig::for_data_dir(&data_dir_for_open),
+        )?;
+        lm_for_attach.attach_local_cache(vfs.local_cache());
+        Ok::<_, bottomless_core::vfs::VfsError>(vfs)
+    })
+    .await
+    .map_err(|e| format!("local VFS startup task failed: {e}"))?
+    .map_err(|e| e.to_string())?;
+    let vfs = Arc::new(vfs);
     vfs.attach_remote_runtime(tokio::runtime::Handle::current());
-    lease_manager.attach_local_cache(vfs.local_cache());
     let replicator = Arc::new(Replicator::new(
         vfs.clone(),
         remote.clone(),
