@@ -864,3 +864,83 @@ async fn ipc_status_reports_live_local_state_lease_parity() {
 
     server.shutdown().await;
 }
+
+/// OPT-33: Verify `LocalCache::sync_chunk_pin_states` returns `newly_pinned_uncached` directly
+/// from `local.db`, `filter_uncached_chunks_db` accurately partitions cached vs evicted chunks,
+/// and `PinPropagator::pin_inode` triggers background hydration only for the uncached chunks.
+#[tokio::test]
+async fn pin_sync_returns_newly_pinned_uncached_and_hydrates_evicted_chunks() {
+    let dir = tempdir().unwrap();
+    let (vfs, remote, _clock) = setup_volume(
+        dir.path(),
+        SpaceManagerConfig {
+            cache_max_bytes: 64 * 1024 * 1024,
+            host_free_floor_bytes: 0,
+            host_free_bytes_override: Some(Arc::new(|| 100 * 1024 * 1024 * 1024)),
+        },
+    );
+    vfs.hydrator()
+        .unwrap()
+        .set_runtime_handle(tokio::runtime::Handle::current());
+
+    let packer = Packer::new(vfs.clone(), remote.clone(), PackerConfig::default());
+    let sub_dir = vfs.mkdir(ROOT_INODE, b"pin_dir", 0o755, OWNER).unwrap();
+    let cached_ino = write_chunked_file(&vfs, sub_dir.inode, "cached.bin", 0x11, 256 * 1024);
+    let evicted_ino = write_chunked_file(&vfs, sub_dir.inode, "evicted.bin", 0x22, 256 * 1024);
+    packer.flush().await.unwrap();
+
+    let cached_cids: Vec<_> = vfs
+        .meta_store()
+        .read_extents(cached_ino)
+        .unwrap()
+        .into_iter()
+        .filter_map(|e| e.chunk_id)
+        .collect();
+    let evicted_cids: Vec<_> = vfs
+        .meta_store()
+        .read_extents(evicted_ino)
+        .unwrap()
+        .into_iter()
+        .filter_map(|e| e.chunk_id)
+        .collect();
+    assert!(!cached_cids.is_empty() && !evicted_cids.is_empty());
+
+    let lc = vfs.local_cache();
+    for cid in &evicted_cids {
+        assert!(lc.evict_clean_chunk(cid).unwrap().is_some());
+    }
+
+    // `filter_uncached_chunks_db` must return exactly the evicted chunks without touching disk.
+    let mut mixed = cached_cids.clone();
+    mixed.extend_from_slice(&evicted_cids);
+    let uncached = lc.filter_uncached_chunks_db(&mixed).unwrap();
+    assert_eq!(uncached, evicted_cids);
+
+    // Direct `sync_chunk_pin_states` must report only uncached newly-pinned chunks and keep
+    // SpaceManager's clean_pinned_bytes accurate for cached chunks.
+    let sync_out = lc.sync_chunk_pin_states(&mixed, &[]).unwrap();
+    assert_eq!(sync_out.newly_pinned_uncached, evicted_cids);
+    assert!(vfs.space_manager().unwrap().snapshot().clean_pinned_bytes > 0);
+    // Reset direct test pin state before exercising PinPropagator end-to-end.
+    let _ = lc.sync_chunk_pin_states(&[], &mixed).unwrap();
+
+    // Pinning the parent directory via PinPropagator must queue only evicted_cids for hydration
+    // and materialize them via the writer-thread hook without redundant stat(2) passes.
+    let pin_res = vfs
+        .pin_propagator()
+        .pin_inode(sub_dir.inode, "/pin_dir")
+        .unwrap();
+    assert_eq!(pin_res.chunks_queued_hydrate, evicted_cids.len());
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while evicted_cids.iter().any(|c| !lc.is_chunk_cached(c)) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for pinned evicted chunks to hydrate"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    assert_exact_pin_invariant(dir.path());
+    assert!(lc.filter_uncached_chunks_db(&mixed).unwrap().is_empty());
+}

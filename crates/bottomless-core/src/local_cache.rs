@@ -2,9 +2,11 @@
 //! 8-shard hot RAM `Chunk` cache, and 4,096-stripe `open_chunk_refs` read guards (DESIGN.md §6).
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::num::NonZeroUsize;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
@@ -70,6 +72,14 @@ pub struct BatchEvictOutcome {
     pub chunks_evicted: usize,
     pub bytes_freed: u64,
     pub chunks_skipped: usize,
+}
+
+/// Result of [`LocalCache::sync_chunk_pin_states`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinSyncOutcome {
+    pub pin_sync_gen: u64,
+    /// Deduplicated `ChunkId`s from `newly_pinned` that were absent from `local_chunks`.
+    pub newly_pinned_uncached: Vec<ChunkId>,
 }
 
 /// Summary of mount-time `LocalCache` reconciliation against `meta.db`.
@@ -564,7 +574,78 @@ impl Drop for InFlightChunkGuard {
     }
 }
 
-/// RAII guard that removes a temp file in `tmp/` on drop unless published via `rename()`.
+/// Atomically rename `src` to `dst` only if `dst` does not already exist, avoiding a racy
+/// pre-rename `stat(2)` syscall.
+///
+/// Returns `Ok(true)` if `src` was renamed to `dst`, or `Ok(false)` if `dst` already existed
+/// (`EEXIST`).
+fn rename_noreplace(src: &Path, dst: &Path) -> io::Result<bool> {
+    let src_c = CString::new(src.as_os_str().as_bytes())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    let dst_c = CString::new(dst.as_os_str().as_bytes())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: `src_c` and `dst_c` are valid NUL-terminated C strings.
+        let rc = unsafe {
+            libc::renameatx_np(
+                libc::AT_FDCWD,
+                src_c.as_ptr(),
+                libc::AT_FDCWD,
+                dst_c.as_ptr(),
+                libc::RENAME_EXCL,
+            )
+        };
+        if rc == 0 {
+            return Ok(true);
+        }
+        let err = io::Error::last_os_error();
+        match err.raw_os_error() {
+            Some(libc::EEXIST) => return Ok(false),
+            Some(libc::ENOTSUP) | Some(libc::EINVAL) => {}
+            _ => return Err(err),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: `src_c` and `dst_c` are valid NUL-terminated C strings.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_renameat2,
+                libc::AT_FDCWD,
+                src_c.as_ptr(),
+                libc::AT_FDCWD,
+                dst_c.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        };
+        if rc == 0 {
+            return Ok(true);
+        }
+        let err = io::Error::last_os_error();
+        match err.raw_os_error() {
+            Some(libc::EEXIST) => return Ok(false),
+            Some(libc::ENOSYS) | Some(libc::EINVAL) => {}
+            _ => return Err(err),
+        }
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let _ = (src_c, dst_c);
+
+    if dst.exists() {
+        return Ok(false);
+    }
+    match fs::rename(src, dst) {
+        Ok(()) => Ok(true),
+        Err(_) if dst.exists() => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// RAII guard that removes a temp file in `tmp/` on drop unless published via `rename_noreplace()`.
 struct TempFileGuard {
     path: Option<PathBuf>,
 }
@@ -577,26 +658,24 @@ impl TempFileGuard {
     /// Atomically publish this temp file to `dst` if `dst` does not already exist.
     ///
     /// Returns `Ok(true)` if this guard renamed the file into place (disarming itself), or
-    /// `Ok(false)` if `dst` already existed (leaving the temp file to be unlinked on drop).
+    /// `Ok(false)` if `dst` already existed (unlinking the staged temp file immediately and
+    /// keeping the existing immutable `Chunk`).
     fn publish_if_absent(&mut self, dst: &Path) -> Result<bool, VfsError> {
-        if dst.exists() {
-            return Ok(false);
-        }
         let Some(tmp_path) = self.path.as_deref() else {
             return Ok(false);
         };
-        match fs::rename(tmp_path, dst) {
-            Ok(()) => {
+        match rename_noreplace(tmp_path, dst) {
+            Ok(true) => {
                 self.path = None;
                 Ok(true)
             }
-            Err(e) => {
-                if dst.exists() {
-                    Ok(false)
-                } else {
-                    Err(VfsError::Io(format!("rename clean chunk failed: {e}")))
+            Ok(false) => {
+                if let Some(path) = self.path.take() {
+                    let _ = fs::remove_file(path);
                 }
+                Ok(false)
             }
+            Err(e) => Err(VfsError::Io(format!("rename clean chunk failed: {e}"))),
         }
     }
 }
@@ -606,6 +685,32 @@ impl Drop for TempFileGuard {
         if let Some(path) = self.path.take() {
             let _ = fs::remove_file(path);
         }
+    }
+}
+
+struct StagedCleanChunk {
+    chunk_id: ChunkId,
+    data: Arc<[u8]>,
+    dst_path: PathBuf,
+    tmp: Option<TempFileGuard>,
+}
+
+/// A batch of Clean `Chunk`s staged once into `tmp/` under RAII [`TempFileGuard`]s and
+/// [`InFlightChunkGuard`], reusable across `pin_sync_gen` retry attempts without rewriting
+/// disk bytes.
+///
+/// Dropping an uncommitted or partially committed batch automatically unlinks all unconsumed
+/// temp files and releases its in-flight write guards.
+pub struct StagedCleanBatch {
+    items: Vec<StagedCleanChunk>,
+    in_flight_guard: Option<InFlightChunkGuard>,
+}
+
+impl std::fmt::Debug for StagedCleanBatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StagedCleanBatch")
+            .field("len", &self.items.len())
+            .finish_non_exhaustive()
     }
 }
 
@@ -923,6 +1028,13 @@ impl LocalCache {
         self.data_cache.get(chunk_id)
     }
 
+    /// Returns `true` if `chunk_id`'s immutable plaintext is currently resident in the hot RAM
+    /// cache, without promoting LRU recency or mutating foreground RAM-cache metrics.
+    #[inline]
+    pub fn has_chunk_in_ram(&self, chunk_id: &ChunkId) -> bool {
+        self.data_cache.peek_without_promote(chunk_id).is_some()
+    }
+
     /// Write a batch of `Dirty Chunks` atomically as immutable `0400` files into the 256-bucket
     /// `Local Cache`, skipping chunks that already exist on disk (local deduplication), issuing
     /// batched syncs, and recording rows in `local.db`'s `local_chunks`.
@@ -1219,68 +1331,103 @@ impl LocalCache {
         Ok(tmp_guard)
     }
 
-    /// Atomically write a batch of Clean (remotely backed, hydrated) `Chunks` as immutable `0400`
-    /// files without `fsync` (DESIGN.md §6), populate the hot RAM chunk cache, and record all rows
-    /// in a single `local.db` transaction verified against `expected_pin_sync_gen`.
+    /// Stage a batch of Clean (remotely backed, hydrated) `Chunk`s once into `tmp/` as `0400`
+    /// temp files without `fsync` (DESIGN.md §6), held under RAII [`TempFileGuard`]s and
+    /// [`InFlightChunkGuard`].
     ///
-    /// Returns `Ok(None)` if a concurrent Pin/Unpin bumped `pin_sync_gen` before the transaction
-    /// committed (leaving zero untracked Chunk files or temp files on disk), or
-    /// `Ok(Some(newly_inserted_count))` on commit.
-    pub fn write_clean_chunks_batch_if_pin_gen_matches(
+    /// Pass the returned [`StagedCleanBatch`] to
+    /// [`Self::commit_staged_clean_chunks_if_pin_gen_matches`]. On `pin_sync_gen` mismatch
+    /// (`Ok(None)`), callers retry commit with the same `StagedCleanBatch` without rewriting
+    /// disk bytes. Dropping the batch unlinks any unconsumed temp files automatically.
+    pub fn stage_clean_chunks_batch(
         &self,
-        chunks: &[(ChunkId, Arc<[u8]>, bool)],
-        expected_pin_sync_gen: Option<u64>,
-        now_ns: i64,
-    ) -> Result<Option<usize>, VfsError> {
+        chunks: &[(ChunkId, Arc<[u8]>)],
+    ) -> Result<StagedCleanBatch, VfsError> {
         if chunks.is_empty() {
-            return Ok(Some(0));
+            return Ok(StagedCleanBatch {
+                items: Vec::new(),
+                in_flight_guard: None,
+            });
         }
 
         let mut unique_ids = Vec::with_capacity(chunks.len());
         let mut seen = HashSet::with_capacity(chunks.len());
-        let mut unique_items: Vec<(ChunkId, &Arc<[u8]>, bool)> = Vec::with_capacity(chunks.len());
-        for (cid, data, is_pinned) in chunks {
+        let mut unique_items: Vec<(ChunkId, Arc<[u8]>)> = Vec::with_capacity(chunks.len());
+        for (cid, data) in chunks {
             if seen.insert(*cid) {
                 unique_ids.push(*cid);
-                unique_items.push((*cid, data, *is_pinned));
+                unique_items.push((*cid, data.clone()));
             }
         }
 
         let in_flight_guard = self.acquire_in_flight_chunks(&unique_ids);
 
-        struct StagedCleanChunk {
-            chunk_id: ChunkId,
-            dst_path: PathBuf,
-            tmp: Option<TempFileGuard>,
-        }
-
         let stage_one =
-            |chunk_id: ChunkId, data: &Arc<[u8]>| -> Result<StagedCleanChunk, VfsError> {
-                let dst_path = self.chunk_path(&chunk_id);
-                let tmp = if dst_path.exists() {
-                    None
-                } else {
-                    Some(self.stage_clean_chunk_tmp(chunk_id, &dst_path, data)?)
-                };
+            |(chunk_id, data): &(ChunkId, Arc<[u8]>)| -> Result<StagedCleanChunk, VfsError> {
+                let dst_path = self.chunk_path(chunk_id);
+                let tmp = self.stage_clean_chunk_tmp(*chunk_id, &dst_path, data)?;
                 Ok(StagedCleanChunk {
-                    chunk_id,
+                    chunk_id: *chunk_id,
+                    data: data.clone(),
                     dst_path,
-                    tmp,
+                    tmp: Some(tmp),
                 })
             };
 
         let pool = crate::codec_pool::codec_pool();
         let worker_count = pool.worker_count().min(unique_items.len());
 
-        let mut staged: Vec<StagedCleanChunk> = if worker_count >= 2 && unique_items.len() >= 8 {
-            pool.par_try_map(&unique_items, |&(cid, data, _)| stage_one(cid, data))?
+        let items: Vec<StagedCleanChunk> = if worker_count >= 2 && unique_items.len() >= 8 {
+            pool.par_try_map(&unique_items, stage_one)?
         } else {
             let mut flat = Vec::with_capacity(unique_items.len());
-            for &(cid, data, _) in &unique_items {
-                flat.push(stage_one(cid, data)?);
+            for item in &unique_items {
+                flat.push(stage_one(item)?);
             }
             flat
         };
+
+        Ok(StagedCleanBatch {
+            items,
+            in_flight_guard: Some(in_flight_guard),
+        })
+    }
+
+    /// Commit a previously staged [`StagedCleanBatch`] in a single `local.db` transaction
+    /// verified against `expected_pin_sync_gen`, publishing each present `Chunk` atomically via
+    /// `RENAME_EXCL`/`RENAME_NOREPLACE`, updating [`SpaceManager`], and populating the hot RAM
+    /// cache.
+    ///
+    /// `is_pinned_for` supplies the freshly read `meta.db` `is_pinned` state for each `ChunkId`
+    /// (`None` skips a `Chunk` that was removed from `meta.db`; its temp file is unlinked on
+    /// commit completion or drop).
+    ///
+    /// Returns `Ok(None)` if a concurrent Pin/Unpin bumped `pin_sync_gen` before the transaction
+    /// committed, preserving all staged temp files in `staged` for immediate retry without
+    /// rewriting disk bytes.
+    pub fn commit_staged_clean_chunks_if_pin_gen_matches(
+        &self,
+        staged: &mut StagedCleanBatch,
+        is_pinned_for: impl Fn(&ChunkId) -> Option<bool>,
+        expected_pin_sync_gen: Option<u64>,
+        now_ns: i64,
+    ) -> Result<Option<usize>, VfsError> {
+        if staged.items.is_empty() {
+            staged.in_flight_guard.take();
+            return Ok(Some(0));
+        }
+
+        let mut active_indices: Vec<(usize, bool)> = Vec::with_capacity(staged.items.len());
+        for (idx, item) in staged.items.iter().enumerate() {
+            if let Some(is_pinned) = is_pinned_for(&item.chunk_id) {
+                active_indices.push((idx, is_pinned));
+            }
+        }
+        if active_indices.is_empty() {
+            staged.items.clear();
+            staged.in_flight_guard.take();
+            return Ok(Some(0));
+        }
 
         let mut added_unpinned: u64 = 0;
         let mut added_pinned: u64 = 0;
@@ -1292,6 +1439,11 @@ impl LocalCache {
         let db_res: Result<Option<()>, VfsError> = (|| {
             let mut conn = self.local_db.lock();
             let committed = with_immediate_tx_retry(&mut conn, "clean batch", |tx| {
+                added_unpinned = 0;
+                added_pinned = 0;
+                inserted = 0;
+                already_present.clear();
+
                 if let Some(expected_gen) = expected_pin_sync_gen {
                     let current_gen: i64 = tx
                         .query_row(
@@ -1317,11 +1469,12 @@ impl LocalCache {
                         .map_err(|e| {
                             VfsError::Io(format!("local.db prepare clean batch failed: {e}"))
                         })?;
-                    for &(cid, data, is_pinned) in &unique_items {
-                        let disk_bytes = data.len() as u64;
+                    for &(idx, is_pinned) in &active_indices {
+                        let item = &staged.items[idx];
+                        let disk_bytes = item.data.len() as u64;
                         let changed = stmt
                             .execute(params![
-                                cid.as_bytes().as_slice(),
+                                item.chunk_id.as_bytes().as_slice(),
                                 disk_bytes as i64,
                                 LOCAL_CHUNK_STATE_CLEAN,
                                 i64::from(is_pinned),
@@ -1338,14 +1491,16 @@ impl LocalCache {
                                 added_unpinned = added_unpinned.saturating_add(disk_bytes);
                             }
                         } else {
-                            already_present.push(cid);
+                            already_present.push(item.chunk_id);
                         }
                     }
                 }
 
                 // `pin_sync_gen` matches and inserts succeeded: publish `tmp/` -> `chunks/<ab>/<hex>`
-                // right before commit so a stale-gen abort never places an untracked Chunk file on disk.
-                for item in &mut staged {
+                // via atomic `RENAME_EXCL`/`RENAME_NOREPLACE` right before commit so a stale-gen
+                // abort never places an untracked Chunk file on disk.
+                for &(idx, _) in &active_indices {
+                    let item = &mut staged.items[idx];
                     if let Some(ref mut tmp_guard) = item.tmp
                         && tmp_guard.publish_if_absent(&item.dst_path)?
                     {
@@ -1377,10 +1532,19 @@ impl LocalCache {
 
         match db_res {
             Ok(Some(())) => {}
-            Ok(None) => return Ok(None),
+            Ok(None) => {
+                if !renamed_cids.is_empty() {
+                    staged.items.clear();
+                    staged.in_flight_guard.take();
+                    for cid in &renamed_cids {
+                        let _ = self.remove_untracked_orphan_chunk(cid);
+                    }
+                }
+                return Ok(None);
+            }
             Err(e) => {
-                drop(staged);
-                drop(in_flight_guard);
+                staged.items.clear();
+                staged.in_flight_guard.take();
                 for cid in &renamed_cids {
                     let _ = self.remove_untracked_orphan_chunk(cid);
                 }
@@ -1390,15 +1554,51 @@ impl LocalCache {
 
         // Populate the hot RAM cache strictly AFTER `pin_sync_gen` verification, `local.db`
         // commit, and `SpaceManager` accounting succeed (still protected by `in_flight_guard`).
-        for &(cid, data, _) in &unique_items {
-            self.data_cache.put_if_gen(cid, data.clone(), None);
+        for &(idx, _) in &active_indices {
+            let item = &staged.items[idx];
+            self.data_cache
+                .put_if_gen(item.chunk_id, item.data.clone(), None);
         }
-        drop(in_flight_guard);
+        staged.items.clear();
+        staged.in_flight_guard.take();
 
         for cid in already_present {
             self.record_chunk_access(cid, now_ns);
         }
         Ok(Some(inserted))
+    }
+
+    /// Atomically write a batch of Clean (remotely backed, hydrated) `Chunks` as immutable `0400`
+    /// files without `fsync` (DESIGN.md §6), populate the hot RAM chunk cache, and record all rows
+    /// in a single `local.db` transaction verified against `expected_pin_sync_gen`.
+    ///
+    /// Returns `Ok(None)` if a concurrent Pin/Unpin bumped `pin_sync_gen` before the transaction
+    /// committed (leaving zero untracked Chunk files or temp files on disk), or
+    /// `Ok(Some(newly_inserted_count))` on commit.
+    pub fn write_clean_chunks_batch_if_pin_gen_matches(
+        &self,
+        chunks: &[(ChunkId, Arc<[u8]>, bool)],
+        expected_pin_sync_gen: Option<u64>,
+        now_ns: i64,
+    ) -> Result<Option<usize>, VfsError> {
+        if chunks.is_empty() {
+            return Ok(Some(0));
+        }
+        let mut pin_map: HashMap<ChunkId, bool> = HashMap::with_capacity(chunks.len());
+        let mut stage_input: Vec<(ChunkId, Arc<[u8]>)> = Vec::with_capacity(chunks.len());
+        for (cid, data, is_pinned) in chunks {
+            if let std::collections::hash_map::Entry::Vacant(entry) = pin_map.entry(*cid) {
+                entry.insert(*is_pinned);
+                stage_input.push((*cid, data.clone()));
+            }
+        }
+        let mut staged = self.stage_clean_chunks_batch(&stage_input)?;
+        self.commit_staged_clean_chunks_if_pin_gen_matches(
+            &mut staged,
+            |cid| pin_map.get(cid).copied(),
+            expected_pin_sync_gen,
+            now_ns,
+        )
     }
 
     fn write_clean_chunk_inner(
@@ -1409,106 +1609,14 @@ impl LocalCache {
         expected_pin_sync_gen: Option<u64>,
         now_ns: i64,
     ) -> Result<Option<bool>, VfsError> {
-        let dst_path = self.chunk_path(&chunk_id);
-        let disk_bytes = data.len() as u64;
-        let in_flight_guard = self.acquire_in_flight_chunks(&[chunk_id]);
-
-        // Stage to `tmp/` outside `local_db.lock()` (DESIGN.md §6: Clean hydrated Chunks need NO
-        // `fsync` before `rename()`).
-        let mut staged_tmp: Option<TempFileGuard> = if dst_path.exists() {
-            None
-        } else {
-            Some(self.stage_clean_chunk_tmp(chunk_id, &dst_path, data)?)
-        };
-
-        let mut renamed_dst = false;
-        let sm = self.space_manager();
-        let db_res: Result<Option<usize>, VfsError> = (|| {
-            let mut conn = self.local_db.lock();
-            let changed_opt = with_immediate_tx_retry(&mut conn, "clean chunk", |tx| {
-                if let Some(expected_gen) = expected_pin_sync_gen {
-                    let current_gen: i64 = tx
-                        .query_row(
-                            "SELECT pin_sync_gen FROM local_state WHERE id = 1",
-                            [],
-                            |r| r.get(0),
-                        )
-                        .map_err(|e| VfsError::Io(format!("query pin_sync_gen failed: {e}")))?;
-                    if current_gen.max(0) as u64 != expected_gen {
-                        return Ok(None);
-                    }
-                }
-
-                // Execute the `local_chunks` insert before publishing `tmp/` -> `chunks/<ab>/<hex>`
-                // so any SQLite statement error aborts before touching the final Chunk path.
-                let changed = {
-                    let mut stmt = tx
-                        .prepare_cached(
-                            "INSERT OR IGNORE INTO local_chunks
-                             (chunk_id, disk_bytes, state, is_pinned, last_access_ns, dirty_since_ns)
-                             VALUES (?1, ?2, ?3, ?4, ?5, NULL)",
-                        )
-                        .map_err(|e| {
-                            VfsError::Io(format!("local.db prepare clean chunk failed: {e}"))
-                        })?;
-                    stmt.execute(params![
-                        chunk_id.as_bytes().as_slice(),
-                        disk_bytes as i64,
-                        LOCAL_CHUNK_STATE_CLEAN,
-                        i64::from(is_pinned),
-                        now_ns,
-                    ])
-                    .map_err(|e| VfsError::Io(format!("local.db insert clean chunk failed: {e}")))?
-                };
-
-                // `pin_sync_gen` matches and insert succeeded: publish `tmp/` -> `chunks/<ab>/<hex>`
-                // right before commit so a stale-gen abort never places an untracked Chunk file on disk.
-                if let Some(ref mut tmp_guard) = staged_tmp {
-                    renamed_dst = tmp_guard.publish_if_absent(&dst_path)?;
-                }
-
-                tx.commit().map_err(|e| {
-                    VfsError::Io(format!("local.db commit clean chunk failed: {e}"))
-                })?;
-                Ok(Some(changed))
-            })?;
-
-            let Some(changed) = changed_opt else {
-                return Ok(None);
-            };
-
-            // Update `SpaceManager` while still holding `local_db.lock()` and `in_flight_guard`.
-            if changed > 0
-                && let Some(ref sm) = sm
-            {
-                sm.add_clean(disk_bytes, is_pinned);
-            }
-            Ok(Some(changed))
-        })();
-
-        let changed = match db_res {
-            Ok(Some(c)) => c,
-            Ok(None) => return Ok(None),
-            Err(e) => {
-                drop(staged_tmp);
-                drop(in_flight_guard);
-                if renamed_dst {
-                    let _ = self.remove_untracked_orphan_chunk(&chunk_id);
-                }
-                return Err(e);
-            }
-        };
-
-        // Populate the hot RAM cache strictly AFTER `pin_sync_gen` verification, `local.db`
-        // commit, and `SpaceManager` accounting succeed (still protected by `in_flight_guard`).
-        self.data_cache.put_if_gen(chunk_id, Arc::from(data), None);
-        drop(in_flight_guard);
-        if changed > 0 {
-            Ok(Some(true))
-        } else {
-            self.record_chunk_access(chunk_id, now_ns);
-            Ok(Some(false))
-        }
+        let mut staged = self.stage_clean_chunks_batch(&[(chunk_id, Arc::from(data))])?;
+        self.commit_staged_clean_chunks_if_pin_gen_matches(
+            &mut staged,
+            |_| Some(is_pinned),
+            expected_pin_sync_gen,
+            now_ns,
+        )
+        .map(|opt| opt.map(|inserted| inserted > 0))
     }
 
     /// Record a read-path access timestamp for `chunk_id` in the 64-shard in-memory map.
@@ -2291,24 +2399,31 @@ impl LocalCache {
 
     /// Synchronize `local_chunks.is_pinned` in a single `local.db` transaction for chunks that
     /// transitioned `0 -> >0` (`newly_pinned`) or `>0 -> 0` (`newly_unpinned`), bump
-    /// `local_state.pin_sync_gen`, and update [`SpaceManager`] Clean pin counters.
+    /// `local_state.pin_sync_gen`, update [`SpaceManager`] Clean pin counters, and return the
+    /// deduplicated `newly_pinned` `ChunkId`s that were absent from `local_chunks` (zero `stat(2)`
+    /// syscalls).
     pub fn sync_chunk_pin_states(
         &self,
         newly_pinned: &[ChunkId],
         newly_unpinned: &[ChunkId],
-    ) -> Result<u64, VfsError> {
+    ) -> Result<PinSyncOutcome, VfsError> {
         if newly_pinned.is_empty() && newly_unpinned.is_empty() {
-            return self.pin_sync_gen();
+            return Ok(PinSyncOutcome {
+                pin_sync_gen: self.pin_sync_gen()?,
+                newly_pinned_uncached: Vec::new(),
+            });
         }
 
         let sm = self.space_manager();
-        let new_gen = {
+        let outcome = {
             let mut conn = self.local_db.lock();
-            let (transitions, new_gen) = run_immediate_tx_with_retry(
+            let (transitions, new_gen, newly_pinned_uncached) = run_immediate_tx_with_retry(
                 &mut conn,
                 "sync_pins",
                 |tx| {
                     let mut transitions: Vec<(u64, bool)> = Vec::new();
+                    let mut newly_pinned_uncached: Vec<ChunkId> = Vec::new();
+                    let mut uncached_seen: HashSet<ChunkId> = HashSet::new();
                     {
                         let mut select_stmt = tx.prepare_cached(
                             "SELECT disk_bytes, state, is_pinned FROM local_chunks WHERE chunk_id = ?1",
@@ -2337,6 +2452,8 @@ impl LocalCache {
                                                 .push((disk_bytes.max(0) as u64, target_pinned));
                                         }
                                     }
+                                } else if target_pinned && uncached_seen.insert(*cid) {
+                                    newly_pinned_uncached.push(*cid);
                                 }
                             }
                         }
@@ -2350,7 +2467,7 @@ impl LocalCache {
                         [],
                         |r| r.get(0),
                     )?;
-                    Ok((transitions, gen_i64.max(0) as u64))
+                    Ok((transitions, gen_i64.max(0) as u64, newly_pinned_uncached))
                 },
             )?;
 
@@ -2359,9 +2476,59 @@ impl LocalCache {
                     sm.transition_clean_pin(bytes, now_pinned);
                 }
             }
-            new_gen
+            PinSyncOutcome {
+                pin_sync_gen: new_gen,
+                newly_pinned_uncached,
+            }
         };
-        Ok(new_gen)
+        Ok(outcome)
+    }
+
+    /// Filter `chunk_ids` against `local.db`'s `local_chunks` table in a single lock acquisition,
+    /// returning deduplicated `ChunkId`s (in input order) that are NOT present in `local_chunks`
+    /// (zero `stat(2)` syscalls).
+    pub fn filter_uncached_chunks_db(
+        &self,
+        chunk_ids: &[ChunkId],
+    ) -> Result<Vec<ChunkId>, VfsError> {
+        if chunk_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.local_db.lock();
+        let mut stmt = conn
+            .prepare_cached("SELECT 1 FROM local_chunks WHERE chunk_id = ?1")
+            .map_err(|e| VfsError::Io(format!("prepare filter_uncached_chunks_db failed: {e}")))?;
+        let mut seen = HashSet::with_capacity(chunk_ids.len());
+        let mut uncached = Vec::new();
+        for &cid in chunk_ids {
+            if !seen.insert(cid) {
+                continue;
+            }
+            let present: Option<i64> = stmt
+                .query_row([cid.as_bytes().as_slice()], |r| r.get(0))
+                .optional()
+                .map_err(|e| {
+                    VfsError::Io(format!("query filter_uncached_chunks_db failed: {e}"))
+                })?;
+            if present.is_none() {
+                uncached.push(cid);
+            }
+        }
+        Ok(uncached)
+    }
+
+    /// Returns `true` if `chunk_id` is currently recorded in `local.db`'s `local_chunks` table
+    /// (zero `stat(2)` syscalls).
+    pub fn is_chunk_cached_db(&self, chunk_id: &ChunkId) -> Result<bool, VfsError> {
+        let conn = self.local_db.lock();
+        let mut stmt = conn
+            .prepare_cached("SELECT 1 FROM local_chunks WHERE chunk_id = ?1")
+            .map_err(|e| VfsError::Io(format!("prepare is_chunk_cached_db failed: {e}")))?;
+        let present: Option<i64> = stmt
+            .query_row([chunk_id.as_bytes().as_slice()], |r| r.get(0))
+            .optional()
+            .map_err(|e| VfsError::Io(format!("query is_chunk_cached_db failed: {e}")))?;
+        Ok(present.is_some())
     }
 
     /// Update `local_chunks.is_pinned` for `chunk_id` and keep [`SpaceManager`] counters in sync.
