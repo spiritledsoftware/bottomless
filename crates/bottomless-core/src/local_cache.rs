@@ -17,6 +17,7 @@ use rusqlite::{Connection, ErrorCode, OptionalExtension, TransactionBehavior, pa
 
 use crate::crypto::ChunkId;
 use crate::db::ensure_local_db;
+use crate::metrics::VolumeMetrics;
 use crate::space_manager::SpaceManager;
 use crate::vfs::{InodeId, ReadBuf, VfsError};
 
@@ -159,10 +160,11 @@ struct ChunkDataCache {
     shards: Box<[RwLock<DataShardInner>]>,
     per_shard_budget: usize,
     probe_counter: AtomicUsize,
+    metrics: Arc<VolumeMetrics>,
 }
 
 impl ChunkDataCache {
-    fn with_budget(total_bytes: usize) -> Self {
+    fn with_budget(total_bytes: usize, metrics: Arc<VolumeMetrics>) -> Self {
         let per_shard_budget = (total_bytes / DATA_CACHE_SHARDS).max(MAX_CACHED_CHUNK_BYTES);
         let shards = (0..DATA_CACHE_SHARDS)
             .map(|_| {
@@ -178,6 +180,7 @@ impl ChunkDataCache {
             shards,
             per_shard_budget,
             probe_counter: AtomicUsize::new(0),
+            metrics,
         }
     }
 
@@ -195,12 +198,19 @@ impl ChunkDataCache {
     fn get(&self, chunk_id: &ChunkId) -> Option<Arc<[u8]>> {
         let shard = &self.shards[Self::shard_index(chunk_id)];
         let tick = self.probe_counter.fetch_add(1, Ordering::Relaxed);
-        if (tick & 15) == 0
+        let hit = if (tick & 15) == 0
             && let Some(mut guard) = shard.try_write()
         {
-            return guard.cache.get(chunk_id).cloned();
+            guard.cache.get(chunk_id).cloned()
+        } else {
+            shard.read().cache.peek(chunk_id).cloned()
+        };
+        if hit.is_some() {
+            self.metrics.record_ram_cache_hit();
+        } else {
+            self.metrics.record_ram_cache_miss();
         }
-        shard.read().cache.peek(chunk_id).cloned()
+        hit
     }
 
     fn put_if_gen(&self, chunk_id: ChunkId, data: Arc<[u8]>, expected_gen: Option<u64>) {
@@ -624,6 +634,16 @@ impl LocalCache {
     /// Open or initialize the local cache layout under `data_dir`, raise `RLIMIT_NOFILE`,
     /// sweep abandoned `tmp/` files, and open `local.db`.
     pub fn open(data_dir: &Path, now_ns: i64) -> Result<Self, VfsError> {
+        Self::open_with_metrics(data_dir, now_ns, Arc::new(VolumeMetrics::new()))
+    }
+
+    /// Open or initialize the local cache layout under `data_dir`, attaching a shared
+    /// [`VolumeMetrics`] handle for RAM cache hit/miss accounting.
+    pub fn open_with_metrics(
+        data_dir: &Path,
+        now_ns: i64,
+        metrics: Arc<VolumeMetrics>,
+    ) -> Result<Self, VfsError> {
         let chunks_dir = data_dir.join("chunks");
         let tmp_dir = data_dir.join("tmp");
         let work_dir = data_dir.join("work");
@@ -671,7 +691,7 @@ impl LocalCache {
             tmp_dir,
             work_dir,
             fd_cache,
-            data_cache: ChunkDataCache::with_budget(DEFAULT_CHUNK_DATA_CACHE_BYTES),
+            data_cache: ChunkDataCache::with_budget(DEFAULT_CHUNK_DATA_CACHE_BYTES, metrics),
             bucket_created,
             open_chunk_refs,
             local_db: Mutex::new(local_db),

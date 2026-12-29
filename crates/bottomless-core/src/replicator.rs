@@ -6,7 +6,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -2388,14 +2388,8 @@ impl Replicator {
         // snapshot stream/upload forces a full WAL parse on the next eligible pass.
         let pre_checkpoint_commits = self.vfs.meta_store().commit_batches();
         let vfs = self.vfs.clone();
-        let checkpoint_ts_ns = spawn_blocking_rep(move || {
-            let cp = vfs.meta_store().checkpoint_truncate_quiesced()?;
-            vfs.local_cache()
-                .reset_wal_progress_keep_needs_snapshot(cp.checkpoint_ts_ns)?;
-            sweep_wal_stage_dir(vfs.local_cache().data_dir());
-            Ok(cp.checkpoint_ts_ns)
-        })
-        .await?;
+        let checkpoint_ts_ns =
+            spawn_blocking_rep(move || checkpoint_truncate_and_reset_wal(&vfs, "online")).await?;
         *checkpointed = true;
         {
             let mut rt = self.runtime.lock();
@@ -2509,10 +2503,7 @@ impl Replicator {
         self.persist_needs_full_snapshot(true).await?;
         let vfs = self.vfs.clone();
         spawn_blocking_rep(move || {
-            let cp = vfs.meta_store().checkpoint_truncate_quiesced()?;
-            vfs.local_cache()
-                .reset_wal_progress_keep_needs_snapshot(cp.checkpoint_ts_ns)?;
-            sweep_wal_stage_dir(vfs.local_cache().data_dir());
+            checkpoint_truncate_and_reset_wal(&vfs, "offline")?;
             Ok(())
         })
         .await?;
@@ -2788,4 +2779,21 @@ where
     tokio::task::spawn_blocking(f)
         .await
         .map_err(|e| ReplicatorError::Vfs(VfsError::Io(format!("blocking task failed: {e}"))))?
+}
+
+fn checkpoint_truncate_and_reset_wal(vfs: &LocalVfs, mode: &str) -> Result<i64, ReplicatorError> {
+    let pause_start = Instant::now();
+    let cp = vfs.meta_store().checkpoint_truncate_quiesced()?;
+    let pause = pause_start.elapsed();
+    vfs.metrics().record_wal_checkpoint_pause(pause);
+    tracing::debug!(
+        mode,
+        pause_ms = pause.as_millis() as u64,
+        checkpoint_ts_ns = cp.checkpoint_ts_ns,
+        "WAL checkpoint truncate completed"
+    );
+    vfs.local_cache()
+        .reset_wal_progress_keep_needs_snapshot(cp.checkpoint_ts_ns)?;
+    sweep_wal_stage_dir(vfs.local_cache().data_dir());
+    Ok(cp.checkpoint_ts_ns)
 }

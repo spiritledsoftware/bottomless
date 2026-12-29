@@ -26,6 +26,7 @@ use crate::local_cache::{
 };
 use crate::locks::LockManager;
 use crate::meta_store::{HandleHooks, MetaStore, WriteOp, WriteOutcome};
+use crate::metrics::VolumeMetrics;
 use crate::pin::{PinPropagator, spawn_background_pin_hydrate};
 use crate::remote::RemoteStore;
 use crate::space_manager::{DirtyReservation, SpaceManager, SpaceManagerConfig};
@@ -246,6 +247,7 @@ pub struct LocalVfs {
     sealer_thread: Option<JoinHandle<()>>,
     last_activity_ns: AtomicI64,
     local_cache_hook_errors: Arc<AtomicU64>,
+    metrics: Arc<VolumeMetrics>,
 }
 
 impl std::fmt::Debug for LocalVfs {
@@ -309,12 +311,34 @@ impl LocalVfs {
         clock: Arc<dyn Clock>,
         seal_debounce_ns: i64,
     ) -> Result<Self, VfsError> {
+        Self::open_with_config_and_metrics(
+            data_dir,
+            keys,
+            clock,
+            seal_debounce_ns,
+            Arc::new(VolumeMetrics::new()),
+        )
+    }
+
+    /// Open a Volume with explicit [`VolumeKeys`], configurable sealing debounce (`ns`), and a
+    /// shared [`VolumeMetrics`] handle.
+    pub fn open_with_config_and_metrics(
+        data_dir: &Path,
+        keys: VolumeKeys,
+        clock: Arc<dyn Clock>,
+        seal_debounce_ns: i64,
+        metrics: Arc<VolumeMetrics>,
+    ) -> Result<Self, VfsError> {
         let now_ns = clock.now_ns();
-        let local_cache = Arc::new(LocalCache::open(data_dir, now_ns)?);
+        let local_cache = Arc::new(LocalCache::open_with_metrics(
+            data_dir,
+            now_ns,
+            metrics.clone(),
+        )?);
         // DESIGN.md §8: detect unexpected WAL salt/frame regression BEFORE `MetaStore::open`
         // or mount-time crash recovery writes anything to `meta.db-wal`.
         crate::replicator::check_startup_wal_divergence(data_dir, &local_cache)?;
-        let cache = Arc::new(HotCache::new());
+        let cache = Arc::new(HotCache::with_metrics(metrics.clone()));
         let handles = Arc::new(RwLock::new(HandleTable::default()));
         let staging = Arc::new(StagingTable::new());
         let evictor: Arc<RwLock<Option<Arc<Evictor>>>> = Arc::new(RwLock::new(None));
@@ -484,7 +508,13 @@ impl LocalVfs {
             sealer_thread: Some(sealer_thread),
             last_activity_ns: AtomicI64::new(0),
             local_cache_hook_errors,
+            metrics,
         })
+    }
+
+    /// Shared lock-free [`VolumeMetrics`] registry for this mounted `Volume`.
+    pub fn metrics(&self) -> Arc<VolumeMetrics> {
+        self.metrics.clone()
     }
 
     /// Number of non-transient `local.db` post-commit hook synchronization errors observed
@@ -503,7 +533,16 @@ impl LocalVfs {
         remote: Arc<dyn RemoteStore>,
         space_config: SpaceManagerConfig,
     ) -> Result<Self, VfsError> {
-        let vfs = Self::open_with_config(data_dir, keys, clock.clone(), seal_debounce_ns)?;
+        let metrics = remote
+            .metrics()
+            .unwrap_or_else(|| Arc::new(VolumeMetrics::new()));
+        let vfs = Self::open_with_config_and_metrics(
+            data_dir,
+            keys,
+            clock.clone(),
+            seal_debounce_ns,
+            metrics,
+        )?;
         let space_manager = Arc::new(SpaceManager::from_local_cache(
             &vfs.local_cache,
             clock.clone(),
