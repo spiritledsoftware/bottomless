@@ -337,7 +337,7 @@ pub struct Hydrator {
     hydrate_sem: Arc<Semaphore>,
     in_flight: Arc<Mutex<InFlightMap>>,
     read_ahead: ReadAheadTracker,
-    /// Persistent Tokio runtime handle (e.g. `BottomlessFs::remote_runtime().handle().clone()`)
+    /// Persistent Tokio runtime handle (e.g. `BottomlessFs::remote_handle().clone()`)
     /// so inline OS-thread reads can still dispatch background prefetch onto `remote_rt`.
     runtime_handle: RwLock<Option<tokio::runtime::Handle>>,
     /// Shared surfaced auth error slot (e.g. Google Drive `invalid_grant`), set on `InvalidGrant`

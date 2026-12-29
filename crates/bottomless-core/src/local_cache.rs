@@ -897,39 +897,12 @@ impl LocalCache {
             Ok((chunk_id, data.len() as u64, true, bucket_out))
         };
 
-        let worker_count = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)
-            .min(unique_chunks.len())
-            .min(8);
+        let pool = crate::codec_pool::codec_pool();
+        let worker_count = pool.worker_count().min(unique_chunks.len());
 
         type DirtyWriteOutcome = (ChunkId, u64, bool, Option<PathBuf>);
         let outcomes: Vec<DirtyWriteOutcome> = if worker_count >= 2 && unique_chunks.len() >= 8 {
-            let group_size = unique_chunks.len().div_ceil(worker_count);
-            let results: Vec<Result<Vec<DirtyWriteOutcome>, VfsError>> = std::thread::scope(|s| {
-                let write_one_ref = &write_one;
-                let handles: Vec<_> = unique_chunks
-                    .chunks(group_size)
-                    .map(|slice| {
-                        s.spawn(move || {
-                            let mut local = Vec::with_capacity(slice.len());
-                            for &(cid, data) in slice {
-                                local.push(write_one_ref(cid, data)?);
-                            }
-                            Ok(local)
-                        })
-                    })
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|h| h.join().expect("dirty chunk writer panicked"))
-                    .collect()
-            });
-            let mut flat = Vec::with_capacity(unique_chunks.len());
-            for group in results {
-                flat.extend(group?);
-            }
-            flat
+            pool.par_try_map(&unique_chunks, |&(cid, data)| write_one(cid, data))?
         } else {
             let mut flat = Vec::with_capacity(unique_chunks.len());
             for &(cid, data) in &unique_chunks {
@@ -962,18 +935,8 @@ impl LocalCache {
                 }
             };
             let buckets: Vec<PathBuf> = touched_buckets.into_iter().collect();
-            if buckets.len() >= 4 {
-                let dir_workers = worker_count.min(buckets.len());
-                let group_size = buckets.len().div_ceil(dir_workers);
-                std::thread::scope(|s| {
-                    for slice in buckets.chunks(group_size) {
-                        s.spawn(move || {
-                            for bucket in slice {
-                                sync_bucket_dir(bucket);
-                            }
-                        });
-                    }
-                });
+            if buckets.len() >= 4 && pool.worker_count() >= 2 {
+                pool.par_for_each(&buckets, |bucket| sync_bucket_dir(bucket));
             } else {
                 for bucket in buckets {
                     sync_bucket_dir(&bucket);
@@ -1194,38 +1157,11 @@ impl LocalCache {
                 })
             };
 
-        let worker_count = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)
-            .min(unique_items.len())
-            .min(8);
+        let pool = crate::codec_pool::codec_pool();
+        let worker_count = pool.worker_count().min(unique_items.len());
 
         let mut staged: Vec<StagedCleanChunk> = if worker_count >= 2 && unique_items.len() >= 8 {
-            let group_size = unique_items.len().div_ceil(worker_count);
-            let results: Vec<Result<Vec<StagedCleanChunk>, VfsError>> = std::thread::scope(|s| {
-                let stage_one_ref = &stage_one;
-                let handles: Vec<_> = unique_items
-                    .chunks(group_size)
-                    .map(|slice| {
-                        s.spawn(move || {
-                            let mut local = Vec::with_capacity(slice.len());
-                            for &(cid, data, _) in slice {
-                                local.push(stage_one_ref(cid, data)?);
-                            }
-                            Ok(local)
-                        })
-                    })
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|h| h.join().expect("clean chunk writer panicked"))
-                    .collect()
-            });
-            let mut flat = Vec::with_capacity(unique_items.len());
-            for group in results {
-                flat.extend(group?);
-            }
-            flat
+            pool.par_try_map(&unique_items, |&(cid, data, _)| stage_one(cid, data))?
         } else {
             let mut flat = Vec::with_capacity(unique_items.len());
             for &(cid, data, _) in &unique_items {

@@ -5,10 +5,12 @@ use std::time::Duration;
 use bottomless_core::bpack::{
     BPACK_CIPHER_SUITE, BPACK_HEADER_LEN, BPACK_HEADER_MAGIC, BPACK_TRAILER_LEN,
     BPACK_TRAILER_MAGIC, BpackError, COMPRESSION_NONE, COMPRESSION_ZSTD, PackId, chunk_record_aad,
-    decode_chunk_record, decode_pack_footer, encode_pack,
+    compress_chunk_payload, decode_chunk_record, decode_chunk_records_parallel, decode_pack_footer,
+    encode_pack,
 };
 use bottomless_core::chunker::CHUNK_MAX_BYTES;
 use bottomless_core::clock::{Clock, ManualClock};
+use bottomless_core::codec_pool::{CodecPool, MAX_CODEC_POOL_WORKERS, codec_pool};
 use bottomless_core::crypto::{AEAD_NONCE_LEN, MasterKey, VolumeId, VolumeKeys};
 use bottomless_core::db::{
     STORAGE_KIND_CHUNKS, init_local_db, init_meta_db, open_local_db, open_meta_db,
@@ -964,4 +966,203 @@ async fn packer_background_commit_during_tick_triggers_followup_pass() {
     assert_eq!(vfs.commit_batches(), 1);
 
     handle.shutdown().await;
+}
+
+#[test]
+fn persistent_codec_pool_bounded_workers_recursive_and_concurrent_pack_encode_decode() {
+    use std::collections::HashSet;
+    use std::thread::ThreadId;
+
+    let pool = codec_pool();
+    let host_cpus = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1);
+    let expected_cap = host_cpus.clamp(1, MAX_CODEC_POOL_WORKERS);
+    assert!(pool.worker_count() >= 1 && pool.worker_count() <= expected_cap);
+
+    // 1. Recursive nested dispatch inside pool workers must complete without deadlock.
+    let outer: Vec<usize> = (0..16).collect();
+    let nested = pool
+        .par_try_map(&outer, |&x| -> Result<usize, &'static str> {
+            let inner: Vec<usize> = (0..4).map(|j| x * 10 + j).collect();
+            let mapped = pool.par_map(&inner, |&v| v * 2);
+            Ok(mapped.into_iter().sum())
+        })
+        .unwrap();
+    for (x, sum) in nested.into_iter().enumerate() {
+        let expected: usize = (0..4).map(|j| (x * 10 + j) * 2).sum();
+        assert_eq!(sum, expected);
+    }
+
+    // 2. Repeated waves of Zstd compression reuse the exact same bounded set of persistent OS
+    //    worker threads (preserving thread-local Zstd contexts across calls).
+    let sample = vec![b'A'; 64 * 1024];
+    let items: Vec<usize> = (0..32).collect();
+    let mut observed_threads: HashSet<ThreadId> = HashSet::new();
+    for _wave in 0..6 {
+        let tids = pool
+            .par_try_map(&items, |_| -> Result<ThreadId, BpackError> {
+                let (_, codec) = compress_chunk_payload(&sample)?;
+                assert_eq!(codec, COMPRESSION_ZSTD);
+                Ok(std::thread::current().id())
+            })
+            .unwrap();
+        observed_threads.extend(tids);
+    }
+    assert!(
+        observed_threads.len() <= pool.worker_count(),
+        "expected <= {} distinct persistent worker threads, saw {}",
+        pool.worker_count(),
+        observed_threads.len()
+    );
+
+    // 3. Concurrent multi-caller Pack encode + parallel decode preserves ADR-0002 AEAD/AAD and
+    //    keyed BLAKE3 guarantees under heavy pool contention.
+    let keys = Arc::new(test_keys(77));
+    let mut callers = Vec::new();
+    for caller_id in 0u64..12 {
+        let keys = Arc::clone(&keys);
+        callers.push(std::thread::spawn(move || {
+            let mut owned_chunks: Vec<(bottomless_core::crypto::ChunkId, Vec<u8>)> =
+                Vec::with_capacity(8);
+            for i in 0u64..8 {
+                let data = if i % 2 == 0 {
+                    // Compressible payload (>= 64 KiB each -> >= 512 KiB total -> parallel path)
+                    let mut buf = vec![0u8; 64 * 1024];
+                    for (idx, b) in buf.iter_mut().enumerate() {
+                        *b = ((idx / 64) as u8).wrapping_add((caller_id + i) as u8);
+                    }
+                    buf
+                } else {
+                    deterministic_random_bytes(caller_id * 100 + i + 1, 64 * 1024)
+                };
+                let cid = keys.chunk_id(&data);
+                owned_chunks.push((cid, data));
+            }
+
+            let refs: Vec<(bottomless_core::crypto::ChunkId, &[u8])> = owned_chunks
+                .iter()
+                .map(|(cid, data)| (*cid, data.as_slice()))
+                .collect();
+            let pack_id = PackId::new_v7();
+            let encoded = encode_pack(&keys, pack_id, &refs).unwrap();
+            let index = decode_pack_footer(&keys, &encoded.bytes).unwrap();
+            assert_eq!(index.entries.len(), owned_chunks.len());
+
+            let records: Vec<(bottomless_core::crypto::ChunkId, u64, &[u8])> = index
+                .entries
+                .iter()
+                .map(|e| {
+                    let start = e.pack_offset as usize;
+                    let end = start + e.pack_enc_len as usize;
+                    (e.chunk_id, e.pack_offset, &encoded.bytes[start..end])
+                })
+                .collect();
+            let decoded = decode_chunk_records_parallel(&keys, pack_id, &records).unwrap();
+            assert_eq!(decoded.len(), owned_chunks.len());
+            for ((exp_cid, exp_plain), (got_cid, got_plain)) in
+                owned_chunks.iter().zip(decoded.iter())
+            {
+                assert_eq!(got_cid, exp_cid);
+                assert_eq!(got_plain, exp_plain);
+            }
+
+            // Flip a byte in a record and verify parallel decode still enforces AEAD auth.
+            let mut tampered = encoded.bytes.clone();
+            let mid_entry = index.entries[3];
+            let tamper_pos = mid_entry.pack_offset as usize + 36;
+            tampered[tamper_pos] ^= 0x01;
+            let tampered_records: Vec<(bottomless_core::crypto::ChunkId, u64, &[u8])> = index
+                .entries
+                .iter()
+                .map(|e| {
+                    let start = e.pack_offset as usize;
+                    let end = start + e.pack_enc_len as usize;
+                    (e.chunk_id, e.pack_offset, &tampered[start..end])
+                })
+                .collect();
+            assert!(matches!(
+                decode_chunk_records_parallel(&keys, pack_id, &tampered_records),
+                Err(BpackError::AuthFailed)
+            ));
+        }));
+    }
+    for handle in callers {
+        handle.join().unwrap();
+    }
+
+    // 4. Isolated pool propagates panics and deterministic lowest-index errors without wedging.
+    let isolated = CodecPool::with_workers(4);
+    let err_res = isolated.par_try_map(&[0usize, 1, 2, 3, 4, 5, 6, 7], |&v| {
+        if v == 2 || v == 5 { Err(v) } else { Ok(v * 3) }
+    });
+    assert_eq!(err_res, Err(2));
+
+    let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        isolated.par_for_each(&[0usize, 1, 2, 3], |&v| {
+            assert_ne!(v, 1, "intentional worker panic");
+        });
+    }));
+    assert!(panic_res.is_err());
+
+    // Pool remains usable immediately after a worker panic.
+    let recovered = isolated.par_map(&[10usize, 20, 30, 40], |&v| v + 1);
+    assert_eq!(recovered, vec![11, 21, 31, 41]);
+}
+
+#[tokio::test]
+async fn packer_and_hydrator_roundtrip_on_persistent_codec_pool() {
+    let remote: Arc<dyn RemoteStore> = Arc::new(OpenDalRemoteStore::in_memory().unwrap());
+    let (_tmp, _clock, _keys, vfs) = setup_runtime_volume(14_000 * SEC_NS, remote.clone());
+    vfs.attach_remote_runtime(tokio::runtime::Handle::current());
+
+    // Write 10 multi-chunk files (> 1 MiB total) exercising LocalCache batch dirty writes,
+    // Packer parallel BLAKE3 + Zstd + AEAD, eviction, and Hydrator coalesced parallel decode.
+    let mut files: Vec<(InodeId, Vec<u8>)> = Vec::new();
+    for i in 0u64..10 {
+        let mut data = deterministic_random_bytes(1400 + i, 96 * 1024);
+        data.extend(std::iter::repeat_n((i as u8).wrapping_mul(17), 32 * 1024));
+        let name = format!("pool_file_{i}.bin");
+        let inode = write_and_seal_file(&vfs, name.as_bytes(), &data);
+        files.push((inode, data));
+    }
+
+    let packer = Packer::new(vfs.clone(), remote.clone(), stable_packer_config());
+    let summary = packer.flush().await.unwrap();
+    assert!(summary.packs_uploaded >= 1);
+    assert!(summary.chunks_packed >= 10);
+
+    // Evict every clean chunk from Local Cache so reads must hydrate from remote Packs.
+    let evictor = vfs.evictor().expect("runtime volume has evictor");
+    evictor.evict_to_target(0).unwrap();
+    assert_eq!(vfs.space_manager().unwrap().clean_unpinned_bytes(), 0);
+
+    // Read back all 10 files concurrently through `Vfs::read_cold_async` / `Hydrator`.
+    let mut tasks = Vec::new();
+    for (inode, expected) in files {
+        let vfs_c = vfs.clone();
+        tasks.push(tokio::spawn(async move {
+            let open = vfs_c.open(inode, OpenFlags::READ).unwrap();
+            let mut got = Vec::with_capacity(expected.len());
+            let mut offset = 0u64;
+            while (offset as usize) < expected.len() {
+                let want = (expected.len() - offset as usize).min(64 * 1024) as u32;
+                let chunk = match vfs_c.try_read_inline(open.fh, offset, want).unwrap() {
+                    bottomless_core::vfs::ReadOutcome::Ready(bytes) => bytes,
+                    bottomless_core::vfs::ReadOutcome::NeedsHydrate(missing) => vfs_c
+                        .read_cold_async(open.fh, offset, want, missing)
+                        .await
+                        .unwrap(),
+                };
+                assert!(!chunk.is_empty());
+                offset += chunk.len() as u64;
+                got.extend_from_slice(&chunk);
+            }
+            vfs_c.release(open.fh).unwrap();
+            assert_eq!(got, expected);
+        }));
+    }
+    for task in tasks {
+        task.await.unwrap();
+    }
 }

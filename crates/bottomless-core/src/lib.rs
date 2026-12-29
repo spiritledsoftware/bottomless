@@ -4,6 +4,7 @@ pub mod bpack;
 pub mod chunker;
 pub mod circuit_breaker;
 pub mod clock;
+pub mod codec_pool;
 pub mod config;
 pub mod crypto;
 pub mod db;

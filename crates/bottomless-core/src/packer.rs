@@ -849,40 +849,19 @@ fn prepare_encoded_pack(
         return Ok(None);
     }
 
-    // Verify keyed BLAKE3 digests across CPU cores before encoding.
-    let worker_count = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-        .min(loaded.len())
-        .min(8);
-    if worker_count >= 2 && loaded.len() >= 4 {
-        let group_size = loaded.len().div_ceil(worker_count);
-        let keys = vfs.keys();
-        let results: Vec<Result<(), PackerError>> = std::thread::scope(|s| {
-            let handles: Vec<_> = loaded
-                .chunks(group_size)
-                .map(|slice| {
-                    s.spawn(move || {
-                        for (cid, bytes) in slice {
-                            if keys.chunk_id(bytes) != *cid {
-                                return Err(PackerError::ChunkDigestMismatch(*cid));
-                            }
-                        }
-                        Ok(())
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|h| h.join().expect("digest verify worker panicked"))
-                .collect()
-        });
-        for r in results {
-            r?;
-        }
+    // Verify keyed BLAKE3 digests across the persistent codec pool before encoding.
+    let keys = vfs.keys();
+    let pool = crate::codec_pool::codec_pool();
+    if pool.worker_count() >= 2 && loaded.len() >= 4 {
+        pool.par_try_for_each(&loaded, |(cid, bytes)| {
+            if keys.chunk_id(bytes) != *cid {
+                return Err(PackerError::ChunkDigestMismatch(*cid));
+            }
+            Ok(())
+        })?;
     } else {
         for (cid, bytes) in &loaded {
-            if vfs.keys().chunk_id(bytes) != *cid {
+            if keys.chunk_id(bytes) != *cid {
                 return Err(PackerError::ChunkDigestMismatch(*cid));
             }
         }

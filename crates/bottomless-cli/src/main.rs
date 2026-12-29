@@ -1446,6 +1446,7 @@ async fn run_mount(args: MountArgs) -> Result<(), String> {
     mount_cfg.data_dir = Some(vol_cfg.data_dir.clone());
     mount_cfg.read_only = effective_readonly;
     mount_cfg.fenced_flag = Some(lease_manager.fenced_flag());
+    mount_cfg.runtime_handle = Some(tokio::runtime::Handle::current());
 
     let mp_for_mount = mountpoint.clone();
     let mount_res =
