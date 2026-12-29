@@ -1410,6 +1410,21 @@ impl MetaStore {
         Ok(rows)
     }
 
+    /// Return the maximum `cutover_commit_ns` among `DrainingGrace` (`state = 2`) Packs in
+    /// `meta.db`, or `None` if no `DrainingGrace` Packs are currently awaiting deletion.
+    pub fn max_draining_cutover_commit_ns(&self) -> Result<Option<i64>, VfsError> {
+        let conn = self.read_pool.checkout();
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT MAX(cutover_commit_ns)
+                 FROM packs
+                 WHERE state = ?1 AND cutover_commit_ns IS NOT NULL",
+            )
+            .map_err(sqlite_err)?;
+        stmt.query_row([PACK_STATE_DRAINING_GRACE], |r| r.get::<_, Option<i64>>(0))
+            .map_err(sqlite_err)
+    }
+
     /// Return the set of all `PackId`s currently referenced in `meta.db` (`packs` UNION `chunks`).
     pub fn list_all_referenced_pack_ids(&self) -> Result<HashSet<PackId>, VfsError> {
         let conn = self.read_pool.checkout();

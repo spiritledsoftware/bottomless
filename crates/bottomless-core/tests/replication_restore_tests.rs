@@ -8,17 +8,21 @@ use bottomless_core::clock::ManualClock;
 use bottomless_core::config::KeyStoreConfig;
 use bottomless_core::crypto::{ChunkId, MasterKey, VolumeId, VolumeKeys};
 use bottomless_core::db::{open_local_db, open_meta_db};
+use bottomless_core::gc::{DEFAULT_GC_GRACE_NS, DEFAULT_GC_MIN_PACK_AGE_NS, GcConfig, PackGc};
 use bottomless_core::init::{InitOptions, init_volume};
 use bottomless_core::keystore::{InMemoryKeyStore, KeyStore};
 use bottomless_core::lease::{LeaseManager, acquire_next_epoch, read_local_lease_state};
 use bottomless_core::local_vfs::LocalVfs;
 use bottomless_core::packer::{Packer, PackerConfig};
-use bottomless_core::remote::{FaultInjectingRemoteStore, OpenDalRemoteStore, RemoteStore};
+use bottomless_core::remote::{
+    BackendProfile, FaultInjectingRemoteStore, OpenDalRemoteStore, RemoteStore,
+};
 use bottomless_core::replicator::{
-    BSNAP_FRAME_RAW_BYTES, Replicator, ReplicatorConfig, ReplicatorError, SnapshotManifest,
-    WAL_FORMAT_VERSION, WAL_MAGIC_BE, WAL_MAGIC_LE, bwal_remote_path, decode_bsnap, decode_bwal,
-    encode_bsnap_from_file, parse_sqlite_wal, snapshot_data_path, snapshot_manifest_path,
-    wal_checksum_step,
+    BSNAP_FRAME_RAW_BYTES, DEFAULT_ONLINE_CHECKPOINT_INTERVAL_NS, Replicator, ReplicatorConfig,
+    ReplicatorError, SnapshotManifest, WAL_FORMAT_VERSION, WAL_MAGIC_BE, WAL_MAGIC_LE,
+    WalParseCursor, bwal_remote_path, decode_bsnap, decode_bwal, encode_bsnap_from_file,
+    parse_sqlite_wal, parse_sqlite_wal_from_cursor, parse_sqlite_wal_header, snapshot_data_path,
+    snapshot_manifest_path, wal_checksum_step,
 };
 use bottomless_core::restore::{RestoreError, RestoreOptions, restore_reconcile, restore_volume};
 use bottomless_core::vfs::{
@@ -1278,9 +1282,8 @@ async fn wal_stage_partial_reuse_flushes_both_staged_seq1_and_newer_frames_as_se
 
     // Commit MORE transactions (frames K+1..=M) BEFORE retrying `flush()`!
     create_and_write_file(&vfs, ROOT_INODE, "batch2.txt", b"second-batch");
-    let wal_after_b2 = parse_sqlite_wal(&fs::read(vfs.meta_store().wal_path()).unwrap())
-        .unwrap()
-        .unwrap();
+    let wal_bytes_b2 = fs::read(vfs.meta_store().wal_path()).unwrap();
+    let wal_after_b2 = parse_sqlite_wal(&wal_bytes_b2).unwrap().unwrap();
     let expected_mx_frame = wal_after_b2.mx_committed_frame;
 
     env.remote.clear_recorded_puts();
@@ -1468,32 +1471,53 @@ async fn idle_periodic_ticks_skip_wal_fsync_and_full_parse_and_wake_immediately_
     );
 
     // Inject a metadata commit and advance by only 500 ms (one poll tick): because `last_ship_ns`
-    // was NOT updated during idle skips, the very next pass must fsync/parse/ship immediately.
+    // was NOT updated during idle skips, the very next pass must fsync and ship immediately via
+    // the incremental cursor (without re-reading the 1 MiB WAL prefix).
     create_and_write_file(&vfs, ROOT_INODE, "wake-from-idle.txt", b"immediate-ship");
     env.clock.advance_ns(500_000_000);
     let wake_summary = replicator.tick().await.unwrap();
     assert_eq!(wake_summary.bwal_uploaded, Some(2));
     let after_wake = replicator.stats();
     assert_eq!(after_wake.wal_fsyncs - after_idle.wal_fsyncs, 1);
-    assert_eq!(after_wake.wal_full_parses - after_idle.wal_full_parses, 1);
+    assert_eq!(
+        after_wake.wal_full_parses - after_idle.wal_full_parses,
+        0,
+        "wake from idle should resume incrementally from cached cursor without full WAL scan"
+    );
+    assert_eq!(
+        after_wake.wal_incremental_parses - after_idle.wal_incremental_parses,
+        1
+    );
+    assert!(
+        after_wake.wal_bytes_read - after_idle.wal_bytes_read < wal_len / 2,
+        "incremental wake parse must read only header + new tail frames, not the full WAL"
+    );
 
-    // `on_pack_commit` and `flush` (`force_ship = true`) must NEVER skip the full path.
+    // `on_pack_commit` and `flush` (`force_ship = true`) must NEVER skip `fsync_wal()` + parse,
+    // and can verify header+tail incrementally from the cached cursor.
     let _ = replicator.on_pack_commit().await.unwrap();
     let after_pack = replicator.stats();
     assert_eq!(after_pack.wal_fsyncs - after_wake.wal_fsyncs, 1);
-    assert_eq!(after_pack.wal_full_parses - after_wake.wal_full_parses, 1);
+    assert_eq!(
+        after_pack.wal_incremental_parses - after_wake.wal_incremental_parses,
+        1
+    );
 
     let _ = replicator.flush().await.unwrap();
     let after_flush = replicator.stats();
     assert_eq!(after_flush.wal_fsyncs - after_pack.wal_fsyncs, 1);
-    assert_eq!(after_flush.wal_full_parses - after_pack.wal_full_parses, 1);
+    assert_eq!(
+        after_flush.wal_incremental_parses - after_pack.wal_incremental_parses,
+        1
+    );
 
-    // Fresh mount (`Replicator::new`) must ALWAYS execute a full fsync/parse on its first tick.
+    // Fresh mount (`Replicator::new`) has no cached cursor and must execute a full WAL scan.
     let remounted = Replicator::new(vfs.clone(), env.remote.clone(), lm.clone(), cfg);
     let _ = remounted.tick().await.unwrap();
     let remount_stats = remounted.stats();
     assert_eq!(remount_stats.wal_fsyncs, 1);
     assert_eq!(remount_stats.wal_full_parses, 1);
+    assert_eq!(remount_stats.wal_incremental_parses, 0);
 }
 
 #[tokio::test]
@@ -1739,4 +1763,497 @@ async fn commit_arriving_during_wal_parse_or_upload_forces_next_pass() {
         LocalVfs::open_with_keys(&report.data_dir, env.keys.clone(), env.clock.clone()).unwrap();
     assert!(restored_vfs.lookup(ROOT_INODE, b"initial.txt").is_ok());
     assert!(restored_vfs.lookup(ROOT_INODE, b"mid-flight.txt").is_ok());
+}
+
+#[tokio::test]
+async fn idle_6h_snapshot_skips_when_idle_and_honors_draining_pack_gc_barrier() {
+    let env = setup_volume("idle-6h-gc-barrier").await;
+    let cfg = ReplicatorConfig {
+        retry_base_backoff: Duration::ZERO,
+        retain_snapshots: 2,
+        ..Default::default()
+    };
+    let (vfs, lm, packer, replicator) = open_vfs_and_services(&env, cfg);
+    let pack_gc = PackGc::new(
+        vfs.clone(),
+        env.remote.clone(),
+        lm.clone(),
+        replicator.clone(),
+        GcConfig {
+            retry_base_backoff: Duration::ZERO,
+            ..Default::default()
+        },
+    );
+
+    // Populate one Pack with 1 kept file and 2 droppable files so GC can compact it later.
+    let make_data = |seed: u8, len: usize| -> Vec<u8> {
+        (0..len)
+            .map(|i| ((i.wrapping_mul(31) ^ seed as usize) & 0xff) as u8)
+            .collect()
+    };
+    create_and_write_file(&vfs, ROOT_INODE, "keep.bin", &make_data(11, 64 * 1024));
+    create_and_write_file(&vfs, ROOT_INODE, "drop1.bin", &make_data(12, 128 * 1024));
+    create_and_write_file(&vfs, ROOT_INODE, "drop2.bin", &make_data(13, 128 * 1024));
+    packer.flush().await.unwrap();
+
+    let packs = vfs.meta_store().list_packs().unwrap();
+    assert_eq!(packs.len(), 1);
+    let p_old_path = pack_remote_path(packs[0].created_epoch, packs[0].pack_id);
+
+    // Baseline snapshot gen 1 (unconditional because `active_snap_gen == 0`).
+    assert_eq!(replicator.flush().await.unwrap().snapshot_uploaded, Some(1));
+    assert_eq!(
+        fs::metadata(vfs.meta_store().wal_path())
+            .map(|m| m.len())
+            .unwrap_or(0),
+        0
+    );
+
+    // 1. Advance 6h (twice) while completely idle with no DrainingGrace Packs:
+    //    must skip checkpoint + `.bsnap` upload with 0 remote PUTs and 0 remote calls.
+    env.remote.clear_recorded_puts();
+    let counts_before_idle = env.remote.counts();
+    for expected_skip in 1..=2 {
+        env.clock.advance_ns(DEFAULT_ONLINE_CHECKPOINT_INTERVAL_NS);
+        let summary = replicator.tick().await.unwrap();
+        assert_eq!(summary.snapshot_uploaded, None);
+        assert_eq!(summary.bwal_uploaded, None);
+        assert_eq!(replicator.stats().snapshot_idle_skips, expected_skip);
+    }
+    assert!(
+        env.remote.recorded_puts().is_empty(),
+        "idle 6h ticks must perform 0 remote PUTs"
+    );
+    let counts_after_idle = env.remote.counts();
+    assert_eq!(counts_after_idle.list, counts_before_idle.list);
+    assert_eq!(counts_after_idle.get, counts_before_idle.get);
+    assert_eq!(counts_after_idle.put, counts_before_idle.put);
+
+    // 2. Advance past min pack age FIRST, take baseline S2 (or trigger S1->GC cleanly),
+    //    so GC cutover happens `< 6h` after the previous snapshot and Step 4 ships a `.bwal`
+    //    rather than a snapshot.
+    vfs.unlink(ROOT_INODE, b"drop1.bin").unwrap();
+    vfs.unlink(ROOT_INODE, b"drop2.bin").unwrap();
+    env.clock
+        .advance_ns(DEFAULT_GC_MIN_PACK_AGE_NS + 2_000_000_000);
+    // Snapshot gen 2 captures the pre-cutover state (`S2.created_at_ns < cutover_commit_ns`).
+    assert_eq!(
+        replicator.force_snapshot().await.unwrap().snapshot_uploaded,
+        Some(2)
+    );
+
+    // Run GC cutover right after S2 so P_old enters DrainingGrace (`state = 2`,
+    // `cutover_commit_ns > S2.created_at_ns`) and Step 4 ships `.bwal` (not a snapshot).
+    let gc_r1 = pack_gc.run(false).await.unwrap();
+    assert_eq!(gc_r1.packs_compacted, 1);
+    assert_eq!(gc_r1.packs_deleted, 0);
+
+    // Advance 6h: WAL is non-empty from GC cutover + grace stamp, so 6h tick uploads S3
+    // (`created_at_ns > cutover_commit_ns`), prunes S1, and truncates `meta.db-wal` to 0 bytes.
+    // Retained snapshots are now `{S2 (predates cutover), S3 (postdates cutover)}`.
+    env.clock.advance_ns(DEFAULT_ONLINE_CHECKPOINT_INTERVAL_NS);
+    let s3 = replicator.tick().await.unwrap();
+    assert_eq!(s3.snapshot_uploaded, Some(3));
+    assert_eq!(s3.snapshots_pruned, 1);
+    assert_eq!(
+        fs::metadata(vfs.meta_store().wal_path())
+            .map(|m| m.len())
+            .unwrap_or(0),
+        0
+    );
+
+    // 3. Volume is now completely idle (0 WAL bytes, 0 shipped frames, 0 commits since S3),
+    //    BUT P_old is in DrainingGrace with `cutover_commit_ns >= S2.created_at_ns`.
+    //    The 6h tick MUST override idle skip and rotate to S4 so S2 gets pruned!
+    env.clock.advance_ns(DEFAULT_ONLINE_CHECKPOINT_INTERVAL_NS);
+    let s4 = replicator.tick().await.unwrap();
+    assert_eq!(
+        s4.snapshot_uploaded,
+        Some(4),
+        "DrainingGrace Pack blocked by S2 must override idle 6h snapshot skip"
+    );
+    assert_eq!(
+        s4.snapshots_pruned, 1,
+        "S2 must be pruned once S3 & S4 exist"
+    );
+
+    // 4. Volume stays idle for another 6h while P_old is still within its 24h grace period,
+    //    but ALL retained snapshots `{S3, S4}` now strictly post-date `cutover_commit_ns`.
+    //    The 6h tick must resume skipping `.bsnap` with 0 remote PUTs!
+    env.remote.clear_recorded_puts();
+    env.clock.advance_ns(DEFAULT_ONLINE_CHECKPOINT_INTERVAL_NS);
+    let s5 = replicator.tick().await.unwrap();
+    assert_eq!(
+        s5.snapshot_uploaded, None,
+        "once all retained snapshots post-date cutover_commit_ns, idle 6h tick must skip again"
+    );
+    assert!(env.remote.recorded_puts().is_empty());
+
+    // 5. Advance past P_old's 24h grace window: GC Step 6 now cleanly deletes P_old!
+    env.clock.advance_ns(DEFAULT_GC_GRACE_NS + 2_000_000_000);
+    let gc_r2 = pack_gc.run(false).await.unwrap();
+    assert_eq!(gc_r2.packs_deleted, 1);
+    assert!(!env.remote.exists(&p_old_path).await.unwrap());
+}
+
+#[tokio::test]
+async fn profile_aware_wal_cadence_pack_commit_debounce_and_immediate_flush_and_growth_bypass() {
+    let env = setup_volume("adaptive-wal-cadence").await;
+    // Simulate a Google Drive remote profile (`20s` WAL ship interval, `2s` Pack-commit debounce).
+    env.remote.set_profile(Some(BackendProfile::GDRIVE));
+
+    let cfg = ReplicatorConfig {
+        retry_base_backoff: Duration::ZERO,
+        ..Default::default()
+    };
+    let (vfs, lm, _packer, replicator) = open_vfs_and_services(&env, cfg);
+    assert_eq!(
+        replicator.effective_wal_ship_interval_ns(),
+        BackendProfile::GDRIVE.wal_ship_interval_ns
+    );
+    assert_eq!(
+        replicator.effective_pack_commit_debounce(),
+        Duration::from_millis(BackendProfile::GDRIVE.pack_commit_debounce_ms)
+    );
+
+    // Baseline snapshot gen 1.
+    assert_eq!(replicator.flush().await.unwrap().snapshot_uploaded, Some(1));
+
+    // 1. Profile-aware WAL shipping interval on Google Drive (20s):
+    //    5s and 19s ticks must NOT upload a tiny WAL delta; 20s tick uploads `.bwal` seq 1.
+    create_and_write_file(&vfs, ROOT_INODE, "small-gdrive.txt", b"tiny-delta");
+    env.clock.advance_ns(5_000_000_000);
+    assert_eq!(replicator.tick().await.unwrap().bwal_uploaded, None);
+    env.clock.advance_ns(14_000_000_000);
+    assert_eq!(replicator.tick().await.unwrap().bwal_uploaded, None);
+    env.clock.advance_ns(1_000_000_000);
+    assert_eq!(replicator.tick().await.unwrap().bwal_uploaded, Some(1));
+
+    // 2. Trailing debounce on `pack_commit_notify` bursts coalesces multiple Pack commits
+    //    into a single `.bwal` upload.
+    let bg_rep = Arc::new(Replicator::new(
+        vfs.clone(),
+        env.remote.clone(),
+        lm.clone(),
+        ReplicatorConfig {
+            retry_base_backoff: Duration::ZERO,
+            pack_commit_debounce: Some(Duration::from_millis(120)),
+            poll_interval: Duration::from_secs(60),
+            ..Default::default()
+        },
+    ));
+    let notify = bg_rep.pack_commit_notifier();
+    let handle = bg_rep.clone().spawn_background();
+
+    env.remote.clear_recorded_puts();
+    for i in 0..4 {
+        create_and_write_file(&vfs, ROOT_INODE, &format!("burst-{i}.txt"), b"pack-commit");
+        notify.notify_one();
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // Wait for the trailing debounce window to fire and ship one coalesced `.bwal` (seq 2).
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        if vfs
+            .local_cache()
+            .replication_state()
+            .unwrap()
+            .last_shipped_bwal_seq
+            >= 2
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(160)).await;
+
+    let burst_bwals: Vec<_> = env
+        .remote
+        .recorded_puts()
+        .into_iter()
+        .filter(|(p, _)| p.ends_with(".bwal"))
+        .collect();
+    assert_eq!(
+        burst_bwals.len(),
+        1,
+        "4 rapid pack_commit_notify bursts must coalesce into 1 .bwal upload, got {}",
+        burst_bwals.len()
+    );
+    assert_eq!(
+        vfs.local_cache()
+            .replication_state()
+            .unwrap()
+            .last_shipped_bwal_seq,
+        2
+    );
+    handle.shutdown().await;
+
+    // 3. Explicit `flush()` and WAL growth threshold (`2 MiB` default, configured here to
+    //    `64 KiB` for speed alongside a 30s debounce) must ship IMMEDIATELY without waiting
+    //    for the debounce window.
+    let long_debounce_rep = Arc::new(Replicator::new(
+        vfs.clone(),
+        env.remote.clone(),
+        lm.clone(),
+        ReplicatorConfig {
+            retry_base_backoff: Duration::ZERO,
+            pack_commit_debounce: Some(Duration::from_secs(30)),
+            wal_ship_growth_bytes: 64 * 1024,
+            poll_interval: Duration::from_secs(60),
+            ..Default::default()
+        },
+    ));
+    // Prime `last_shipped_wal_size` baseline on the new instance before spawning background loop.
+    assert_eq!(long_debounce_rep.flush().await.unwrap().bwal_uploaded, None);
+    let long_notify = long_debounce_rep.pack_commit_notifier();
+    let long_handle = long_debounce_rep.clone().spawn_background();
+
+    // 3a. Explicit `flush()` ships immediately despite a 30s armed debounce.
+    create_and_write_file(&vfs, ROOT_INODE, "urgent-flush.txt", b"immediate");
+    long_notify.notify_one();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        vfs.local_cache()
+            .replication_state()
+            .unwrap()
+            .last_shipped_bwal_seq,
+        2,
+        "small pack_commit_notify must stay debounced during 30s window"
+    );
+    let t0 = tokio::time::Instant::now();
+    let flush_sum = long_debounce_rep.flush().await.unwrap();
+    assert_eq!(flush_sum.bwal_uploaded, Some(3));
+    assert!(
+        t0.elapsed() < Duration::from_secs(5),
+        "explicit flush() must not wait for 30s pack_commit_debounce"
+    );
+
+    // 3b. Crossing `wal_ship_growth_bytes` bypasses the 30s `pack_commit_debounce` immediately.
+    let wal_path = vfs.meta_store().wal_path();
+    let wal_before = fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+    let mut k = 0u32;
+    while fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0) < wal_before + 96 * 1024 {
+        create_and_write_file(&vfs, ROOT_INODE, &format!("grow-{k:03}.txt"), &[b'w'; 3072]);
+        k += 1;
+    }
+    long_notify.notify_one();
+
+    let grow_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < grow_deadline {
+        if vfs
+            .local_cache()
+            .replication_state()
+            .unwrap()
+            .last_shipped_bwal_seq
+            >= 4
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert_eq!(
+        vfs.local_cache()
+            .replication_state()
+            .unwrap()
+            .last_shipped_bwal_seq,
+        4,
+        "exceeding wal_ship_growth_bytes must bypass 30s pack_commit_debounce immediately"
+    );
+    long_handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn incremental_wal_parser_parity_across_steady_writes_uncommitted_frames_and_wal_resets() {
+    // Part A: Synthetic LE & BE parity between incremental cursor parse and full WAL scan,
+    // including zero-copy borrowed slices, uncommitted trailing frames, and salt-mismatch fallback.
+    for big_endian in [false, true] {
+        let p1 = vec![0x11u8; 4096];
+        let p2 = vec![0x22u8; 4096];
+        let p3 = vec![0x33u8; 4096];
+        let p4_uncommitted = vec![0x44u8; 4096];
+        let p5_commit = vec![0x55u8; 4096];
+        let p6_uncommitted = vec![0x66u8; 4096];
+
+        let wal_step1 = build_synthetic_wal(
+            big_endian,
+            4096,
+            0xdead_beef,
+            0x0102_0304,
+            &[
+                (1, 0, p1.clone()),
+                (2, 2, p2.clone()),
+                (3, 3, p3.clone()),
+                (4, 0, p4_uncommitted.clone()),
+            ],
+        );
+        let parsed1 = parse_sqlite_wal(&wal_step1).unwrap().unwrap();
+        assert_eq!(parsed1.mx_committed_frame, 3);
+        assert_eq!(parsed1.uncommitted_trailing_frames, 1);
+        // Verify borrowed slice points directly inside `wal_step1` (zero heap copy).
+        let buf_start = wal_step1.as_ptr() as usize;
+        let buf_end = buf_start + wal_step1.len();
+        for f in &parsed1.committed_frames {
+            let ptr = f.page_data.as_ptr() as usize;
+            assert!(
+                ptr >= buf_start && ptr + f.page_data.len() <= buf_end,
+                "WalFrame::page_data must borrow directly from the WAL buffer"
+            );
+        }
+        let cursor1 = WalParseCursor::from_parsed(&parsed1);
+
+        // Append commit frame 5 + uncommitted frame 6.
+        let wal_step2 = build_synthetic_wal(
+            big_endian,
+            4096,
+            0xdead_beef,
+            0x0102_0304,
+            &[
+                (1, 0, p1),
+                (2, 2, p2),
+                (3, 3, p3),
+                (4, 0, p4_uncommitted),
+                (5, 5, p5_commit),
+                (6, 0, p6_uncommitted),
+            ],
+        );
+        let full2 = parse_sqlite_wal(&wal_step2).unwrap().unwrap();
+        let hdr2 = parse_sqlite_wal_header(&wal_step2).unwrap();
+        let tail2 = &wal_step2[cursor1.next_frame_offset() as usize..];
+        let inc2 = parse_sqlite_wal_from_cursor(hdr2, tail2, &cursor1)
+            .expect("matching header salts must parse incrementally");
+
+        assert_eq!(inc2.mx_committed_frame, full2.mx_committed_frame);
+        assert_eq!(inc2.last_commit_db_size, full2.last_commit_db_size);
+        assert_eq!(inc2.last_commit_checksum, full2.last_commit_checksum);
+        assert_eq!(
+            inc2.uncommitted_trailing_frames,
+            full2.uncommitted_trailing_frames
+        );
+        assert_eq!(inc2.committed_frames, full2.committed_frames[3..]);
+
+        // Salt mismatch must return `None` to trigger clean full-scan fallback.
+        let wal_rotated = build_synthetic_wal(
+            big_endian,
+            4096,
+            0x1111_2222,
+            0x3333_4444,
+            &[(1, 1, vec![0x77u8; 4096])],
+        );
+        let hdr_rot = parse_sqlite_wal_header(&wal_rotated).unwrap();
+        assert!(
+            parse_sqlite_wal_from_cursor(hdr_rot, &wal_rotated[32..], &cursor1).is_none(),
+            "header salt mismatch must signal fallback to full WAL scan"
+        );
+    }
+
+    // Part B: Real SQLite WAL multi-batch incremental shipping + WAL salt reset recovery + restore.
+    let env = setup_volume("inc-wal-e2e").await;
+    let cfg = ReplicatorConfig {
+        retry_base_backoff: Duration::ZERO,
+        online_checkpoint_wal_bytes: 64 * 1024 * 1024,
+        ..Default::default()
+    };
+    let (vfs, _lm, _packer, replicator) = open_vfs_and_services(&env, cfg);
+
+    assert_eq!(replicator.flush().await.unwrap().snapshot_uploaded, Some(1));
+
+    // Seed >= 512 KiB of WAL and ship `.bwal` seq 1 (initial full scan).
+    let wal_path = vfs.meta_store().wal_path();
+    let mut seed_idx = 0u32;
+    while fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0) < 512 * 1024 {
+        create_and_write_file(
+            &vfs,
+            ROOT_INODE,
+            &format!("seed-{seed_idx:04}.txt"),
+            &[b's'; 3072],
+        );
+        seed_idx += 1;
+    }
+    let wal_len_after_seed = fs::metadata(&wal_path).unwrap().len();
+    assert_eq!(replicator.flush().await.unwrap().bwal_uploaded, Some(1));
+    let stats_after_seed = replicator.stats();
+    assert_eq!(stats_after_seed.wal_full_parses, 1);
+    assert_eq!(stats_after_seed.wal_incremental_parses, 0);
+
+    // Ship 3 additional small batches: every batch must resume incrementally without full scans.
+    for batch in 1..=3u64 {
+        create_and_write_file(
+            &vfs,
+            ROOT_INODE,
+            &format!("inc-batch-{batch}.txt"),
+            format!("payload-{batch}").as_bytes(),
+        );
+        let sum = replicator.flush().await.unwrap();
+        assert_eq!(sum.bwal_uploaded, Some(1 + batch));
+    }
+    let stats_after_inc = replicator.stats();
+    assert_eq!(
+        stats_after_inc.wal_full_parses, stats_after_seed.wal_full_parses,
+        "steady incremental batches must execute 0 full WAL scans"
+    );
+    assert_eq!(
+        stats_after_inc.wal_incremental_parses - stats_after_seed.wal_incremental_parses,
+        3
+    );
+    assert!(
+        stats_after_inc.wal_bytes_read - stats_after_seed.wal_bytes_read < wal_len_after_seed / 2,
+        "3 incremental ticks read {} bytes vs {} byte WAL prefix",
+        stats_after_inc.wal_bytes_read - stats_after_seed.wal_bytes_read,
+        wal_len_after_seed
+    );
+
+    // Rotate WAL salts in place via external `PRAGMA wal_checkpoint(RESTART)` + write:
+    // incremental cursor must detect salt mismatch, fall back to full scan, detect divergence,
+    // and upload clean snapshot gen 2!
+    {
+        let ext_conn = open_meta_db(&env.data_dir.join("meta.db")).unwrap();
+        let (busy, log, cp): (i64, i64, i64) = ext_conn
+            .query_row("PRAGMA wal_checkpoint(RESTART)", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap();
+        assert_eq!(busy, 0);
+        assert_eq!(log, cp);
+        ext_conn
+            .execute(
+                "UPDATE inodes SET atime_ns = atime_ns + 1 WHERE inode = 1",
+                [],
+            )
+            .unwrap();
+    }
+    let stats_before_reset = replicator.stats();
+    let reset_sum = replicator.flush().await.unwrap();
+    assert!(reset_sum.wal_divergence_detected);
+    assert_eq!(reset_sum.snapshot_uploaded, Some(2));
+    assert_eq!(
+        replicator.stats().wal_full_parses,
+        stats_before_reset.wal_full_parses + 1,
+        "WAL salt reset must fall back cleanly to a full WAL scan"
+    );
+
+    // Post-reset writes resume shipping cleanly and survive full restore.
+    create_and_write_file(&vfs, ROOT_INODE, "post-reset.txt", b"after-salt-reset");
+    assert_eq!(replicator.flush().await.unwrap().bwal_uploaded, Some(1));
+    drop(vfs);
+
+    let restore_tmp = tempdir().unwrap();
+    let mut r_opts = RestoreOptions::new("inc-wal-restored", "memory://")
+        .with_recovery_key(env.recovery_key.clone());
+    r_opts.config_dir = Some(restore_tmp.path().join("cfg"));
+    r_opts.data_dir = Some(restore_tmp.path().join("data"));
+    r_opts.settle_window = Duration::ZERO;
+    let report = restore_volume(r_opts, env.remote.as_ref(), None, env.clock.as_ref())
+        .await
+        .unwrap();
+    let restored_vfs =
+        LocalVfs::open_with_keys(&report.data_dir, env.keys.clone(), env.clock.clone()).unwrap();
+    for batch in 1..=3u64 {
+        assert!(
+            restored_vfs
+                .lookup(ROOT_INODE, format!("inc-batch-{batch}.txt").as_bytes())
+                .is_ok()
+        );
+    }
+    assert!(restored_vfs.lookup(ROOT_INODE, b"post-reset.txt").is_ok());
 }

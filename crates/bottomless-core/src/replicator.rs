@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -20,7 +20,7 @@ use crate::lease::{LeaseError, LeaseManager, list_verified_leases};
 use crate::local_cache::{LocalCache, LocalReplicationState};
 use crate::local_vfs::LocalVfs;
 use crate::manifest::epoch_prefix;
-use crate::remote::{RemoteError, RemoteLane, RemoteStore, with_remote_lane};
+use crate::remote::{BackendProfile, RemoteError, RemoteLane, RemoteStore, with_remote_lane};
 use crate::vfs::VfsError;
 
 /// SQLite WAL header magic for little-endian frame checksums (`0x377f0682`).
@@ -231,27 +231,83 @@ pub struct WalHeader {
     pub checksum_s1: u32,
 }
 
-/// A single validated SQLite WAL frame (1-based `frame_no`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WalFrame {
+/// A single validated SQLite WAL frame (1-based `frame_no`) borrowing its page slice directly
+/// from the WAL buffer without per-frame heap allocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WalFrame<'a> {
     pub frame_no: u32,
     pub pgno: u32,
     pub db_size_after_commit: u32,
-    pub page_data: Vec<u8>,
+    pub page_data: &'a [u8],
 }
 
-/// Result of parsing and verifying a SQLite WAL file up to its last complete commit frame.
+/// Result of parsing and verifying a SQLite WAL file (or incremental tail) up to its last
+/// complete commit frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ParsedWal {
+pub struct ParsedWal<'a> {
     pub header: WalHeader,
-    /// Validated frames `1..=mx_committed_frame` (any uncommitted trailing frames are excluded).
-    pub committed_frames: Vec<WalFrame>,
+    /// Validated committed frames parsed in this pass (frames `1..=mx_committed_frame` for a
+    /// full scan, or `(cursor.frame_no + 1)..=mx_committed_frame` for an incremental scan).
+    pub committed_frames: Vec<WalFrame<'a>>,
     /// 1-based index of the last complete commit frame (`0` if no committed frames exist).
     pub mx_committed_frame: u32,
     /// `db_size_after_commit` (in pages) from frame `mx_committed_frame` (`0` if none).
     pub last_commit_db_size: u32,
+    /// Cumulative SQLite WAL checksum `(s0, s1)` at `mx_committed_frame` (or `(header.checksum_s0,
+    /// header.checksum_s1)` when `mx_committed_frame == 0`).
+    pub last_commit_checksum: (u32, u32),
     /// Number of valid uncommitted trailing frames ignored after `mx_committed_frame`.
     pub uncommitted_trailing_frames: u32,
+}
+
+/// Cached SQLite WAL incremental parse cursor anchored at the last verified committed frame.
+///
+/// Subsequent ticks verify the 32-byte WAL header salts and seek directly to
+/// [`Self::next_frame_offset`] instead of re-reading and re-checksumming frames `1..=frame_no`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WalParseCursor {
+    pub frame_no: u32,
+    pub s0: u32,
+    pub s1: u32,
+    pub salt1: u32,
+    pub salt2: u32,
+    pub checkpoint_seq: u32,
+    pub page_size: u32,
+    pub big_endian_checksums: bool,
+    pub last_commit_db_size: u32,
+}
+
+impl WalParseCursor {
+    /// Capture an incremental cursor from the terminal committed frame of a [`ParsedWal`].
+    pub fn from_parsed(parsed: &ParsedWal<'_>) -> Self {
+        Self {
+            frame_no: parsed.mx_committed_frame,
+            s0: parsed.last_commit_checksum.0,
+            s1: parsed.last_commit_checksum.1,
+            salt1: parsed.header.salt1,
+            salt2: parsed.header.salt2,
+            checkpoint_seq: parsed.header.checkpoint_seq,
+            page_size: parsed.header.page_size,
+            big_endian_checksums: parsed.header.big_endian_checksums,
+            last_commit_db_size: parsed.last_commit_db_size,
+        }
+    }
+
+    /// Return `true` iff `header` belongs to the exact same WAL generation (salts, checkpoint
+    /// sequence, page size, and checksum endianness).
+    pub fn matches_header(&self, header: &WalHeader) -> bool {
+        self.salt1 == header.salt1
+            && self.salt2 == header.salt2
+            && self.checkpoint_seq == header.checkpoint_seq
+            && self.page_size == header.page_size
+            && self.big_endian_checksums == header.big_endian_checksums
+    }
+
+    /// Byte offset in `meta.db-wal` where frame `self.frame_no + 1` starts.
+    pub fn next_frame_offset(&self) -> u64 {
+        let frame_stride = WAL_FRAME_HEADER_SIZE as u64 + self.page_size as u64;
+        WAL_HEADER_SIZE as u64 + (self.frame_no as u64).saturating_mul(frame_stride)
+    }
 }
 
 /// SQLite WAL cumulative checksum step over an 8-byte-aligned slice.
@@ -277,7 +333,7 @@ pub fn wal_checksum_step(data: &[u8], init: (u32, u32), big_endian: bool) -> (u3
 }
 
 /// Parse and checksum-verify a 32-byte SQLite WAL header.
-fn parse_wal_header(bytes: &[u8]) -> Result<WalHeader, ReplicatorError> {
+pub fn parse_sqlite_wal_header(bytes: &[u8]) -> Result<WalHeader, ReplicatorError> {
     if bytes.len() < WAL_HEADER_SIZE {
         return Err(ReplicatorError::InvalidWal(format!(
             "truncated WAL header: {} bytes",
@@ -334,34 +390,32 @@ fn parse_wal_header(bytes: &[u8]) -> Result<WalHeader, ReplicatorError> {
     })
 }
 
-/// Parse and verify a SQLite WAL file (supporting both LE `0x377f0682` and BE `0x377f0683`
-/// checksums), returning only frames up to the last complete commit frame (`db_size_after_commit > 0`).
-///
-/// Returns `Ok(None)` if `bytes` is empty (0 bytes, e.g. immediately after `wal_checkpoint(TRUNCATE)`).
-pub fn parse_sqlite_wal(bytes: &[u8]) -> Result<Option<ParsedWal>, ReplicatorError> {
-    if bytes.is_empty() {
-        return Ok(None);
-    }
-
-    let header = parse_wal_header(bytes)?;
+fn parse_wal_frames_slice<'a>(
+    header: WalHeader,
+    frames_bytes: &'a [u8],
+    start_frame_no: u32,
+    init_cksum: (u32, u32),
+    init_commit_db_size: u32,
+) -> (ParsedWal<'a>, bool) {
     let big_endian_checksums = header.big_endian_checksums;
     let page_size = header.page_size;
     let salt1 = header.salt1;
     let salt2 = header.salt2;
-    let header_s0 = header.checksum_s0;
-    let header_s1 = header.checksum_s1;
 
     let frame_stride = WAL_FRAME_HEADER_SIZE + page_size as usize;
-    let mut offset = WAL_HEADER_SIZE;
-    let mut prev_cksum = (header_s0, header_s1);
-    let mut all_valid_frames: Vec<WalFrame> = Vec::new();
+    let mut offset = 0usize;
+    let mut prev_cksum = init_cksum;
+    let mut all_valid_frames: Vec<WalFrame<'a>> = Vec::new();
     let mut last_commit_frame_count: usize = 0;
-    let mut last_commit_db_size: u32 = 0;
-    let mut frame_no: u32 = 0;
+    let mut last_commit_frame_no: u32 = start_frame_no;
+    let mut last_commit_db_size: u32 = init_commit_db_size;
+    let mut last_commit_checksum: (u32, u32) = init_cksum;
+    let mut frame_no: u32 = start_frame_no;
+    let mut first_frame_cksum_mismatch = false;
 
-    while offset + frame_stride <= bytes.len() {
-        let frame_hdr = &bytes[offset..offset + WAL_FRAME_HEADER_SIZE];
-        let page_slice = &bytes[offset + WAL_FRAME_HEADER_SIZE..offset + frame_stride];
+    while offset + frame_stride <= frames_bytes.len() {
+        let frame_hdr = &frames_bytes[offset..offset + WAL_FRAME_HEADER_SIZE];
+        let page_slice = &frames_bytes[offset + WAL_FRAME_HEADER_SIZE..offset + frame_stride];
 
         let pgno = u32::from_be_bytes([frame_hdr[0], frame_hdr[1], frame_hdr[2], frame_hdr[3]]);
         let db_size_after_commit =
@@ -382,21 +436,26 @@ pub fn parse_sqlite_wal(bytes: &[u8]) -> Result<Option<ParsedWal>, ReplicatorErr
         let step1 = wal_checksum_step(&frame_hdr[0..8], prev_cksum, big_endian_checksums);
         let step2 = wal_checksum_step(page_slice, step1, big_endian_checksums);
         if step2 != (f_s0, f_s1) {
+            if offset == 0 {
+                first_frame_cksum_mismatch = true;
+            }
             break;
         }
 
-        frame_no += 1;
+        frame_no = frame_no.saturating_add(1);
         prev_cksum = step2;
         all_valid_frames.push(WalFrame {
             frame_no,
             pgno,
             db_size_after_commit,
-            page_data: page_slice.to_vec(),
+            page_data: page_slice,
         });
 
         if db_size_after_commit > 0 {
             last_commit_frame_count = all_valid_frames.len();
+            last_commit_frame_no = frame_no;
             last_commit_db_size = db_size_after_commit;
+            last_commit_checksum = prev_cksum;
         }
 
         offset += frame_stride;
@@ -407,13 +466,65 @@ pub fn parse_sqlite_wal(bytes: &[u8]) -> Result<Option<ParsedWal>, ReplicatorErr
         .saturating_sub(last_commit_frame_count)) as u32;
     all_valid_frames.truncate(last_commit_frame_count);
 
-    Ok(Some(ParsedWal {
+    (
+        ParsedWal {
+            header,
+            committed_frames: all_valid_frames,
+            mx_committed_frame: last_commit_frame_no,
+            last_commit_db_size,
+            last_commit_checksum,
+            uncommitted_trailing_frames,
+        },
+        first_frame_cksum_mismatch,
+    )
+}
+
+/// Parse and verify a SQLite WAL file (supporting both LE `0x377f0682` and BE `0x377f0683`
+/// checksums), borrowing frame page slices directly from `bytes` and returning only frames up to
+/// the last complete commit frame (`db_size_after_commit > 0`).
+///
+/// Returns `Ok(None)` if `bytes` is empty (0 bytes, e.g. immediately after `wal_checkpoint(TRUNCATE)`).
+pub fn parse_sqlite_wal(bytes: &[u8]) -> Result<Option<ParsedWal<'_>>, ReplicatorError> {
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+
+    let header = parse_sqlite_wal_header(bytes)?;
+    let (parsed, _) = parse_wal_frames_slice(
         header,
-        committed_frames: all_valid_frames,
-        mx_committed_frame: last_commit_frame_count as u32,
-        last_commit_db_size,
-        uncommitted_trailing_frames,
-    }))
+        &bytes[WAL_HEADER_SIZE..],
+        0,
+        (header.checksum_s0, header.checksum_s1),
+        0,
+    );
+    Ok(Some(parsed))
+}
+
+/// Parse and verify incremental SQLite WAL frames from `tail_bytes` starting immediately at
+/// `cursor.next_frame_offset()` after validating the 32-byte `header` against `cursor`.
+///
+/// Returns `None` if `header` does not match `cursor` (salt, checkpoint sequence, page size, or
+/// endianness changed) or if the first frame in `tail_bytes` has matching salts yet fails
+/// checksum verification, signaling the caller to fall back cleanly to a full [`parse_sqlite_wal`] scan.
+pub fn parse_sqlite_wal_from_cursor<'a>(
+    header: WalHeader,
+    tail_bytes: &'a [u8],
+    cursor: &WalParseCursor,
+) -> Option<ParsedWal<'a>> {
+    if !cursor.matches_header(&header) {
+        return None;
+    }
+    let (parsed, first_frame_cksum_mismatch) = parse_wal_frames_slice(
+        header,
+        tail_bytes,
+        cursor.frame_no,
+        (cursor.s0, cursor.s1),
+        cursor.last_commit_db_size,
+    );
+    if first_frame_cksum_mismatch {
+        return None;
+    }
+    Some(parsed)
 }
 
 /// Startup WAL divergence check called BEFORE `MetaStore::open` / mount crash recovery writes
@@ -487,7 +598,7 @@ pub fn encode_bwal(
     snap_gen: u64,
     bwal_seq: u64,
     header: &WalHeader,
-    frames: &[WalFrame],
+    frames: &[WalFrame<'_>],
     db_size_after_commit: u32,
 ) -> Result<(Vec<u8>, usize), ReplicatorError> {
     if frames.is_empty() {
@@ -510,7 +621,7 @@ pub fn encode_bwal(
                 frame.page_data.len()
             )));
         }
-        dedup.insert(frame.pgno, frame.page_data.as_slice());
+        dedup.insert(frame.pgno, frame.page_data);
     }
 
     let dedup_count = dedup.len();
@@ -899,8 +1010,15 @@ fn decompress_zstd_bounded(compressed: &[u8], max_bytes: usize) -> Result<Vec<u8
 /// Configuration for [`Replicator`] cadence, checkpoint thresholds, and retention.
 #[derive(Debug, Clone)]
 pub struct ReplicatorConfig {
-    pub wal_ship_interval_ns: i64,
+    /// Optional explicit override for incremental `.bwal` shipping interval.
+    /// When `None`, adapts automatically to `remote.profile().wal_ship_interval_ns`
+    /// (`5s` local/S3, `10s` B2, `20s` Google Drive).
+    pub wal_ship_interval_ns: Option<i64>,
     pub wal_ship_growth_bytes: u64,
+    /// Optional explicit override for trailing debounce coalescing `Pack`-commit notifications.
+    /// When `None`, adapts automatically to `remote.profile().pack_commit_debounce_ms`
+    /// (`500ms` local, `1s` S3/B2, `2s` Google Drive).
+    pub pack_commit_debounce: Option<Duration>,
     pub online_checkpoint_wal_bytes: u64,
     pub online_checkpoint_interval_ns: i64,
     pub offline_checkpoint_wal_bytes: u64,
@@ -913,8 +1031,9 @@ pub struct ReplicatorConfig {
 impl Default for ReplicatorConfig {
     fn default() -> Self {
         Self {
-            wal_ship_interval_ns: DEFAULT_WAL_SHIP_INTERVAL_NS,
+            wal_ship_interval_ns: None,
             wal_ship_growth_bytes: DEFAULT_WAL_SHIP_GROWTH_BYTES,
+            pack_commit_debounce: None,
             online_checkpoint_wal_bytes: DEFAULT_ONLINE_CHECKPOINT_WAL_BYTES,
             online_checkpoint_interval_ns: DEFAULT_ONLINE_CHECKPOINT_INTERVAL_NS,
             offline_checkpoint_wal_bytes: DEFAULT_OFFLINE_CHECKPOINT_WAL_BYTES,
@@ -922,6 +1041,17 @@ impl Default for ReplicatorConfig {
             max_upload_retries: DEFAULT_REPLICATOR_MAX_RETRIES,
             retry_base_backoff: DEFAULT_REPLICATOR_RETRY_BACKOFF,
             poll_interval: DEFAULT_REPLICATOR_POLL_INTERVAL,
+        }
+    }
+}
+
+impl ReplicatorConfig {
+    /// Construct a concrete configuration pinned to a specific [`BackendProfile`].
+    pub fn for_profile(profile: BackendProfile) -> Self {
+        Self {
+            wal_ship_interval_ns: Some(profile.wal_ship_interval_ns),
+            pack_commit_debounce: Some(Duration::from_millis(profile.pack_commit_debounce_ms)),
+            ..Self::default()
         }
     }
 }
@@ -957,14 +1087,19 @@ impl ReplicatorHandle {
 pub struct ReplicatorStats {
     /// Number of incremental-path `fdatasync(meta.db-wal)` calls executed.
     pub wal_fsyncs: u64,
-    /// Number of full-WAL reads and `parse_sqlite_wal()` passes executed.
+    /// Number of full-WAL reads and `parse_sqlite_wal()` scans from frame 1 executed.
     pub wal_full_parses: u64,
-    /// Total WAL bytes read (full WAL reads plus 32-byte idle header checks).
+    /// Number of incremental WAL tail parses resumed from the cached checksum cursor.
+    pub wal_incremental_parses: u64,
+    /// Total WAL bytes read (full scans, incremental header+tail reads, and 32-byte idle header checks).
     pub wal_bytes_read: u64,
-    /// Number of cheap 32-byte WAL-header salt checks executed on the 5 s idle cadence.
+    /// Number of cheap 32-byte WAL-header salt checks executed on the idle cadence.
     pub wal_idle_header_checks: u64,
-    /// Number of periodic ticks that skipped full WAL fsync/read/parse while idle.
+    /// Number of periodic ticks that skipped WAL fsync/read/parse while idle.
     pub wal_idle_skips: u64,
+    /// Number of 6-hour online `.bsnap` ticks skipped because the Volume was idle with no
+    /// `DrainingGrace` Pack awaiting snapshot rotation.
+    pub snapshot_idle_skips: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1035,7 +1170,7 @@ fn verify_idle_wal_header(
         return (false, bytes_read);
     }
 
-    let Ok(header) = parse_wal_header(&buf) else {
+    let Ok(header) = parse_sqlite_wal_header(&buf) else {
         return (false, bytes_read);
     };
 
@@ -1057,10 +1192,313 @@ fn verify_idle_wal_header(
 struct ReplicatorRuntimeState {
     last_ship_ns: Option<i64>,
     last_snapshot_ns: Option<i64>,
+    last_snapshot_commit_batches: u64,
     last_shipped_wal_size: u64,
     idle_baseline: Option<IdleWalBaseline>,
     last_idle_header_check_ns: Option<i64>,
+    wal_cursor: Option<WalParseCursor>,
     stats: ReplicatorStats,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ParsedWalFrameRef {
+    frame_no: u32,
+    pgno: u32,
+    db_size_after_commit: u32,
+    page_offset: usize,
+}
+
+/// Owned representation of newly committed WAL frames (strictly `> state.last_shipped_frame`)
+/// backed by a single contiguous byte buffer so already-shipped frames are never cloned.
+struct ParsedWalOwned {
+    header: WalHeader,
+    mx_committed_frame: u32,
+    last_commit_db_size: u32,
+    last_commit_checksum: (u32, u32),
+    /// Contiguous bytes backing `new_frames` (empty when no new frames need shipping).
+    new_frames_buf: Arc<Vec<u8>>,
+    /// Frame metadata for committed frames strictly after `state.last_shipped_frame`.
+    new_frames: Vec<ParsedWalFrameRef>,
+}
+
+impl ParsedWalOwned {
+    fn to_cursor(&self) -> WalParseCursor {
+        WalParseCursor {
+            frame_no: self.mx_committed_frame,
+            s0: self.last_commit_checksum.0,
+            s1: self.last_commit_checksum.1,
+            salt1: self.header.salt1,
+            salt2: self.header.salt2,
+            checkpoint_seq: self.header.checkpoint_seq,
+            page_size: self.header.page_size,
+            big_endian_checksums: self.header.big_endian_checksums,
+            last_commit_db_size: self.last_commit_db_size,
+        }
+    }
+}
+
+struct WalReadParseOutput {
+    synced_len: u64,
+    bytes_read: u64,
+    did_full_parse: bool,
+    did_incremental_parse: bool,
+    parse_res: Result<Option<ParsedWalOwned>, ReplicatorError>,
+}
+
+fn read_exact_or_eof(file: &mut File, buf: &mut [u8]) -> Result<usize, io::Error> {
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        match file.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(filled)
+}
+
+fn build_owned_from_incremental(
+    header: WalHeader,
+    tail_buf: Vec<u8>,
+    cursor: &WalParseCursor,
+) -> Option<ParsedWalOwned> {
+    let parsed = parse_sqlite_wal_from_cursor(header, &tail_buf, cursor)?;
+    let mx_committed_frame = parsed.mx_committed_frame;
+    let last_commit_db_size = parsed.last_commit_db_size;
+    let last_commit_checksum = parsed.last_commit_checksum;
+    let page_size = header.page_size as usize;
+    let frame_stride = WAL_FRAME_HEADER_SIZE + page_size;
+
+    if parsed.committed_frames.is_empty() {
+        return Some(ParsedWalOwned {
+            header,
+            mx_committed_frame,
+            last_commit_db_size,
+            last_commit_checksum,
+            new_frames_buf: Arc::new(Vec::new()),
+            new_frames: Vec::new(),
+        });
+    }
+
+    let mut new_frames = Vec::with_capacity(parsed.committed_frames.len());
+    for (idx, frame) in parsed.committed_frames.iter().enumerate() {
+        let page_offset = idx * frame_stride + WAL_FRAME_HEADER_SIZE;
+        debug_assert_eq!(
+            &tail_buf[page_offset..page_offset + page_size],
+            frame.page_data
+        );
+        new_frames.push(ParsedWalFrameRef {
+            frame_no: frame.frame_no,
+            pgno: frame.pgno,
+            db_size_after_commit: frame.db_size_after_commit,
+            page_offset,
+        });
+    }
+
+    Some(ParsedWalOwned {
+        header,
+        mx_committed_frame,
+        last_commit_db_size,
+        last_commit_checksum,
+        new_frames_buf: Arc::new(tail_buf),
+        new_frames,
+    })
+}
+
+fn build_owned_from_full(
+    wal_bytes: Vec<u8>,
+    state: &LocalReplicationState,
+) -> Result<Option<ParsedWalOwned>, ReplicatorError> {
+    let Some(parsed) = parse_sqlite_wal(&wal_bytes)? else {
+        return Ok(None);
+    };
+    let header = parsed.header;
+    let mx_committed_frame = parsed.mx_committed_frame;
+    let last_commit_db_size = parsed.last_commit_db_size;
+    let last_commit_checksum = parsed.last_commit_checksum;
+    let page_size = header.page_size as usize;
+    let frame_stride = WAL_FRAME_HEADER_SIZE + page_size;
+
+    let salt_diverged = state.last_shipped_frame > 0
+        && (header.salt1 != state.last_shipped_wal_salt1
+            || header.salt2 != state.last_shipped_wal_salt2);
+
+    if salt_diverged || mx_committed_frame <= state.last_shipped_frame {
+        return Ok(Some(ParsedWalOwned {
+            header,
+            mx_committed_frame,
+            last_commit_db_size,
+            last_commit_checksum,
+            new_frames_buf: Arc::new(Vec::new()),
+            new_frames: Vec::new(),
+        }));
+    }
+
+    let start_idx = state.last_shipped_frame as usize;
+    let total_committed = parsed.committed_frames.len();
+    let new_slice = &parsed.committed_frames[start_idx..total_committed];
+
+    if start_idx == 0 {
+        let mut new_frames = Vec::with_capacity(new_slice.len());
+        for (idx, frame) in new_slice.iter().enumerate() {
+            let page_offset = WAL_HEADER_SIZE + idx * frame_stride + WAL_FRAME_HEADER_SIZE;
+            debug_assert_eq!(
+                &wal_bytes[page_offset..page_offset + page_size],
+                frame.page_data
+            );
+            new_frames.push(ParsedWalFrameRef {
+                frame_no: frame.frame_no,
+                pgno: frame.pgno,
+                db_size_after_commit: frame.db_size_after_commit,
+                page_offset,
+            });
+        }
+        Ok(Some(ParsedWalOwned {
+            header,
+            mx_committed_frame,
+            last_commit_db_size,
+            last_commit_checksum,
+            new_frames_buf: Arc::new(wal_bytes),
+            new_frames,
+        }))
+    } else {
+        // Copy only the contiguous tail covering newly shipped frames `> last_shipped_frame`
+        // so already-shipped WAL bytes are dropped immediately.
+        let tail_start = WAL_HEADER_SIZE + start_idx * frame_stride;
+        let tail_end = WAL_HEADER_SIZE + total_committed * frame_stride;
+        let mut new_frames = Vec::with_capacity(new_slice.len());
+        for (rel_idx, frame) in new_slice.iter().enumerate() {
+            let page_offset = rel_idx * frame_stride + WAL_FRAME_HEADER_SIZE;
+            new_frames.push(ParsedWalFrameRef {
+                frame_no: frame.frame_no,
+                pgno: frame.pgno,
+                db_size_after_commit: frame.db_size_after_commit,
+                page_offset,
+            });
+        }
+        let tail_buf = wal_bytes[tail_start..tail_end].to_vec();
+        Ok(Some(ParsedWalOwned {
+            header,
+            mx_committed_frame,
+            last_commit_db_size,
+            last_commit_checksum,
+            new_frames_buf: Arc::new(tail_buf),
+            new_frames,
+        }))
+    }
+}
+
+/// Fsync `meta.db-wal` and parse committed WAL frames, resuming incrementally from `cached_cursor`
+/// when header salts match and falling back cleanly to a full WAL scan on any mismatch or truncation.
+fn read_and_parse_wal_blocking(
+    vfs: &LocalVfs,
+    state: &LocalReplicationState,
+    cached_cursor: Option<WalParseCursor>,
+) -> Result<WalReadParseOutput, ReplicatorError> {
+    let synced_len = vfs.meta_store().fsync_wal()?;
+    if synced_len == 0 {
+        return Ok(WalReadParseOutput {
+            synced_len: 0,
+            bytes_read: 0,
+            did_full_parse: false,
+            did_incremental_parse: false,
+            parse_res: Ok(None),
+        });
+    }
+
+    let wal_path = vfs.meta_store().wal_path();
+    let mut file = match File::open(&wal_path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Ok(WalReadParseOutput {
+                synced_len: 0,
+                bytes_read: 0,
+                did_full_parse: false,
+                did_incremental_parse: false,
+                parse_res: Ok(None),
+            });
+        }
+        Err(e) => return Err(ReplicatorError::Io(e)),
+    };
+
+    let mut prior_bytes_read = 0u64;
+    let usable_cursor = cached_cursor.filter(|c| {
+        c.frame_no == state.last_shipped_frame
+            && (state.last_shipped_frame == 0
+                || (c.salt1 == state.last_shipped_wal_salt1
+                    && c.salt2 == state.last_shipped_wal_salt2))
+    });
+
+    if let Some(cursor) = usable_cursor
+        && synced_len >= WAL_HEADER_SIZE as u64
+    {
+        let mut hdr_buf = [0u8; WAL_HEADER_SIZE];
+        let hdr_read = read_exact_or_eof(&mut file, &mut hdr_buf)?;
+        prior_bytes_read = prior_bytes_read.saturating_add(hdr_read as u64);
+
+        if hdr_read == WAL_HEADER_SIZE
+            && let Ok(header) = parse_sqlite_wal_header(&hdr_buf)
+            && cursor.matches_header(&header)
+        {
+            let resume_offset = cursor.next_frame_offset();
+            if synced_len >= resume_offset {
+                let tail_expected = synced_len - resume_offset;
+                if tail_expected == 0 {
+                    let owned = ParsedWalOwned {
+                        header,
+                        mx_committed_frame: cursor.frame_no,
+                        last_commit_db_size: cursor.last_commit_db_size,
+                        last_commit_checksum: (cursor.s0, cursor.s1),
+                        new_frames_buf: Arc::new(Vec::new()),
+                        new_frames: Vec::new(),
+                    };
+                    return Ok(WalReadParseOutput {
+                        synced_len,
+                        bytes_read: prior_bytes_read,
+                        did_full_parse: false,
+                        did_incremental_parse: true,
+                        parse_res: Ok(Some(owned)),
+                    });
+                }
+
+                file.seek(SeekFrom::Start(resume_offset))?;
+                let mut tail_buf = Vec::with_capacity(tail_expected.min(64 * 1024 * 1024) as usize);
+                (&file).take(tail_expected).read_to_end(&mut tail_buf)?;
+                prior_bytes_read = prior_bytes_read.saturating_add(tail_buf.len() as u64);
+
+                if tail_buf.len() as u64 == tail_expected
+                    && let Some(owned) = build_owned_from_incremental(header, tail_buf, &cursor)
+                {
+                    return Ok(WalReadParseOutput {
+                        synced_len,
+                        bytes_read: prior_bytes_read,
+                        did_full_parse: false,
+                        did_incremental_parse: true,
+                        parse_res: Ok(Some(owned)),
+                    });
+                }
+            }
+        }
+
+        // Salt/header/truncation/checksum mismatch: rewind cleanly for a full WAL scan.
+        file.seek(SeekFrom::Start(0))?;
+    }
+
+    let mut wal_bytes = Vec::with_capacity(synced_len.min(64 * 1024 * 1024) as usize);
+    (&file).take(synced_len).read_to_end(&mut wal_bytes)?;
+    let read_len = wal_bytes.len() as u64;
+    let total_bytes_read = prior_bytes_read.saturating_add(read_len);
+
+    let parse_res = build_owned_from_full(wal_bytes, state);
+
+    Ok(WalReadParseOutput {
+        synced_len: read_len,
+        bytes_read: total_bytes_read,
+        did_full_parse: true,
+        did_incremental_parse: false,
+        parse_res,
+    })
 }
 
 /// Encrypted SQLite WAL shipper and crash-safe `.bsnap` snapshot replicator.
@@ -1200,6 +1638,7 @@ impl Replicator {
     ) -> Self {
         lease_manager.attach_local_cache(vfs.local_cache());
         let init_now_ns = vfs.clock().now_ns();
+        let init_commits = vfs.meta_store().commit_batches();
         Self {
             vfs,
             remote,
@@ -1209,22 +1648,40 @@ impl Replicator {
             runtime: Mutex::new(ReplicatorRuntimeState {
                 last_ship_ns: None,
                 last_snapshot_ns: Some(init_now_ns),
+                last_snapshot_commit_batches: init_commits,
                 last_shipped_wal_size: 0,
                 idle_baseline: None,
                 last_idle_header_check_ns: None,
+                wal_cursor: None,
                 stats: ReplicatorStats::default(),
             }),
             pack_commit_notify: Arc::new(Notify::new()),
         }
     }
 
-    /// Return the notifier handle that wakes the background replicator immediately after a Pack commit.
+    /// Return the notifier handle that wakes the background replicator after a Pack commit.
     pub fn pack_commit_notifier(&self) -> Arc<Notify> {
         Arc::clone(&self.pack_commit_notify)
     }
 
     pub fn config(&self) -> &ReplicatorConfig {
         &self.config
+    }
+
+    /// Effective incremental `.bwal` shipping interval (honoring explicit config override or the
+    /// active `RemoteStore`'s [`BackendProfile`]).
+    pub fn effective_wal_ship_interval_ns(&self) -> i64 {
+        self.config
+            .wal_ship_interval_ns
+            .unwrap_or_else(|| self.remote.profile().wal_ship_interval_ns)
+    }
+
+    /// Effective trailing debounce window applied to `pack_commit_notify` bursts (honoring
+    /// explicit config override or the active `RemoteStore`'s [`BackendProfile`]).
+    pub fn effective_pack_commit_debounce(&self) -> Duration {
+        self.config
+            .pack_commit_debounce
+            .unwrap_or_else(|| Duration::from_millis(self.remote.profile().pack_commit_debounce_ms))
     }
 
     /// Snapshot cumulative WAL fsync, parse, byte-read, and idle-skip counters.
@@ -1272,14 +1729,28 @@ impl Replicator {
 
     /// Spawn a background Tokio task periodically invoking [`Self::tick`] until shutdown,
     /// halting permanently if fenced and applying exponential backoff (`500ms..30s`) on errors.
+    ///
+    /// Rapid bursts on [`Self::pack_commit_notifier`] are coalesced using a bounded trailing
+    /// debounce ([`Self::effective_pack_commit_debounce`]), bypassing debounce immediately when
+    /// WAL growth reaches `wal_ship_growth_bytes` (`2 MiB`) or `online_checkpoint_wal_bytes`.
     pub fn spawn_background(self: Arc<Self>) -> ReplicatorHandle {
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let poll_interval = self.config.poll_interval;
         let join_handle = tokio::spawn(async move {
             let mut next_delay = poll_interval;
             let mut consecutive_errors: u32 = 0;
+            let mut pack_debounce_deadline: Option<tokio::time::Instant> = None;
+            let mut pack_debounce_first_at: Option<tokio::time::Instant> = None;
 
             loop {
+                let debounce_sleep = async {
+                    if let Some(deadline) = pack_debounce_deadline {
+                        tokio::time::sleep_until(deadline).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                };
+
                 tokio::select! {
                     _ = shutdown_rx.changed() => {
                         if *shutdown_rx.borrow() {
@@ -1287,6 +1758,45 @@ impl Replicator {
                         }
                     }
                     _ = self.pack_commit_notify.notified() => {
+                        let debounce = self.effective_pack_commit_debounce();
+                        let max_debounce = debounce.saturating_mul(4);
+                        let now = tokio::time::Instant::now();
+                        let cap_reached = pack_debounce_first_at
+                            .is_some_and(|first| now.saturating_duration_since(first) >= max_debounce);
+                        let immediate = debounce.is_zero()
+                            || cap_reached
+                            || self.should_bypass_pack_debounce().await;
+
+                        if immediate {
+                            pack_debounce_deadline = None;
+                            pack_debounce_first_at = None;
+                            match self.on_pack_commit().await {
+                                Ok(_) => {
+                                    consecutive_errors = 0;
+                                    next_delay = poll_interval;
+                                }
+                                Err(ReplicatorError::LeaseFenced) => {
+                                    break;
+                                }
+                                Err(_) => {
+                                    self.lease_manager.invalidate_verify_cache();
+                                    let shift = consecutive_errors.min(10);
+                                    let backoff = BG_ERROR_BACKOFF_MIN
+                                        .saturating_mul(1u32 << shift)
+                                        .min(BG_ERROR_BACKOFF_MAX);
+                                    consecutive_errors = consecutive_errors.saturating_add(1);
+                                    next_delay = backoff;
+                                }
+                            }
+                        } else {
+                            let first = *pack_debounce_first_at.get_or_insert(now);
+                            let max_deadline = first + max_debounce;
+                            pack_debounce_deadline = Some((now + debounce).min(max_deadline));
+                        }
+                    }
+                    _ = debounce_sleep, if pack_debounce_deadline.is_some() => {
+                        pack_debounce_deadline = None;
+                        pack_debounce_first_at = None;
                         match self.on_pack_commit().await {
                             Ok(_) => {
                                 consecutive_errors = 0;
@@ -1306,7 +1816,7 @@ impl Replicator {
                             }
                         }
                     }
-                    _ = tokio::time::sleep(next_delay) => {
+                    _ = tokio::time::sleep(next_delay), if pack_debounce_deadline.is_none() => {
                         match self.tick().await {
                             Ok(_) => {
                                 consecutive_errors = 0;
@@ -1335,6 +1845,110 @@ impl Replicator {
         }
     }
 
+    async fn should_bypass_pack_debounce(&self) -> bool {
+        let Ok(wal_size) = self.current_wal_size().await else {
+            return false;
+        };
+        let last_shipped_wal_size = self.runtime.lock().last_shipped_wal_size;
+        wal_size >= self.config.online_checkpoint_wal_bytes
+            || wal_size.saturating_sub(last_shipped_wal_size) >= self.config.wal_ship_growth_bytes
+    }
+
+    /// Return `true` iff any `DrainingGrace` (`packs.state = 2`) Pack in `meta.db` still requires
+    /// snapshot rotation to unblock Pack GC Step 6 (`gc.rs` retained-snapshot barrier).
+    ///
+    /// Queries local `meta.db` first so truly idle Volumes with no `DrainingGrace` Packs incur
+    /// zero remote network calls.
+    async fn draining_pack_needs_snapshot_rotation(&self) -> Result<bool, ReplicatorError> {
+        let vfs = self.vfs.clone();
+        let Some(max_cutover_ns) =
+            spawn_blocking_rep(move || Ok(vfs.meta_store().max_draining_cutover_commit_ns()?))
+                .await?
+        else {
+            return Ok(false);
+        };
+
+        let epoch = self.lease_manager.local_epoch();
+        let holder_id = self.lease_manager.local_holder_id();
+        let snap_prefix = snapshots_prefix(epoch, holder_id);
+        let paths =
+            match with_remote_lane(RemoteLane::Background, self.remote.list(&snap_prefix)).await {
+                Ok(p) => p,
+                Err(RemoteError::NotFound(_)) => return Ok(true),
+                Err(e) => return Err(ReplicatorError::Remote(e)),
+            };
+
+        let mut manifest_gens: BTreeSet<u64> = BTreeSet::new();
+        let mut data_gens: BTreeSet<u64> = BTreeSet::new();
+        for p in &paths {
+            if let Some(g) = parse_snapshot_manifest_gen(epoch, holder_id, p) {
+                manifest_gens.insert(g);
+            } else if let Some(g) = parse_snapshot_data_gen(epoch, holder_id, p) {
+                data_gens.insert(g);
+            }
+        }
+
+        let complete_gens: Vec<u64> = manifest_gens.intersection(&data_gens).copied().collect();
+        if complete_gens.is_empty() {
+            return Ok(true);
+        }
+
+        let mut oldest_retained_snap_ts = i64::MAX;
+        for snap_gen in &complete_gens {
+            let manifest_path = snapshot_manifest_path(epoch, holder_id, *snap_gen);
+            let raw =
+                match with_remote_lane(RemoteLane::Background, self.remote.get(&manifest_path))
+                    .await
+                {
+                    Ok(b) => b,
+                    Err(RemoteError::NotFound(_)) => return Ok(true),
+                    Err(e) => return Err(ReplicatorError::Remote(e)),
+                };
+            let manifest = SnapshotManifest::decrypt(&manifest_path, &raw, self.vfs.keys())?;
+            oldest_retained_snap_ts = oldest_retained_snap_ts.min(manifest.created_at_ns);
+        }
+
+        // Exact complement of `gc.rs` Step 6: every retained snapshot in the current epoch/holder
+        // must strictly post-date `cutover_commit_ns` (`oldest_retained_snap_ts > max_cutover_ns`).
+        if max_cutover_ns >= oldest_retained_snap_ts {
+            return Ok(true);
+        }
+
+        // Also ensure superseded older-epoch snapshots are rotated out if any remain.
+        let volume_id = self.vfs.meta_store().volume_id();
+        let older_leases = list_verified_leases(self.remote.as_ref(), volume_id, self.vfs.keys())
+            .await
+            .map_err(map_lease_error)?;
+        for old_lease in older_leases.into_iter().filter(|l| l.epoch < epoch) {
+            let old_prefix = snapshots_prefix(old_lease.epoch, old_lease.holder_id);
+            let old_paths =
+                match with_remote_lane(RemoteLane::Background, self.remote.list(&old_prefix)).await
+                {
+                    Ok(p) => p,
+                    Err(RemoteError::NotFound(_)) => continue,
+                    Err(e) => return Err(ReplicatorError::Remote(e)),
+                };
+            let mut old_m: BTreeSet<u64> = BTreeSet::new();
+            let mut old_d: BTreeSet<u64> = BTreeSet::new();
+            for p in &old_paths {
+                if let Some(g) =
+                    parse_snapshot_manifest_gen(old_lease.epoch, old_lease.holder_id, p)
+                {
+                    old_m.insert(g);
+                } else if let Some(g) =
+                    parse_snapshot_data_gen(old_lease.epoch, old_lease.holder_id, p)
+                {
+                    old_d.insert(g);
+                }
+            }
+            if old_m.intersection(&old_d).next().is_some() {
+                return Ok(true);
+            }
+        }
+
+        Ok(false)
+    }
+
     async fn run_pass(
         &self,
         force_ship: bool,
@@ -1350,17 +1964,21 @@ impl Replicator {
         let (
             last_ship_ns,
             last_snapshot_ns,
+            last_snapshot_commit_batches,
             last_shipped_wal_size,
             idle_baseline,
             last_idle_header_check_ns,
+            cached_wal_cursor,
         ) = {
             let rt = self.runtime.lock();
             (
                 rt.last_ship_ns,
                 rt.last_snapshot_ns,
+                rt.last_snapshot_commit_batches,
                 rt.last_shipped_wal_size,
                 rt.idle_baseline,
                 rt.last_idle_header_check_ns,
+                rt.wal_cursor,
             )
         };
 
@@ -1371,10 +1989,27 @@ impl Replicator {
         let online_wal_threshold_hit = wal_size >= self.config.online_checkpoint_wal_bytes;
         let offline_wal_threshold_hit = wal_size >= self.config.offline_checkpoint_wal_bytes;
 
-        let needs_snapshot = state.needs_full_snapshot
-            || state.active_snap_gen == 0
-            || online_wal_threshold_hit
-            || snapshot_interval_due;
+        // Unconditional snapshot triggers (ADR-0007): initial baseline, `needs_full_snapshot`,
+        // and online WAL size threshold (`32 MiB`) are NEVER gated on idle detection.
+        let unconditional_snapshot =
+            state.needs_full_snapshot || state.active_snap_gen == 0 || online_wal_threshold_hit;
+
+        let mut needs_snapshot = unconditional_snapshot;
+        if !needs_snapshot && snapshot_interval_due {
+            let current_commits = self.vfs.meta_store().commit_batches();
+            let commits_changed = current_commits != last_snapshot_commit_batches;
+            let has_wal_or_commit_activity =
+                state.last_shipped_frame > 0 || wal_size > 0 || commits_changed;
+            if has_wal_or_commit_activity || self.draining_pack_needs_snapshot_rotation().await? {
+                needs_snapshot = true;
+            } else {
+                // Truly idle Volume with no `DrainingGrace` Pack needing rotation: skip the
+                // 6-hour stop-the-world checkpoint + `.bsnap` upload and advance the window.
+                let mut rt = self.runtime.lock();
+                rt.last_snapshot_ns = Some(now_ns);
+                rt.stats.snapshot_idle_skips += 1;
+            }
+        }
 
         if needs_snapshot {
             let mut checkpointed = false;
@@ -1397,6 +2032,7 @@ impl Replicator {
                         rt.last_shipped_wal_size = 0;
                         rt.idle_baseline = None;
                         rt.last_idle_header_check_ns = None;
+                        rt.wal_cursor = None;
                         summary.offline_checkpoint_performed = true;
                         return Ok(summary);
                     }
@@ -1411,9 +2047,11 @@ impl Replicator {
             }
         }
 
-        // Incremental `.bwal` cadence: `5s`, `2 MiB` WAL growth, Pack commit, flush, or unmount.
+        // Incremental `.bwal` cadence: profile-aware interval (`5s` local/S3, `10s` B2, `20s`
+        // Google Drive), `2 MiB` WAL growth, Pack commit, flush, or unmount.
+        let wal_ship_interval_ns = self.effective_wal_ship_interval_ns();
         let interval_due = last_ship_ns
-            .map(|ts| now_ns.saturating_sub(ts) >= self.config.wal_ship_interval_ns)
+            .map(|ts| now_ns.saturating_sub(ts) >= wal_ship_interval_ns)
             .unwrap_or(true);
         let growth_due =
             wal_size.saturating_sub(last_shipped_wal_size) >= self.config.wal_ship_growth_bytes;
@@ -1424,16 +2062,16 @@ impl Replicator {
 
         // Idle fast-path (ordinary periodic `tick()` only): when `commit_batches()`, WAL byte
         // length, and `local.db` replication cursor are all unchanged since the last completed
-        // full parse/ship (or snapshot), skip `fdatasync(meta.db-wal)` and full-WAL read/parse.
+        // parse/ship (or snapshot), skip `fdatasync(meta.db-wal)` and WAL read/parse.
         // Retain a cheap 32-byte WAL-header salt/checksum check on the `wal_ship_interval_ns`
-        // (5 s) cadence so in-place WAL resets/salt changes still fail closed into full
-        // divergence recovery, and never update `last_ship_ns` when skipping so the very next
-        // pass after a new commit ships immediately.
+        // cadence so in-place WAL resets/salt changes still fail closed into full divergence
+        // recovery, and never update `last_ship_ns` when skipping so the very next pass after a
+        // new commit ships immediately.
         if !force_ship && let Some(baseline) = idle_baseline {
             let current_commits = self.vfs.meta_store().commit_batches();
             if baseline.matches(current_commits, wal_size, &state) {
                 let header_check_due = last_idle_header_check_ns
-                    .map(|ts| now_ns.saturating_sub(ts) >= self.config.wal_ship_interval_ns)
+                    .map(|ts| now_ns.saturating_sub(ts) >= wal_ship_interval_ns)
                     .unwrap_or(true);
                 if !header_check_due {
                     self.runtime.lock().stats.wal_idle_skips += 1;
@@ -1456,51 +2094,43 @@ impl Replicator {
                 }
                 // Header mismatch/corruption/missing file: fall through to full path so existing
                 // divergence handling runs unchanged.
+                rt.wal_cursor = None;
             }
         }
 
-        // Capture `commit_batches()` BEFORE `fsync_wal()` and full WAL read/parse so any commit
+        // Capture `commit_batches()` BEFORE `fsync_wal()` and WAL read/parse so any commit
         // arriving during fsync, read, parse, or upload invalidates the idle baseline and forces
-        // a full pass next time.
+        // a parse on the next pass.
         let pre_parse_commits = self.vfs.meta_store().commit_batches();
 
         // Mandatory pre-upload durability: `fdatasync(meta.db-wal)` on the writer thread returns
-        // the exact `synced_len`, and we read strictly `0..synced_len` so unsynced tail frames
-        // written concurrently after `sync_data()` can NEVER be shipped or recorded in `local.db`.
+        // the exact `synced_len`, and we read strictly within `0..synced_len` so unsynced tail
+        // frames written concurrently after `sync_data()` can NEVER be shipped or recorded in `local.db`.
         let vfs = self.vfs.clone();
-        let (synced_len, bytes_read, did_full_parse, parse_res) = spawn_blocking_rep(move || {
-            let synced_len = vfs.meta_store().fsync_wal()?;
-            if synced_len == 0 {
-                return Ok((0u64, 0u64, false, Ok(None)));
-            }
-            let wal_path = vfs.meta_store().wal_path();
-            let wal_bytes = match File::open(&wal_path) {
-                Ok(file) => {
-                    let mut buf = Vec::with_capacity(synced_len.min(64 * 1024 * 1024) as usize);
-                    file.take(synced_len).read_to_end(&mut buf)?;
-                    buf
-                }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
-                Err(e) => return Err(ReplicatorError::Io(e)),
-            };
-            let read_len = wal_bytes.len() as u64;
-            Ok((read_len, read_len, true, parse_sqlite_wal(&wal_bytes)))
+        let state_for_parse = state;
+        let read_out = spawn_blocking_rep(move || {
+            read_and_parse_wal_blocking(&vfs, &state_for_parse, cached_wal_cursor)
         })
         .await?;
 
         {
             let mut rt = self.runtime.lock();
             rt.stats.wal_fsyncs += 1;
-            if did_full_parse {
+            if read_out.did_full_parse {
                 rt.stats.wal_full_parses += 1;
             }
-            rt.stats.wal_bytes_read = rt.stats.wal_bytes_read.saturating_add(bytes_read);
+            if read_out.did_incremental_parse {
+                rt.stats.wal_incremental_parses += 1;
+            }
+            rt.stats.wal_bytes_read = rt.stats.wal_bytes_read.saturating_add(read_out.bytes_read);
         }
 
-        let parsed_opt = match parse_res {
+        let synced_len = read_out.synced_len;
+        let parsed_opt = match read_out.parse_res {
             Ok(p) => p,
             Err(_) if state.last_shipped_frame > 0 => {
                 // Corrupt or unexpectedly reset WAL header after shipping frames -> force full snapshot.
+                self.runtime.lock().wal_cursor = None;
                 summary.wal_divergence_detected = true;
                 self.persist_needs_full_snapshot(true).await?;
                 let mut checkpointed = false;
@@ -1519,6 +2149,7 @@ impl Replicator {
         let Some(parsed) = parsed_opt else {
             if state.last_shipped_frame > 0 {
                 // WAL vanished or truncated unexpectedly while we had shipped frames -> force full snapshot.
+                self.runtime.lock().wal_cursor = None;
                 summary.wal_divergence_detected = true;
                 self.persist_needs_full_snapshot(true).await?;
                 let mut checkpointed = false;
@@ -1534,6 +2165,7 @@ impl Replicator {
             let mut rt = self.runtime.lock();
             rt.last_ship_ns = Some(now_ns);
             rt.last_shipped_wal_size = 0;
+            rt.wal_cursor = None;
             rt.idle_baseline = Some(IdleWalBaseline {
                 commit_batches: pre_parse_commits,
                 wal_size: 0,
@@ -1553,6 +2185,7 @@ impl Replicator {
                 || parsed.header.salt2 != state.last_shipped_wal_salt2
                 || parsed.mx_committed_frame < state.last_shipped_frame)
         {
+            self.runtime.lock().wal_cursor = None;
             summary.wal_divergence_detected = true;
             self.persist_needs_full_snapshot(true).await?;
             let mut checkpointed = false;
@@ -1571,11 +2204,13 @@ impl Replicator {
             parsed.header.salt1,
             parsed.header.salt2,
         ));
+        let final_cursor = parsed.to_cursor();
 
         if parsed.mx_committed_frame <= state.last_shipped_frame {
             let mut rt = self.runtime.lock();
             rt.last_ship_ns = Some(now_ns);
             rt.last_shipped_wal_size = synced_len;
+            rt.wal_cursor = Some(final_cursor);
             rt.idle_baseline = Some(IdleWalBaseline {
                 commit_batches: pre_parse_commits,
                 wal_size: synced_len,
@@ -1596,9 +2231,10 @@ impl Replicator {
         let holder_id = self.lease_manager.local_holder_id();
         let volume_id = self.vfs.meta_store().volume_id();
         let snap_gen = state.active_snap_gen;
+        let initial_shipped_frame = state.last_shipped_frame;
         let parsed = Arc::new(parsed);
         let mut cur_bwal_seq = state.last_shipped_bwal_seq;
-        let mut cur_last_shipped_frame = state.last_shipped_frame;
+        let mut cur_last_shipped_frame = initial_shipped_frame;
 
         // Loop until all committed frames up to `parsed.mx_committed_frame` are shipped:
         // if a previously staged `.bwal` only covered `1..=K` while newer frames `K+1..=M`
@@ -1624,8 +2260,18 @@ impl Replicator {
                     return Ok(reused);
                 }
 
-                let start_idx = base_shipped_frame as usize;
-                let new_frames = &parsed_for_encode.committed_frames[start_idx..];
+                let skip = (base_shipped_frame - initial_shipped_frame) as usize;
+                let page_size = parsed_for_encode.header.page_size as usize;
+                let new_frames: Vec<WalFrame<'_>> = parsed_for_encode.new_frames[skip..]
+                    .iter()
+                    .map(|f| WalFrame {
+                        frame_no: f.frame_no,
+                        pgno: f.pgno,
+                        db_size_after_commit: f.db_size_after_commit,
+                        page_data: &parsed_for_encode.new_frames_buf
+                            [f.page_offset..f.page_offset + page_size],
+                    })
+                    .collect();
                 let (encrypted, dedup_pages) = encode_bwal(
                     vfs.keys(),
                     &volume_id,
@@ -1634,7 +2280,7 @@ impl Replicator {
                     snap_gen,
                     bwal_seq,
                     &parsed_for_encode.header,
-                    new_frames,
+                    &new_frames,
                     parsed_for_encode.last_commit_db_size,
                 )?;
                 let meta = BwalStageMeta {
@@ -1670,6 +2316,10 @@ impl Replicator {
             })
             .await?;
 
+            // Invalidate any stale cursor while advancing mid-loop; the exact terminal cursor
+            // `final_cursor` is installed once all batches up to `mx_committed_frame` succeed.
+            self.runtime.lock().wal_cursor = None;
+
             cur_bwal_seq = bwal_seq;
             cur_last_shipped_frame = stage_meta.last_frame;
             summary.bwal_uploaded = Some(bwal_seq);
@@ -1685,6 +2335,7 @@ impl Replicator {
             let mut rt = self.runtime.lock();
             rt.last_ship_ns = Some(now_ns);
             rt.last_shipped_wal_size = synced_len;
+            rt.wal_cursor = Some(final_cursor);
             rt.idle_baseline = Some(IdleWalBaseline {
                 commit_batches: pre_parse_commits,
                 wal_size: synced_len,
@@ -1750,6 +2401,7 @@ impl Replicator {
             let mut rt = self.runtime.lock();
             rt.idle_baseline = None;
             rt.last_idle_header_check_ns = None;
+            rt.wal_cursor = None;
         }
 
         // Step 4: Stream frozen `meta.db` into 1 MiB AEAD frames (`wal_autocheckpoint = 0` + `run_lock`
@@ -1794,8 +2446,10 @@ impl Replicator {
         {
             let mut rt = self.runtime.lock();
             rt.last_snapshot_ns = Some(now_ns);
+            rt.last_snapshot_commit_batches = pre_checkpoint_commits;
             rt.last_ship_ns = Some(now_ns);
             rt.last_shipped_wal_size = 0;
+            rt.wal_cursor = None;
             rt.idle_baseline = Some(IdleWalBaseline {
                 commit_batches: pre_checkpoint_commits,
                 wal_size: 0,
@@ -1867,6 +2521,7 @@ impl Replicator {
             rt.last_shipped_wal_size = 0;
             rt.idle_baseline = None;
             rt.last_idle_header_check_ns = None;
+            rt.wal_cursor = None;
         }
         summary.offline_checkpoint_performed = true;
         Ok(())
