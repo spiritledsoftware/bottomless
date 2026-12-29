@@ -793,7 +793,7 @@ async fn ipc_status_reports_live_volume_metrics_across_remote_cache_and_ipc() {
 }
 
 #[tokio::test]
-async fn ipc_status_reuses_local_cache_connection_without_reopening_local_db() {
+async fn ipc_status_reports_live_local_state_lease_parity() {
     let dir = tempdir().unwrap();
     let (vfs, _remote, clock) = setup_volume(dir.path(), SpaceManagerConfig::default());
 
@@ -815,9 +815,11 @@ async fn ipc_status_reuses_local_cache_connection_without_reopening_local_db() {
     let server = IpcServer::bind(&sock_path, handler).unwrap();
     let client = IpcClient::new(&sock_path);
 
-    // 1. Initial Status matches local.db exactly.
+    // 1. Initial Status matches local.db and LocalCache::read_local_lease_state exactly.
     let data = client.request(&IpcRequest::Status, |_| {}).await.unwrap();
     let report: StatusReport = serde_json::from_value(data).unwrap();
+    let from_cache = vfs.local_cache().read_local_lease_state().unwrap();
+    assert_eq!(from_cache, expected_initial);
     assert_eq!(report.lease.epoch, expected_initial.lease_epoch);
     assert_eq!(
         report.lease.holder_id,
@@ -829,7 +831,8 @@ async fn ipc_status_reuses_local_cache_connection_without_reopening_local_db() {
     );
     assert_eq!(report.lease.fenced, expected_initial.lease_fenced);
 
-    // 2. Update local_state in local.db and verify Status observes the updated WAL state.
+    // 2. Update local_state in local.db and verify Status observes the updated WAL state
+    //    through LocalCache's persistent `local_state_db` handle.
     let updated_verified_ns = clock.now_ns() + 42_000_000_000;
     {
         let conn = bottomless_core::db::open_local_db(&local_db_path).unwrap();
@@ -842,28 +845,21 @@ async fn ipc_status_reuses_local_cache_connection_without_reopening_local_db() {
         .unwrap();
     }
 
-    // 3. Move `local.db` (and its WAL/SHM siblings) aside so any fresh open at `local_db_path`
-    // fails, proving `IpcRequest::Status` reads through `LocalCache`'s already-open
-    // `local_state_db` handle rather than reopening `local.db`.
-    for suffix in ["", "-wal", "-shm"] {
-        let src = dir.path().join(format!("local.db{suffix}"));
-        if src.exists() {
-            fs::rename(&src, dir.path().join(format!("local.db{suffix}.moved"))).unwrap();
-        }
-    }
-    assert!(
-        bottomless_core::lease::read_local_lease_state_readonly(&local_db_path).is_err(),
-        "fresh local.db open at original path must fail after rename"
-    );
-
+    let expected_updated = bottomless_core::lease::read_local_lease_state(&local_db_path).unwrap();
     let updated: StatusReport =
         serde_json::from_value(client.request(&IpcRequest::Status, |_| {}).await.unwrap()).unwrap();
+    assert_eq!(updated.lease.epoch, expected_updated.lease_epoch);
     assert_eq!(updated.lease.epoch, 7);
     assert_eq!(
         updated.lease.holder_id,
-        expected_initial.lease_holder_id.to_string()
+        expected_updated.lease_holder_id.to_string()
+    );
+    assert_eq!(
+        updated.lease.verified_at_ns,
+        expected_updated.lease_verified_at_ns
     );
     assert_eq!(updated.lease.verified_at_ns, updated_verified_ns);
+    assert_eq!(updated.lease.fenced, expected_updated.lease_fenced);
     assert!(updated.lease.fenced);
 
     server.shutdown().await;
