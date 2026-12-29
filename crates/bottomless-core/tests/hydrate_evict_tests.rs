@@ -878,3 +878,208 @@ fn concurrent_writes_respect_tight_cache_max_bytes_without_racing() {
     assert_eq!(sm.dirty_bytes(), (ok_count as u64) * (write_len as u64));
     assert!(sm.total_cache_bytes() <= cache_max);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn seal_mid_file_edits_over_evicted_base_chunks_coalesces_range_gets() {
+    let env = setup_runtime_env(
+        30_000 * SEC_NS,
+        BackendProfile::S3,
+        default_space_config(16 * 1024 * 1024),
+    );
+    let evictor = env.vfs.evictor().unwrap();
+
+    // 1. Create a ~4 MiB high-entropy file spanning >= 6 FastCDC Chunks and pack into ONE Pack.
+    let mut data = deterministic_bytes(2101, 4 * 1024 * 1024);
+    let inode = write_and_seal(&env.vfs, b"coalesce_seal.bin", &data);
+    env.packer.flush().await.unwrap();
+
+    let extents = env.vfs.meta_store().read_extents(inode).unwrap();
+    let chunk_extents: Vec<_> = extents.iter().filter(|e| e.chunk_id.is_some()).collect();
+    assert!(
+        chunk_extents.len() >= 6,
+        "expected >= 6 Chunks in 4 MiB file, got {}",
+        chunk_extents.len()
+    );
+    let first_cid = chunk_extents[0].chunk_id.unwrap();
+
+    // 2. Evict all Clean Chunks from Local Cache so sealing must hydrate touched base Chunks.
+    let evicted = evictor.evict_to_target(0).unwrap();
+    assert!(evicted.chunks_evicted > 0);
+    for ext in &chunk_extents {
+        assert!(
+            !env.vfs
+                .local_cache()
+                .is_chunk_cached(&ext.chunk_id.unwrap())
+        );
+    }
+
+    // 3. Apply scattered small mid-file edits inside 4 distinct interior Chunks (skipping
+    //    extent 0 so untouched prefix remains evicted).
+    let open = env
+        .vfs
+        .open(inode, OpenFlags(OpenFlags::READ.0 | OpenFlags::WRITE.0))
+        .unwrap();
+    for (idx, ext) in chunk_extents.iter().skip(1).take(4).enumerate() {
+        let patch_off = ext.logical_offset + (ext.length / 2);
+        let patch = format!("SEAL_PATCH_{idx:02}!");
+        env.vfs.write(open.fh, patch_off, patch.as_bytes()).unwrap();
+        let off = patch_off as usize;
+        data[off..off + patch.len()].copy_from_slice(patch.as_bytes());
+    }
+    env.vfs.release(open.fh).unwrap();
+
+    // 4. Reset remote counters and seal: pre-collected evicted base Chunks in the same Pack must
+    //    coalesce into 1–2 Range-GETs instead of >= 4 serial Range-GETs.
+    env.remote.reset_counts();
+    let vfs_seal = env.vfs.clone();
+    tokio::task::spawn_blocking(move || vfs_seal.seal_all_now())
+        .await
+        .unwrap()
+        .unwrap();
+
+    let range_gets = env.remote.counts().get_range;
+    assert!(
+        (1..=2).contains(&range_gets),
+        "expected 1..=2 coalesced remote Range-GETs for 4 evicted base Chunks, got {range_gets}"
+    );
+    assert!(
+        !env.vfs.local_cache().is_chunk_cached(&first_cid),
+        "untouched prefix base Chunk must NOT be hydrated during sealing"
+    );
+
+    // 5. Verify full file reads back intact byte-for-byte.
+    let open_r = env.vfs.open(inode, OpenFlags::READ).unwrap();
+    let mut got = Vec::with_capacity(data.len());
+    let mut off = 0u64;
+    while (off as usize) < data.len() {
+        let slice = env
+            .vfs
+            .read_async(open_r.fh, off, 256 * 1024)
+            .await
+            .unwrap();
+        assert!(!slice.is_empty());
+        off += slice.len() as u64;
+        got.extend_from_slice(&slice);
+    }
+    env.vfs.release(open_r.fh).unwrap();
+    assert_eq!(got, data);
+}
+
+#[test]
+fn seal_fastcdc_non_resync_overshoot_hydrates_via_single_chunk_fallback() {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+
+    use bottomless_core::chunker::CHUNK_MAX_BYTES;
+    use bottomless_core::clock::Clock;
+    use bottomless_core::crypto::ChunkId;
+    use bottomless_core::staging::{SealPlan, StagedFile, compute_sealed_extents_with_hydrate};
+    use bottomless_core::vfs::FileExtent;
+
+    let env = setup_runtime_env(
+        31_000 * SEC_NS,
+        BackendProfile::S3,
+        default_space_config(16 * 1024 * 1024),
+    );
+    let local_cache = env.vfs.local_cache();
+    let keys = env.vfs.keys();
+
+    // Build a 5 MiB file with synthetic fixed 512 KiB base_extents (non-FastCDC boundaries)
+    // so FastCDC cannot resync inside the upfront `d_end + CHUNK_MAX_BYTES` (2 MiB) lookahead
+    // window and genuinely overshoots into extents starting >= d_end + CHUNK_MAX_BYTES.
+    const PART_LEN: usize = 512 * 1024;
+    const NUM_PARTS: usize = 10;
+    let mut expected = deterministic_bytes(2202, PART_LEN * NUM_PARTS);
+
+    let mut base_extents = Vec::with_capacity(NUM_PARTS);
+    let mut saved: HashMap<ChunkId, Vec<u8>> = HashMap::new();
+    for i in 0..NUM_PARTS {
+        let start = i * PART_LEN;
+        let slice = expected[start..start + PART_LEN].to_vec();
+        let cid = keys.chunk_id(&slice);
+        saved.insert(cid, slice);
+        base_extents.push(FileExtent {
+            logical_offset: start as u64,
+            length: PART_LEN as u64,
+            chunk_id: Some(cid),
+            chunk_offset: 0,
+        });
+    }
+
+    // All base Chunks start evicted (absent from Local Cache).
+    let inode = InodeId(99_001);
+    let mut stage = StagedFile::create(
+        local_cache,
+        inode,
+        expected.len() as u64,
+        base_extents.clone(),
+        None,
+        env.clock.now_ns(),
+    )
+    .unwrap();
+
+    // Edit only the first 64 bytes (`d_end = 64`), so `d_end + CHUNK_MAX_BYTES = 2 MiB + 64`.
+    let patch = deterministic_bytes(2299, 64);
+    stage.write_at(0, &patch, env.clock.now_ns()).unwrap();
+    expected[..64].copy_from_slice(&patch);
+
+    let lookahead_end = 64u64 + u64::from(CHUNK_MAX_BYTES);
+    let beyond_lookahead_cids: std::collections::HashSet<ChunkId> = base_extents
+        .iter()
+        .filter(|e| e.logical_offset >= lookahead_end)
+        .filter_map(|e| e.chunk_id)
+        .collect();
+    assert!(!beyond_lookahead_cids.is_empty());
+
+    let calls: RefCell<Vec<Vec<ChunkId>>> = RefCell::new(Vec::new());
+    let plan = compute_sealed_extents_with_hydrate(&stage, local_cache, keys, &|cids| {
+        calls.borrow_mut().push(cids.to_vec());
+        for &cid in cids {
+            let bytes = saved.get(&cid).expect("saved base chunk");
+            local_cache.write_clean_chunk(cid, bytes, false, env.clock.now_ns())?;
+        }
+        Ok(())
+    })
+    .unwrap();
+
+    let recorded = calls.into_inner();
+    assert!(
+        recorded.first().is_some_and(|batch| batch.len() > 1),
+        "expected upfront multi-Chunk batch call, got {recorded:?}"
+    );
+    let saw_overshoot_fallback = recorded[1..]
+        .iter()
+        .any(|batch| batch.len() == 1 && beyond_lookahead_cids.contains(&batch[0]));
+    assert!(
+        saw_overshoot_fallback,
+        "expected single-Chunk fallback call for extent >= d_end + CHUNK_MAX_BYTES, got {recorded:?}"
+    );
+
+    // Reconstruct the sealed file byte-for-byte and verify exact equality with `expected`.
+    let SealPlan::Chunks {
+        extents: sealed_extents,
+        new_chunks,
+    } = plan
+    else {
+        panic!("expected SealPlan::Chunks");
+    };
+    let new_map: HashMap<ChunkId, &[u8]> = new_chunks
+        .iter()
+        .map(|(cid, bytes)| (*cid, bytes.as_slice()))
+        .collect();
+    let mut reconstructed = vec![0u8; expected.len()];
+    for ext in &sealed_extents {
+        let start = ext.logical_offset as usize;
+        let len = ext.length as usize;
+        if let Some(cid) = ext.chunk_id {
+            let bytes = new_map
+                .get(&cid)
+                .copied()
+                .unwrap_or_else(|| saved.get(&cid).expect("base chunk").as_slice());
+            let off = ext.chunk_offset as usize;
+            reconstructed[start..start + len].copy_from_slice(&bytes[off..off + len]);
+        }
+    }
+    assert_eq!(reconstructed, expected);
+    stage.remove_work_file();
+}

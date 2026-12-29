@@ -795,3 +795,176 @@ fn over_4gib_sparse_file_splices_holes_without_u32_overflow() {
     );
     vfs.release(ro.fh).unwrap();
 }
+
+#[test]
+fn vfs_total_staged_bytes_tracks_overlaps_merges_and_truncates_incrementally() {
+    let (_dir, _clock, _keys, vfs) = setup_volume();
+    let owner = PrincipalId { uid: 501, gid: 20 };
+
+    let (attr, open) = vfs
+        .create(
+            ROOT_INODE,
+            b"staged_accounting.bin",
+            0o644,
+            OpenFlags::READ.union(OpenFlags::WRITE),
+            owner,
+        )
+        .unwrap();
+
+    // Write past INLINE_MAX_BYTES to enter staged working file: [0, 8192).
+    vfs.write(open.fh, 0, &vec![0x11; 8192]).unwrap();
+    assert_eq!(vfs.total_staged_bytes(), 8192);
+
+    // Adjacent tail append: [8192, 12288) -> total 12288.
+    vfs.write(open.fh, 8192, &vec![0x22; 4096]).unwrap();
+    assert_eq!(vfs.total_staged_bytes(), 12288);
+
+    // Full-cover interior overwrite: [2048, 6144) -> total unchanged.
+    vfs.write(open.fh, 2048, &vec![0x33; 4096]).unwrap();
+    assert_eq!(vfs.total_staged_bytes(), 12288);
+
+    // Disjoint tail write leaving sparse hole [12288, 20480): [20480, 24576) -> total 16384.
+    vfs.write(open.fh, 20480, &vec![0x44; 4096]).unwrap();
+    assert_eq!(vfs.total_staged_bytes(), 16384);
+
+    // Bridge write overlapping both ranges: [10240, 22528) adds exact hole [12288, 20480) = 8192.
+    vfs.write(open.fh, 10240, &vec![0x55; 12288]).unwrap();
+    assert_eq!(vfs.total_staged_bytes(), 24576);
+
+    // Truncate mid-range to 10000 -> total 10000.
+    vfs.setattr(
+        attr.inode,
+        SetAttr {
+            size: Some(10000),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(vfs.total_staged_bytes(), 10000);
+
+    // Seal clears staged dirty bytes to 0.
+    vfs.release(open.fh).unwrap();
+    vfs.seal_all_now().unwrap();
+    assert_eq!(vfs.total_staged_bytes(), 0);
+}
+
+#[test]
+fn compute_sealed_extents_batch_hydrates_and_falls_back_to_single_chunk_on_nospace() {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+
+    use bottomless_core::crypto::ChunkId;
+    use bottomless_core::staging::{SealPlan, StagedFile, compute_sealed_extents_with_hydrate};
+    use bottomless_core::vfs::VfsError;
+
+    let (_dir, clock, keys, vfs) = setup_volume();
+    let owner = PrincipalId { uid: 501, gid: 20 };
+
+    // Create a ~3 MiB file spanning >= 4 FastCDC Chunks and seal it.
+    let mut data = deterministic_bytes(0xFA11, 3 * 1024 * 1024);
+    let (attr, open) = vfs
+        .create(
+            ROOT_INODE,
+            b"fallback_seal.bin",
+            0o644,
+            OpenFlags::READ.union(OpenFlags::WRITE),
+            owner,
+        )
+        .unwrap();
+    vfs.write(open.fh, 0, &data).unwrap();
+    vfs.release(open.fh).unwrap();
+    vfs.seal_all_now().unwrap();
+
+    let extents = vfs.meta_store().read_extents(attr.inode).unwrap();
+    let chunk_extents: Vec<_> = extents.iter().filter(|e| e.chunk_id.is_some()).collect();
+    assert!(chunk_extents.len() >= 4);
+
+    // Save raw bytes of all base Chunks, mark them Clean, and evict them from Local Cache.
+    let local_cache = vfs.local_cache();
+    let mut saved: HashMap<ChunkId, Vec<u8>> = HashMap::new();
+    let all_cids: Vec<ChunkId> = chunk_extents
+        .iter()
+        .map(|ext| ext.chunk_id.unwrap())
+        .collect();
+    for ext in &chunk_extents {
+        let cid = ext.chunk_id.unwrap();
+        let mut buf = vec![0u8; ext.length as usize];
+        local_cache.read_chunk_exact(&cid, 0, &mut buf).unwrap();
+        saved.insert(cid, buf);
+    }
+    local_cache.mark_chunks_clean(&all_cids).unwrap();
+    for &cid in &all_cids {
+        local_cache.evict_clean_chunk(&cid).unwrap();
+        assert!(!local_cache.is_chunk_cached(&cid));
+    }
+
+    // Create a StagedFile with scattered edits across ext[1] and ext[2].
+    let mut stage = StagedFile::create(
+        local_cache,
+        attr.inode,
+        data.len() as u64,
+        extents.clone(),
+        None,
+        clock.now_ns(),
+    )
+    .unwrap();
+    for ext in chunk_extents.iter().skip(1).take(2) {
+        let off = ext.logical_offset + ext.length / 2;
+        let patch = b"FALLBACK_PATCH!";
+        stage.write_at(off, patch, clock.now_ns()).unwrap();
+        data[off as usize..off as usize + patch.len()].copy_from_slice(patch);
+    }
+
+    // Simulate tight host free space: reject the upfront multi-Chunk batch with `NoSpace`,
+    // then allow single-Chunk fallback calls inside `StagedWindowReader`.
+    let calls: RefCell<Vec<usize>> = RefCell::new(Vec::new());
+    let plan = compute_sealed_extents_with_hydrate(&stage, local_cache, &keys, &|cids| {
+        calls.borrow_mut().push(cids.len());
+        if cids.len() > 1 {
+            return Err(VfsError::NoSpace);
+        }
+        let cid = cids[0];
+        let bytes = saved.get(&cid).expect("saved base chunk");
+        local_cache.write_clean_chunk(cid, bytes, false, clock.now_ns())?;
+        Ok(())
+    })
+    .unwrap();
+
+    let call_sizes = calls.into_inner();
+    assert!(
+        call_sizes.first().copied().unwrap_or(0) > 1,
+        "first call must be a multi-Chunk batch, got {call_sizes:?}"
+    );
+    assert!(
+        call_sizes[1..].iter().all(|&n| n == 1) && call_sizes.len() >= 3,
+        "expected single-Chunk fallback calls after batch NoSpace, got {call_sizes:?}"
+    );
+    let SealPlan::Chunks {
+        extents: sealed_extents,
+        new_chunks,
+    } = plan
+    else {
+        panic!("expected SealPlan::Chunks");
+    };
+    let new_map: HashMap<ChunkId, &[u8]> = new_chunks
+        .iter()
+        .map(|(cid, bytes)| (*cid, bytes.as_slice()))
+        .collect();
+    let mut reconstructed = vec![0u8; data.len()];
+    for ext in &sealed_extents {
+        let start = ext.logical_offset as usize;
+        let len = ext.length as usize;
+        if let Some(cid) = ext.chunk_id {
+            if let Some(bytes) = new_map.get(&cid) {
+                let off = ext.chunk_offset as usize;
+                reconstructed[start..start + len].copy_from_slice(&bytes[off..off + len]);
+            } else {
+                let base_bytes = saved.get(&cid).expect("untouched base chunk bytes");
+                let off = ext.chunk_offset as usize;
+                reconstructed[start..start + len].copy_from_slice(&base_bytes[off..off + len]);
+            }
+        }
+    }
+    assert_eq!(reconstructed, data);
+    stage.remove_work_file();
+}

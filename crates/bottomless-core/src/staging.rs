@@ -47,6 +47,8 @@ pub struct StagedFile {
     pub valid_base_len: u64,
     /// Sorted, non-overlapping, coalesced byte intervals `[start, end)` written into `work/<inode>.dat`.
     pub dirty_ranges: Vec<(u64, u64)>,
+    /// Exact sum of lengths across `dirty_ranges`, maintained incrementally in O(1).
+    dirty_bytes_total: u64,
     /// Whether `fsync()` was called on this staged file (requires `fdatasync(meta.db-wal)` on seal).
     pub was_fsynced: bool,
     pub dirty_since_ns: i64,
@@ -196,12 +198,7 @@ impl StagingTable {
             for slot in slots {
                 let guard = slot.lock();
                 if let Some(stage) = guard.stage.as_ref() {
-                    let dirty: u64 = stage
-                        .dirty_ranges
-                        .iter()
-                        .map(|(start, end)| end.saturating_sub(*start))
-                        .sum();
-                    total = total.saturating_add(dirty);
+                    total = total.saturating_add(stage.dirty_bytes_total());
                 }
             }
         }
@@ -256,13 +253,16 @@ impl StagedFile {
             })?;
 
         let mut dirty_ranges = Vec::new();
+        let mut dirty_bytes_total = 0u64;
         let mut valid_base_len = initial_size;
 
         if let Some(inline) = initial_inline_bytes {
             if !inline.is_empty() {
                 file.write_all_at(inline, 0)
                     .map_err(|e| VfsError::Io(format!("seed work file from inline failed: {e}")))?;
-                dirty_ranges.push((0, inline.len() as u64));
+                let len = inline.len() as u64;
+                dirty_ranges.push((0, len));
+                dirty_bytes_total = len;
             }
             valid_base_len = 0;
         }
@@ -281,6 +281,7 @@ impl StagedFile {
             base_extents,
             valid_base_len,
             dirty_ranges,
+            dirty_bytes_total,
             was_fsynced: false,
             dirty_since_ns: now_ns,
             last_write_ns: now_ns,
@@ -359,6 +360,7 @@ impl StagedFile {
             // between `file.set_len(smaller)` and `persist_stage_meta` never revives truncated
             // tail bytes or hits `UnexpectedEof`, while un-fsynced extensions past `meta.staged_size`
             // are preserved without expanding `valid_base_len`.
+            coalesce_dirty_ranges(&mut meta.dirty_ranges);
             clip_dirty_ranges(&mut meta.dirty_ranges, file_len);
             let staged_size = file_len;
             let valid_base_len = meta.valid_base_len.min(file_len);
@@ -430,6 +432,8 @@ impl StagedFile {
             )
         };
 
+        let dirty_bytes_total = sum_dirty_ranges(&dirty_ranges);
+
         Ok(Self {
             inode,
             work_path,
@@ -439,6 +443,7 @@ impl StagedFile {
             base_extents,
             valid_base_len,
             dirty_ranges,
+            dirty_bytes_total,
             was_fsynced: true,
             dirty_since_ns,
             last_write_ns: dirty_since_ns,
@@ -475,7 +480,8 @@ impl StagedFile {
             .write_all_at(data, offset)
             .map_err(|e| VfsError::Io(format!("pwrite work file failed: {e}")))?;
 
-        insert_dirty_range(&mut self.dirty_ranges, offset, end);
+        let added = insert_dirty_range(&mut self.dirty_ranges, offset, end);
+        self.dirty_bytes_total = self.dirty_bytes_total.saturating_add(added);
         if end > self.staged_size {
             self.staged_size = end;
         }
@@ -501,7 +507,8 @@ impl StagedFile {
 
         if new_size < self.staged_size {
             self.valid_base_len = self.valid_base_len.min(new_size);
-            clip_dirty_ranges(&mut self.dirty_ranges, new_size);
+            let removed = clip_dirty_ranges(&mut self.dirty_ranges, new_size);
+            self.dirty_bytes_total = self.dirty_bytes_total.saturating_sub(removed);
             if !self.base_read_guards.is_empty() {
                 if self.valid_base_len == 0 {
                     self.base_read_guards.clear();
@@ -579,6 +586,19 @@ impl StagedFile {
         }
 
         Ok(out)
+    }
+
+    /// Exact number of dirty bytes currently tracked in `dirty_ranges` (O(1)).
+    #[inline]
+    pub fn dirty_bytes_total(&self) -> u64 {
+        self.dirty_bytes_total
+    }
+
+    /// Exact number of bytes in `[offset, end)` not yet covered by `dirty_ranges`.
+    #[inline]
+    #[allow(dead_code)] // Shared seam for SpaceManager overwrite fast-path (#96).
+    pub(crate) fn uncovered_bytes(&self, offset: u64, end: u64) -> u64 {
+        uncovered_dirty_bytes(&self.dirty_ranges, offset, end)
     }
 
     /// Sync `work/<inode>.dat` to disk and mark `was_fsynced = true`.
@@ -678,35 +698,51 @@ pub fn compute_sealed_extents(
     compute_sealed_extents_with_hydrate(stage, local_cache, keys, &|_| Ok(()))
 }
 
-/// Like [`compute_sealed_extents`], but invokes `ensure_chunk(chunk_id)` lazily ONLY when a
-/// touched base `Chunk` must actually be read (never hydrating untouched spliced prefix/suffix
-/// extents).
+/// Like [`compute_sealed_extents`], but invokes `ensure_chunks(&chunk_ids)` to hydrate missing
+/// base `Chunk`s. Pre-collects all evicted base `Chunk`s overlapping `rechunk_ranges` (plus
+/// FastCDC's contiguous non-hole `CHUNK_MAX_BYTES` lookahead window) into a single batched call
+/// before `StreamCDC` runs, while retaining a single-`Chunk` fallback inside `StreamCDC` for rare
+/// FastCDC non-resync overshoot past the pre-collected window. Untouched spliced prefix extents and
+/// suffix extents beyond FastCDC's lookahead window are never hydrated.
 pub fn compute_sealed_extents_with_hydrate<F>(
     stage: &StagedFile,
     local_cache: &LocalCache,
     keys: &VolumeKeys,
-    ensure_chunk: &F,
+    ensure_chunks: &F,
 ) -> Result<SealPlan, VfsError>
 where
-    F: Fn(ChunkId) -> Result<(), VfsError>,
+    F: Fn(&[ChunkId]) -> Result<(), VfsError>,
 {
     if stage.staged_size <= INLINE_MAX_BYTES as u64 {
         let clip_len = stage.valid_base_len.min(stage.staged_size);
         let mut guarded = HashSet::new();
         let mut read_guards: Vec<ChunkReadGuard<'_>> = Vec::new();
+        let mut missing: Vec<ChunkId> = Vec::new();
         for ext in &stage.base_extents {
             if ext.logical_offset >= clip_len {
                 break;
             }
             let overlap_end = ext.end().min(clip_len);
             // Skip if this base extent slice is completely overwritten by `dirty_ranges`.
-            let fully_dirty = find_dirty_containing(&stage.dirty_ranges, ext.logical_offset)
-                .is_some_and(|(_, d_end)| d_end >= overlap_end);
-            if !fully_dirty
-                && let Some(cid) = ext.chunk_id
+            if uncovered_dirty_bytes(&stage.dirty_ranges, ext.logical_offset, overlap_end) == 0 {
+                continue;
+            }
+            if let Some(cid) = ext.chunk_id
                 && guarded.insert(cid)
             {
-                read_guards.push(guard_and_ensure_chunk(local_cache, cid, ensure_chunk)?);
+                let guard = local_cache.acquire_chunk_read_guard(cid);
+                if !local_cache.is_chunk_cached(&cid) {
+                    missing.push(cid);
+                }
+                read_guards.push(guard);
+            }
+        }
+        if !missing.is_empty() {
+            ensure_chunks(&missing)?;
+            for cid in missing {
+                if !local_cache.is_chunk_cached(&cid) {
+                    ensure_chunks(&[cid])?;
+                }
             }
         }
         let data = stage.read_at(0, stage.staged_size as usize, local_cache)?;
@@ -751,6 +787,32 @@ where
     let mut rechunk_ranges = dirty_ranges.clone();
     if let Some(tail_start) = truncated_tail_start {
         insert_dirty_range(&mut rechunk_ranges, tail_start, clip_len);
+    }
+
+    // Pre-collect all evicted base `Chunk`s overlapping `rechunk_ranges` (plus any pure-append
+    // tail `Chunk`) that have at least one uncovered byte, and hydrate them in ONE batched/coalesced
+    // call before running `StreamCDC`. Guards prevent concurrent eviction between batch hydration
+    // and `StreamCDC`; if tight host free space returns `NoSpace` while multiple `Chunk`s are
+    // guarded, release the upfront guards so `Evictor` can reclaim Clean `Chunk`s as
+    // `StagedWindowReader` streams one `Chunk` at a time.
+    let mut pre_guards: Vec<ChunkReadGuard<'_>> = Vec::new();
+    let mut missing_base: Vec<ChunkId> = Vec::new();
+    collect_rechunk_base_chunks(
+        &clipped_base,
+        &dirty_ranges,
+        &rechunk_ranges,
+        local_cache,
+        &mut pre_guards,
+        &mut missing_base,
+    );
+    if !missing_base.is_empty()
+        && let Err(err) = ensure_chunks(&missing_base)
+    {
+        if matches!(err, VfsError::NoSpace) && pre_guards.len() > 1 {
+            pre_guards.clear();
+        } else {
+            return Err(err);
+        }
     }
 
     // Precompute valid FastCDC resynchronization boundaries: the start offset of every
@@ -971,7 +1033,7 @@ where
                     dirty_ranges: &dirty_ranges,
                     staged_size,
                     pos: window_start,
-                    ensure_chunk,
+                    ensure_chunks,
                     active_guard: None,
                 };
 
@@ -1024,10 +1086,91 @@ where
         }
     }
 
+    drop(pre_guards);
     Ok(SealPlan::Chunks {
         extents: out_extents,
         new_chunks,
     })
+}
+
+/// Pre-collect all base `ChunkId`s overlapping `rechunk_ranges` (plus any pure-append tail `Chunk`
+/// and the contiguous non-hole `CHUNK_MAX_BYTES` FastCDC lookahead window past each rechunk range)
+/// that have at least one byte not covered by `dirty_ranges`, acquiring `ChunkReadGuard`s before
+/// checking cache presence so concurrent eviction cannot race with batch hydration.
+fn collect_rechunk_base_chunks<'a>(
+    clipped_base: &[FileExtent],
+    dirty_ranges: &[(u64, u64)],
+    rechunk_ranges: &[(u64, u64)],
+    local_cache: &'a LocalCache,
+    pre_guards: &mut Vec<ChunkReadGuard<'a>>,
+    missing_out: &mut Vec<ChunkId>,
+) {
+    if clipped_base.is_empty() || rechunk_ranges.is_empty() {
+        return;
+    }
+    let last_base_idx = clipped_base.len() - 1;
+    let mut seen: HashSet<ChunkId> = HashSet::new();
+    let mut base_idx = 0usize;
+
+    for &(d_start, d_end) in rechunk_ranges {
+        if base_idx < clipped_base.len() && clipped_base[base_idx].end() < d_start {
+            base_idx += clipped_base[base_idx..].partition_point(|e| e.end() < d_start);
+        }
+        // `StreamCDC` fills an internal lookahead buffer of `CHUNK_MAX_BYTES` before emitting
+        // each cut, so contiguous non-hole base extents up to `d_end + CHUNK_MAX_BYTES` will be
+        // read before FastCDC resynchronizes. Pre-collecting them lets `Hydrator` coalesce the
+        // entire read window into 1–2 Range-GETs instead of serial per-`Chunk` round trips.
+        let lookahead_end = d_end.saturating_add(u64::from(CHUNK_MAX_BYTES));
+        let mut idx = base_idx;
+        let mut contiguous_end = d_end;
+
+        while idx < clipped_base.len() {
+            let ext = &clipped_base[idx];
+            if ext.logical_offset >= lookahead_end {
+                break;
+            }
+            let touches_append_tail = ext.end() == d_start
+                && idx == last_base_idx
+                && ext.chunk_id.is_some()
+                && ext.length < u64::from(CHUNK_MAX_BYTES);
+            let in_rechunk = ext.end() > d_start && ext.logical_offset < d_end;
+            let in_lookahead = ext.logical_offset >= d_end && ext.logical_offset < lookahead_end;
+
+            if in_lookahead {
+                // `StagedWindowReader` terminates the FastCDC window at any sparse hole or
+                // uncovered gap past `d_end`, so stop lookahead there too.
+                if ext.chunk_id.is_none() {
+                    break;
+                }
+                if ext.logical_offset > contiguous_end
+                    && uncovered_dirty_bytes(dirty_ranges, contiguous_end, ext.logical_offset) > 0
+                {
+                    break;
+                }
+            }
+
+            if (in_rechunk || touches_append_tail || in_lookahead)
+                && let Some(cid) = ext.chunk_id
+                && (touches_append_tail
+                    || uncovered_dirty_bytes(dirty_ranges, ext.logical_offset, ext.end()) > 0)
+                && seen.insert(cid)
+            {
+                let guard = local_cache.acquire_chunk_read_guard(cid);
+                if !local_cache.is_chunk_cached(&cid) {
+                    missing_out.push(cid);
+                }
+                pre_guards.push(guard);
+            }
+
+            if ext.chunk_id.is_some() && (in_rechunk || in_lookahead) {
+                contiguous_end = contiguous_end.max(ext.end());
+            }
+            if ext.end() <= d_end {
+                base_idx = idx + 1;
+            }
+            idx += 1;
+        }
+    }
 }
 
 /// Convert a `StreamCDC` error back into a [`VfsError`], unwrapping any typed [`VfsError`]
@@ -1060,17 +1203,17 @@ fn fastcdc_error_to_vfs(err: FastCdcError) -> VfsError {
 fn guard_and_ensure_chunk<'a, F>(
     local_cache: &'a LocalCache,
     cid: ChunkId,
-    ensure_chunk: &F,
+    ensure_chunks: &F,
 ) -> Result<ChunkReadGuard<'a>, VfsError>
 where
-    F: Fn(ChunkId) -> Result<(), VfsError>,
+    F: Fn(&[ChunkId]) -> Result<(), VfsError>,
 {
     let guard = local_cache.acquire_chunk_read_guard(cid);
     for _ in 0..2 {
         if local_cache.is_chunk_cached(&cid) {
             return Ok(guard);
         }
-        ensure_chunk(cid)?;
+        ensure_chunks(&[cid])?;
     }
     Ok(guard)
 }
@@ -1084,7 +1227,7 @@ struct StagedWindowReader<'a, F> {
     dirty_ranges: &'a [(u64, u64)],
     staged_size: u64,
     pos: u64,
-    ensure_chunk: &'a F,
+    ensure_chunks: &'a F,
     /// Active read guard for the base `Chunk` currently being streamed, held from before cache
     /// presence check / hydration through all `read_chunk_exact` calls on that `Chunk`.
     active_guard: Option<(ChunkId, ChunkReadGuard<'a>)>,
@@ -1092,7 +1235,7 @@ struct StagedWindowReader<'a, F> {
 
 impl<F> Read for StagedWindowReader<'_, F>
 where
-    F: Fn(ChunkId) -> Result<(), VfsError>,
+    F: Fn(&[ChunkId]) -> Result<(), VfsError>,
 {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if self.pos >= self.staged_size || buf.is_empty() {
@@ -1123,7 +1266,7 @@ where
                 // Release any previous chunk's guard before hydrating the next chunk so a tight
                 // Local Cache can reclaim already-consumed chunks if needed.
                 self.active_guard = None;
-                let guard = guard_and_ensure_chunk(self.local_cache, chunk_id, self.ensure_chunk)
+                let guard = guard_and_ensure_chunk(self.local_cache, chunk_id, self.ensure_chunks)
                     .map_err(io::Error::other)?;
                 self.active_guard = Some((chunk_id, guard));
             }
@@ -1203,12 +1346,101 @@ fn push_extent(out: &mut Vec<FileExtent>, ext: FileExtent) {
     out.push(ext);
 }
 
-fn insert_dirty_range(ranges: &mut Vec<(u64, u64)>, start: u64, end: u64) {
+/// Insert `[start, end)` into sorted, non-overlapping, coalesced `ranges` in place and return
+/// the exact number of newly dirtied bytes (bytes in `[start, end)` not already covered).
+///
+/// Runs in O(1) for tail appends and tail overlaps, and O(log R) binary search + in-place
+/// merge/`drain` for interior ranges without sorting or reallocating the vector.
+fn insert_dirty_range(ranges: &mut Vec<(u64, u64)>, start: u64, end: u64) -> u64 {
     if start >= end {
-        return;
+        return 0;
     }
-    ranges.push((start, end));
-    coalesce_dirty_ranges(ranges);
+    let Some(last) = ranges.last_mut() else {
+        ranges.push((start, end));
+        return end - start;
+    };
+    // O(1) fast path: strictly disjoint tail append.
+    if start > last.1 {
+        ranges.push((start, end));
+        return end - start;
+    }
+    // O(1) fast path: adjacent or overlapping tail write starting at or after `last.0`.
+    if start >= last.0 {
+        if end <= last.1 {
+            return 0;
+        }
+        let added = end - last.1;
+        last.1 = end;
+        return added;
+    }
+
+    // General interior case: find the first range that could overlap or touch `[start, end)`.
+    let first = ranges.partition_point(|&(_, e)| e < start);
+    if first == ranges.len() || ranges[first].0 > end {
+        ranges.insert(first, (start, end));
+        return end - start;
+    }
+
+    let merge_count = ranges[first..].partition_point(|&(s, _)| s <= end);
+    let last_excl = first + merge_count;
+
+    let mut already_covered = 0u64;
+    for &(rs, re) in &ranges[first..last_excl] {
+        let ov_start = rs.max(start);
+        let ov_end = re.min(end);
+        if ov_end > ov_start {
+            already_covered += ov_end - ov_start;
+        }
+    }
+    let added = (end - start) - already_covered;
+
+    let merged_start = ranges[first].0.min(start);
+    let merged_end = ranges[last_excl - 1].1.max(end);
+    ranges[first] = (merged_start, merged_end);
+    if last_excl > first + 1 {
+        ranges.drain(first + 1..last_excl);
+    }
+    added
+}
+
+/// Compute the exact number of bytes in `[start, end)` that are NOT already covered by
+/// sorted, non-overlapping `ranges`.
+///
+/// Runs in O(1) for empty or tail ranges and O(log R + k) for interior ranges overlapping
+/// `k` intervals.
+fn uncovered_dirty_bytes(ranges: &[(u64, u64)], start: u64, end: u64) -> u64 {
+    if start >= end {
+        return 0;
+    }
+    let total = end - start;
+    let Some(&(last_s, last_e)) = ranges.last() else {
+        return total;
+    };
+    if start >= last_e {
+        return total;
+    }
+    if start >= last_s {
+        return end.saturating_sub(last_e);
+    }
+    let first = ranges.partition_point(|&(_, e)| e <= start);
+    let mut covered = 0u64;
+    for &(rs, re) in &ranges[first..] {
+        if rs >= end {
+            break;
+        }
+        let ov_start = rs.max(start);
+        let ov_end = re.min(end);
+        if ov_end > ov_start {
+            covered += ov_end - ov_start;
+        }
+    }
+    total - covered
+}
+
+fn sum_dirty_ranges(ranges: &[(u64, u64)]) -> u64 {
+    ranges
+        .iter()
+        .fold(0u64, |acc, &(s, e)| acc.saturating_add(e.saturating_sub(s)))
 }
 
 fn coalesce_dirty_ranges(ranges: &mut Vec<(u64, u64)>) {
@@ -1229,16 +1461,22 @@ fn coalesce_dirty_ranges(ranges: &mut Vec<(u64, u64)>) {
     *ranges = merged;
 }
 
-fn clip_dirty_ranges(ranges: &mut Vec<(u64, u64)>, max_len: u64) {
-    ranges.retain_mut(|(s, e)| {
-        if *s >= max_len {
-            return false;
-        }
-        if *e > max_len {
-            *e = max_len;
-        }
-        *s < *e
-    });
+/// Clip sorted, non-overlapping `ranges` to `[0, max_len)` in O(log R) and return the exact
+/// number of dirty bytes removed.
+fn clip_dirty_ranges(ranges: &mut Vec<(u64, u64)>, max_len: u64) -> u64 {
+    let cut = ranges.partition_point(|&(s, _)| s < max_len);
+    let mut removed = 0u64;
+    for &(s, e) in &ranges[cut..] {
+        removed = removed.saturating_add(e.saturating_sub(s));
+    }
+    ranges.truncate(cut);
+    if let Some((_, last_e)) = ranges.last_mut()
+        && *last_e > max_len
+    {
+        removed = removed.saturating_add(*last_e - max_len);
+        *last_e = max_len;
+    }
+    removed
 }
 
 fn find_dirty_containing(ranges: &[(u64, u64)], pos: u64) -> Option<(u64, u64)> {
@@ -1344,4 +1582,115 @@ fn find_nonzero_runs(
         runs.push((s, last_nonzero_end));
     }
     Ok(runs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dirty_range_insert_clip_and_uncovered_match_reference_oracle() {
+        const DOMAIN: usize = 4096;
+        let mut ranges: Vec<(u64, u64)> = Vec::new();
+        let mut dirty_total: u64 = 0;
+        let mut oracle = vec![false; DOMAIN];
+
+        let check_invariants = |ranges: &[(u64, u64)], dirty_total: u64, oracle: &[bool]| {
+            for pair in ranges.windows(2) {
+                assert!(
+                    pair[0].0 < pair[0].1 && pair[1].0 < pair[1].1,
+                    "empty/inverted range in {ranges:?}"
+                );
+                assert!(
+                    pair[0].1 < pair[1].0,
+                    "unsorted or uncoalesced ranges in {ranges:?}"
+                );
+            }
+            if let Some(&(s, e)) = ranges.first() {
+                assert!(s < e);
+            }
+            let sum: u64 = ranges.iter().map(|&(s, e)| e - s).sum();
+            let oracle_count = oracle.iter().filter(|&&b| b).count() as u64;
+            assert_eq!(dirty_total, sum, "incremental total != range sum");
+            assert_eq!(dirty_total, oracle_count, "incremental total != oracle");
+            for (idx, &is_dirty) in oracle.iter().enumerate() {
+                let pos = idx as u64;
+                let in_ranges = ranges.iter().any(|&(s, e)| s <= pos && pos < e);
+                assert_eq!(in_ranges, is_dirty, "mismatch at byte {pos}");
+            }
+        };
+
+        let apply_insert = |ranges: &mut Vec<(u64, u64)>,
+                            dirty_total: &mut u64,
+                            oracle: &mut [bool],
+                            start: u64,
+                            end: u64| {
+            let predicted = uncovered_dirty_bytes(ranges, start, end);
+            let added = insert_dirty_range(ranges, start, end);
+            assert_eq!(predicted, added, "uncovered_dirty_bytes != insert delta");
+            *dirty_total += added;
+            let mut oracle_added = 0u64;
+            for b in &mut oracle[start as usize..end as usize] {
+                if !*b {
+                    *b = true;
+                    oracle_added += 1;
+                }
+            }
+            assert_eq!(added, oracle_added, "insert delta != oracle delta");
+            check_invariants(ranges, *dirty_total, oracle);
+        };
+
+        let apply_clip = |ranges: &mut Vec<(u64, u64)>,
+                          dirty_total: &mut u64,
+                          oracle: &mut [bool],
+                          max_len: u64| {
+            let removed = clip_dirty_ranges(ranges, max_len);
+            *dirty_total -= removed;
+            let mut oracle_removed = 0u64;
+            for b in &mut oracle[max_len as usize..] {
+                if *b {
+                    *b = false;
+                    oracle_removed += 1;
+                }
+            }
+            assert_eq!(removed, oracle_removed, "clip delta != oracle delta");
+            check_invariants(ranges, *dirty_total, oracle);
+        };
+
+        assert_eq!(uncovered_dirty_bytes(&ranges, 10, 10), 0);
+        assert_eq!(insert_dirty_range(&mut ranges, 10, 10), 0);
+        apply_insert(&mut ranges, &mut dirty_total, &mut oracle, 100, 200);
+        apply_insert(&mut ranges, &mut dirty_total, &mut oracle, 200, 250);
+        apply_insert(&mut ranges, &mut dirty_total, &mut oracle, 220, 300);
+        apply_insert(&mut ranges, &mut dirty_total, &mut oracle, 150, 280);
+        apply_insert(&mut ranges, &mut dirty_total, &mut oracle, 400, 500);
+        apply_insert(&mut ranges, &mut dirty_total, &mut oracle, 10, 50);
+        apply_insert(&mut ranges, &mut dirty_total, &mut oracle, 50, 100);
+        apply_insert(&mut ranges, &mut dirty_total, &mut oracle, 350, 380);
+        apply_insert(&mut ranges, &mut dirty_total, &mut oracle, 290, 410);
+        apply_clip(&mut ranges, &mut dirty_total, &mut oracle, 450);
+        apply_clip(&mut ranges, &mut dirty_total, &mut oracle, 450);
+        apply_clip(&mut ranges, &mut dirty_total, &mut oracle, 0);
+
+        let mut state: u64 = 0x5eed_cafe_1234_5678;
+        let mut next_u64 = || {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+
+        for step in 0..400 {
+            if step % 37 == 36 {
+                let cut = next_u64() % (DOMAIN as u64 + 1);
+                apply_clip(&mut ranges, &mut dirty_total, &mut oracle, cut);
+            } else {
+                let a = next_u64() % DOMAIN as u64;
+                let len = (next_u64() % 256) + 1;
+                let b = (a + len).min(DOMAIN as u64);
+                apply_insert(&mut ranges, &mut dirty_total, &mut oracle, a, b);
+            }
+        }
+    }
 }

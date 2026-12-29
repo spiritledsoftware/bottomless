@@ -831,11 +831,11 @@ impl LocalVfs {
         let mut guard = slot.lock();
 
         if let Some(stage) = guard.stage.as_mut() {
-            let before_dirty = staged_dirty_bytes(stage);
+            let before_dirty = stage.dirty_bytes_total();
             let reservation = self.admit_write_bytes(data.len() as u64)?;
             let effective_offset = if append { stage.staged_size } else { offset };
             stage.write_at_with_options(effective_offset, data, now_ns, preserve_mtime)?;
-            let after_dirty = staged_dirty_bytes(stage);
+            let after_dirty = stage.dirty_bytes_total();
             if let Some(res) = reservation {
                 res.commit(after_dirty.saturating_sub(before_dirty));
             }
@@ -913,11 +913,11 @@ impl LocalVfs {
         let staged_off = if append { stage.staged_size } else { offset };
         if let Err(err) = stage.write_at_with_options(staged_off, data, now_ns, preserve_mtime) {
             if let Some(res) = reservation {
-                res.commit(staged_dirty_bytes(stage));
+                res.commit(stage.dirty_bytes_total());
             }
             return Err(err);
         }
-        let after_dirty = staged_dirty_bytes(stage);
+        let after_dirty = stage.dirty_bytes_total();
         if let Some(res) = reservation {
             res.commit(after_dirty);
         }
@@ -940,7 +940,7 @@ impl LocalVfs {
         if let Some(slot) = self.staging.get_existing_slot(inode) {
             let mut guard = slot.lock();
             if let Some(stage) = guard.stage.take() {
-                let freed = staged_dirty_bytes(&stage);
+                let freed = stage.dirty_bytes_total();
                 stage.remove_work_file();
                 let _ = self.local_cache.remove_active_write_file(inode);
                 if freed > 0
@@ -1110,8 +1110,7 @@ fn seal_inodes_batched(
                 Ok(e) => e,
                 Err(VfsError::NotFound) => {
                     if let Some(s) = guard.stage.take() {
-                        freed_dirty_bytes =
-                            freed_dirty_bytes.saturating_add(staged_dirty_bytes(&s));
+                        freed_dirty_bytes = freed_dirty_bytes.saturating_add(s.dirty_bytes_total());
                         s.remove_work_file();
                         let _ = shared.local_cache.remove_active_write_file(*inode);
                     }
@@ -1322,7 +1321,7 @@ fn seal_inodes_batched(
                                 committed_inodes.push(*inode);
                                 if let Some(done_stage) = guard.stage.take() {
                                     freed_dirty_bytes = freed_dirty_bytes
-                                        .saturating_add(staged_dirty_bytes(&done_stage));
+                                        .saturating_add(done_stage.dirty_bytes_total());
                                     done_stage.remove_work_file();
                                     remove_active_rows.push(*inode);
                                     prune_later.push(*inode);
@@ -1416,11 +1415,14 @@ fn compute_seal_plan_with_hydrator(
     shared: &SealerShared,
     stage: &StagedFile,
 ) -> Result<SealPlan, VfsError> {
-    compute_sealed_extents_with_hydrate(stage, &shared.local_cache, &shared.keys, &|cid| {
+    compute_sealed_extents_with_hydrate(stage, &shared.local_cache, &shared.keys, &|cids| {
+        if cids.is_empty() {
+            return Ok(());
+        }
         let hydrator = shared.hydrator.read().clone().ok_or_else(|| {
             VfsError::Io("base chunk evicted before seal and no Hydrator attached".into())
         })?;
-        hydrate_chunks_for_seal_blocking(&hydrator, &[cid])
+        hydrate_chunks_for_seal_blocking(&hydrator, cids)
     })
 }
 
@@ -1554,7 +1556,7 @@ fn seal_single_inode(
         Ok(e) => e,
         Err(VfsError::NotFound) => {
             if let Some(s) = guard.stage.take() {
-                let freed = staged_dirty_bytes(&s);
+                let freed = s.dirty_bytes_total();
                 s.remove_work_file();
                 let _ = shared.local_cache.remove_active_write_file(inode);
                 if freed > 0
@@ -1623,7 +1625,7 @@ fn seal_single_inode(
 
     // DESIGN.md §5: unlink work/<inode>.dat ONLY AFTER the sealing commit lands in meta.db-wal!
     if let Some(done_stage) = guard.stage.take() {
-        let freed = staged_dirty_bytes(&done_stage);
+        let freed = done_stage.dirty_bytes_total();
         done_stage.remove_work_file();
         drop(done_stage);
         shared.local_cache.remove_active_write_file(inode)?;
@@ -1713,10 +1715,14 @@ fn recover_surviving_work_files(
         )?;
 
         let missing_base_chunk = std::cell::Cell::new(false);
-        let plan = match compute_sealed_extents_with_hydrate(&stage, local_cache, keys, &|cid| {
+        let plan = match compute_sealed_extents_with_hydrate(&stage, local_cache, keys, &|cids| {
             missing_base_chunk.set(true);
+            let first = cids
+                .first()
+                .map_or_else(|| "none".to_string(), ToString::to_string);
             Err(VfsError::Io(format!(
-                "base chunk {cid} evicted from Local Cache during recovery"
+                "{} base Chunk(s) (first {first}) evicted from Local Cache during recovery",
+                cids.len()
             )))
         }) {
             Ok(plan) => plan,
@@ -1879,7 +1885,10 @@ impl Vfs for LocalVfs {
                 guard.stage.is_some() || entry.is_chunked() || new_size > INLINE_MAX_BYTES as u64;
 
             if needs_staging {
-                let before_dirty = guard.stage.as_ref().map_or(0, staged_dirty_bytes);
+                let before_dirty = guard
+                    .stage
+                    .as_ref()
+                    .map_or(0, StagedFile::dirty_bytes_total);
                 let reservation = if new_size > entry.attr.size {
                     let seed_bytes = if guard.stage.is_none() && !entry.is_chunked() {
                         entry.attr.size
@@ -1894,7 +1903,7 @@ impl Vfs for LocalVfs {
                 let mtime_ns = attr.mtime_ns.unwrap_or(now_ns);
                 let ctime_ns = attr.ctime_ns.unwrap_or(now_ns);
                 if let Err(err) = stage.truncate(new_size, mtime_ns, ctime_ns) {
-                    let cur_dirty = staged_dirty_bytes(stage);
+                    let cur_dirty = stage.dirty_bytes_total();
                     if let Some(res) = reservation {
                         res.commit(cur_dirty.saturating_sub(before_dirty));
                     } else if cur_dirty > before_dirty
@@ -1904,7 +1913,7 @@ impl Vfs for LocalVfs {
                     }
                     return Err(err);
                 }
-                let after_dirty = staged_dirty_bytes(stage);
+                let after_dirty = stage.dirty_bytes_total();
                 if let Some(res) = reservation {
                     res.commit(after_dirty.saturating_sub(before_dirty));
                     if before_dirty > after_dirty
@@ -2063,7 +2072,10 @@ impl Vfs for LocalVfs {
                         if guard.stage.is_some() || entry.is_chunked() {
                             // DESIGN.md §5: O_TRUNC stages inside work/<inode>.dat without
                             // dropping committed file_extents until seal confirms size <= 4 KiB!
-                            let before_dirty = guard.stage.as_ref().map_or(0, staged_dirty_bytes);
+                            let before_dirty = guard
+                                .stage
+                                .as_ref()
+                                .map_or(0, StagedFile::dirty_bytes_total);
                             let stage = self.ensure_stage(&mut guard, inode, now_ns)?;
                             stage.truncate(0, now_ns, now_ns)?;
                             if before_dirty > 0
@@ -2261,7 +2273,10 @@ impl Vfs for LocalVfs {
             let slot = self.staging.slot(attr.inode);
             let mut guard = slot.lock();
             if guard.stage.is_some() || created.is_chunked() {
-                let before_dirty = guard.stage.as_ref().map_or(0, staged_dirty_bytes);
+                let before_dirty = guard
+                    .stage
+                    .as_ref()
+                    .map_or(0, StagedFile::dirty_bytes_total);
                 let stage = self.ensure_stage(&mut guard, attr.inode, now_ns)?;
                 stage.truncate(0, now_ns, now_ns)?;
                 if before_dirty > 0
@@ -2904,14 +2919,6 @@ fn try_read_inline_detailed_parts(
         inode,
         None,
     ))
-}
-
-fn staged_dirty_bytes(stage: &StagedFile) -> u64 {
-    stage
-        .dirty_ranges
-        .iter()
-        .map(|(s, e)| e.saturating_sub(*s))
-        .sum()
 }
 
 fn find_extent_containing(extents: &[FileExtent], pos: u64) -> Option<&FileExtent> {
