@@ -2876,3 +2876,245 @@ async fn crash_after_needs_full_snapshot_and_passive_pre_checkpoint_forces_full_
         assert_eq!(got.as_slice(), expected, "restored {name} mismatch");
     }
 }
+
+struct OutOfOrderBwalRemoteStore {
+    inner: Arc<OpenDalRemoteStore>,
+    in_flight_bwals: std::sync::atomic::AtomicUsize,
+    max_in_flight_bwals: std::sync::atomic::AtomicUsize,
+}
+
+impl OutOfOrderBwalRemoteStore {
+    fn new(inner: Arc<OpenDalRemoteStore>) -> Self {
+        Self {
+            inner,
+            in_flight_bwals: std::sync::atomic::AtomicUsize::new(0),
+            max_in_flight_bwals: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl RemoteStore for OutOfOrderBwalRemoteStore {
+    fn profile(&self) -> BackendProfile {
+        self.inner.profile()
+    }
+
+    async fn create_dir(&self, path: &str) -> Result<(), bottomless_core::remote::RemoteError> {
+        self.inner.create_dir(path).await
+    }
+
+    async fn put(
+        &self,
+        path: &str,
+        data: Vec<u8>,
+    ) -> Result<(), bottomless_core::remote::RemoteError> {
+        self.inner.put(path, data).await
+    }
+
+    async fn put_if_not_exists(
+        &self,
+        path: &str,
+        data: Vec<u8>,
+    ) -> Result<bool, bottomless_core::remote::RemoteError> {
+        self.inner.put_if_not_exists(path, data).await
+    }
+
+    async fn get(&self, path: &str) -> Result<Vec<u8>, bottomless_core::remote::RemoteError> {
+        if let Some(stem) = path
+            .rsplit('/')
+            .next()
+            .and_then(|f| f.strip_suffix(".bwal"))
+            && let Ok(seq) = stem.parse::<u64>()
+        {
+            let cur = self
+                .in_flight_bwals
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+            self.max_in_flight_bwals
+                .fetch_max(cur, std::sync::atomic::Ordering::SeqCst);
+
+            // Invert completion order: lower `.bwal` sequences sleep longer than higher ones so
+            // later `.bwal`s finish downloading well before earlier ones.
+            let delay_ms = 12u64.saturating_sub(seq) * 8;
+            if delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            }
+
+            let res = self.inner.get(path).await;
+            self.in_flight_bwals
+                .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            return res;
+        }
+        self.inner.get(path).await
+    }
+
+    async fn get_range(
+        &self,
+        path: &str,
+        range: std::ops::Range<u64>,
+    ) -> Result<Vec<u8>, bottomless_core::remote::RemoteError> {
+        self.inner.get_range(path, range).await
+    }
+
+    async fn exists(&self, path: &str) -> Result<bool, bottomless_core::remote::RemoteError> {
+        self.inner.exists(path).await
+    }
+
+    async fn list(
+        &self,
+        prefix: &str,
+    ) -> Result<Vec<String>, bottomless_core::remote::RemoteError> {
+        self.inner.list(prefix).await
+    }
+
+    async fn delete(&self, path: &str) -> Result<(), bottomless_core::remote::RemoteError> {
+        self.inner.delete(path).await
+    }
+}
+
+async fn clone_remote_epoch1(src: &dyn RemoteStore, holder_id: Uuid) -> Arc<OpenDalRemoteStore> {
+    let dst = Arc::new(OpenDalRemoteStore::in_memory().unwrap());
+    let manifest_bytes = src.get("meta/volume.json").await.unwrap();
+    dst.put("meta/volume.json", manifest_bytes).await.unwrap();
+    for prefix in [
+        "meta/leases/",
+        &format!("meta/epochs/000001_{holder_id}/snapshots/"),
+        &format!("meta/epochs/000001_{holder_id}/wal/000000000001/"),
+    ] {
+        if let Ok(paths) = src.list(prefix).await {
+            for p in paths {
+                let clean = p.trim_start_matches('/');
+                if clean.ends_with('/') {
+                    continue;
+                }
+                let bytes = src.get(clean).await.unwrap();
+                dst.put(clean, bytes).await.unwrap();
+            }
+        }
+    }
+    dst
+}
+
+#[tokio::test]
+async fn pipelined_multi_bwal_restore_bit_identical_under_out_of_order_downloads() {
+    let env = setup_volume("pipelined-bwal-ooo").await;
+    let cfg = ReplicatorConfig {
+        retry_base_backoff: Duration::ZERO,
+        online_checkpoint_wal_bytes: u64::MAX,
+        ..Default::default()
+    };
+    let (vfs, _lm, _packer, replicator) = open_vfs_and_services(&env, cfg);
+
+    // Baseline snapshot gen 1 with an initial file that will be overwritten in every `.bwal`.
+    let shared_inode = create_and_write_file(&vfs, ROOT_INODE, "counter.txt", b"v00");
+    assert_eq!(
+        replicator.force_snapshot().await.unwrap().snapshot_uploaded,
+        Some(1)
+    );
+
+    // Produce 12 sequential `.bwal`s that mutate both shared pages (overwriting `counter.txt` on
+    // every step) and distinct files/deletions so out-of-order replay would corrupt or mis-apply.
+    for round in 1u64..=12 {
+        let opened = vfs.open(shared_inode, rw_flags()).unwrap();
+        let val = format!(
+            "version-{round:02}-payload-{}",
+            "x".repeat(round as usize * 32)
+        );
+        vfs.setattr(
+            shared_inode,
+            SetAttr {
+                size: Some(0),
+                ..SetAttr::default()
+            },
+        )
+        .unwrap();
+        vfs.write(opened.fh, 0, val.as_bytes()).unwrap();
+        vfs.release(opened.fh).unwrap();
+
+        let step_name = format!("step-{round:02}.txt");
+        let step_body = format!("round-{round:02}-data");
+        create_and_write_file(&vfs, ROOT_INODE, &step_name, step_body.as_bytes());
+
+        if round > 1 && round % 3 == 0 {
+            let remove_name = format!("step-{:02}.txt", round - 1);
+            vfs.unlink(ROOT_INODE, remove_name.as_bytes()).unwrap();
+        }
+
+        let summary = replicator.flush().await.unwrap();
+        assert_eq!(summary.bwal_uploaded, Some(round));
+    }
+
+    // Clone epoch 1 remote objects into two independent stores:
+    // 1. `ref_remote` (in-order immediate memory reads)
+    // 2. `ooo_remote` (inverted delays forcing out-of-order `.bwal` completion with concurrency)
+    let ref_remote = clone_remote_epoch1(env.remote.as_ref(), env.holder_id).await;
+    let ooo_inner = clone_remote_epoch1(env.remote.as_ref(), env.holder_id).await;
+    let ooo_remote = OutOfOrderBwalRemoteStore::new(ooo_inner);
+
+    let ref_tmp = tempdir().unwrap();
+    let ref_data = ref_tmp.path().join("data");
+    let mut ref_opts =
+        RestoreOptions::new("restore-ref", "memory://").with_recovery_key(env.recovery_key.clone());
+    ref_opts.config_dir = Some(ref_tmp.path().join("cfg"));
+    ref_opts.data_dir = Some(ref_data.clone());
+    ref_opts.settle_window = Duration::ZERO;
+    let ref_report = restore_volume(ref_opts, ref_remote.as_ref(), None, env.clock.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(ref_report.replayed_bwals, 12);
+
+    let ooo_tmp = tempdir().unwrap();
+    let ooo_data = ooo_tmp.path().join("data");
+    let mut ooo_opts =
+        RestoreOptions::new("restore-ooo", "memory://").with_recovery_key(env.recovery_key.clone());
+    ooo_opts.config_dir = Some(ooo_tmp.path().join("cfg"));
+    ooo_opts.data_dir = Some(ooo_data.clone());
+    ooo_opts.settle_window = Duration::ZERO;
+    let ooo_report = restore_volume(ooo_opts, &ooo_remote, None, env.clock.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(ooo_report.replayed_bwals, 12);
+
+    let max_concurrent = ooo_remote
+        .max_in_flight_bwals
+        .load(std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        (2..=8).contains(&max_concurrent),
+        "expected bounded concurrent .bwal prefetch in 2..=8, observed {max_concurrent}"
+    );
+
+    // Restored `meta.db` files must be bit-identical between in-order and out-of-order restores,
+    // and `counter.txt` must carry the final round-12 payload.
+    let ref_db_bytes = fs::read(ref_data.join("meta.db")).unwrap();
+    let ooo_db_bytes = fs::read(ooo_data.join("meta.db")).unwrap();
+    assert_eq!(
+        ooo_db_bytes, ref_db_bytes,
+        "out-of-order pipelined .bwal restore must produce bit-identical meta.db"
+    );
+
+    let ooo_vfs = LocalVfs::open_with_keys(&ooo_data, env.keys.clone(), env.clock.clone()).unwrap();
+    let counter_attr = ooo_vfs.lookup(ROOT_INODE, b"counter.txt").unwrap();
+    let counter_bytes = ooo_vfs
+        .meta_store()
+        .read_inline_payload(counter_attr.inode)
+        .unwrap();
+    let expected_counter = format!("version-12-payload-{}", "x".repeat(12 * 32));
+    assert_eq!(counter_bytes, expected_counter.as_bytes());
+    // Unlinked files from rounds 2, 5, 8, 11 must remain deleted while surviving files match.
+    for round in 1u64..=12 {
+        let name = format!("step-{round:02}.txt");
+        if matches!(round, 2 | 5 | 8 | 11) {
+            assert!(
+                ooo_vfs.lookup(ROOT_INODE, name.as_bytes()).is_err(),
+                "{name} should have been unlinked"
+            );
+        } else {
+            let attr = ooo_vfs.lookup(ROOT_INODE, name.as_bytes()).unwrap();
+            let got = ooo_vfs
+                .meta_store()
+                .read_inline_payload(attr.inode)
+                .unwrap();
+            assert_eq!(got, format!("round-{round:02}-data").as_bytes());
+        }
+    }
+}

@@ -6,16 +6,18 @@
 //! 2. Remote `Lease` state under `meta/leases/`: AEAD-verifies all Lease records, identifies the
 //!    deterministic winner `(epoch, holder_id)`, compares against `local.db`, and reports `fenced`.
 //! 3. Metadata & remote `Pack` existence: verifies every non-null `file_extents.chunk_id` exists
-//!    in `chunks` with `pack_id IS NOT NULL`, and checks remote existence (`HEAD`/`exists`) for
-//!    every `Pack` referenced by live `chunks`.
-//! 4. With `full = true`: downloads every referenced `.bpack`, verifies header/trailer/footer AAD,
-//!    and verifies every live `Chunk`'s XChaCha20-Poly1305 AEAD tag, bounded decompression, and
-//!    keyed BLAKE3 `ChunkId` digest.
+//!    in `chunks` with `pack_id IS NOT NULL`, and checks remote existence via a single
+//!    `list("packs/")` call (falling back to `exists()` only for `<= 2` `Pack`s or unsupported
+//!    backends).
+//! 4. With `full = true`: skips `exists()` and downloads every referenced `.bpack` with bounded
+//!    concurrency (`4..=8`), verifying header/trailer/footer AAD and every live `Chunk`'s
+//!    XChaCha20-Poly1305 AEAD tag, bounded decompression, and keyed BLAKE3 `ChunkId` digest.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::time::Duration;
 
+use futures::StreamExt;
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -25,7 +27,7 @@ use crate::crypto::{ChunkId, VolumeId, VolumeKeys};
 use crate::lease::{list_verified_leases, read_local_lease_state_readonly, select_lease_winner};
 use crate::manifest::{MANIFEST_REMOTE_PATH, VolumeManifest};
 use crate::meta_store::PACK_STATE_DRAINING_GRACE;
-use crate::remote::{RemoteLane, RemoteStore, with_remote_lane};
+use crate::remote::{RemoteError, RemoteLane, RemoteStore, with_remote_lane};
 
 /// Errors returned when `verify_volume` cannot open local metadata or encounters a fatal setup failure.
 #[derive(Debug, Error)]
@@ -213,12 +215,89 @@ pub async fn verify_volume(
     }
     report.errors.extend(snapshot.meta_errors);
 
-    // 4. Verify remote existence (`HEAD`/`exists`) of every referenced Pack, and if `full`,
-    //    download & verify `.bpack` header/trailer/footer + every live Chunk AEAD + BLAKE3 digest.
-    for (pack_id, created_epoch) in &snapshot.referenced_packs {
+    // 4. Verify remote existence of every referenced Pack, and if `full`, download & verify
+    //    `.bpack` header/trailer/footer + every live Chunk AEAD + BLAKE3 digest with bounded
+    //    concurrency (skipping `exists()`).
+    if !full {
+        verify_packs_metadata_only(remote, &snapshot.referenced_packs, &mut report).await;
+    } else {
+        verify_packs_full(
+            remote,
+            keys,
+            &snapshot.referenced_packs,
+            &snapshot.chunks_by_pack,
+            &mut report,
+        )
+        .await?;
+    }
+
+    report.ok = report.manifest_ok
+        && report.lease_ok
+        && !report.lease_fenced
+        && report.dangling_extents == 0
+        && report.missing_packs.is_empty()
+        && report.corrupt_packs.is_empty()
+        && report.corrupt_chunks.is_empty()
+        && report.errors.is_empty();
+
+    Ok(report)
+}
+
+async fn verify_packs_metadata_only(
+    remote: &dyn RemoteStore,
+    referenced_packs: &BTreeMap<PackId, u64>,
+    report: &mut VerifyReport,
+) {
+    if referenced_packs.is_empty() {
+        return;
+    }
+
+    if referenced_packs.len() > 2 {
+        match with_remote_lane(RemoteLane::Foreground, remote.list("packs/")).await {
+            Ok(entries) => {
+                let existing: HashSet<String> = entries
+                    .into_iter()
+                    .map(|p| p.trim_start_matches('/').to_string())
+                    .collect();
+                for (pack_id, created_epoch) in referenced_packs {
+                    report.packs_checked += 1;
+                    let path = pack_remote_path(*created_epoch, *pack_id);
+                    if !existing.contains(&path) {
+                        report.missing_packs.push(path.clone());
+                        report.errors.push(format!("missing remote Pack '{path}'"));
+                    }
+                }
+                return;
+            }
+            Err(RemoteError::NotFound(_)) => {
+                for (pack_id, created_epoch) in referenced_packs {
+                    report.packs_checked += 1;
+                    let path = pack_remote_path(*created_epoch, *pack_id);
+                    report.missing_packs.push(path.clone());
+                    report.errors.push(format!("missing remote Pack '{path}'"));
+                }
+                return;
+            }
+            Err(RemoteError::Unsupported(_)) => {
+                // Fall back to per-Pack `exists()` below.
+            }
+            Err(err) => {
+                report
+                    .errors
+                    .push(format!("failed to list remote Packs under 'packs/': {err}"));
+                for (pack_id, created_epoch) in referenced_packs {
+                    report.packs_checked += 1;
+                    let path = pack_remote_path(*created_epoch, *pack_id);
+                    report.missing_packs.push(path);
+                }
+                return;
+            }
+        }
+    }
+
+    for (pack_id, created_epoch) in referenced_packs {
         report.packs_checked += 1;
         let path = pack_remote_path(*created_epoch, *pack_id);
-
         let exists = match with_remote_lane(RemoteLane::Foreground, remote.exists(&path)).await {
             Ok(ex) => ex,
             Err(err) => {
@@ -232,60 +311,108 @@ pub async fn verify_volume(
         if !exists {
             report.missing_packs.push(path.clone());
             report.errors.push(format!("missing remote Pack '{path}'"));
-            continue;
         }
+    }
+}
 
-        if !full {
-            continue;
-        }
+enum PackFullResult {
+    Missing {
+        path: String,
+    },
+    DownloadError {
+        path: String,
+        err: RemoteError,
+    },
+    Checked {
+        path: String,
+        outcome: PackVerifyOutcome,
+    },
+}
 
-        let pack_bytes = match with_remote_lane(RemoteLane::Foreground, remote.get(&path)).await {
-            Ok(b) => b,
-            Err(err) => {
+async fn verify_packs_full(
+    remote: &dyn RemoteStore,
+    keys: &VolumeKeys,
+    referenced_packs: &BTreeMap<PackId, u64>,
+    chunks_by_pack: &HashMap<PackId, Vec<LiveChunkMeta>>,
+    report: &mut VerifyReport,
+) -> Result<(), VerifyError> {
+    if referenced_packs.is_empty() {
+        return Ok(());
+    }
+
+    let concurrency = remote.profile().max_hydrates.clamp(4, 8);
+    let tasks: Vec<(usize, PackId, String, Vec<LiveChunkMeta>)> = referenced_packs
+        .iter()
+        .enumerate()
+        .map(|(idx, (pack_id, created_epoch))| {
+            let path = pack_remote_path(*created_epoch, *pack_id);
+            let live_chunks = chunks_by_pack.get(pack_id).cloned().unwrap_or_default();
+            (idx, *pack_id, path, live_chunks)
+        })
+        .collect();
+
+    let mut results: Vec<(usize, PackFullResult)> = Vec::with_capacity(tasks.len());
+    let mut stream = futures::stream::iter(tasks)
+        .map(|(idx, pack_id, path, live_chunks)| async move {
+            let pack_bytes = match with_remote_lane(RemoteLane::Foreground, remote.get(&path)).await
+            {
+                Ok(b) => b,
+                Err(RemoteError::NotFound(_)) => {
+                    return Ok::<(usize, PackFullResult), VerifyError>((
+                        idx,
+                        PackFullResult::Missing { path },
+                    ));
+                }
+                Err(err) => {
+                    return Ok((idx, PackFullResult::DownloadError { path, err }));
+                }
+            };
+
+            let keys_clone = keys.clone();
+            let path_clone = path.clone();
+            let outcome = tokio::task::spawn_blocking(move || {
+                verify_pack_bytes(&keys_clone, pack_id, &path_clone, &pack_bytes, &live_chunks)
+            })
+            .await
+            .map_err(|e| VerifyError::Join(e.to_string()))?;
+
+            Ok((idx, PackFullResult::Checked { path, outcome }))
+        })
+        .buffer_unordered(concurrency);
+
+    while let Some(res) = stream.next().await {
+        results.push(res?);
+    }
+
+    // Fold in deterministic `PackId` order regardless of download completion order.
+    results.sort_by_key(|(idx, _)| *idx);
+    for (_, res) in results {
+        report.packs_checked += 1;
+        match res {
+            PackFullResult::Missing { path } => {
+                report.missing_packs.push(path.clone());
+                report.errors.push(format!("missing remote Pack '{path}'"));
+            }
+            PackFullResult::DownloadError { path, err } => {
                 report.corrupt_packs.push(path.clone());
                 report
                     .errors
                     .push(format!("failed to download remote Pack '{path}': {err}"));
-                continue;
             }
-        };
-
-        let keys_clone = keys.clone();
-        let pid = *pack_id;
-        let live_chunks = snapshot
-            .chunks_by_pack
-            .get(&pid)
-            .cloned()
-            .unwrap_or_default();
-        let path_clone = path.clone();
-
-        let pack_check = tokio::task::spawn_blocking(move || {
-            verify_pack_bytes(&keys_clone, pid, &path_clone, &pack_bytes, &live_chunks)
-        })
-        .await
-        .map_err(|e| VerifyError::Join(e.to_string()))?;
-
-        report.chunks_verified += pack_check.chunks_verified;
-        report.bytes_verified = report
-            .bytes_verified
-            .saturating_add(pack_check.bytes_verified);
-        if pack_check.pack_corrupt {
-            report.corrupt_packs.push(path);
+            PackFullResult::Checked { path, outcome } => {
+                report.chunks_verified += outcome.chunks_verified;
+                report.bytes_verified =
+                    report.bytes_verified.saturating_add(outcome.bytes_verified);
+                if outcome.pack_corrupt {
+                    report.corrupt_packs.push(path);
+                }
+                report.corrupt_chunks.extend(outcome.corrupt_chunks);
+                report.errors.extend(outcome.errors);
+            }
         }
-        report.corrupt_chunks.extend(pack_check.corrupt_chunks);
-        report.errors.extend(pack_check.errors);
     }
 
-    report.ok = report.manifest_ok
-        && report.lease_ok
-        && !report.lease_fenced
-        && report.dangling_extents == 0
-        && report.missing_packs.is_empty()
-        && report.corrupt_packs.is_empty()
-        && report.corrupt_chunks.is_empty()
-        && report.errors.is_empty();
-
-    Ok(report)
+    Ok(())
 }
 
 #[derive(Default)]
