@@ -1719,7 +1719,7 @@ mod tests {
 
         let linux_ro_with_open = init_flags::negotiate_for_mount(
             Dialect::Linux,
-            u32::MAX & !init_flags::FUSE_NO_OPEN_SUPPORT,
+            !init_flags::FUSE_NO_OPEN_SUPPORT,
             true,
         );
         assert_eq!(linux_ro_with_open & init_flags::FUSE_NO_OPEN_SUPPORT, 0);
