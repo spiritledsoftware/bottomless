@@ -26,6 +26,7 @@ use bottomless_core::remote::{
 };
 use bottomless_core::space_manager::SpaceManagerConfig;
 use bottomless_core::vfs::{CasePolicy, InodeId, OpenFlags, PrincipalId, ROOT_INODE, SetAttr, Vfs};
+use bytes::Bytes;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use rand::rngs::StdRng;
@@ -790,7 +791,9 @@ async fn packer_background_skips_idle_ticks_and_wakes_on_sparse_dirty_and_max_ag
         vfs.clone(),
         remote.clone(),
         PackerConfig {
-            poll_interval: Duration::from_millis(15),
+            // Deliberately huge: proves idle/pending loops use notifications + deadlines,
+            // never a fixed 500ms polling cadence.
+            poll_interval: Duration::from_secs(60),
             host_free_bytes_override: Some(Arc::new(move || {
                 probes_cb.fetch_add(1, Ordering::AcqRel);
                 PLENTY_HOST_FREE_BYTES
@@ -877,15 +880,25 @@ async fn packer_background_skips_idle_ticks_and_wakes_on_sparse_dirty_and_max_ag
     );
 
     wait_until(Duration::from_secs(2), || {
-        tick_probes.load(Ordering::Acquire) >= probes_after_sparse + 2
+        tick_probes.load(Ordering::Acquire) > probes_after_sparse
     })
     .await;
     assert!(
         remote.list("packs/").await.unwrap().is_empty(),
         "below-target write must not upload before quiet/max-age threshold"
     );
+    // Once the pending `Dirty Chunk` is seen, the loop must sleep until the computed quiet/max-age
+    // deadline (zero 500ms polling wakeups while below target).
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let probes_below_target = tick_probes.load(Ordering::Acquire);
+    tokio::time::sleep(Duration::from_millis(160)).await;
+    assert_eq!(
+        tick_probes.load(Ordering::Acquire),
+        probes_below_target,
+        "below-target dirty chunk must sleep until its deadline without polling"
+    );
 
-    // Advance past `DEFAULT_MAX_DIRTY_AGE_NS` (60s) -> next pass packs and commits.
+    // Advance past `DEFAULT_MAX_DIRTY_AGE_NS` (60s) -> deadline notification wakes and packs.
     clock.advance_ns(61 * SEC_NS);
     wait_until(Duration::from_secs(2), || {
         vfs.meta_store().list_dirty_chunks().unwrap().is_empty() && sm.dirty_bytes() == 0
@@ -915,7 +928,57 @@ async fn packer_background_skips_idle_ticks_and_wakes_on_sparse_dirty_and_max_ag
         "packer must return to 0 idle ticks after max-age pack settles"
     );
 
+    let t_shutdown = tokio::time::Instant::now();
     handle.shutdown().await;
+    assert!(
+        t_shutdown.elapsed() < Duration::from_secs(1),
+        "background packer shutdown must wake immediately, not wait for a timer"
+    );
+}
+
+#[tokio::test]
+async fn packer_background_flush_and_shutdown_wake_immediately_while_deadline_pending() {
+    let remote: Arc<dyn RemoteStore> = Arc::new(OpenDalRemoteStore::in_memory().unwrap());
+    let (_tmp, _clock, _keys, vfs) = setup_runtime_volume(14_000 * SEC_NS, remote.clone());
+    let packer = Arc::new(Packer::new(
+        vfs.clone(),
+        remote.clone(),
+        PackerConfig {
+            // Pending max-age deadline is minutes away; only explicit wake/flush/shutdown wake it.
+            max_dirty_age_ns: 600 * SEC_NS,
+            poll_interval: Duration::from_secs(600),
+            host_free_bytes_override: Some(Arc::new(|| PLENTY_HOST_FREE_BYTES)),
+            ..PackerConfig::default()
+        },
+    ));
+    let handle = packer.clone().spawn_background();
+    // Wait for the mandatory startup pass to settle.
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    let data = deterministic_random_bytes(1401, 64 * 1024);
+    write_and_seal_file(&vfs, b"flush-wake.bin", &data);
+    // Let background observe the below-target dirty chunk and arm its long deadline.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(!vfs.meta_store().list_dirty_chunks().unwrap().is_empty());
+
+    // Explicit flush must complete promptly (not blocked by background timer) and ship the chunk;
+    // its post-flush wake lets background re-arm to idle.
+    let t_flush = tokio::time::Instant::now();
+    let summary = tokio::time::timeout(Duration::from_secs(2), packer.flush())
+        .await
+        .expect("flush must not wait on background deadline")
+        .unwrap();
+    assert!(t_flush.elapsed() < Duration::from_secs(1));
+    assert!(summary.packs_uploaded >= 1);
+    assert!(vfs.meta_store().list_dirty_chunks().unwrap().is_empty());
+    assert_eq!(remote.list("packs/").await.unwrap().len(), 1);
+
+    // Shutdown must interrupt any pending sleep immediately.
+    let t_shutdown = tokio::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(1), handle.shutdown())
+        .await
+        .expect("background packer shutdown must wake immediately");
+    assert!(t_shutdown.elapsed() < Duration::from_secs(1));
 }
 
 #[tokio::test]
@@ -931,7 +994,9 @@ async fn packer_background_commit_during_tick_triggers_followup_pass() {
         vfs.clone(),
         remote,
         PackerConfig {
-            poll_interval: Duration::from_millis(15),
+            // Deliberately huge: commit-during-tick follow-up must come from metadata
+            // notification / commit baseline mismatch, not polling.
+            poll_interval: Duration::from_secs(60),
             host_free_bytes_override: Some(Arc::new(move || {
                 let prev = probes_cb.fetch_add(1, Ordering::AcqRel);
                 if prev == 0 {
@@ -1266,7 +1331,7 @@ fn bpack_streaming_encoder_roundtrip_releases_plaintext_and_verifies_digests() {
         for (cid, data, _) in wave_slice {
             let shared: Arc<[u8]> = Arc::from(data.as_slice());
             weaks.push(Arc::downgrade(&shared));
-            wave.push((*cid, ChunkPayload::Shared(shared)));
+            wave.push((*cid, ChunkPayload::Shared(Bytes::from_owner(shared))));
         }
         encoder.push_chunks_verified(wave).unwrap();
         for (idx, weak) in weaks.iter().enumerate() {

@@ -2065,6 +2065,88 @@ async fn profile_aware_wal_cadence_pack_commit_debounce_and_immediate_flush_and_
 }
 
 #[tokio::test]
+async fn background_replicator_wakes_immediately_on_commit_and_shutdown_with_zero_polling() {
+    let env = setup_volume("bg-notify-commit").await;
+    let cfg = ReplicatorConfig {
+        retry_base_backoff: Duration::ZERO,
+        wal_ship_growth_bytes: 1,
+        wal_ship_interval_ns: Some(3_600_000_000_000),
+        poll_interval: Duration::from_secs(600),
+        ..Default::default()
+    };
+    let (vfs, _lm, _packer, replicator) = open_vfs_and_services(&env, cfg);
+    assert_eq!(replicator.flush().await.unwrap().snapshot_uploaded, Some(1));
+
+    let handle = replicator.clone().spawn_background();
+    // Allow the startup pass to settle while idle; no 500ms/600s poll may fire.
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    env.remote.clear_recorded_puts();
+
+    // A normal metadata commit must wake immediately and ship WAL growth (`>= 1 B`), not wait
+    // for any poll/timer.
+    create_and_write_file(&vfs, ROOT_INODE, "commit-wake.txt", b"commit-wake");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        if vfs
+            .local_cache()
+            .replication_state()
+            .unwrap()
+            .last_shipped_bwal_seq
+            >= 1
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        vfs.local_cache()
+            .replication_state()
+            .unwrap()
+            .last_shipped_bwal_seq
+            >= 1,
+        "metadata commit must wake background replicator immediately"
+    );
+    let idle_puts = env.remote.recorded_puts().len();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(
+        env.remote.recorded_puts().len(),
+        idle_puts,
+        "idle replicator must perform zero polling wakeups/PUTs while waiting on its 6h timer"
+    );
+
+    let t_shutdown = tokio::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(1), handle.shutdown())
+        .await
+        .expect("background replicator shutdown must wake immediately");
+    assert!(t_shutdown.elapsed() < Duration::from_secs(1));
+}
+
+#[tokio::test]
+async fn replicator_retries_reuse_exact_immutable_bytes_payload() {
+    let env = setup_volume("replicator-bytes-retry").await;
+    let cfg = ReplicatorConfig {
+        retry_base_backoff: Duration::ZERO,
+        ..Default::default()
+    };
+    let (vfs, _lm, _packer, replicator) = open_vfs_and_services(&env, cfg);
+    assert_eq!(replicator.flush().await.unwrap().snapshot_uploaded, Some(1));
+
+    create_and_write_file(&vfs, ROOT_INODE, "retry-bwal.txt", b"retry-bwal");
+    env.remote.clear_recorded_puts();
+    env.remote.fail_next_puts(1);
+    let summary = replicator.flush().await.unwrap();
+    assert_eq!(summary.bwal_uploaded, Some(1));
+    let puts = env.remote.recorded_puts();
+    assert_eq!(puts.len(), 2, "one failed PUT + one successful retry");
+    assert_eq!(puts[0].0, puts[1].0);
+    assert_eq!(
+        puts[0].1, puts[1].1,
+        "replicator retry must reuse exact immutable Bytes payload"
+    );
+    assert!(!puts[0].1.is_empty());
+}
+
+#[tokio::test]
 async fn incremental_wal_parser_parity_across_steady_writes_uncommitted_frames_and_wal_resets() {
     // Part A: Synthetic LE & BE parity between incremental cursor parse and full WAL scan,
     // including zero-copy borrowed slices, uncommitted trailing frames, and salt-mismatch fallback.
@@ -2348,7 +2430,7 @@ async fn unlocked_snapshot_prune_does_not_block_concurrent_wal_shipping_flush_or
         ReplicatorConfig {
             retain_snapshots: 2,
             retry_base_backoff: Duration::ZERO,
-            poll_interval: Duration::from_millis(20),
+            poll_interval: Duration::from_secs(60),
             ..Default::default()
         },
     ));

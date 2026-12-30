@@ -16,6 +16,7 @@ use rusqlite::{
     Connection, OpenFlags as SqliteOpenFlags, OptionalExtension, ToSql, params, params_from_iter,
 };
 use smallvec::SmallVec;
+use tokio::sync::Notify;
 
 use crate::bpack::{PackChunkEntry, PackId};
 use crate::clock::Clock;
@@ -887,6 +888,7 @@ pub struct MetaStore {
     tx: Option<Sender<WriterMsg>>,
     writer_handle: Option<JoinHandle<()>>,
     commit_batches: Arc<AtomicU64>,
+    commit_notify: Arc<Notify>,
     submitted_ops: AtomicU64,
     inode_count: Arc<AtomicU64>,
     fs_ring: Arc<RwLock<FsMutationRing>>,
@@ -1015,9 +1017,11 @@ impl MetaStore {
         let (tx, rx) = mpsc::channel::<WriterMsg>();
         let commit_batches = Arc::new(AtomicU64::new(0));
         let fs_ring = Arc::new(RwLock::new(FsMutationRing::new(FSMONITOR_RING_CAPACITY)));
+        let commit_notify = Arc::new(Notify::new());
 
         let writer_cache = cache.clone();
         let writer_batches = commit_batches.clone();
+        let writer_notify = commit_notify.clone();
         let writer_inode_count = inode_count.clone();
         let writer_fs_ring = fs_ring.clone();
         let writer_handle = thread::Builder::new()
@@ -1033,6 +1037,7 @@ impl MetaStore {
                     writer_cache,
                     handle_hooks,
                     writer_batches,
+                    writer_notify,
                     writer_inode_count,
                     writer_fs_ring,
                     checkpoint_guard,
@@ -1052,6 +1057,7 @@ impl MetaStore {
             tx: Some(tx),
             writer_handle: Some(writer_handle),
             commit_batches,
+            commit_notify,
             submitted_ops: AtomicU64::new(0),
             inode_count,
             fs_ring,
@@ -1125,6 +1131,16 @@ impl MetaStore {
 
     pub fn commit_batches(&self) -> u64 {
         self.commit_batches.load(Ordering::Acquire)
+    }
+
+    /// Shared notification fired after every committed metadata batch that can introduce
+    /// new Dirty Chunks, pending file extents, or WAL frames (i.e. excluding pure `CommitPack`
+    /// batches, whose Pack commits are signaled separately after local bookkeeping completes).
+    ///
+    /// Background loops enable their `Notified` waiter BEFORE reading `commit_batches()` and
+    /// use `notify_waiters()` so multiple waiters (`Packer` + `Replicator`) never miss a wakeup.
+    pub fn commit_notifier(&self) -> Arc<Notify> {
+        Arc::clone(&self.commit_notify)
     }
 
     /// Total number of [`WriteOp`] requests submitted to the metadata writer thread.
@@ -3145,6 +3161,7 @@ fn writer_loop(
     cache: Arc<HotCache>,
     handle_hooks: HandleHooks,
     commit_batches: Arc<AtomicU64>,
+    commit_notify: Arc<Notify>,
     inode_count: Arc<AtomicU64>,
     fs_ring: Arc<RwLock<FsMutationRing>>,
     checkpoint_guard: Arc<RwLock<()>>,
@@ -3198,6 +3215,7 @@ fn writer_loop(
                         &cache,
                         &handle_hooks,
                         &commit_batches,
+                        &commit_notify,
                         &inode_count,
                         &fs_ring,
                         &checkpoint_guard,
@@ -3244,6 +3262,7 @@ fn writer_loop(
             &cache,
             &handle_hooks,
             &commit_batches,
+            &commit_notify,
             &inode_count,
             &fs_ring,
             clock.as_ref(),
@@ -3264,6 +3283,7 @@ fn run_mixed_batch_with_barriers(
     cache: &HotCache,
     handle_hooks: &HandleHooks,
     commit_batches: &AtomicU64,
+    commit_notify: &Notify,
     inode_count: &AtomicU64,
     fs_ring: &RwLock<FsMutationRing>,
     checkpoint_guard: &RwLock<()>,
@@ -3283,6 +3303,7 @@ fn run_mixed_batch_with_barriers(
                     cache,
                     handle_hooks,
                     commit_batches,
+                    commit_notify,
                     inode_count,
                     fs_ring,
                     clock,
@@ -3313,6 +3334,7 @@ fn run_mixed_batch_with_barriers(
             cache,
             handle_hooks,
             commit_batches,
+            commit_notify,
             inode_count,
             fs_ring,
             clock,
@@ -3441,6 +3463,7 @@ fn execute_group_commit_batch(
     cache: &HotCache,
     handle_hooks: &HandleHooks,
     commit_batches: &AtomicU64,
+    commit_notify: &Notify,
     inode_count: &AtomicU64,
     fs_ring: &RwLock<FsMutationRing>,
     clock: &dyn Clock,
@@ -3458,6 +3481,7 @@ fn execute_group_commit_batch(
     // Fast path for single-op batches: skip SAVEPOINT/RELEASE SQL.
     if batch.len() == 1 {
         let task = batch.pop().expect("len == 1");
+        let is_pack_commit = matches!(&task.op, WriteOp::CommitPack(_));
         let is_create = matches!(task.op, WriteOp::Create { .. });
         let is_mkdir_or_symlink =
             matches!(task.op, WriteOp::Mkdir { .. } | WriteOp::Symlink { .. });
@@ -3549,6 +3573,9 @@ fn execute_group_commit_batch(
                     op_ok.pin_sync,
                     pending_pin_state,
                 );
+                if !is_pack_commit {
+                    commit_notify.notify_waiters();
+                }
 
                 if let Some(err) = wal_sync_err {
                     let _ = task.reply.send(Err(VfsError::Io(err.to_string())));
@@ -3585,6 +3612,9 @@ fn execute_group_commit_batch(
     let mut needs_wal_sync = false;
     let mut fatal_abort: Option<String> = None;
 
+    let has_non_pack_commit_op = batch
+        .iter()
+        .any(|t| !matches!(t.op, WriteOp::CommitPack(_)));
     let mut iter = batch.drain(..);
     for task in iter.by_ref() {
         if let Err(e) = conn.execute_batch(OP_SAVEPOINT_SQL) {
@@ -3753,6 +3783,9 @@ fn execute_group_commit_batch(
         batch_pin_sync,
         pending_pin_state,
     );
+    if has_non_pack_commit_op {
+        commit_notify.notify_waiters();
+    }
 
     if let Some(err) = wal_sync_err {
         let msg = err.to_string();

@@ -9,6 +9,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use bytes::Bytes;
 use futures::StreamExt;
 use rusqlite::{Connection, OptionalExtension, params};
 use thiserror::Error;
@@ -554,9 +555,18 @@ pub async fn restore_volume(
         .await?;
 
         // Upload baseline `<new_epoch>` snapshot with immutable-buffer retries on Foreground lane.
-        upload_foreground_with_retries(remote, &baseline.data_path, baseline.bsnap_bytes).await?;
-        upload_foreground_with_retries(remote, &baseline.manifest_path, baseline.manifest_bytes)
-            .await?;
+        upload_foreground_with_retries(
+            remote,
+            &baseline.data_path,
+            Bytes::from(baseline.bsnap_bytes),
+        )
+        .await?;
+        upload_foreground_with_retries(
+            remote,
+            &baseline.manifest_path,
+            Bytes::from(baseline.manifest_bytes),
+        )
+        .await?;
 
         // Mark baseline snapshot complete in `local.db` (`PRAGMA synchronous = FULL`) ONLY AFTER
         // `.manifest.json.enc` is durable remotely.
@@ -973,19 +983,15 @@ fn write_coalesced_pages(
 async fn upload_foreground_with_retries(
     remote: &dyn RemoteStore,
     path: &str,
-    immutable_bytes: Vec<u8>,
+    immutable_bytes: Bytes,
 ) -> Result<(), RestoreError> {
     let mut attempt = 0usize;
-    let mut buf = Some(immutable_bytes);
 
     loop {
-        let payload = if attempt < BASELINE_UPLOAD_MAX_RETRIES {
-            buf.as_ref().expect("buffer present").clone()
-        } else {
-            buf.take().expect("buffer present on final attempt")
-        };
+        // `Bytes::clone()` is an O(1) refcount bump: retries reuse exact immutable bytes.
+        let payload = immutable_bytes.clone();
 
-        match with_remote_lane(RemoteLane::Foreground, remote.put(path, payload)).await {
+        match with_remote_lane(RemoteLane::Foreground, remote.put_bytes(path, payload)).await {
             Ok(()) => return Ok(()),
             Err(RemoteError::Unsupported(msg)) => {
                 return Err(RestoreError::Remote(RemoteError::Unsupported(msg)));

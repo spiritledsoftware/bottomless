@@ -11,7 +11,8 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::fmt;
-use std::sync::Arc;
+
+use bytes::Bytes;
 
 use chacha20poly1305::aead::{AeadInOut, KeyInit};
 use chacha20poly1305::{Tag, XChaCha20Poly1305, XNonce};
@@ -337,7 +338,7 @@ pub(crate) fn pack_encode_wave_max_chunks() -> usize {
 #[derive(Debug, Clone)]
 pub enum ChunkPayload {
     Owned(Vec<u8>),
-    Shared(Arc<[u8]>),
+    Shared(Bytes),
 }
 
 impl ChunkPayload {

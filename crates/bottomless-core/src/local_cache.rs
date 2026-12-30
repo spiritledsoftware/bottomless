@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 
+use bytes::Bytes;
 use lru::LruCache;
 use parking_lot::{Mutex, RwLock};
 use rusqlite::{Connection, ErrorCode, OptionalExtension, TransactionBehavior, params};
@@ -204,12 +205,12 @@ const _: () = assert!(DATA_CACHE_SHARDS.is_power_of_two());
 const _: () = assert!(OPEN_CHUNK_REF_STRIPES.is_power_of_two());
 
 struct DataShardInner {
-    cache: LruCache<ChunkId, Arc<[u8]>>,
+    cache: LruCache<ChunkId, Bytes>,
     bytes_used: usize,
     evict_gen: u64,
 }
 
-/// 8-shard bounded in-memory LRU cache of immutable plaintext `Chunk` payloads (`Arc<[u8]>`).
+/// 8-shard bounded in-memory LRU cache of immutable plaintext `Chunk` payloads (`Bytes`).
 ///
 /// Always evicted strictly BEFORE unlinking the corresponding `Chunk` file on disk so
 /// `bottomless evict` and LRU reclamation never serve stale RAM hits.
@@ -252,7 +253,7 @@ impl ChunkDataCache {
     }
 
     #[inline]
-    fn get(&self, chunk_id: &ChunkId) -> Option<Arc<[u8]>> {
+    fn get(&self, chunk_id: &ChunkId) -> Option<Bytes> {
         let shard = &self.shards[Self::shard_index(chunk_id)];
         let tick = self.probe_counter.fetch_add(1, Ordering::Relaxed);
         let hit = if (tick & 15) == 0
@@ -273,19 +274,21 @@ impl ChunkDataCache {
     /// Peek an already-cached `Chunk` payload without promoting LRU recency, evicting entries,
     /// or mutating foreground RAM-cache hit/miss metrics (used by background `Pack` GC reads).
     #[inline]
-    fn peek_without_promote(&self, chunk_id: &ChunkId) -> Option<Arc<[u8]>> {
+    fn peek_without_promote(&self, chunk_id: &ChunkId) -> Option<Bytes> {
         let shard = &self.shards[Self::shard_index(chunk_id)];
         shard.read().cache.peek(chunk_id).cloned()
     }
 
-    fn put_if_gen(&self, chunk_id: ChunkId, data: Arc<[u8]>, expected_gen: Option<u64>) {
+    fn put_if_gen(&self, chunk_id: ChunkId, data: Bytes, expected_gen: Option<u64>) {
         self.put_inner(chunk_id, data.len(), expected_gen, true, || data);
     }
 
     /// Admit `data` only if the target shard has free budget, never evicting existing hot entries
-    /// and avoiding `Arc<[u8]>` allocation when the shard is full or already contains `chunk_id`.
+    /// and avoiding `Bytes` allocation when the shard is full or already contains `chunk_id`.
     fn put_without_eviction(&self, chunk_id: ChunkId, data: &[u8]) {
-        self.put_inner(chunk_id, data.len(), None, false, || Arc::from(data));
+        self.put_inner(chunk_id, data.len(), None, false, || {
+            Bytes::copy_from_slice(data)
+        });
     }
 
     fn put_inner(
@@ -294,7 +297,7 @@ impl ChunkDataCache {
         len: usize,
         expected_gen: Option<u64>,
         evict_on_full: bool,
-        make_arc: impl FnOnce() -> Arc<[u8]>,
+        make_bytes: impl FnOnce() -> Bytes,
     ) {
         if len == 0 || len > MAX_CACHED_CHUNK_BYTES || len > self.per_shard_budget {
             return;
@@ -320,7 +323,7 @@ impl ChunkDataCache {
             }
         }
         guard.bytes_used = guard.bytes_used.saturating_add(len);
-        guard.cache.put(chunk_id, make_arc());
+        guard.cache.put(chunk_id, make_bytes());
     }
 
     #[inline]
@@ -722,7 +725,7 @@ impl Drop for TempFileGuard {
 
 struct StagedCleanChunk {
     chunk_id: ChunkId,
-    data: Arc<[u8]>,
+    data: Bytes,
     dst_path: PathBuf,
     tmp: Option<TempFileGuard>,
 }
@@ -1054,10 +1057,16 @@ impl LocalCache {
         run_immediate_tx_with_retry(&mut conn, context, f)
     }
 
-    /// Return a cloned `Arc<[u8]>` if `chunk_id`'s immutable plaintext is hot in RAM.
+    /// Return a zero-copy cloned [`Bytes`] handle if `chunk_id`'s immutable plaintext is hot in RAM.
     #[inline]
-    pub fn get_cached_chunk_arc(&self, chunk_id: &ChunkId) -> Option<Arc<[u8]>> {
+    pub fn get_cached_chunk_bytes(&self, chunk_id: &ChunkId) -> Option<Bytes> {
         self.data_cache.get(chunk_id)
+    }
+
+    /// Backwards-compatible alias for [`Self::get_cached_chunk_bytes`].
+    #[inline]
+    pub fn get_cached_chunk_arc(&self, chunk_id: &ChunkId) -> Option<Bytes> {
+        self.get_cached_chunk_bytes(chunk_id)
     }
 
     /// Returns `true` if `chunk_id`'s immutable plaintext is currently resident in the hot RAM
@@ -1456,6 +1465,18 @@ impl LocalCache {
         &self,
         chunks: &[(ChunkId, Arc<[u8]>)],
     ) -> Result<StagedCleanBatch, VfsError> {
+        let chunks: Vec<(ChunkId, Bytes)> = chunks
+            .iter()
+            .map(|(cid, data)| (*cid, Bytes::from_owner(Arc::clone(data))))
+            .collect();
+        self.stage_clean_chunks_batch_bytes(&chunks)
+    }
+
+    /// Zero-copy [`Bytes`] variant of [`Self::stage_clean_chunks_batch`].
+    pub fn stage_clean_chunks_batch_bytes(
+        &self,
+        chunks: &[(ChunkId, Bytes)],
+    ) -> Result<StagedCleanBatch, VfsError> {
         if chunks.is_empty() {
             return Ok(StagedCleanBatch {
                 items: Vec::new(),
@@ -1465,7 +1486,7 @@ impl LocalCache {
 
         let mut unique_ids = Vec::with_capacity(chunks.len());
         let mut seen = HashSet::with_capacity(chunks.len());
-        let mut unique_items: Vec<(ChunkId, Arc<[u8]>)> = Vec::with_capacity(chunks.len());
+        let mut unique_items: Vec<(ChunkId, Bytes)> = Vec::with_capacity(chunks.len());
         for (cid, data) in chunks {
             if seen.insert(*cid) {
                 unique_ids.push(*cid);
@@ -1476,7 +1497,7 @@ impl LocalCache {
         let in_flight_guard = self.acquire_in_flight_chunks(&unique_ids);
 
         let stage_one =
-            |(chunk_id, data): &(ChunkId, Arc<[u8]>)| -> Result<StagedCleanChunk, VfsError> {
+            |(chunk_id, data): &(ChunkId, Bytes)| -> Result<StagedCleanChunk, VfsError> {
                 let dst_path = self.chunk_path(chunk_id);
                 let tmp = self.stage_clean_chunk_tmp(*chunk_id, &dst_path, data)?;
                 Ok(StagedCleanChunk {
@@ -1694,18 +1715,36 @@ impl LocalCache {
         expected_pin_sync_gen: Option<u64>,
         now_ns: i64,
     ) -> Result<Option<usize>, VfsError> {
+        let chunks: Vec<(ChunkId, Bytes, bool)> = chunks
+            .iter()
+            .map(|(cid, data, is_pinned)| (*cid, Bytes::from_owner(Arc::clone(data)), *is_pinned))
+            .collect();
+        self.write_clean_chunks_batch_bytes_if_pin_gen_matches(
+            &chunks,
+            expected_pin_sync_gen,
+            now_ns,
+        )
+    }
+
+    /// Zero-copy [`Bytes`] variant of [`Self::write_clean_chunks_batch_if_pin_gen_matches`].
+    pub fn write_clean_chunks_batch_bytes_if_pin_gen_matches(
+        &self,
+        chunks: &[(ChunkId, Bytes, bool)],
+        expected_pin_sync_gen: Option<u64>,
+        now_ns: i64,
+    ) -> Result<Option<usize>, VfsError> {
         if chunks.is_empty() {
             return Ok(Some(0));
         }
         let mut pin_map: HashMap<ChunkId, bool> = HashMap::with_capacity(chunks.len());
-        let mut stage_input: Vec<(ChunkId, Arc<[u8]>)> = Vec::with_capacity(chunks.len());
+        let mut stage_input: Vec<(ChunkId, Bytes)> = Vec::with_capacity(chunks.len());
         for (cid, data, is_pinned) in chunks {
             if let std::collections::hash_map::Entry::Vacant(entry) = pin_map.entry(*cid) {
                 entry.insert(*is_pinned);
                 stage_input.push((*cid, data.clone()));
             }
         }
-        let mut staged = self.stage_clean_chunks_batch(&stage_input)?;
+        let mut staged = self.stage_clean_chunks_batch_bytes(&stage_input)?;
         self.commit_staged_clean_chunks_if_pin_gen_matches(
             &mut staged,
             |cid| pin_map.get(cid).copied(),
@@ -1722,7 +1761,8 @@ impl LocalCache {
         expected_pin_sync_gen: Option<u64>,
         now_ns: i64,
     ) -> Result<Option<bool>, VfsError> {
-        let mut staged = self.stage_clean_chunks_batch(&[(chunk_id, Arc::from(data))])?;
+        let mut staged =
+            self.stage_clean_chunks_batch_bytes(&[(chunk_id, Bytes::copy_from_slice(data))])?;
         self.commit_staged_clean_chunks_if_pin_gen_matches(
             &mut staged,
             |_| Some(is_pinned),
@@ -1964,7 +2004,7 @@ impl LocalCache {
         let buf = read_chunk_file_to_vec(chunk_id, &file)?;
         drop(file);
         self.data_cache
-            .put_if_gen(*chunk_id, Arc::from(buf.as_slice()), Some(seen_gen));
+            .put_if_gen(*chunk_id, Bytes::from(buf.clone()), Some(seen_gen));
         Ok(Some(buf))
     }
 
@@ -4441,6 +4481,50 @@ mod striped_cache_reconcile_tests {
         assert_eq!(clean_unpinned, 2048 + 333);
         assert_eq!(clean_pinned, 777);
         assert_eq!(dirty, 4096);
+    }
+
+    #[test]
+    fn chunk_data_cache_bytes_preserves_payload_and_zero_copy_clones() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let cache = LocalCache::open(dir.path(), 1_000).unwrap();
+
+        let clean_cid = chunk_id_in_data_shard(0, 77);
+        let clean_payload: Vec<u8> = (0..48 * 1024).map(|i| (i % 251) as u8).collect();
+        cache
+            .write_clean_chunk(clean_cid, &clean_payload, false, 2_000)
+            .unwrap();
+        let hit = cache.get_cached_chunk_bytes(&clean_cid).expect("RAM hit");
+        assert_eq!(hit.as_ref(), clean_payload.as_slice());
+        let hit2 = cache.get_cached_chunk_bytes(&clean_cid).expect("RAM hit");
+        assert_eq!(
+            hit.as_ptr(),
+            hit2.as_ptr(),
+            "Bytes clones from ChunkDataCache must share the same buffer (zero-copy)"
+        );
+
+        let dirty_cid = chunk_id_in_data_shard(1, 78);
+        let dirty_payload: Vec<u8> = (0..16 * 1024).map(|i| (i % 199) as u8).collect();
+        cache
+            .write_dirty_chunks_batch(
+                &[(dirty_cid, dirty_payload.as_slice())],
+                ChunkSyncMode::Barrier,
+                3_000,
+            )
+            .unwrap();
+        let dirty_hit = cache
+            .get_cached_chunk_bytes(&dirty_cid)
+            .expect("dirty RAM hit");
+        assert_eq!(dirty_hit.as_ref(), dirty_payload.as_slice());
+
+        // ADR-0008: eviction clears RAM/FD caches strictly before unlinking.
+        assert!(cache.evict_clean_chunk(&clean_cid).unwrap().is_some());
+        assert!(cache.get_cached_chunk_bytes(&clean_cid).is_none());
+        assert!(
+            cache
+                .read_chunk_all_bypass_ram_cache(&clean_cid)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
