@@ -5,9 +5,34 @@ pub mod setup;
 pub mod upgrade;
 
 use std::path::Path;
+use std::time::Duration;
 
 use bottomless_core::config::{AppConfig, ConfigError, PlatformPaths};
 use bottomless_core::tls::TlsPolicy;
+
+/// Initial daemon / FSKit readiness probe delay (`2 ms`).
+pub const READINESS_POLL_INITIAL: Duration = Duration::from_millis(2);
+/// Maximum daemon / FSKit readiness probe delay (`50 ms`).
+pub const READINESS_POLL_MAX: Duration = Duration::from_millis(50);
+
+/// Exponential polling backoff for daemon and FSKit startup readiness probes (`2 ms` -> `50 ms`).
+#[derive(Debug, Clone)]
+pub struct ReadinessBackoff {
+    next: Duration,
+    max: Duration,
+}
+
+impl ReadinessBackoff {
+    pub const fn new(initial: Duration, max: Duration) -> Self {
+        Self { next: initial, max }
+    }
+
+    pub fn next_delay(&mut self) -> Duration {
+        let delay = self.next;
+        self.next = self.next.saturating_mul(2).min(self.max);
+        delay
+    }
+}
 
 /// Resolve effective [`TlsPolicy`] from an explicit CLI flag, `BOTTOMLESS_TLS_POLICY` env,
 /// optional per-Volume `config.toml` entry, and global `config.toml` setting.

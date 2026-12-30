@@ -576,6 +576,7 @@ pub fn has_fskit_cli_entitlements(_expected_app_group_id: Option<&str>) -> Entit
 mod macos_native {
     use std::ffi::{CStr, CString, c_void};
     use std::ptr;
+    use std::sync::OnceLock;
 
     use zeroize::Zeroize;
 
@@ -969,21 +970,32 @@ mod macos_native {
         }
     }
 
-    /// Side-effect-free macOS entitlement preflight via `SecCodeCopySelf` +
-    /// `SecCodeCopySigningInformation` (ADR-0011).
-    pub fn has_fskit_cli_entitlements(expected_app_group_id: Option<&str>) -> EntitlementPreflight {
+    #[derive(Debug)]
+    enum RawEntitlementProbe {
+        Missing(String),
+        Present {
+            app_groups: Vec<String>,
+            keychain_groups: Vec<String>,
+        },
+    }
+
+    static RAW_ENTITLEMENT_PROBE: OnceLock<RawEntitlementProbe> = OnceLock::new();
+
+    fn raw_entitlement_probe() -> &'static RawEntitlementProbe {
+        RAW_ENTITLEMENT_PROBE.get_or_init(probe_code_signature_entitlements)
+    }
+
+    fn probe_code_signature_entitlements() -> RawEntitlementProbe {
         let mut code_raw: SecCodeRef = ptr::null();
         // SAFETY: `SecCodeCopySelf` writes an owned SecCodeRef for the current process.
         let status = unsafe { SecCodeCopySelf(0, &raw mut code_raw) };
         if status != ERR_SEC_SUCCESS {
-            return EntitlementPreflight::MissingEntitlements(format!(
+            return RawEntitlementProbe::Missing(format!(
                 "SecCodeCopySelf failed with OSStatus {status}"
             ));
         }
         let Some(code) = CfOwned::new(code_raw) else {
-            return EntitlementPreflight::MissingEntitlements(
-                "SecCodeCopySelf returned null".into(),
-            );
+            return RawEntitlementProbe::Missing("SecCodeCopySelf returned null".into());
         };
 
         let mut info_raw: CFDictionaryRef = ptr::null();
@@ -996,12 +1008,12 @@ mod macos_native {
             )
         };
         if info_status != ERR_SEC_SUCCESS {
-            return EntitlementPreflight::MissingEntitlements(format!(
+            return RawEntitlementProbe::Missing(format!(
                 "SecCodeCopySigningInformation failed with OSStatus {info_status}"
             ));
         }
         let Some(info) = CfOwned::new(info_raw) else {
-            return EntitlementPreflight::MissingEntitlements(
+            return RawEntitlementProbe::Missing(
                 "SecCodeCopySigningInformation returned null".into(),
             );
         };
@@ -1010,22 +1022,22 @@ mod macos_native {
         let entitlements_raw =
             unsafe { CFDictionaryGetValue(info.as_ptr(), kSecCodeInfoEntitlementsDict) };
         if entitlements_raw.is_null() {
-            return EntitlementPreflight::MissingEntitlements(
+            return RawEntitlementProbe::Missing(
                 "binary has no code-signing entitlements dictionary".into(),
             );
         }
         // SAFETY: Verify entitlements object is a CFDictionary.
         if unsafe { CFGetTypeID(entitlements_raw) != CFDictionaryGetTypeID() } {
-            return EntitlementPreflight::MissingEntitlements(
+            return RawEntitlementProbe::Missing(
                 "kSecCodeInfoEntitlementsDict is not a dictionary".into(),
             );
         }
 
         let Ok(app_groups_key) = cf_string("com.apple.security.application-groups") else {
-            return EntitlementPreflight::MissingEntitlements("CFString allocation failed".into());
+            return RawEntitlementProbe::Missing("CFString allocation failed".into());
         };
         let Ok(keychain_groups_key) = cf_string("keychain-access-groups") else {
-            return EntitlementPreflight::MissingEntitlements("CFString allocation failed".into());
+            return RawEntitlementProbe::Missing("CFString allocation failed".into());
         };
 
         // SAFETY: `entitlements_raw` is verified to be a CFDictionary.
@@ -1035,6 +1047,25 @@ mod macos_native {
         let keychain_groups = cf_array_of_strings(unsafe {
             CFDictionaryGetValue(entitlements_raw, keychain_groups_key.as_ptr())
         });
+        RawEntitlementProbe::Present {
+            app_groups,
+            keychain_groups,
+        }
+    }
+
+    /// Side-effect-free macOS entitlement preflight via `SecCodeCopySelf` +
+    /// `SecCodeCopySigningInformation` (ADR-0011). The code-signing probe is cached per process
+    /// in a `OnceLock`; each call only re-applies the `expected_app_group_id` selection.
+    pub fn has_fskit_cli_entitlements(expected_app_group_id: Option<&str>) -> EntitlementPreflight {
+        let (app_groups, keychain_groups) = match raw_entitlement_probe() {
+            RawEntitlementProbe::Present {
+                app_groups,
+                keychain_groups,
+            } => (app_groups, keychain_groups),
+            RawEntitlementProbe::Missing(reason) => {
+                return EntitlementPreflight::MissingEntitlements(reason.clone());
+            }
+        };
 
         let selected_app_group = if let Some(expected) = expected_app_group_id {
             app_groups.iter().find(|g| g.as_str() == expected).cloned()

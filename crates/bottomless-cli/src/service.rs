@@ -7,11 +7,10 @@ use std::process::Command as ProcessCommand;
 use std::time::{Duration, Instant};
 
 use bottomless_core::config::{AppConfig, MountBackend, PlatformPaths};
-use bottomless_core::ipc::{IpcClient, IpcRequest, StatusReport};
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 
-use crate::fskit::probe_live_ipc_socket;
+use crate::fskit::probe_live_ipc_socket_with_status;
 use crate::paths::{absolutize_with_cwd, prepare_mountpoint};
 
 /// Target service manager platform for `bottomless service template`.
@@ -1179,21 +1178,12 @@ async fn query_single_service_status(
         ServicePlatform::Linux => query_linux_service_manager(&service_name, installed),
     };
 
-    let live_socket = probe_live_ipc_socket(config_dir, volume)
+    let live = probe_live_ipc_socket_with_status(config_dir, volume)
         .await
         .ok()
         .flatten();
-    let (ipc_live, ipc_socket, mountpoint) = match live_socket {
-        Some(live) => {
-            let client = IpcClient::new(&live.path);
-            let mp = client
-                .request(&IpcRequest::Status, |_| {})
-                .await
-                .ok()
-                .and_then(|v| serde_json::from_value::<StatusReport>(v).ok())
-                .and_then(|r| r.mountpoint);
-            (true, Some(live.path), mp)
-        }
+    let (ipc_live, ipc_socket, mountpoint) = match live {
+        Some((live, report)) => (true, Some(live.path), report.mountpoint),
         None => (false, None, None),
     };
 

@@ -31,6 +31,18 @@ use thiserror::Error;
 /// silently downgrading security policy.
 pub const TLS_POLICY_ENV_VAR: &str = "BOTTOMLESS_TLS_POLICY";
 
+/// Bounded per-read inactivity timeout applied to every shared outbound HTTP client so a stalled
+/// remote connection cannot hang a request forever.
+const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(45);
+
+/// HTTP/2 PING keepalive interval for shared outbound clients (keeps long-lived idle Pack/Drive
+/// connections healthy across NATs and load balancers, and detects dead peers promptly).
+const HTTP2_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(25);
+
+/// Maximum time to wait for an HTTP/2 PING acknowledgement before treating the connection as
+/// broken.
+const HTTP2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Hybrid post-quantum key-exchange groups permitted in [`TlsPolicy::StrictPq`].
 pub const STRICT_PQ_KX_GROUPS: &[&dyn SupportedKxGroup] =
     &[kx_group::X25519MLKEM768, kx_group::SECP256R1MLKEM768];
@@ -216,13 +228,20 @@ pub fn reqwest_client_builder(policy: TlsPolicy) -> Result<reqwest::ClientBuilde
     Ok(reqwest_client_builder_with_tls_config(tls_config))
 }
 
-/// Create a [`reqwest::ClientBuilder`] preconfigured with an explicit [`ClientConfig`].
+/// Create a [`reqwest::ClientBuilder`] preconfigured with an explicit [`ClientConfig`], bounded
+/// read timeouts, and HTTP/2 PING keepalive (including while idle).
 pub fn reqwest_client_builder_with_tls_config(tls_config: ClientConfig) -> reqwest::ClientBuilder {
-    reqwest::Client::builder().tls_backend_preconfigured(tls_config)
+    reqwest::Client::builder()
+        .tls_backend_preconfigured(tls_config)
+        .read_timeout(HTTP_READ_TIMEOUT)
+        .http2_keep_alive_interval(Some(HTTP2_KEEP_ALIVE_INTERVAL))
+        .http2_keep_alive_timeout(HTTP2_KEEP_ALIVE_TIMEOUT)
+        .http2_keep_alive_while_idle(true)
 }
 
 /// Build a standard hardened [`HttpTransporter`] for control-plane HTTPS calls (such as Google
-/// Drive OAuth2 token exchange).
+/// Drive OAuth2 token exchange), with TLS 1.3 minimum, `aws-lc-rs` ML-KEM negotiation, HTTP/2
+/// PING keepalive, and a bounded read timeout.
 pub fn build_http_transporter(policy: TlsPolicy) -> Result<HttpTransporter, TlsError> {
     let client = reqwest_client_builder(policy)?
         .tcp_nodelay(true)
@@ -234,7 +253,8 @@ pub fn build_http_transporter(policy: TlsPolicy) -> Result<HttpTransporter, TlsE
 
 /// Build a tuned high-throughput hardened [`HttpTransporter`] for remote Pack/metadata transfers
 /// (`TCP_NODELAY`, 64 idle connections/host, 4 MiB stream / 32 MiB connection HTTP/2 flow-control
-/// windows, TLS 1.3 minimum, `aws-lc-rs`, and `policy`).
+/// windows, HTTP/2 PING keepalive, bounded read timeout, TLS 1.3 minimum, `aws-lc-rs`, and
+/// `policy`).
 pub fn build_fast_http_transporter(policy: TlsPolicy) -> Result<HttpTransporter, TlsError> {
     let client = reqwest_client_builder(policy)?
         .tcp_nodelay(true)

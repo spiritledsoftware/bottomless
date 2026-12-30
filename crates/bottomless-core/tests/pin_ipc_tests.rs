@@ -819,8 +819,8 @@ async fn ipc_status_reports_live_local_state_lease_parity() {
     let client = IpcClient::new(&sock_path);
 
     // 1. Initial Status matches local.db and LocalCache::read_local_lease_state exactly.
-    let data = client.request(&IpcRequest::Status, |_| {}).await.unwrap();
-    let report: StatusReport = serde_json::from_value(data).unwrap();
+    assert!(IpcClient::is_daemon_running(&sock_path).await);
+    let report: StatusReport = client.status().await.unwrap();
     let from_cache = vfs.local_cache().read_local_lease_state().unwrap();
     assert_eq!(from_cache, expected_initial);
     assert_eq!(report.lease.epoch, expected_initial.lease_epoch);
@@ -849,8 +849,7 @@ async fn ipc_status_reports_live_local_state_lease_parity() {
     }
 
     let expected_updated = bottomless_core::lease::read_local_lease_state(&local_db_path).unwrap();
-    let updated: StatusReport =
-        serde_json::from_value(client.request(&IpcRequest::Status, |_| {}).await.unwrap()).unwrap();
+    let updated: StatusReport = client.status().await.unwrap();
     assert_eq!(updated.lease.epoch, expected_updated.lease_epoch);
     assert_eq!(updated.lease.epoch, 7);
     assert_eq!(
@@ -866,6 +865,10 @@ async fn ipc_status_reports_live_local_state_lease_parity() {
     assert!(updated.lease.fenced);
 
     server.shutdown().await;
+    assert!(
+        !IpcClient::is_daemon_running(&sock_path).await,
+        "shutdown must stop accepting and unlink the socket"
+    );
 }
 
 /// OPT-33: Verify `LocalCache::sync_chunk_pin_states` returns `newly_pinned_uncached` directly

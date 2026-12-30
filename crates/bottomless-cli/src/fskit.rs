@@ -11,6 +11,8 @@ use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, ExitCode};
 use std::sync::Arc;
+#[cfg(target_os = "macos")]
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -18,7 +20,7 @@ use bottomless_core::config::{
     AppConfig, KeyStoreConfig, MAX_FSKIT_SOCKET_PATH_BYTES, MountBackend, PlatformPaths,
     VolumeConfig, fskit_app_group_socket_path, resolve_app_group_id,
 };
-use bottomless_core::ipc::{IpcClient, IpcRequest, StatusReport};
+use bottomless_core::ipc::{IpcClient, StatusReport};
 use bottomless_core::keystore::{EnvKeyStore, KeyStore, KeyfileKeyStore, RECOVERY_KEY_ENV_VAR};
 use bottomless_core::macos_sandbox::{
     BootstrapError, BootstrapSecretPayload, BootstrapServer, DEFAULT_BOOTSTRAP_TIMEOUT,
@@ -32,6 +34,7 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
 use crate::paths::prepare_mountpoint;
+use crate::{READINESS_POLL_INITIAL, READINESS_POLL_MAX, ReadinessBackoff};
 
 /// Canonical macOS application binary path for the signed FSKit host app (ADR-0011).
 pub const MACOS_APP_CLI_PATH: &str = "/Applications/Bottomless.app/Contents/MacOS/bottomless";
@@ -52,7 +55,6 @@ pub const DEFAULT_HOMEBREW_CASKROOM_PATHS: &[&str] =
 /// FSKit `FSShortName` registered by `BottomlessFS.appex`.
 pub const FSKIT_SHORT_NAME: &str = "bottomless";
 
-const FSKIT_MOUNT_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const FSKIT_FOREGROUND_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const FSKIT_UNMOUNT_WAIT_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -186,6 +188,12 @@ pub fn detect_host_platform() -> HostPlatform {
 
 #[cfg(target_os = "macos")]
 pub fn detect_macos_major_version() -> Option<u32> {
+    static MACOS_MAJOR_VERSION: OnceLock<Option<u32>> = OnceLock::new();
+    *MACOS_MAJOR_VERSION.get_or_init(query_macos_major_version)
+}
+
+#[cfg(target_os = "macos")]
+fn query_macos_major_version() -> Option<u32> {
     use std::ffi::CStr;
 
     let name = c"kern.osproductversion";
@@ -614,19 +622,23 @@ pub fn build_fskit_mount_args(spec: &FskitMountArgsSpec) -> Result<Vec<String>, 
     ])
 }
 
-/// Probe for a live Volume IPC socket across the macOS App Group container (only when the CLI
-/// carries valid FSKit entitlements, preventing TCC modals on unbundled builds) and the standard
-/// `bottomless-fuse` runtime socket.
-pub async fn probe_live_ipc_socket(
+struct LiveIpcCandidate {
+    path: PathBuf,
+    kind: IpcSocketKind,
+}
+
+fn live_ipc_candidates(
     config_dir: Option<PathBuf>,
     volume: &str,
-) -> Result<Option<LiveIpcSocket>, String> {
+) -> Result<(Vec<LiveIpcCandidate>, EntitlementPreflight), String> {
     let paths = PlatformPaths::resolve(config_dir, None).map_err(|e| e.to_string())?;
 
     #[cfg(target_os = "macos")]
     let preflight = has_fskit_cli_entitlements(resolve_app_group_id(None).as_deref());
     #[cfg(not(target_os = "macos"))]
     let preflight = EntitlementPreflight::UnsupportedPlatform;
+
+    let mut candidates = Vec::with_capacity(2);
 
     #[cfg(target_os = "macos")]
     if let EntitlementPreflight::Ready {
@@ -635,33 +647,81 @@ pub async fn probe_live_ipc_socket(
         && let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty())
         && let Ok(ag_sock) = fskit_app_group_socket_path(Path::new(&home), app_group_id, volume)
         && ag_sock.exists()
-        && IpcClient::is_daemon_running(&ag_sock).await
     {
-        return Ok(Some(LiveIpcSocket {
+        candidates.push(LiveIpcCandidate {
             path: ag_sock,
             kind: IpcSocketKind::FskitAppGroup,
-        }));
+        });
     }
 
-    let fuse_sock = paths.ipc_socket_path(volume);
-    if IpcClient::is_daemon_running(&fuse_sock).await {
-        return Ok(Some(LiveIpcSocket {
-            path: fuse_sock,
-            kind: IpcSocketKind::FuseDaemon,
-        }));
-    }
+    candidates.push(LiveIpcCandidate {
+        path: paths.ipc_socket_path(volume),
+        kind: IpcSocketKind::FuseDaemon,
+    });
 
+    Ok((candidates, preflight))
+}
+
+fn missing_fskit_entitlement_error(
+    preflight: &EntitlementPreflight,
+    volume: &str,
+) -> Option<String> {
     #[cfg(target_os = "macos")]
     if matches!(preflight, EntitlementPreflight::MissingEntitlements(_)) && has_active_fskit_mount()
     {
-        return Err(format!(
+        return Some(format!(
             "Volume '{volume}' appears to be mounted via FSKit, but this CLI binary lacks App Group entitlements to reach its IPC socket; run {MACOS_APP_CLI_PATH} instead"
         ));
     }
-
     #[cfg(not(target_os = "macos"))]
-    let _ = preflight;
+    let _ = (preflight, volume);
+    None
+}
 
+/// Probe for a live Volume IPC socket across the macOS App Group container (only when the CLI
+/// carries valid FSKit entitlements, preventing TCC modals on unbundled builds) and the standard
+/// `bottomless-fuse` runtime socket.
+pub async fn probe_live_ipc_socket(
+    config_dir: Option<PathBuf>,
+    volume: &str,
+) -> Result<Option<LiveIpcSocket>, String> {
+    let (candidates, preflight) = live_ipc_candidates(config_dir, volume)?;
+    for candidate in candidates {
+        if IpcClient::is_daemon_running(&candidate.path).await {
+            return Ok(Some(LiveIpcSocket {
+                path: candidate.path,
+                kind: candidate.kind,
+            }));
+        }
+    }
+    if let Some(err) = missing_fskit_entitlement_error(&preflight, volume) {
+        return Err(err);
+    }
+    Ok(None)
+}
+
+/// Single-connect variant of [`probe_live_ipc_socket`] that also queries the daemon's
+/// [`StatusReport`] over the same Unix stream connection instead of probing and reconnecting.
+pub async fn probe_live_ipc_socket_with_status(
+    config_dir: Option<PathBuf>,
+    volume: &str,
+) -> Result<Option<(LiveIpcSocket, StatusReport)>, String> {
+    let (candidates, preflight) = live_ipc_candidates(config_dir, volume)?;
+    for candidate in candidates {
+        let client = IpcClient::new(&candidate.path);
+        if let Ok(report) = client.status().await {
+            return Ok(Some((
+                LiveIpcSocket {
+                    path: candidate.path,
+                    kind: candidate.kind,
+                },
+                report,
+            )));
+        }
+    }
+    if let Some(err) = missing_fskit_entitlement_error(&preflight, volume) {
+        return Err(err);
+    }
     Ok(None)
 }
 
@@ -682,13 +742,9 @@ fn has_active_fskit_mount() -> bool {
 /// over App Group IPC and invoking `unmount_path` directly (ADR-0011).
 pub async fn unmount_fskit_volume(volume: &str, socket_path: &Path) -> Result<(), String> {
     let client = IpcClient::new(socket_path);
-    let data = client
-        .request(&IpcRequest::Status, |_| {})
-        .await
-        .map_err(|e| {
-            format!("failed to query FSKit Volume '{volume}' status before unmount: {e}")
-        })?;
-    let report: StatusReport = serde_json::from_value(data).map_err(|e| e.to_string())?;
+    let report: StatusReport = client.status().await.map_err(|e| {
+        format!("failed to query FSKit Volume '{volume}' status before unmount: {e}")
+    })?;
     let mountpoint = report.mountpoint.ok_or_else(|| {
         format!(
             "FSKit Volume '{volume}' did not report its mountpoint; pass the mountpoint path directly to `bottomless unmount <path>`"
@@ -702,11 +758,17 @@ pub async fn unmount_fskit_volume(volume: &str, socket_path: &Path) -> Result<()
         .map_err(|e| e.to_string())?;
 
     let deadline = Instant::now() + FSKIT_UNMOUNT_WAIT_TIMEOUT;
+    let mut unmount_backoff = ReadinessBackoff::new(READINESS_POLL_INITIAL, READINESS_POLL_MAX);
     while Instant::now() < deadline {
         if !IpcClient::is_daemon_running(socket_path).await {
             break;
         }
-        tokio::time::sleep(FSKIT_MOUNT_POLL_INTERVAL).await;
+        let sleep_for = unmount_backoff
+            .next_delay()
+            .min(deadline.saturating_duration_since(Instant::now()));
+        if !sleep_for.is_zero() {
+            tokio::time::sleep(sleep_for).await;
+        }
     }
 
     println!("Unmounted Bottomless Volume '{volume}' ({mountpoint})");
@@ -867,22 +929,22 @@ pub async fn run_mount_fskit(
         eprintln!("warning: FSKit bootstrap handoff reported an error: {err}");
     }
 
-    // Wait for the App Group IPC socket to become responsive.
+    // Wait for the App Group IPC socket to become responsive with exponential backoff
+    // (2 ms -> 50 ms) so fast mounts settle immediately without a fixed startup delay.
     let client = IpcClient::new(&socket_path);
     let deadline = Instant::now() + startup_timeout;
     let mut ready_report: Option<StatusReport> = None;
+    let mut readiness_backoff = ReadinessBackoff::new(READINESS_POLL_INITIAL, READINESS_POLL_MAX);
 
     while Instant::now() < deadline {
         let remaining = deadline.saturating_duration_since(Instant::now());
-        if let Ok(Ok(data)) =
-            tokio::time::timeout(remaining, client.request(&IpcRequest::Status, |_| {})).await
-            && let Ok(report) = serde_json::from_value::<StatusReport>(data)
-        {
+        if let Ok(Ok(report)) = tokio::time::timeout(remaining, client.status()).await {
             ready_report = Some(report);
             break;
         }
-        let sleep_for =
-            FSKIT_MOUNT_POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now()));
+        let sleep_for = readiness_backoff
+            .next_delay()
+            .min(deadline.saturating_duration_since(Instant::now()));
         if !sleep_for.is_zero() {
             tokio::time::sleep(sleep_for).await;
         }
