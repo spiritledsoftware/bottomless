@@ -18,8 +18,8 @@ use bottomless_core::db::{
 use bottomless_core::local_vfs::{DEFAULT_SEAL_DEBOUNCE_NS, LocalVfs};
 use bottomless_core::meta_store::CommitPackRequest;
 use bottomless_core::packer::{
-    DEFAULT_HOST_FREE_FLOOR_BYTES, MAX_PACKER_HOST_FREE_FLOOR_BYTES, Packer, PackerConfig,
-    PackerError, packer_host_free_floor_bytes,
+    DEFAULT_HOST_FREE_FLOOR_BYTES, MAX_PACKER_HOST_BACKPRESSURE_MARGIN_BYTES, Packer, PackerConfig,
+    PackerError, packer_host_backpressure_margin_bytes, packer_host_backpressure_threshold_bytes,
 };
 use bottomless_core::remote::{
     BackendProfile, FaultInjectingRemoteStore, OpenDalRemoteStore, RemoteStore,
@@ -1669,22 +1669,37 @@ async fn packer_host_backpressure_floor_cap_preserves_quiet_window_on_large_disk
     const TIB: u64 = 1024 * GIB;
 
     assert_eq!(
-        packer_host_free_floor_bytes(50 * GIB),
+        packer_host_backpressure_margin_bytes(50 * GIB),
         DEFAULT_HOST_FREE_FLOOR_BYTES
     );
-    assert_eq!(packer_host_free_floor_bytes(500 * GIB), 10 * GIB);
+    assert_eq!(packer_host_backpressure_margin_bytes(500 * GIB), 10 * GIB);
     assert_eq!(
-        packer_host_free_floor_bytes(TIB),
-        MAX_PACKER_HOST_FREE_FLOOR_BYTES
+        packer_host_backpressure_margin_bytes(TIB),
+        MAX_PACKER_HOST_BACKPRESSURE_MARGIN_BYTES
     );
     assert_eq!(
-        packer_host_free_floor_bytes(4 * TIB),
-        MAX_PACKER_HOST_FREE_FLOOR_BYTES
+        packer_host_backpressure_margin_bytes(4 * TIB),
+        MAX_PACKER_HOST_BACKPRESSURE_MARGIN_BYTES
+    );
+
+    // Threshold always stays `5–20 GiB` strictly above `SpaceManager`'s `max(5 GiB, total / 20)`
+    // hard `ENOSPC` floor while capping the extra margin at `20 GiB`.
+    let floor_4tib = (4 * TIB) / 20; // 204.8 GiB
+    assert_eq!(packer_host_backpressure_threshold_bytes(50 * GIB), 10 * GIB);
+    assert_eq!(
+        packer_host_backpressure_threshold_bytes(500 * GIB),
+        (500 * GIB) / 20 + 10 * GIB
+    );
+    assert_eq!(
+        packer_host_backpressure_threshold_bytes(4 * TIB),
+        floor_4tib + MAX_PACKER_HOST_BACKPRESSURE_MARGIN_BYTES
     );
 
     let (tmp, _clock, _keys, vfs) = setup_volume(1_700_000_000 * SEC_NS);
     let remote: Arc<dyn RemoteStore> = Arc::new(OpenDalRemoteStore::in_memory().unwrap());
-    let simulated_free = Arc::new(AtomicU64::new(50 * GIB));
+    // Start 25 GiB above `SpaceManager`'s 4 TiB `ENOSPC` floor (~5.6% free, < 10%): must NOT trip
+    // `backpressure_host` inside the seal debounce / 10s quiet window.
+    let simulated_free = Arc::new(AtomicU64::new(floor_4tib + 25 * GIB));
     let free_for_sm = simulated_free.clone();
     let sm = Arc::new(
         bottomless_core::space_manager::SpaceManager::from_local_cache(
@@ -1692,7 +1707,7 @@ async fn packer_host_backpressure_floor_cap_preserves_quiet_window_on_large_disk
             vfs.clock().clone(),
             SpaceManagerConfig {
                 cache_max_bytes: 50 * GIB,
-                host_free_floor_bytes: 5 * GIB,
+                host_free_floor_bytes: floor_4tib,
                 host_free_bytes_override: Some(Arc::new(move || {
                     free_for_sm.load(Ordering::Acquire)
                 })),
@@ -1702,14 +1717,12 @@ async fn packer_host_backpressure_floor_cap_preserves_quiet_window_on_large_disk
     );
     vfs.local_cache().attach_space_manager(sm.clone());
 
-    // Simulate a 4 TiB host disk with 50 GiB free (~1.25% free). With the 20 GiB cap
-    // (`2 * floor = 40 GiB`), `Packer::tick()` reuses `SpaceManager` free bytes and must NOT
-    // trip `backpressure_host` inside the seal debounce / 10s quiet window.
-    let cfg = PackerConfig {
-        host_free_floor_bytes: packer_host_free_floor_bytes(4 * TIB),
-        host_free_bytes_override: None,
-        ..PackerConfig::default()
-    };
+    let cfg = PackerConfig::for_host_fs_total_bytes(4 * TIB);
+    assert_eq!(cfg.host_free_floor_bytes, floor_4tib);
+    assert_eq!(
+        cfg.host_backpressure_threshold_bytes(),
+        floor_4tib + 20 * GIB
+    );
     let packer = Packer::new(vfs.clone(), remote.clone(), cfg);
 
     let owner = PrincipalId {
@@ -1727,10 +1740,15 @@ async fn packer_host_backpressure_floor_cap_preserves_quiet_window_on_large_disk
     assert_eq!(quiet_tick.sealed_inodes, 0);
     assert_eq!(quiet_tick.packs_uploaded, 0);
 
-    // Dropping host free below `2 * 20 GiB` (39 GiB) must trigger `backpressure_host` via the
-    // shared `SpaceManager` free-space probe.
-    simulated_free.store(39 * GIB, Ordering::Release);
+    // Dropping host free to `floor + 19 GiB` (still cleanly *above* `SpaceManager`'s hard `ENOSPC`
+    // floor, but below `floor + 20 GiB`) must trigger `backpressure_host` via `SpaceManager`'s
+    // shared free-space probe so Dirty Chunks pack before writes can fail with `ENOSPC`.
+    simulated_free.store(floor_4tib + 19 * GIB, Ordering::Release);
     sm.force_refresh_host_free();
+    assert!(
+        !sm.needs_sync_reclaim(0),
+        "host free is still 19 GiB above SpaceManager's hard ENOSPC floor"
+    );
     let pressured_tick = packer.tick().await.unwrap();
     assert_eq!(pressured_tick.sealed_inodes, 1);
     assert_eq!(pressured_tick.packs_uploaded, 1);
