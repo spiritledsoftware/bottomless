@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -23,6 +23,9 @@ pub const MAX_FSKIT_SOCKET_PATH_BYTES: usize = 103;
 
 /// Default compact App Group ID suffix (`<TeamID>.bottomless`) per ADR-0011.
 pub const DEFAULT_APP_GROUP_SUFFIX: &str = "bottomless";
+
+/// Default maximum read-around span (`24 MiB`) matching the coalesced Pack ceiling.
+pub const DEFAULT_READ_AROUND_MAX_SPAN_BYTES: u64 = 24 * 1024 * 1024;
 
 /// Environment variable overriding the macOS App Group ID (e.g., `TEAMID.bottomless`).
 pub const APP_GROUP_ID_ENV_VAR: &str = "BOTTOMLESS_APP_GROUP_ID";
@@ -138,6 +141,10 @@ pub enum ConfigError {
     DuplicateVolume(String),
     #[error("invalid volume name: {0}")]
     InvalidVolumeName(String),
+    #[error("invalid redirect subdirectory: {0}")]
+    InvalidRedirectSubdir(String),
+    #[error("invalid hydration configuration: {0}")]
+    InvalidHydrationConfig(String),
     #[error("invalid macOS App Group identifier: '{0}'")]
     InvalidAppGroupId(String),
     #[error("Unix socket path '{}' is {len} bytes (exceeds {max}-byte sun_path limit)", path.display())]
@@ -187,18 +194,72 @@ pub fn validate_volume_name(name: &str) -> Result<(), ConfigError> {
     Ok(())
 }
 
+/// Validate and normalize a Volume-relative redirect subdirectory (`target`, `node_modules`,
+/// `packages/app/node_modules`). Rejects absolute paths, `.`/`..` components, empty segments,
+/// backslashes, and control characters.
+pub fn validate_redirect_subdir(raw: &str) -> Result<String, ConfigError> {
+    if raw.is_empty() || raw.trim().is_empty() {
+        return Err(ConfigError::InvalidRedirectSubdir(
+            "redirect subdirectory must not be empty".into(),
+        ));
+    }
+    if raw != raw.trim() {
+        return Err(ConfigError::InvalidRedirectSubdir(format!(
+            "redirect subdirectory '{raw}' must not have leading or trailing whitespace"
+        )));
+    }
+    if raw.contains('\\') {
+        return Err(ConfigError::InvalidRedirectSubdir(format!(
+            "redirect subdirectory '{raw}' must use forward slashes"
+        )));
+    }
+    if raw.chars().any(char::is_control) {
+        return Err(ConfigError::InvalidRedirectSubdir(
+            "redirect subdirectory must not contain control characters".into(),
+        ));
+    }
+    if raw.starts_with('/') {
+        return Err(ConfigError::InvalidRedirectSubdir(format!(
+            "redirect subdirectory '{raw}' must be relative to the Volume mountpoint"
+        )));
+    }
+    let mut parts = Vec::new();
+    for segment in raw.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err(ConfigError::InvalidRedirectSubdir(format!(
+                "redirect subdirectory '{raw}' contains an invalid path component"
+            )));
+        }
+        if segment.contains('\0') {
+            return Err(ConfigError::InvalidRedirectSubdir(
+                "redirect subdirectory must not contain NUL bytes".into(),
+            ));
+        }
+        parts.push(segment);
+    }
+    if parts.is_empty() {
+        return Err(ConfigError::InvalidRedirectSubdir(
+            "redirect subdirectory must not be empty".into(),
+        ));
+    }
+    Ok(parts.join("/"))
+}
+
 /// Resolved platform-specific base directories for Bottomless.
 ///
 /// - macOS:
 ///   - config: `$XDG_CONFIG_HOME/bottomless` if set, else `~/Library/Application Support/bottomless`
 ///   - data: `~/Library/Application Support/bottomless/volumes/<name>/` (never `~/Library/Caches`)
+///   - cache: `$XDG_CACHE_HOME/bottomless` if set, else `~/Library/Caches/bottomless`
 /// - Linux / other Unix:
 ///   - config: `${XDG_CONFIG_HOME:-~/.config}/bottomless`
 ///   - data: `${XDG_DATA_HOME:-~/.local/share}/bottomless/volumes/<name>/`
+///   - cache: `${XDG_CACHE_HOME:-~/.cache}/bottomless`
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlatformPaths {
     pub config_dir: PathBuf,
     pub data_root_dir: PathBuf,
+    pub cache_dir: PathBuf,
 }
 
 impl PlatformPaths {
@@ -206,6 +267,15 @@ impl PlatformPaths {
     pub fn resolve(
         config_dir_override: Option<PathBuf>,
         data_root_override: Option<PathBuf>,
+    ) -> Result<Self, ConfigError> {
+        Self::resolve_with_cache_override(config_dir_override, data_root_override, None)
+    }
+
+    /// Resolve platform directories with an optional explicit cache directory override.
+    pub fn resolve_with_cache_override(
+        config_dir_override: Option<PathBuf>,
+        data_root_override: Option<PathBuf>,
+        cache_dir_override: Option<PathBuf>,
     ) -> Result<Self, ConfigError> {
         let config_dir = match config_dir_override {
             Some(dir) => dir,
@@ -215,10 +285,35 @@ impl PlatformPaths {
             Some(dir) => dir,
             None => default_data_root_dir()?,
         };
+        let cache_dir = match cache_dir_override {
+            Some(dir) => dir,
+            None => default_cache_dir()?,
+        };
         Ok(Self {
             config_dir,
             data_root_dir,
+            cache_dir,
         })
+    }
+
+    /// Root directory for host-local build redirection targets (`<cache_dir>/redirects`).
+    pub fn redirects_root(&self) -> PathBuf {
+        self.cache_dir.join("redirects")
+    }
+
+    /// Deterministic host-local target directory for a Volume subdirectory redirection:
+    /// `<cache_dir>/redirects/<volume_id>/<hash12>/<subdir>`.
+    pub fn redirect_target_dir(&self, volume_id: &VolumeId, normalized_subdir: &str) -> PathBuf {
+        let hash = blake3::hash(normalized_subdir.as_bytes()).to_hex();
+        let short = &hash.as_str()[..12];
+        let mut target = self
+            .redirects_root()
+            .join(volume_id.as_uuid().to_string())
+            .join(short);
+        for segment in normalized_subdir.split('/') {
+            target.push(segment);
+        }
+        target
     }
 
     /// Path to `config.toml`.
@@ -337,6 +432,101 @@ fn default_data_root_dir() -> Result<PathBuf, ConfigError> {
     }
 }
 
+fn default_cache_dir() -> Result<PathBuf, ConfigError> {
+    if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(xdg).join("bottomless"));
+    }
+    let home = home_dir()?;
+    #[cfg(target_os = "macos")]
+    {
+        Ok(home.join("Library").join("Caches").join("bottomless"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(home.join(".cache").join("bottomless"))
+    }
+}
+
+/// Join a normalized `/`-delimited Volume-relative subdirectory onto `mountpoint`.
+pub fn join_volume_subdir(mountpoint: &Path, normalized_subdir: &str) -> PathBuf {
+    let mut path = mountpoint.to_path_buf();
+    for segment in normalized_subdir.split('/').filter(|s| !s.is_empty()) {
+        path.push(segment);
+    }
+    path
+}
+
+/// Whether `<mountpoint>/<subdir>` is a symlink pointing at `target`.
+pub fn is_redirect_active(mountpoint: &Path, subdir: &str, target: &Path) -> bool {
+    let source = join_volume_subdir(mountpoint, subdir);
+    let Ok(meta) = fs::symlink_metadata(&source) else {
+        return false;
+    };
+    meta.file_type().is_symlink()
+        && fs::read_link(&source).is_ok_and(|link_target| link_target == target)
+}
+
+/// Lexically check that `subdir` stays within the Volume (no `..`, no absolute path).
+pub fn subdir_is_lexically_contained(subdir: &str) -> bool {
+    let mut depth = 0usize;
+    for segment in Path::new(subdir).components() {
+        match segment {
+            Component::Normal(_) => depth += 1,
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if depth == 0 {
+                    return false;
+                }
+                depth -= 1;
+            }
+            Component::RootDir | Component::Prefix(_) => return false,
+        }
+    }
+    depth > 0
+}
+
+/// Hydration tuning knobs persisted in `config.toml` (safe defaults match built-in behavior).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HydrationConfig {
+    /// Enable adaptive same-`Pack` read-around and read-ahead escalation.
+    pub adaptive_read_around: bool,
+    /// Enable speculative sequential sibling prefetch in the background.
+    pub sibling_prefetch: bool,
+    /// Upper bound on a single adaptive read-around span in bytes.
+    pub read_around_max_span_bytes: u64,
+}
+
+impl Default for HydrationConfig {
+    fn default() -> Self {
+        Self {
+            adaptive_read_around: true,
+            sibling_prefetch: true,
+            read_around_max_span_bytes: DEFAULT_READ_AROUND_MAX_SPAN_BYTES,
+        }
+    }
+}
+
+impl HydrationConfig {
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.read_around_max_span_bytes == 0 {
+            return Err(ConfigError::InvalidHydrationConfig(
+                "read_around_max_span_bytes must be greater than 0".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Persisted host-local redirection entry for a Volume (`config.toml`, zero secrets).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RedirectConfig {
+    /// Normalized Volume-relative subdirectory (e.g. `target` or `node_modules`).
+    pub subdir: String,
+    /// Host-local directory the symlink points to.
+    pub target: PathBuf,
+}
+
 /// Preferred local filesystem adapter backend for mounting a Volume (ADR-0010).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -380,6 +570,12 @@ pub struct VolumeConfig {
     /// Optional per-Volume outbound TLS policy (`prefer-pq` or `strict-pq`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls_policy: Option<TlsPolicy>,
+    /// Optional per-Volume hydration tuning overrides.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hydration: Option<HydrationConfig>,
+    /// Host-local build directory redirections for this Volume.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub redirects: Vec<RedirectConfig>,
 }
 
 /// Top-level `config.toml` document.
@@ -391,11 +587,23 @@ pub struct AppConfig {
     /// Optional global default outbound TLS policy (`prefer-pq` or `strict-pq`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls_policy: Option<TlsPolicy>,
+    /// Optional global hydration tuning defaults.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hydration: Option<HydrationConfig>,
     #[serde(default)]
     pub volumes: BTreeMap<String, VolumeConfig>,
 }
 
 impl AppConfig {
+    /// Resolve effective hydration settings for `volume` (per-Volume overrides global defaults).
+    pub fn effective_hydration(&self, volume: &str) -> HydrationConfig {
+        self.volumes
+            .get(volume)
+            .and_then(|v| v.hydration.clone())
+            .or_else(|| self.hydration.clone())
+            .unwrap_or_default()
+    }
+
     /// Load `config.toml`, returning an empty config if the file does not exist yet.
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
         if !path.exists() {

@@ -187,6 +187,8 @@ pub async fn init_volume(
             gdrive_account: opts.gdrive_account,
             default_backend: None,
             tls_policy: opts.tls_policy,
+            hydration: None,
+            redirects: Vec::new(),
         },
     );
     app_config.save(&config_path)?;

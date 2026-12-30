@@ -71,6 +71,37 @@ const STREAM_DECODE_BATCH_BYTES: u64 = 4 * 1024 * 1024;
 /// buffers while allowing remote fetch `N+1` to pipeline ahead of streaming decode `N`.
 const MAX_CONCURRENT_BG_DECODES: usize = 2;
 
+/// Configurable hydration tuning knobs (defaults match built-in behavior).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HydrateSettings {
+    /// Enable adaptive same-`Pack` read-around and read-ahead span escalation.
+    pub adaptive_read_around: bool,
+    /// Enable speculative sequential sibling prefetch in the background.
+    pub sibling_prefetch: bool,
+    /// Upper bound on a single adaptive read-around span in bytes.
+    pub read_around_max_span_bytes: u64,
+}
+
+impl Default for HydrateSettings {
+    fn default() -> Self {
+        Self {
+            adaptive_read_around: true,
+            sibling_prefetch: true,
+            read_around_max_span_bytes: MAX_COALESCED_RANGE_BYTES,
+        }
+    }
+}
+
+impl From<crate::config::HydrationConfig> for HydrateSettings {
+    fn from(cfg: crate::config::HydrationConfig) -> Self {
+        Self {
+            adaptive_read_around: cfg.adaptive_read_around,
+            sibling_prefetch: cfg.sibling_prefetch,
+            read_around_max_span_bytes: cfg.read_around_max_span_bytes.max(1),
+        }
+    }
+}
+
 /// Maximum sequential prefetch window in Chunks on S3 / local remotes (`1 -> 2 -> 4`).
 pub const S3_MAX_PREFETCH_WINDOW: usize = BackendProfile::S3.max_prefetch_window;
 
@@ -911,6 +942,8 @@ pub struct Hydrator {
     /// Shared surfaced auth error slot (e.g. Google Drive `invalid_grant`), set on `InvalidGrant`
     /// and cleared on successful remote operations so `bottomless status` reports it.
     auth_error: Arc<RwLock<Option<String>>>,
+    /// Effective configurable hydration tuning settings.
+    settings: HydrateSettings,
 }
 
 impl std::fmt::Debug for Hydrator {
@@ -933,6 +966,31 @@ impl Hydrator {
         space_manager: Arc<SpaceManager>,
         evictor: Arc<Evictor>,
         circuit_breaker: Arc<CircuitBreaker>,
+    ) -> Self {
+        Self::new_with_settings(
+            meta,
+            local_cache,
+            remote,
+            keys,
+            clock,
+            space_manager,
+            evictor,
+            circuit_breaker,
+            HydrateSettings::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_settings(
+        meta: Arc<MetaStore>,
+        local_cache: Arc<LocalCache>,
+        remote: Arc<dyn RemoteStore>,
+        keys: Arc<VolumeKeys>,
+        clock: Arc<dyn Clock>,
+        space_manager: Arc<SpaceManager>,
+        evictor: Arc<Evictor>,
+        circuit_breaker: Arc<CircuitBreaker>,
+        settings: HydrateSettings,
     ) -> Self {
         let profile = remote.profile();
         let max_hydrates = profile.max_hydrates.max(1);
@@ -957,7 +1015,13 @@ impl Hydrator {
             active_sibling_prefetches: Arc::new(Mutex::new(HashSet::new())),
             runtime_handle: RwLock::new(None),
             auth_error: Arc::new(RwLock::new(None)),
+            settings,
         }
+    }
+
+    /// Return the effective configurable hydration tuning settings.
+    pub fn settings(&self) -> HydrateSettings {
+        self.settings
     }
 
     /// Return the shared surfaced authentication error slot (set on `InvalidGrant`, cleared on
@@ -1092,25 +1156,29 @@ impl Hydrator {
                     let auth_error = self.auth_error.clone();
                     let in_flight = self.in_flight.clone();
                     let pack_read_around = self.pack_read_around.clone();
-                    let sibling_ctx = cold_read_inode.map(|inode| SiblingPrefetchContext {
-                        inode,
-                        spawn_handle: spawn_handle.clone(),
-                        prefetch_sem: self.prefetch_sem.clone(),
-                        bg_decode_sem: self.bg_decode_sem.clone(),
-                        in_flight: self.in_flight.clone(),
-                        active_sibling_prefetches: self.active_sibling_prefetches.clone(),
-                        pack_read_around: self.pack_read_around.clone(),
-                        meta: self.meta.clone(),
-                        local_cache: self.local_cache.clone(),
-                        remote: self.remote.clone(),
-                        keys: self.keys.clone(),
-                        clock: self.clock.clone(),
-                        space_manager: self.space_manager.clone(),
-                        evictor: self.evictor.clone(),
-                        circuit_breaker: self.circuit_breaker.clone(),
-                        hydrate_sem: self.hydrate_sem.clone(),
-                        auth_error: self.auth_error.clone(),
-                    });
+                    let sibling_ctx = cold_read_inode
+                        .filter(|_| self.settings.sibling_prefetch)
+                        .map(|inode| SiblingPrefetchContext {
+                            inode,
+                            spawn_handle: spawn_handle.clone(),
+                            prefetch_sem: self.prefetch_sem.clone(),
+                            bg_decode_sem: self.bg_decode_sem.clone(),
+                            in_flight: self.in_flight.clone(),
+                            active_sibling_prefetches: self.active_sibling_prefetches.clone(),
+                            pack_read_around: self.pack_read_around.clone(),
+                            meta: self.meta.clone(),
+                            local_cache: self.local_cache.clone(),
+                            remote: self.remote.clone(),
+                            keys: self.keys.clone(),
+                            clock: self.clock.clone(),
+                            space_manager: self.space_manager.clone(),
+                            evictor: self.evictor.clone(),
+                            circuit_breaker: self.circuit_breaker.clone(),
+                            hydrate_sem: self.hydrate_sem.clone(),
+                            auth_error: self.auth_error.clone(),
+                            settings: self.settings,
+                        });
+                    let settings = self.settings;
 
                     spawn_handle.spawn(with_remote_lane(RemoteLane::Foreground, async move {
                         execute_single_hydrate(
@@ -1132,6 +1200,7 @@ impl Hydrator {
                             permit,
                             auth_error,
                             budget_mode,
+                            settings,
                         )
                         .await;
                     }));
@@ -1402,7 +1471,10 @@ impl Hydrator {
                             .unwrap_or(run.range_end);
 
                         let sibling_ctx = cold_read_inode
-                            .filter(|_| triggered_sibling_packs.insert(run.pack_id))
+                            .filter(|_| {
+                                self.settings.sibling_prefetch
+                                    && triggered_sibling_packs.insert(run.pack_id)
+                            })
                             .map(|inode| SiblingPrefetchContext {
                                 inode,
                                 spawn_handle: spawn_handle.clone(),
@@ -1421,6 +1493,7 @@ impl Hydrator {
                                 circuit_breaker: self.circuit_breaker.clone(),
                                 hydrate_sem: self.hydrate_sem.clone(),
                                 auth_error: self.auth_error.clone(),
+                                settings: self.settings,
                             });
 
                         let meta = self.meta.clone();
@@ -1537,6 +1610,9 @@ impl Hydrator {
         read_offset: u64,
         read_len: u64,
     ) -> usize {
+        if !self.settings.adaptive_read_around || !self.settings.sibling_prefetch {
+            return 0;
+        }
         let plan = self
             .read_ahead
             .plan_prefetch_after_read(inode, read_offset, read_len);
@@ -1740,7 +1816,7 @@ impl Hydrator {
             prefetch_gen,
             claimed_any: false,
         };
-        let expand_whole_pack = next_tier >= 3;
+        let expand_whole_pack = next_tier >= 3 && self.settings.adaptive_read_around;
         self.spawn_coalesced_prefetch_with_guard(
             upcoming,
             handle,
@@ -1753,6 +1829,7 @@ impl Hydrator {
     /// RAM cache, `in_flight`, and `local.db` presence without per-chunk `stat(2)` syscalls.
     pub fn spawn_coalesced_prefetch(self: &Arc<Self>, chunk_ids: Vec<ChunkId>) -> usize {
         if chunk_ids.is_empty()
+            || !self.settings.sibling_prefetch
             || !matches!(self.circuit_breaker.state(), BreakerState::Closed)
             || !self.space_manager.should_allow_prefetch()
         {
@@ -2461,6 +2538,7 @@ struct SiblingPrefetchContext {
     circuit_breaker: Arc<CircuitBreaker>,
     hydrate_sem: Arc<Semaphore>,
     auth_error: Arc<RwLock<Option<String>>>,
+    settings: HydrateSettings,
 }
 
 struct ActiveSiblingPrefetchGuard {
@@ -2562,10 +2640,12 @@ impl SiblingPrefetchContext {
             return None;
         }
         let profile = self.remote.profile();
+        let max_span = max_coalesced_range_bytes(profile)
+            .min(self.settings.read_around_max_span_bytes.max(1));
         let runs = plan_faa_coalesced_runs(
             &uncached_siblings,
             profile.max_coalesce_gap_bytes,
-            max_coalesced_range_bytes(profile),
+            max_span,
         );
         (!runs.is_empty()).then_some(runs)
     }
@@ -2880,6 +2960,7 @@ async fn execute_single_hydrate(
     permit: BreakerPermit,
     auth_error: Arc<RwLock<Option<String>>>,
     budget_mode: HydrateBudgetMode,
+    settings: HydrateSettings,
 ) {
     let sem_permit = match sem.acquire_owned().await {
         Ok(p) => p,
@@ -2898,20 +2979,23 @@ async fn execute_single_hydrate(
         return;
     }
 
-    let allow_read_around = budget_mode == HydrateBudgetMode::Standard
+    let cold_read_prefetch_allowed = budget_mode == HydrateBudgetMode::Standard
         && !permit.is_probe()
         && matches!(circuit_breaker.state(), BreakerState::Closed)
         && space_manager.should_allow_prefetch();
+    let allow_read_around = settings.adaptive_read_around && cold_read_prefetch_allowed;
+    let allow_sibling_prefetch = settings.sibling_prefetch && cold_read_prefetch_allowed;
 
     let profile = remote.profile();
     let max_gap = profile.max_coalesce_gap_bytes;
-    let pack_target_bytes = profile.pack_target_bytes;
-    let max_pack_span = max_coalesced_range_bytes(profile);
+    let read_around_cap = settings.read_around_max_span_bytes.max(1);
+    let pack_target_bytes = profile.pack_target_bytes.min(read_around_cap);
+    let max_pack_span = max_coalesced_range_bytes(profile).min(read_around_cap);
 
     let meta_clone = meta.clone();
     let local_cache_for_lookup = local_cache.clone();
     let pack_ra_for_lookup = pack_read_around.clone();
-    let sibling_inode_for_lookup = if allow_read_around {
+    let sibling_inode_for_lookup = if allow_sibling_prefetch {
         sibling_ctx.as_ref().map(|ctx| ctx.inode)
     } else {
         None
@@ -3249,7 +3333,7 @@ async fn execute_single_hydrate(
     // same-`(parent_inode, pack_id)` sibling prefetch while `[loc] ∪ read_around_neighbors` are
     // still in `in_flight` and BEFORE waking `primary_tx` so immediate sibling reads join the
     // unified singleflight rather than fracturing Range-GETs.
-    if allow_read_around && let Some(ctx) = sibling_ctx {
+    if allow_sibling_prefetch && let Some(ctx) = sibling_ctx {
         ctx.spawn_for_preloaded_siblings(
             loc.pack_id,
             loc.created_epoch,

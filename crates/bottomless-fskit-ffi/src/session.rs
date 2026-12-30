@@ -15,12 +15,13 @@ use zeroize::{Zeroize, Zeroizing};
 use bottomless_core::circuit_breaker::ProbeHandle;
 use bottomless_core::clock::SystemClock;
 use bottomless_core::config::{
-    AppConfig, KeyStoreConfig, PlatformPaths, VolumeConfig, fskit_app_group_socket_path,
-    fskit_ipc_socket_path_in_container,
+    AppConfig, KeyStoreConfig, PlatformPaths, RedirectConfig, VolumeConfig,
+    fskit_app_group_socket_path, fskit_ipc_socket_path_in_container,
 };
 use bottomless_core::crypto::{MasterKey, VolumeId, VolumeKeys};
 use bottomless_core::evictor::EvictorHandle;
 use bottomless_core::gc::{GcConfig, PackGc, PackGcHandle};
+use bottomless_core::hydrate::HydrateSettings;
 use bottomless_core::ipc::{
     CancellationToken, IpcServer, IpcServerHandle, KernelCacheCallbacks, VolumeIpcHandler,
 };
@@ -365,6 +366,9 @@ impl BottomlessSession {
             if vol_cfg.tls_policy.is_none() {
                 vol_cfg.tls_policy = app_cfg.tls_policy;
             }
+            if vol_cfg.hydration.is_none() {
+                vol_cfg.hydration = app_cfg.hydration;
+            }
             (name, vol_cfg)
         };
 
@@ -414,6 +418,8 @@ impl BottomlessSession {
                 )
             };
 
+        let hydration: HydrateSettings = vol_cfg.hydration.clone().unwrap_or_default().into();
+        let redirects = vol_cfg.redirects.clone();
         Self::open_with_components(
             volume_lock,
             &params.data_dir,
@@ -426,6 +432,8 @@ impl BottomlessSession {
             ipc_required,
             read_only,
             hooks,
+            hydration,
+            redirects,
         )
     }
 
@@ -457,6 +465,8 @@ impl BottomlessSession {
             false,
             read_only,
             hooks,
+            HydrateSettings::default(),
+            Vec::new(),
         )
     }
 
@@ -473,6 +483,8 @@ impl BottomlessSession {
         ipc_required: bool,
         requested_readonly: bool,
         hooks: OwnedCacheHooks,
+        hydration: HydrateSettings,
+        redirects: Vec<RedirectConfig>,
     ) -> Result<Self, i32> {
         let worker_threads = std::thread::available_parallelism()
             .map(|n| n.get())
@@ -539,13 +551,14 @@ impl BottomlessSession {
                 let clock_for_open = clock.clone();
                 let remote_for_open = remote.clone();
                 let local_vfs_fut = tokio::task::spawn_blocking(move || {
-                    LocalVfs::open_with_runtime_deferred_recovery(
+                    LocalVfs::open_with_runtime_deferred_recovery_with_hydration(
                         &data_dir_for_open,
                         keys_for_open,
                         clock_for_open,
                         DEFAULT_SEAL_DEBOUNCE_NS,
                         remote_for_open,
                         SpaceManagerConfig::for_data_dir(&data_dir_for_open),
+                        hydration,
                     )
                 });
 
@@ -742,7 +755,8 @@ impl BottomlessSession {
                     Some(Arc::clone(&lease_manager)),
                     None,
                 )
-                .with_kernel_cache(Arc::new(FfiKernelCacheCallbacks { hooks }));
+                .with_kernel_cache(Arc::new(FfiKernelCacheCallbacks { hooks }))
+                .with_redirects(redirects);
                 if let Some(rep) = replicator_for_ipc {
                     handler = handler.with_replicator(rep);
                 }

@@ -31,6 +31,7 @@ use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::circuit_breaker::BreakerState;
+use crate::config::{RedirectConfig, is_redirect_active, join_volume_subdir};
 use crate::gc::{GcError, PackGc};
 use crate::lease::{LeaseError, LeaseManager};
 use crate::local_vfs::LocalVfs;
@@ -189,6 +190,34 @@ pub struct PinStatus {
     pub pin_sync_gen: u64,
 }
 
+/// Active hydration tuning settings reported by `bottomless status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HydrationStatus {
+    pub adaptive_read_around: bool,
+    pub sibling_prefetch: bool,
+    pub read_around_max_span_bytes: u64,
+}
+
+impl Default for HydrationStatus {
+    fn default() -> Self {
+        let s = crate::hydrate::HydrateSettings::default();
+        Self {
+            adaptive_read_around: s.adaptive_read_around,
+            sibling_prefetch: s.sibling_prefetch,
+            read_around_max_span_bytes: s.read_around_max_span_bytes,
+        }
+    }
+}
+
+/// Configured host-local build redirection reported by `bottomless status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RedirectStatus {
+    pub subdir: String,
+    pub source: String,
+    pub target: PathBuf,
+    pub active: bool,
+}
+
 /// Full structured report returned by `IpcRequest::Status`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StatusReport {
@@ -204,6 +233,10 @@ pub struct StatusReport {
     pub auth_error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metrics: Option<VolumeMetricsSnapshot>,
+    #[serde(default)]
+    pub hydration: HydrationStatus,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub redirects: Vec<RedirectStatus>,
 }
 
 /// Structured report returned by `IpcRequest::Pin`.
@@ -440,6 +473,7 @@ pub struct VolumeIpcHandler {
     unmount_tx: Option<UnmountRequestSender>,
     kernel_cache: Option<Arc<dyn KernelCacheCallbacks>>,
     auth_error: Arc<RwLock<Option<String>>>,
+    redirects: Vec<RedirectConfig>,
 }
 
 impl VolumeIpcHandler {
@@ -471,7 +505,14 @@ impl VolumeIpcHandler {
             unmount_tx,
             kernel_cache: None,
             auth_error,
+            redirects: Vec::new(),
         }
+    }
+
+    /// Attach configured host-local build redirections so `status` reports them.
+    pub fn with_redirects(mut self, redirects: Vec<RedirectConfig>) -> Self {
+        self.redirects = redirects;
+        self
     }
 
     /// Attach kernel page-cache coherency callbacks so `flush` pushes dirty writeback pages
@@ -551,8 +592,11 @@ impl VolumeIpcHandler {
         let lease_manager = self.lease_manager.clone();
         let volume_name = self.volume_name.clone();
         let mountpoint = self.mountpoint.as_ref().map(|p| p.display().to_string());
+        let mountpoint_for_redirects = self.mountpoint.clone();
+        let redirects_cfg = self.redirects.clone();
         let read_only = self.is_read_only();
         let auth_error = self.auth_error();
+        let hydration_settings = vfs.hydrator().map(|h| h.settings()).unwrap_or_default();
 
         let report =
             tokio::task::spawn_blocking(move || -> Result<StatusReport, IpcHandlerError> {
@@ -648,6 +692,30 @@ impl VolumeIpcHandler {
 
                     let metrics = Some(vfs.metrics().snapshot());
 
+                    let hydration = HydrationStatus {
+                        adaptive_read_around: hydration_settings.adaptive_read_around,
+                        sibling_prefetch: hydration_settings.sibling_prefetch,
+                        read_around_max_span_bytes: hydration_settings.read_around_max_span_bytes,
+                    };
+                    let redirects = redirects_cfg
+                        .into_iter()
+                        .map(|r| {
+                            let (source, active) = match &mountpoint_for_redirects {
+                                Some(mp) => (
+                                    join_volume_subdir(mp, &r.subdir).display().to_string(),
+                                    is_redirect_active(mp, &r.subdir, &r.target),
+                                ),
+                                None => (r.subdir.clone(), false),
+                            };
+                            RedirectStatus {
+                                subdir: r.subdir,
+                                source,
+                                target: r.target,
+                                active,
+                            }
+                        })
+                        .collect();
+
                     Ok(StatusReport {
                         volume_name,
                         mountpoint,
@@ -662,6 +730,8 @@ impl VolumeIpcHandler {
                         },
                         auth_error,
                         metrics,
+                        hydration,
+                        redirects,
                     })
                 })
             })
