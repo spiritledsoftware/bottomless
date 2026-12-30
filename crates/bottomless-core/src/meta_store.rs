@@ -24,7 +24,7 @@ use crate::db::{STORAGE_KIND_CHUNKS, STORAGE_KIND_INLINE, open_meta_db};
 use crate::hot_cache::{
     CachedDentry, CachedDentryEntry, CachedInode, HotCache, dentry_shard, inode_shard,
 };
-use crate::local_cache::MetaChunkState;
+use crate::local_cache::{ChunkLocalityHint, MetaChunkState};
 use crate::replicator::{WAL_FRAME_HEADER_SIZE, WAL_HEADER_SIZE, parse_sqlite_wal};
 use crate::vfs::{
     CasePolicy, DirEntry, DirEntryPlus, FileAttr, FileExtent, INLINE_MAX_BYTES, InodeFlags,
@@ -321,6 +321,30 @@ pub struct PackRow {
     pub created_at_ns: i64,
     pub cutover_commit_ns: Option<i64>,
     pub grace_until_ns: Option<i64>,
+}
+
+/// History-Aware Rewriting (HAR) fragmentation metrics computed for an `Active` `Pack`.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct PackFragmentationMetrics {
+    pub live_chunks: usize,
+    pub live_enc_bytes: u64,
+    pub live_span_bytes: u64,
+    pub discontiguous_gaps: usize,
+    /// Fraction of the Pack's `[min_live_offset .. max_live_end)` byte span occupied by dead gaps.
+    pub hole_ratio: f64,
+    /// Fraction of adjacent live-Chunk pairs separated by at least one dead Chunk gap.
+    pub run_fragmentation: f64,
+    /// Cross-Pack file scatter ratio (`1 - 1/K`) averaged over live Chunks belonging to files
+    /// scattered across `K >= 2` Packs (excluding healthy large sequential files).
+    pub file_scatter_ratio: f64,
+}
+
+/// Combined output of [`MetaStore::compute_har_pack_analysis`]: per-Pack HAR fragmentation metrics
+/// plus `(parent_inode, inode, logical_offset)` locality hints for Step 2 repacking into `P_new`.
+#[derive(Debug, Default, Clone)]
+pub struct HarPackAnalysis {
+    pub metrics: HashMap<PackId, PackFragmentationMetrics>,
+    pub chunk_locality: HashMap<ChunkId, ChunkLocalityHint>,
 }
 
 /// Newly encoded `P_new` metadata supplied to [`GcCutoverRequest`].
@@ -1755,6 +1779,412 @@ impl MetaStore {
             });
         }
         Ok(out)
+    }
+
+    /// List up to `limit` live `Chunks` residing in `pack_id` with
+    /// `min_start_offset <= pack_offset < before_offset`, ordered by `pack_offset DESC`
+    /// (closest to `before_offset` first). Used for bidirectional Pack-locality read-around.
+    pub fn list_pack_chunks_before_offset(
+        &self,
+        pack_id: PackId,
+        created_epoch: u64,
+        min_start_offset: u64,
+        before_offset: u64,
+        limit: usize,
+    ) -> Result<Vec<ChunkLocation>, VfsError> {
+        if limit == 0 || min_start_offset >= before_offset {
+            return Ok(Vec::new());
+        }
+        let conn = self.read_pool.checkout();
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT chunk_id, pack_offset, pack_enc_len, raw_len, compression, pinned_refcount > 0
+                 FROM chunks
+                 WHERE pack_id = ?1
+                   AND pack_id IS NOT NULL
+                   AND refcount > 0
+                   AND pack_offset >= ?2
+                   AND pack_offset < ?3
+                 ORDER BY pack_offset DESC
+                 LIMIT ?4",
+            )
+            .map_err(sqlite_err)?;
+        let mut rows = stmt
+            .query(params![
+                pack_id.as_bytes().as_slice(),
+                min_start_offset as i64,
+                before_offset as i64,
+                limit as i64,
+            ])
+            .map_err(sqlite_err)?;
+        let mut out = Vec::with_capacity(limit.min(64));
+        while let Some(r) = rows.next().map_err(sqlite_err)? {
+            let cid_blob: Vec<u8> = r.get(0).map_err(sqlite_err)?;
+            let Ok(arr) = <[u8; 32]>::try_from(cid_blob) else {
+                continue;
+            };
+            let pack_offset = r.get::<_, i64>(1).map_err(sqlite_err)?.max(0) as u64;
+            let pack_enc_len = r.get::<_, i64>(2).map_err(sqlite_err)?.max(0) as u32;
+            let raw_len = r.get::<_, i64>(3).map_err(sqlite_err)?.max(0) as u32;
+            let compression = r.get::<_, i64>(4).map_err(sqlite_err)? as u8;
+            let is_pinned: bool = r.get(5).map_err(sqlite_err)?;
+            out.push(ChunkLocation {
+                chunk_id: ChunkId::from_bytes(arr),
+                pack_id,
+                created_epoch,
+                pack_offset,
+                pack_enc_len,
+                raw_len,
+                compression,
+                is_pinned,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Look up the canonical (lowest) `parent_inode` for each inode in `inodes` via
+    /// `idx_dentries_child` in a single read transaction.
+    pub fn get_parent_inodes_batch(
+        &self,
+        inodes: &[InodeId],
+    ) -> Result<HashMap<InodeId, InodeId>, VfsError> {
+        if inodes.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let conn = self.read_pool.checkout();
+        with_read_tx(&conn, |c| {
+            let mut stmt = c
+                .prepare_cached("SELECT MIN(parent_inode) FROM dentries WHERE child_inode = ?1")
+                .map_err(sqlite_err)?;
+            let mut out = HashMap::with_capacity(inodes.len());
+            for &ino in inodes {
+                if out.contains_key(&ino) {
+                    continue;
+                }
+                let parent: Option<i64> = stmt
+                    .query_row([ino.0 as i64], |r| r.get(0))
+                    .map_err(sqlite_err)?;
+                if let Some(p) = parent
+                    && p > 0
+                {
+                    out.insert(ino, InodeId(p as u64));
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    /// List up to `limit` live `Chunks` belonging to sibling regular files (`child_inode != inode`)
+    /// in the same `(parent_inode, pack_id)` as `inode`, ordered by `pack_offset ASC`.
+    ///
+    /// Used exclusively on cold data read misses to prefetch directory siblings co-located in the
+    /// same `Pack` (never called on `readdir` or `stat`).
+    pub fn list_sibling_pack_chunks(
+        &self,
+        inode: InodeId,
+        pack_id: PackId,
+        created_epoch: u64,
+        limit: usize,
+    ) -> Result<(Option<InodeId>, Vec<ChunkLocation>), VfsError> {
+        if limit == 0 {
+            return Ok((None, Vec::new()));
+        }
+        let conn = self.read_pool.checkout();
+        with_read_tx(&conn, |c| {
+            let parent_opt: Option<i64> = c
+                .prepare_cached("SELECT MIN(parent_inode) FROM dentries WHERE child_inode = ?1")
+                .map_err(sqlite_err)?
+                .query_row([inode.0 as i64], |r| r.get(0))
+                .map_err(sqlite_err)?;
+            let Some(parent_raw) = parent_opt.filter(|&p| p > 0) else {
+                return Ok((None, Vec::new()));
+            };
+            let parent_inode = InodeId(parent_raw as u64);
+
+            let mut stmt = c
+                .prepare_cached(
+                    "SELECT DISTINCT c.chunk_id, c.pack_offset, c.pack_enc_len,
+                                     c.raw_len, c.compression, c.pinned_refcount > 0
+                     FROM dentries d
+                     INNER JOIN file_extents fe ON fe.inode = d.child_inode
+                     INNER JOIN chunks c ON c.chunk_id = fe.chunk_id
+                     WHERE d.parent_inode = ?1
+                       AND d.child_inode != ?2
+                       AND d.child_kind = ?3
+                       AND c.pack_id = ?4
+                       AND c.refcount > 0
+                     ORDER BY c.pack_offset ASC
+                     LIMIT ?5",
+                )
+                .map_err(sqlite_err)?;
+            let mut rows = stmt
+                .query(params![
+                    parent_raw,
+                    inode.0 as i64,
+                    NodeKind::RegularFile.as_db_i64(),
+                    pack_id.as_bytes().as_slice(),
+                    limit as i64,
+                ])
+                .map_err(sqlite_err)?;
+            let mut out = Vec::with_capacity(limit.min(128));
+            while let Some(r) = rows.next().map_err(sqlite_err)? {
+                let cid_blob: Vec<u8> = r.get(0).map_err(sqlite_err)?;
+                let Ok(arr) = <[u8; 32]>::try_from(cid_blob) else {
+                    continue;
+                };
+                let pack_offset = r.get::<_, i64>(1).map_err(sqlite_err)?.max(0) as u64;
+                let pack_enc_len = r.get::<_, i64>(2).map_err(sqlite_err)?.max(0) as u32;
+                let raw_len = r.get::<_, i64>(3).map_err(sqlite_err)?.max(0) as u32;
+                let compression = r.get::<_, i64>(4).map_err(sqlite_err)? as u8;
+                let is_pinned: bool = r.get(5).map_err(sqlite_err)?;
+                out.push(ChunkLocation {
+                    chunk_id: ChunkId::from_bytes(arr),
+                    pack_id,
+                    created_epoch,
+                    pack_offset,
+                    pack_enc_len,
+                    raw_len,
+                    compression,
+                    is_pinned,
+                });
+            }
+            Ok((Some(parent_inode), out))
+        })
+    }
+
+    /// Compute History-Aware Rewriting (HAR) fragmentation metrics and `(parent_inode, inode,
+    /// logical_offset)` repack locality hints for `candidate_pack_ids` in a single read
+    /// transaction with zero `meta.db` schema changes.
+    pub fn compute_har_pack_analysis(
+        &self,
+        candidate_pack_ids: &[PackId],
+        pack_target_bytes: u64,
+    ) -> Result<HarPackAnalysis, VfsError> {
+        if candidate_pack_ids.is_empty() {
+            return Ok(HarPackAnalysis::default());
+        }
+        let candidate_set: HashSet<PackId> = candidate_pack_ids.iter().copied().collect();
+        let conn = self.read_pool.checkout();
+        with_read_tx(&conn, |c| {
+            let mut metrics: HashMap<PackId, PackFragmentationMetrics> =
+                HashMap::with_capacity(candidate_set.len());
+            let mut chunk_to_pack: HashMap<ChunkId, PackId> = HashMap::new();
+
+            // Pass 1: Indexed intra-Pack hole & discontiguous-run scan via `idx_chunks_packed`.
+            {
+                let mut stmt = c
+                    .prepare_cached(
+                        "SELECT chunk_id, pack_offset, pack_enc_len
+                         FROM chunks
+                         WHERE pack_id = ?1 AND refcount > 0
+                         ORDER BY pack_offset ASC",
+                    )
+                    .map_err(sqlite_err)?;
+                for &pid in &candidate_set {
+                    let mut rows = stmt
+                        .query([pid.as_bytes().as_slice()])
+                        .map_err(sqlite_err)?;
+                    let mut live_chunks = 0usize;
+                    let mut live_enc_bytes = 0u64;
+                    let mut min_offset: Option<u64> = None;
+                    let mut max_end = 0u64;
+                    let mut prev_end: Option<u64> = None;
+                    let mut discontiguous_gaps = 0usize;
+
+                    while let Some(r) = rows.next().map_err(sqlite_err)? {
+                        let cid_blob: Vec<u8> = r.get(0).map_err(sqlite_err)?;
+                        let Ok(arr) = <[u8; 32]>::try_from(cid_blob) else {
+                            continue;
+                        };
+                        let off = r.get::<_, i64>(1).map_err(sqlite_err)?.max(0) as u64;
+                        let enc_len = r.get::<_, i64>(2).map_err(sqlite_err)?.max(0) as u64;
+                        let end = off.saturating_add(enc_len);
+
+                        if min_offset.is_none() {
+                            min_offset = Some(off);
+                        }
+                        if let Some(pe) = prev_end
+                            && off > pe
+                        {
+                            discontiguous_gaps += 1;
+                        }
+                        prev_end = Some(prev_end.map_or(end, |pe| pe.max(end)));
+                        max_end = max_end.max(end);
+                        live_enc_bytes = live_enc_bytes.saturating_add(enc_len);
+                        live_chunks += 1;
+                        chunk_to_pack.insert(ChunkId::from_bytes(arr), pid);
+                    }
+
+                    let live_span_bytes =
+                        min_offset.map_or(0, |start| max_end.saturating_sub(start));
+                    let hole_ratio = if live_span_bytes > 0 {
+                        (1.0 - (live_enc_bytes as f64 / live_span_bytes as f64)).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let run_fragmentation = if live_chunks > 1 {
+                        (discontiguous_gaps as f64 / (live_chunks - 1) as f64).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    metrics.insert(
+                        pid,
+                        PackFragmentationMetrics {
+                            live_chunks,
+                            live_enc_bytes,
+                            live_span_bytes,
+                            discontiguous_gaps,
+                            hole_ratio,
+                            run_fragmentation,
+                            file_scatter_ratio: 0.0,
+                        },
+                    );
+                }
+            }
+
+            if chunk_to_pack.is_empty() {
+                return Ok(HarPackAnalysis {
+                    metrics,
+                    chunk_locality: HashMap::new(),
+                });
+            }
+
+            // Pass 2: Single streaming scan of `file_extents` (in native `(inode, logical_offset)`
+            // primary-key order) joined with `chunks` to measure cross-Pack file scatter without
+            // falsely penalizing healthy large sequential files (`pack_inode_bytes >= pack_target/2`),
+            // while simultaneously collecting `(inode, logical_offset)` locality for Step 2 repacking.
+            let large_file_pack_floor = (pack_target_bytes / 2).max(1);
+            let mut scatter_acc: HashMap<PackId, (f64, usize)> =
+                HashMap::with_capacity(candidate_set.len());
+            let mut chunk_inode_offset: HashMap<ChunkId, (u64, u64)> =
+                HashMap::with_capacity(chunk_to_pack.len());
+            let mut referenced_inodes: HashSet<u64> = HashSet::new();
+
+            let flush_inode =
+                |inode_packs: &HashMap<PackId, (usize, u64)>,
+                 scatter_acc: &mut HashMap<PackId, (f64, usize)>| {
+                    let distinct_packs = inode_packs.len();
+                    if distinct_packs == 0 {
+                        return;
+                    }
+                    for (&pid, &(chunk_cnt, raw_bytes)) in inode_packs {
+                        if !candidate_set.contains(&pid) {
+                            continue;
+                        }
+                        let entry = scatter_acc.entry(pid).or_insert((0.0, 0));
+                        if distinct_packs >= 2 && raw_bytes < large_file_pack_floor {
+                            let scatter_weight = 1.0 - (1.0 / (distinct_packs as f64));
+                            entry.0 += (chunk_cnt as f64) * scatter_weight;
+                        }
+                        entry.1 += chunk_cnt;
+                    }
+                };
+
+            {
+                let mut stmt = c
+                    .prepare_cached(
+                        "SELECT fe.inode, fe.logical_offset, fe.chunk_id, c.pack_id, c.raw_len
+                         FROM file_extents fe
+                         INNER JOIN chunks c ON c.chunk_id = fe.chunk_id
+                         WHERE fe.chunk_id IS NOT NULL AND c.pack_id IS NOT NULL
+                         ORDER BY fe.inode, fe.logical_offset",
+                    )
+                    .map_err(sqlite_err)?;
+                let mut rows = stmt.query([]).map_err(sqlite_err)?;
+                let mut cur_inode: Option<u64> = None;
+                let mut cur_inode_packs: HashMap<PackId, (usize, u64)> = HashMap::new();
+
+                while let Some(r) = rows.next().map_err(sqlite_err)? {
+                    let inode = r.get::<_, i64>(0).map_err(sqlite_err)?.max(0) as u64;
+                    let logical_offset = r.get::<_, i64>(1).map_err(sqlite_err)?.max(0) as u64;
+                    let cid_blob: Vec<u8> = r.get(2).map_err(sqlite_err)?;
+                    let pid_blob: Vec<u8> = r.get(3).map_err(sqlite_err)?;
+                    let raw_len = r.get::<_, i64>(4).map_err(sqlite_err)?.max(0) as u64;
+                    let (Ok(cid_arr), Ok(pid_arr)) = (
+                        <[u8; 32]>::try_from(cid_blob),
+                        <[u8; 16]>::try_from(pid_blob),
+                    ) else {
+                        continue;
+                    };
+                    let cid = ChunkId::from_bytes(cid_arr);
+                    let pid = PackId::from_bytes(pid_arr);
+
+                    if cur_inode != Some(inode) {
+                        if cur_inode.is_some() {
+                            flush_inode(&cur_inode_packs, &mut scatter_acc);
+                            cur_inode_packs.clear();
+                        }
+                        cur_inode = Some(inode);
+                    }
+
+                    let pack_entry = cur_inode_packs.entry(pid).or_insert((0, 0));
+                    pack_entry.0 += 1;
+                    pack_entry.1 = pack_entry.1.saturating_add(raw_len);
+
+                    if chunk_to_pack.contains_key(&cid) {
+                        referenced_inodes.insert(inode);
+                        chunk_inode_offset
+                            .entry(cid)
+                            .and_modify(|existing| {
+                                if (inode, logical_offset) < *existing {
+                                    *existing = (inode, logical_offset);
+                                }
+                            })
+                            .or_insert((inode, logical_offset));
+                    }
+                }
+                if cur_inode.is_some() {
+                    flush_inode(&cur_inode_packs, &mut scatter_acc);
+                }
+            }
+
+            for (pid, (sum, count)) in scatter_acc {
+                if count > 0
+                    && let Some(m) = metrics.get_mut(&pid)
+                {
+                    m.file_scatter_ratio = (sum / (count as f64)).clamp(0.0, 1.0);
+                }
+            }
+
+            // Pass 3: Resolve canonical `parent_inode` for referenced inodes via `idx_dentries_child`.
+            let mut parent_by_inode: HashMap<u64, u64> =
+                HashMap::with_capacity(referenced_inodes.len());
+            if !referenced_inodes.is_empty() {
+                let mut parent_stmt = c
+                    .prepare_cached("SELECT MIN(parent_inode) FROM dentries WHERE child_inode = ?1")
+                    .map_err(sqlite_err)?;
+                for ino in referenced_inodes {
+                    let parent: Option<i64> = parent_stmt
+                        .query_row([ino as i64], |r| r.get(0))
+                        .map_err(sqlite_err)?;
+                    if let Some(p) = parent
+                        && p > 0
+                    {
+                        parent_by_inode.insert(ino, p as u64);
+                    }
+                }
+            }
+
+            let chunk_locality = chunk_inode_offset
+                .into_iter()
+                .map(|(cid, (inode, logical_offset))| {
+                    let parent_inode = parent_by_inode.get(&inode).copied().unwrap_or(0);
+                    (
+                        cid,
+                        ChunkLocalityHint {
+                            parent_inode,
+                            inode,
+                            logical_offset,
+                        },
+                    )
+                })
+                .collect();
+
+            Ok(HarPackAnalysis {
+                metrics,
+                chunk_locality,
+            })
+        })
     }
 
     /// Stream all `chunks` rows as `(chunk_id, MetaChunkState)` (`is_packed`, `is_pinned`) through

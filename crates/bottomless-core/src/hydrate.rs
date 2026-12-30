@@ -50,6 +50,15 @@ const ADAPTIVE_SPAN_TIER_2_BYTES: u64 = 4 * 1024 * 1024;
 /// Maximum number of neighboring Chunks folded into a Pack-locality read-around Range-GET.
 const PACK_READ_AROUND_MAX_CHUNKS: usize = 512;
 
+/// Maximum number of same-`(parent_inode, pack_id)` sibling Chunks scanned on a cold data read
+/// miss for background sibling prefetch.
+const SIBLING_PREFETCH_MAX_CHUNKS: usize = 1024;
+
+/// Maximum number of coalesced runs dispatched per Forward Assembly Area (FAA) Pack-ordered
+/// window in multi-Chunk `hydrate_chunks` / `Pin` hydration so `in_flight` remains bounded while
+/// each Pack is assembled completely in forward Pack order.
+const FAA_MIN_WINDOW_RUNS: usize = 4;
+
 /// Target raw byte ceiling for the first streaming-decode batch of a coalesced run (`2 MiB`) so
 /// foreground waiters on the leading Chunk wake promptly while remaining Chunks stream in.
 const STREAM_DECODE_FIRST_BATCH_BYTES: u64 = 2 * 1024 * 1024;
@@ -527,15 +536,26 @@ impl ReadAheadTracker {
         if state.prefetch_gen != expected_gen {
             return false;
         }
-        // If another concurrent reader already advanced the cursor to or beyond this window,
-        // skip spawning a duplicate prefetch.
-        if spawn_task && state.active_prefetch_end >= active_prefetch_end {
+        // If another concurrent active prefetch task already advanced the cursor to or beyond
+        // this window, skip spawning a duplicate prefetch. Gate strictly on
+        // `state.active_prefetch_tasks > 0` so a completed task's stale cursor never suppresses
+        // re-prefetching after eviction.
+        if spawn_task
+            && state.active_prefetch_tasks > 0
+            && state.active_prefetch_end >= active_prefetch_end
+        {
             return false;
         }
         state.window_chunks = state.window_chunks.max(window_chunks);
         state.span_tier = state.span_tier.max(span_tier);
-        state.active_prefetch_end = state.active_prefetch_end.max(active_prefetch_end);
-        state.active_prefetch_trigger = state.active_prefetch_trigger.max(active_prefetch_trigger);
+        if state.active_prefetch_tasks > 0 {
+            state.active_prefetch_end = state.active_prefetch_end.max(active_prefetch_end);
+            state.active_prefetch_trigger =
+                state.active_prefetch_trigger.max(active_prefetch_trigger);
+        } else {
+            state.active_prefetch_end = active_prefetch_end;
+            state.active_prefetch_trigger = active_prefetch_trigger;
+        }
         if spawn_task {
             state.active_prefetch_tasks = state.active_prefetch_tasks.saturating_add(1);
         }
@@ -582,29 +602,42 @@ impl Drop for PrefetchCursorGuard {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadAroundDirection {
+    /// Initial miss or mid-Pack read: expand symmetrically around `loc.pack_offset`, spilling
+    /// unused budget to the other side if one end of the Pack or a `> max_gap` hole is hit.
+    Bidirectional,
+    /// Forward-contiguous sequential miss: expand forward from `loc.pack_offset`.
+    Forward,
+    /// Reverse-contiguous sequential miss: expand backward before `loc.pack_offset`.
+    Backward,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct PackReadAroundState {
+    last_start: u64,
     last_end: u64,
     /// Adaptive byte-span tier (`0`: 256 KiB, `1`: 1 MiB, `2`: 4 MiB, `3`: `pack_target_bytes`).
     tier: u8,
-    /// Suppresses speculative read-around after a sparse random seek until sequential access
+    /// Suppresses speculative read-around after a sparse random seek until contiguous access
     /// resumes.
     suppressed: bool,
 }
 
-/// Per-Pack adaptive read-around tracker replacing the fixed `256 KiB` Chunk-size cap.
+/// Per-Pack adaptive bidirectional read-around tracker replacing the fixed `256 KiB` Chunk-size cap.
 ///
 /// Escalates read-around byte-spans `256 KiB -> 1 MiB -> 4 MiB -> remaining live Pack span`
-/// (up to `profile.pack_target_bytes`) on forward-contiguous misses within a Pack, and suppresses
-/// read-around on sparse random seeks so random reads never trigger whole-Pack amplification.
+/// (up to `profile.pack_target_bytes`) on forward- or reverse-contiguous misses within a Pack,
+/// centers initial misses bidirectionally around `loc.pack_offset`, and suppresses read-around
+/// on sparse random seeks so random reads never trigger whole-Pack amplification.
 #[derive(Debug, Default)]
 struct PackReadAroundTracker {
     packs: Mutex<HashMap<(PackId, u64), PackReadAroundState>>,
 }
 
 impl PackReadAroundTracker {
-    /// Plan an adaptive read-around `(tier, span_bytes)` for a single-Chunk cold miss at
-    /// `[chunk_start, chunk_end)` inside `(pack_id, created_epoch)`.
+    /// Plan an adaptive read-around `(tier, span_bytes, direction)` for a single-Chunk cold miss
+    /// at `[chunk_start, chunk_end)` inside `(pack_id, created_epoch)`.
     ///
     /// Returns `None` when a sparse random seek is detected (read-around suppressed).
     fn plan_span(
@@ -615,13 +648,17 @@ impl PackReadAroundTracker {
         chunk_end: u64,
         max_gap_bytes: u64,
         pack_target_bytes: u64,
-    ) -> Option<(u8, u64)> {
+    ) -> Option<(u8, u64, ReadAroundDirection)> {
         let key = (pack_id, created_epoch);
         let mut map = self.packs.lock();
         if let Some(state) = map.get_mut(&key) {
-            let is_forward_sequential = chunk_start >= state.last_end
+            let is_forward_contiguous = chunk_start >= state.last_end
                 && chunk_start.saturating_sub(state.last_end) <= max_gap_bytes;
-            if is_forward_sequential {
+            let is_backward_contiguous = chunk_end <= state.last_start
+                && state.last_start.saturating_sub(chunk_end) <= max_gap_bytes;
+            let is_overlapping = chunk_start < state.last_end && chunk_end > state.last_start;
+
+            if is_forward_contiguous || is_backward_contiguous {
                 let next_tier = if state.suppressed {
                     1
                 } else {
@@ -629,16 +666,35 @@ impl PackReadAroundTracker {
                 };
                 state.suppressed = false;
                 state.tier = next_tier;
+                state.last_start = chunk_start;
                 state.last_end = chunk_end;
+                let dir = if is_forward_contiguous {
+                    ReadAroundDirection::Forward
+                } else {
+                    ReadAroundDirection::Backward
+                };
                 return Some((
                     next_tier,
                     adaptive_span_for_tier(next_tier, pack_target_bytes),
+                    dir,
+                ));
+            }
+            if is_overlapping {
+                state.suppressed = false;
+                let tier = state.tier;
+                state.last_start = chunk_start;
+                state.last_end = chunk_end;
+                return Some((
+                    tier,
+                    adaptive_span_for_tier(tier, pack_target_bytes),
+                    ReadAroundDirection::Bidirectional,
                 ));
             }
 
-            // Non-contiguous forward jump (> max_gap) or backward seek: suppress read-around.
+            // Non-contiguous jump (`> max_gap` forward or backward): suppress read-around.
             state.suppressed = true;
             state.tier = 0;
+            state.last_start = chunk_start;
             state.last_end = chunk_end;
             None
         } else {
@@ -648,34 +704,44 @@ impl PackReadAroundTracker {
             map.insert(
                 key,
                 PackReadAroundState {
+                    last_start: chunk_start,
                     last_end: chunk_end,
                     tier: 0,
                     suppressed: false,
                 },
             );
-            Some((0, adaptive_span_for_tier(0, pack_target_bytes)))
+            Some((
+                0,
+                adaptive_span_for_tier(0, pack_target_bytes),
+                ReadAroundDirection::Bidirectional,
+            ))
         }
     }
 
-    /// Record the actual exclusive byte end fetched by a read-around Range-GET so the next
-    /// contiguous miss advances from the end of the fetched span.
-    fn record_fetched_end(
+    /// Record the actual `[fetched_start, fetched_end)` byte span fetched by a read-around
+    /// Range-GET so subsequent forward- or reverse-contiguous misses advance from the fetched
+    /// boundaries.
+    fn record_fetched_span(
         &self,
         pack_id: PackId,
         created_epoch: u64,
+        expected_chunk_start: u64,
         expected_chunk_end: u64,
+        fetched_start: u64,
         fetched_end: u64,
     ) {
         let mut map = self.packs.lock();
         if let Some(state) = map.get_mut(&(pack_id, created_epoch))
+            && state.last_start == expected_chunk_start
             && state.last_end == expected_chunk_end
         {
+            state.last_start = state.last_start.min(fetched_start);
             state.last_end = state.last_end.max(fetched_end);
         }
     }
 
-    /// Keep per-Pack cursor in sync when a coalesced run hydrates a forward-contiguous span from
-    /// the same Pack.
+    /// Keep per-Pack cursor in sync when a coalesced run hydrates a contiguous span from the same
+    /// Pack.
     fn observe_coalesced_run(
         &self,
         pack_id: PackId,
@@ -693,8 +759,15 @@ impl PackReadAroundTracker {
                 state.suppressed = false;
                 state.tier = state.tier.saturating_add(1).min(3);
                 state.last_end = state.last_end.max(range_end);
-            } else if range_end > state.last_end && range_start <= state.last_end {
-                state.last_end = range_end;
+            } else if range_end <= state.last_start
+                && state.last_start.saturating_sub(range_end) <= max_gap_bytes
+            {
+                state.suppressed = false;
+                state.tier = state.tier.saturating_add(1).min(3);
+                state.last_start = state.last_start.min(range_start);
+            } else if range_start < state.last_end && range_end > state.last_start {
+                state.last_start = state.last_start.min(range_start);
+                state.last_end = state.last_end.max(range_end);
             }
         }
     }
@@ -793,6 +866,22 @@ pub fn plan_coalesced_runs_with_max_span(
     runs
 }
 
+/// Forward Assembly Area (FAA) Pack-ordered coalesced run planner.
+///
+/// Groups all `locations` by `(created_epoch, pack_id)`, orders Packs deterministically in
+/// forward `(created_epoch ASC, pack_id ASC)` order, and sorts Chunks by `pack_offset ASC` within
+/// each Pack so multi-Chunk `hydrate_chunks` and `Pin` hydration visit each `Pack` once in
+/// forward Pack-offset order rather than thrashing across interleaved Packs.
+pub fn plan_faa_coalesced_runs(
+    locations: &[ChunkLocation],
+    max_gap_bytes: u64,
+    max_span_bytes: u64,
+) -> Vec<CoalescedRun> {
+    let mut runs = plan_coalesced_runs_with_max_span(locations, max_gap_bytes, max_span_bytes);
+    runs.sort_by_key(|r| (r.created_epoch, r.pack_id, r.range_start));
+    runs
+}
+
 /// Detached `singleflight` Range-GET `Hydrator` with concurrency semaphore, dual-guard eviction
 /// enforcement, transport-only [`CircuitBreaker`], and sequential coalesced prefetch.
 pub struct Hydrator {
@@ -814,6 +903,8 @@ pub struct Hydrator {
     in_flight: Arc<Mutex<InFlightMap>>,
     read_ahead: Arc<ReadAheadTracker>,
     pack_read_around: Arc<PackReadAroundTracker>,
+    /// Deduplicates concurrent background same-`(parent_inode, pack_id)` sibling prefetch scans.
+    active_sibling_prefetches: Arc<Mutex<HashSet<(InodeId, PackId)>>>,
     /// Persistent Tokio runtime handle (e.g. `BottomlessFs::remote_handle().clone()`)
     /// so inline OS-thread reads can still dispatch background prefetch onto `remote_rt`.
     runtime_handle: RwLock<Option<tokio::runtime::Handle>>,
@@ -863,6 +954,7 @@ impl Hydrator {
             in_flight: Arc::new(Mutex::new(HashMap::new())),
             read_ahead: Arc::new(ReadAheadTracker::new(profile)),
             pack_read_around: Arc::new(PackReadAroundTracker::default()),
+            active_sibling_prefetches: Arc::new(Mutex::new(HashSet::new())),
             runtime_handle: RwLock::new(None),
             auth_error: Arc::new(RwLock::new(None)),
         }
@@ -929,6 +1021,16 @@ impl Hydrator {
         chunk_id: ChunkId,
         budget_mode: HydrateBudgetMode,
     ) -> Result<(), HydrateError> {
+        self.hydrate_chunk_with_budget_and_inode(chunk_id, budget_mode, None)
+            .await
+    }
+
+    async fn hydrate_chunk_with_budget_and_inode(
+        &self,
+        chunk_id: ChunkId,
+        budget_mode: HydrateBudgetMode,
+        cold_read_inode: Option<InodeId>,
+    ) -> Result<(), HydrateError> {
         for attempt in 0..2 {
             // Fast path 1: hot RAM cache hit (zero locks on `in_flight`/`local_db`, zero `stat`).
             if self.local_cache.has_chunk_in_ram(&chunk_id) {
@@ -990,6 +1092,25 @@ impl Hydrator {
                     let auth_error = self.auth_error.clone();
                     let in_flight = self.in_flight.clone();
                     let pack_read_around = self.pack_read_around.clone();
+                    let sibling_ctx = cold_read_inode.map(|inode| SiblingPrefetchContext {
+                        inode,
+                        spawn_handle: spawn_handle.clone(),
+                        prefetch_sem: self.prefetch_sem.clone(),
+                        bg_decode_sem: self.bg_decode_sem.clone(),
+                        in_flight: self.in_flight.clone(),
+                        active_sibling_prefetches: self.active_sibling_prefetches.clone(),
+                        pack_read_around: self.pack_read_around.clone(),
+                        meta: self.meta.clone(),
+                        local_cache: self.local_cache.clone(),
+                        remote: self.remote.clone(),
+                        keys: self.keys.clone(),
+                        clock: self.clock.clone(),
+                        space_manager: self.space_manager.clone(),
+                        evictor: self.evictor.clone(),
+                        circuit_breaker: self.circuit_breaker.clone(),
+                        hydrate_sem: self.hydrate_sem.clone(),
+                        auth_error: self.auth_error.clone(),
+                    });
 
                     spawn_handle.spawn(with_remote_lane(RemoteLane::Foreground, async move {
                         execute_single_hydrate(
@@ -998,6 +1119,7 @@ impl Hydrator {
                             cleanup,
                             in_flight,
                             pack_read_around,
+                            sibling_ctx,
                             meta,
                             local_cache,
                             remote,
@@ -1048,12 +1170,39 @@ impl Hydrator {
         Err(HydrateError::Vfs(VfsError::NoSpace))
     }
 
-    /// Hydrate a batch of missing `ChunkIds` using same-`Pack` Range-GET coalescing and
-    /// `singleflight` deduplication so bulk reads and `bottomless hydrate` collapse dozens of
-    /// adjacent Chunks into 1–2 Range-GETs instead of N individual requests.
+    /// Hydrate a batch of missing `ChunkIds` using Forward Assembly Area (FAA) Pack-ordered
+    /// Range-GET coalescing and `singleflight` deduplication so bulk reads, `Pin` hydration, and
+    /// `bottomless hydrate` collapse dozens of adjacent Chunks into 1–2 Range-GETs per Pack in
+    /// forward Pack order.
     pub async fn hydrate_chunks(&self, chunk_ids: &[ChunkId]) -> Result<(), HydrateError> {
-        self.hydrate_chunks_with_budget(chunk_ids, HydrateBudgetMode::Standard)
+        self.hydrate_chunks_with_budget_and_inode(chunk_ids, HydrateBudgetMode::Standard, None)
             .await
+    }
+
+    /// Explicit Forward Assembly Area (FAA) Pack-ordered multi-Chunk hydration (used by `Pin`
+    /// subtree hydration and bulk multi-Pack hydrations).
+    pub async fn hydrate_chunks_faa(&self, chunk_ids: &[ChunkId]) -> Result<(), HydrateError> {
+        self.hydrate_chunks_with_budget_and_inode(chunk_ids, HydrateBudgetMode::Standard, None)
+            .await
+    }
+
+    /// Hydrate missing `ChunkIds` on a cold data read miss for `inode`.
+    ///
+    /// Identical to [`Self::hydrate_chunks`], except that when the cold read succeeds and
+    /// `BreakerState::Closed` + `SpaceManager::should_allow_prefetch()` hold, it also dispatches
+    /// a non-blocking `RemoteLane::Background` prefetch of same-`(parent_inode, pack_id)` sibling
+    /// regular-file `Chunks` (never triggered on `readdir`, `stat`, or warm cache hits).
+    pub async fn hydrate_chunks_for_cold_read(
+        &self,
+        inode: InodeId,
+        chunk_ids: &[ChunkId],
+    ) -> Result<(), HydrateError> {
+        self.hydrate_chunks_with_budget_and_inode(
+            chunk_ids,
+            HydrateBudgetMode::Standard,
+            Some(inode),
+        )
+        .await
     }
 
     /// Like [`Hydrator::hydrate_chunks`], with an explicit [`HydrateBudgetMode`].
@@ -1062,6 +1211,16 @@ impl Hydrator {
         chunk_ids: &[ChunkId],
         budget_mode: HydrateBudgetMode,
     ) -> Result<(), HydrateError> {
+        self.hydrate_chunks_with_budget_and_inode(chunk_ids, budget_mode, None)
+            .await
+    }
+
+    async fn hydrate_chunks_with_budget_and_inode(
+        &self,
+        chunk_ids: &[ChunkId],
+        budget_mode: HydrateBudgetMode,
+        cold_read_inode: Option<InodeId>,
+    ) -> Result<(), HydrateError> {
         let mut current_ids: Vec<ChunkId> = chunk_ids.to_vec();
         for attempt in 0..2 {
             if current_ids.is_empty() {
@@ -1069,7 +1228,11 @@ impl Hydrator {
             }
             if current_ids.len() == 1 {
                 return self
-                    .hydrate_chunk_with_budget(current_ids[0], budget_mode)
+                    .hydrate_chunk_with_budget_and_inode(
+                        current_ids[0],
+                        budget_mode,
+                        cold_read_inode,
+                    )
                     .await;
             }
 
@@ -1126,7 +1289,7 @@ impl Hydrator {
             }
             if receivers.is_empty() && to_lookup.len() == 1 {
                 return self
-                    .hydrate_chunk_with_budget(to_lookup[0], budget_mode)
+                    .hydrate_chunk_with_budget_and_inode(to_lookup[0], budget_mode, cold_read_inode)
                     .await;
             }
 
@@ -1135,6 +1298,9 @@ impl Hydrator {
                     "no Tokio runtime handle available for Hydrate".into(),
                 ))
             })?;
+
+            let mut first_err: Option<HydrateError> = None;
+            let mut retry_ids: Vec<ChunkId> = Vec::new();
 
             if !to_lookup.is_empty() {
                 // Capture `pin_sync_gen` strictly BEFORE querying `meta.db` so `ChunkLocation::is_pinned`
@@ -1168,148 +1334,180 @@ impl Hydrator {
                     }
                 }
 
+                // Forward Assembly Area (FAA) Pack-ordered assembly: group all Chunks by
+                // `(created_epoch, pack_id)`, sort by `pack_offset ASC`, and execute in bounded
+                // Pack-ordered FAA windows so every Pack is assembled in one forward pass.
                 let profile = self.remote.profile();
-                let runs = plan_coalesced_runs_with_max_span(
+                let runs = plan_faa_coalesced_runs(
                     &locs,
                     profile.max_coalesce_gap_bytes,
                     max_coalesced_range_bytes(profile),
                 );
+                let faa_window_runs = profile
+                    .max_hydrates
+                    .saturating_mul(2)
+                    .max(FAA_MIN_WINDOW_RUNS);
+                let mut triggered_sibling_packs: HashSet<PackId> = HashSet::new();
 
-                for run in runs {
-                    let mut claimed_locs = Vec::with_capacity(run.chunks.len());
-                    let mut senders = Vec::with_capacity(run.chunks.len());
-                    let (permit, cleanup) = {
-                        let mut map = self.in_flight.lock();
-                        for loc in run.chunks {
-                            if let Some(existing) = map.get(&loc.chunk_id) {
-                                joined_existing.insert(loc.chunk_id);
-                                receivers.push((loc.chunk_id, existing.clone()));
-                            } else {
-                                claimed_locs.push(loc);
+                for window in runs.chunks(faa_window_runs) {
+                    let mut window_receivers: Vec<(
+                        ChunkId,
+                        watch::Receiver<Option<SharedOutcome>>,
+                    )> = Vec::new();
+                    if !receivers.is_empty() {
+                        window_receivers.append(&mut receivers);
+                    }
+
+                    for run in window {
+                        let mut claimed_locs = Vec::with_capacity(run.chunks.len());
+                        let mut senders = Vec::with_capacity(run.chunks.len());
+                        let (permit, cleanup) = {
+                            let mut map = self.in_flight.lock();
+                            for &loc in &run.chunks {
+                                if let Some(existing) = map.get(&loc.chunk_id) {
+                                    joined_existing.insert(loc.chunk_id);
+                                    window_receivers.push((loc.chunk_id, existing.clone()));
+                                } else {
+                                    claimed_locs.push(loc);
+                                }
                             }
-                        }
-                        if claimed_locs.is_empty() {
-                            continue;
-                        }
-                        let permit = match self.circuit_breaker.acquire() {
-                            Ok(p) => p,
-                            Err(_) => return Err(HydrateError::Offline),
+                            if claimed_locs.is_empty() {
+                                continue;
+                            }
+                            let permit = match self.circuit_breaker.acquire() {
+                                Ok(p) => p,
+                                Err(_) => return Err(HydrateError::Offline),
+                            };
+                            let mut claimed_ids = Vec::with_capacity(claimed_locs.len());
+                            for loc in &claimed_locs {
+                                let (tx, rx) = watch::channel(None);
+                                map.insert(loc.chunk_id, rx.clone());
+                                window_receivers.push((loc.chunk_id, rx));
+                                senders.push((loc.chunk_id, tx));
+                                claimed_ids.push(loc.chunk_id);
+                            }
+                            let cleanup = InFlightCleanup::new(self.in_flight.clone(), claimed_ids);
+                            (permit, cleanup)
                         };
-                        let mut claimed_ids = Vec::with_capacity(claimed_locs.len());
-                        for loc in &claimed_locs {
-                            let (tx, rx) = watch::channel(None);
-                            map.insert(loc.chunk_id, rx.clone());
-                            receivers.push((loc.chunk_id, rx));
-                            senders.push((loc.chunk_id, tx));
-                            claimed_ids.push(loc.chunk_id);
+
+                        let run_start = claimed_locs
+                            .iter()
+                            .map(|l| l.pack_offset)
+                            .min()
+                            .unwrap_or(run.range_start);
+                        let run_end = claimed_locs
+                            .iter()
+                            .map(|l| l.pack_offset.saturating_add(u64::from(l.pack_enc_len)))
+                            .max()
+                            .unwrap_or(run.range_end);
+
+                        let sibling_ctx = cold_read_inode
+                            .filter(|_| triggered_sibling_packs.insert(run.pack_id))
+                            .map(|inode| SiblingPrefetchContext {
+                                inode,
+                                spawn_handle: spawn_handle.clone(),
+                                prefetch_sem: self.prefetch_sem.clone(),
+                                bg_decode_sem: self.bg_decode_sem.clone(),
+                                in_flight: self.in_flight.clone(),
+                                active_sibling_prefetches: self.active_sibling_prefetches.clone(),
+                                pack_read_around: self.pack_read_around.clone(),
+                                meta: self.meta.clone(),
+                                local_cache: self.local_cache.clone(),
+                                remote: self.remote.clone(),
+                                keys: self.keys.clone(),
+                                clock: self.clock.clone(),
+                                space_manager: self.space_manager.clone(),
+                                evictor: self.evictor.clone(),
+                                circuit_breaker: self.circuit_breaker.clone(),
+                                hydrate_sem: self.hydrate_sem.clone(),
+                                auth_error: self.auth_error.clone(),
+                            });
+
+                        let meta = self.meta.clone();
+                        let local_cache = self.local_cache.clone();
+                        let remote = self.remote.clone();
+                        let keys = self.keys.clone();
+                        let clock = self.clock.clone();
+                        let space_manager = self.space_manager.clone();
+                        let evictor = self.evictor.clone();
+                        let circuit_breaker = self.circuit_breaker.clone();
+                        let sem = self.hydrate_sem.clone();
+                        let auth_error = self.auth_error.clone();
+                        let pack_read_around = self.pack_read_around.clone();
+                        let pack_id = run.pack_id;
+                        let created_epoch = run.created_epoch;
+                        let is_probe = permit.is_probe();
+
+                        let run_task = spawn_handle.spawn(with_remote_lane(
+                            RemoteLane::Foreground,
+                            async move {
+                                execute_coalesced_run(
+                                    pack_id,
+                                    created_epoch,
+                                    run_start,
+                                    run_end,
+                                    claimed_locs,
+                                    senders,
+                                    cleanup,
+                                    initial_pin_sync_gen,
+                                    None,
+                                    None,
+                                    sibling_ctx,
+                                    pack_read_around,
+                                    meta,
+                                    local_cache,
+                                    remote,
+                                    keys,
+                                    clock,
+                                    space_manager,
+                                    evictor,
+                                    circuit_breaker,
+                                    sem,
+                                    permit,
+                                    auth_error,
+                                    budget_mode,
+                                )
+                                .await;
+                            },
+                        ));
+
+                        // In `HalfOpen`, only 1 probe permit exists concurrently: await the probe
+                        // run so a successful probe transitions the breaker back to `Closed`
+                        // before acquiring permits for subsequent runs.
+                        if is_probe {
+                            let _ = run_task.await;
                         }
-                        let cleanup = InFlightCleanup::new(self.in_flight.clone(), claimed_ids);
-                        (permit, cleanup)
-                    };
+                    }
 
-                    let run_start = claimed_locs
-                        .iter()
-                        .map(|l| l.pack_offset)
-                        .min()
-                        .unwrap_or(run.range_start);
-                    let run_end = claimed_locs
-                        .iter()
-                        .map(|l| l.pack_offset.saturating_add(u64::from(l.pack_enc_len)))
-                        .max()
-                        .unwrap_or(run.range_end);
-
-                    let meta = self.meta.clone();
-                    let local_cache = self.local_cache.clone();
-                    let remote = self.remote.clone();
-                    let keys = self.keys.clone();
-                    let clock = self.clock.clone();
-                    let space_manager = self.space_manager.clone();
-                    let evictor = self.evictor.clone();
-                    let circuit_breaker = self.circuit_breaker.clone();
-                    let sem = self.hydrate_sem.clone();
-                    let auth_error = self.auth_error.clone();
-                    let pack_read_around = self.pack_read_around.clone();
-                    let pack_id = run.pack_id;
-                    let created_epoch = run.created_epoch;
-                    let is_probe = permit.is_probe();
-
-                    let run_task =
-                        spawn_handle.spawn(with_remote_lane(RemoteLane::Foreground, async move {
-                            execute_coalesced_run(
-                                pack_id,
-                                created_epoch,
-                                run_start,
-                                run_end,
-                                claimed_locs,
-                                senders,
-                                cleanup,
-                                initial_pin_sync_gen,
-                                None,
-                                None,
-                                pack_read_around,
-                                meta,
-                                local_cache,
-                                remote,
-                                keys,
-                                clock,
-                                space_manager,
-                                evictor,
-                                circuit_breaker,
-                                sem,
-                                permit,
-                                auth_error,
-                                budget_mode,
-                            )
-                            .await;
-                        }));
-
-                    // In `HalfOpen`, only 1 probe permit exists concurrently: await the probe run so
-                    // a successful probe transitions the breaker back to `Closed` before acquiring
-                    // permits for subsequent runs.
-                    if is_probe {
-                        let _ = run_task.await;
+                    // Await all singleflight receivers in this FAA window concurrently via
+                    // `FuturesUnordered` (OPT-45) before advancing to the next Pack window.
+                    await_hydrate_receivers(
+                        &self.local_cache,
+                        window_receivers,
+                        attempt,
+                        budget_mode,
+                        &joined_existing,
+                        &mut first_err,
+                        &mut retry_ids,
+                    )
+                    .await;
+                    if first_err.is_some() {
+                        break;
                     }
                 }
             }
 
-            // Await all singleflight receivers concurrently in O(N) via `FuturesUnordered` (OPT-45).
-            let mut wait_futs: FuturesUnordered<_> = receivers
-                .into_iter()
-                .map(|(cid, mut rx)| {
-                    let local_cache = self.local_cache.clone();
-                    async move {
-                        let res = loop {
-                            if let Some(outcome) = rx.borrow().clone() {
-                                break outcome.into_result();
-                            }
-                            if rx.changed().await.is_err() {
-                                if local_cache.is_chunk_cached(&cid) {
-                                    break Ok(());
-                                }
-                                break Err(HydrateError::Shared(
-                                    "detached hydrate task terminated unexpectedly".into(),
-                                ));
-                            }
-                        };
-                        (cid, res)
-                    }
-                })
-                .collect();
-
-            let mut first_err: Option<HydrateError> = None;
-            let mut retry_ids: Vec<ChunkId> = Vec::new();
-            while let Some((cid, res)) = wait_futs.next().await {
-                if let Err(err) = res {
-                    if attempt == 0
-                        && budget_mode == HydrateBudgetMode::BypassCacheMaxHonorHostFloor
-                        && joined_existing.contains(&cid)
-                        && matches!(err, HydrateError::Vfs(VfsError::NoSpace))
-                    {
-                        retry_ids.push(cid);
-                    } else if first_err.is_none() {
-                        first_err = Some(err);
-                    }
-                }
+            if first_err.is_none() && !receivers.is_empty() {
+                await_hydrate_receivers(
+                    &self.local_cache,
+                    receivers,
+                    attempt,
+                    budget_mode,
+                    &joined_existing,
+                    &mut first_err,
+                    &mut retry_ids,
+                )
+                .await;
             }
 
             if let Some(err) = first_err {
@@ -1643,25 +1841,34 @@ impl Hydrator {
                 .filter_map(|cid| loc_map.get(cid).copied())
                 .collect();
 
-            // At Tier 3 (whole-Pack sequential escalation), expand each touched Pack to its
-            // remaining live Chunks (up to `max_pack_span`) so a Pack crossed mid-window is
-            // hydrated in a single contiguous Range-GET rather than split into fragmented halves.
+            // At Tier 3 (whole-Pack sequential escalation), expand each touched Pack from its
+            // minimum `pack_offset` in `locs` to its remaining live Chunks (up to `max_pack_span`)
+            // so a Pack crossed mid-window is hydrated in a single contiguous Range-GET without
+            // rescanning already-read leading Chunks at offset `0`.
             if expand_whole_pack && !locs.is_empty() {
-                let mut seen_packs: HashSet<(PackId, u64)> = HashSet::new();
+                let mut pack_min_offsets: HashMap<(PackId, u64), u64> = HashMap::new();
+                let mut initial_packs: Vec<(PackId, u64)> = Vec::new();
                 let mut seen_cids: HashSet<ChunkId> = locs.iter().map(|l| l.chunk_id).collect();
-                let initial_packs: Vec<(PackId, u64)> = locs
-                    .iter()
-                    .filter_map(|l| {
-                        let key = (l.pack_id, l.created_epoch);
-                        seen_packs.insert(key).then_some(key)
-                    })
-                    .collect();
+                for l in &locs {
+                    let key = (l.pack_id, l.created_epoch);
+                    pack_min_offsets
+                        .entry(key)
+                        .and_modify(|min_off| *min_off = (*min_off).min(l.pack_offset))
+                        .or_insert_with(|| {
+                            initial_packs.push(key);
+                            l.pack_offset
+                        });
+                }
                 for (pack_id, created_epoch) in initial_packs {
+                    let min_offset = pack_min_offsets
+                        .get(&(pack_id, created_epoch))
+                        .copied()
+                        .unwrap_or(0);
                     let pack_chunks = meta.list_pack_chunks_from_offset(
                         pack_id,
                         created_epoch,
-                        0,
-                        max_pack_span.saturating_add(64 * 1024),
+                        min_offset,
+                        min_offset.saturating_add(max_pack_span),
                         PACK_READ_AROUND_MAX_CHUNKS,
                     )?;
                     for ploc in pack_chunks {
@@ -1790,6 +1997,7 @@ impl Hydrator {
                     initial_pin_sync_gen,
                     Some(prefetch_permit),
                     Some(bg_decode_sem),
+                    None,
                     pack_read_around,
                     meta,
                     local_cache,
@@ -2235,11 +2443,421 @@ async fn stream_decode_and_wake_batches(
     }
 }
 
+struct SiblingPrefetchContext {
+    inode: InodeId,
+    spawn_handle: tokio::runtime::Handle,
+    prefetch_sem: Arc<Semaphore>,
+    bg_decode_sem: Arc<Semaphore>,
+    in_flight: Arc<Mutex<InFlightMap>>,
+    active_sibling_prefetches: Arc<Mutex<HashSet<(InodeId, PackId)>>>,
+    pack_read_around: Arc<PackReadAroundTracker>,
+    meta: Arc<MetaStore>,
+    local_cache: Arc<LocalCache>,
+    remote: Arc<dyn RemoteStore>,
+    keys: Arc<VolumeKeys>,
+    clock: Arc<dyn Clock>,
+    space_manager: Arc<SpaceManager>,
+    evictor: Arc<Evictor>,
+    circuit_breaker: Arc<CircuitBreaker>,
+    hydrate_sem: Arc<Semaphore>,
+    auth_error: Arc<RwLock<Option<String>>>,
+}
+
+struct ActiveSiblingPrefetchGuard {
+    active: Arc<Mutex<HashSet<(InodeId, PackId)>>>,
+    key: (InodeId, PackId),
+}
+
+impl Drop for ActiveSiblingPrefetchGuard {
+    fn drop(&mut self) {
+        self.active.lock().remove(&self.key);
+    }
+}
+
+impl SiblingPrefetchContext {
+    /// Dispatch a non-blocking `RemoteLane::Background` prefetch for same-`(parent_inode, pack_id)`
+    /// sibling regular-file `Chunks` strictly on cold data read misses when the breaker is
+    /// `Closed` and `should_allow_prefetch()` permits.
+    fn spawn_for_pack(self, pack_id: PackId, created_epoch: u64) {
+        if !matches!(self.circuit_breaker.state(), BreakerState::Closed)
+            || !self.space_manager.should_allow_prefetch()
+        {
+            return;
+        }
+        let handle = self.spawn_handle.clone();
+        handle.spawn(async move {
+            self.run_for_pack(pack_id, created_epoch).await;
+        });
+    }
+
+    async fn run_for_pack(self, pack_id: PackId, created_epoch: u64) {
+        if !matches!(self.circuit_breaker.state(), BreakerState::Closed)
+            || !self.space_manager.should_allow_prefetch()
+        {
+            return;
+        }
+
+        let meta = self.meta.clone();
+        let local_cache = self.local_cache.clone();
+        let inode = self.inode;
+        let Ok(Ok((initial_pin_sync_gen, parent_opt, sibling_locs))) =
+            tokio::task::spawn_blocking(move || {
+                let pin_sync_gen = local_cache.pin_sync_gen()?;
+                let (parent_opt, locs) = meta.list_sibling_pack_chunks(
+                    inode,
+                    pack_id,
+                    created_epoch,
+                    SIBLING_PREFETCH_MAX_CHUNKS,
+                )?;
+                Ok::<_, VfsError>((pin_sync_gen, parent_opt, locs))
+            })
+            .await
+        else {
+            return;
+        };
+
+        let (Some(parent_inode), false) = (parent_opt, sibling_locs.is_empty()) else {
+            return;
+        };
+
+        // Deduplicate concurrent sibling prefetch tasks for the same `(parent_inode, pack_id)`.
+        let key = (parent_inode, pack_id);
+        {
+            let mut active = self.active_sibling_prefetches.lock();
+            if !active.insert(key) {
+                return;
+            }
+        }
+        let active_guard = ActiveSiblingPrefetchGuard {
+            active: self.active_sibling_prefetches.clone(),
+            key,
+        };
+
+        let Some(runs) = self.plan_uncached_sibling_runs(sibling_locs) else {
+            return;
+        };
+        self.run_sibling_runs_async(
+            pack_id,
+            created_epoch,
+            initial_pin_sync_gen,
+            runs,
+            active_guard,
+        )
+        .await;
+    }
+
+    /// Filter already-cached Chunks BEFORE coalescing so cached islands cannot bridge
+    /// `> max_coalesce_gap_bytes` spans and trigger redundant downloads of cached bytes.
+    fn plan_uncached_sibling_runs(
+        &self,
+        sibling_locs: Vec<ChunkLocation>,
+    ) -> Option<Vec<CoalescedRun>> {
+        let initial_uncached_set =
+            filter_uncached_non_ram_db(&self.local_cache, sibling_locs.iter().map(|l| l.chunk_id));
+        let uncached_siblings: Vec<ChunkLocation> = sibling_locs
+            .into_iter()
+            .filter(|l| initial_uncached_set.contains(&l.chunk_id))
+            .collect();
+        if uncached_siblings.is_empty() {
+            return None;
+        }
+        let profile = self.remote.profile();
+        let runs = plan_faa_coalesced_runs(
+            &uncached_siblings,
+            profile.max_coalesce_gap_bytes,
+            max_coalesced_range_bytes(profile),
+        );
+        (!runs.is_empty()).then_some(runs)
+    }
+
+    /// Fast-path dispatch using preloaded same-`(parent_inode, pack_id)` siblings already fetched
+    /// in `execute_single_hydrate`'s lookup. Claims the leading coalesced run into `in_flight`
+    /// synchronously (non-blocking via `try_acquire_owned`) BEFORE the foreground waiter wakes so
+    /// immediate sibling reads join the unified singleflight instead of fracturing Range-GETs.
+    fn spawn_for_preloaded_siblings(
+        self,
+        pack_id: PackId,
+        created_epoch: u64,
+        initial_pin_sync_gen: u64,
+        parent_opt: Option<InodeId>,
+        sibling_locs: Vec<ChunkLocation>,
+    ) {
+        if !matches!(self.circuit_breaker.state(), BreakerState::Closed)
+            || !self.space_manager.should_allow_prefetch()
+        {
+            return;
+        }
+        let (Some(parent_inode), false) = (parent_opt, sibling_locs.is_empty()) else {
+            return;
+        };
+
+        let key = (parent_inode, pack_id);
+        {
+            let mut active = self.active_sibling_prefetches.lock();
+            if !active.insert(key) {
+                return;
+            }
+        }
+        let active_guard = ActiveSiblingPrefetchGuard {
+            active: self.active_sibling_prefetches.clone(),
+            key,
+        };
+
+        let Some(runs) = self.plan_uncached_sibling_runs(sibling_locs) else {
+            return;
+        };
+
+        let mut remaining_runs = Vec::new();
+        let mut iter = runs.into_iter();
+        while let Some(run) = iter.next() {
+            let Ok(prefetch_permit) = self.prefetch_sem.clone().try_acquire_owned() else {
+                remaining_runs.push(run);
+                remaining_runs.extend(iter);
+                break;
+            };
+            if !matches!(self.circuit_breaker.state(), BreakerState::Closed)
+                || !self.space_manager.should_allow_prefetch()
+            {
+                drop(prefetch_permit);
+                return;
+            }
+            let Ok(permit) = self.circuit_breaker.acquire_closed_only() else {
+                drop(prefetch_permit);
+                return;
+            };
+            let spawned = self.claim_and_spawn_sibling_run(
+                pack_id,
+                created_epoch,
+                initial_pin_sync_gen,
+                run,
+                prefetch_permit,
+                permit,
+            );
+            if spawned {
+                remaining_runs.extend(iter);
+                break;
+            }
+        }
+
+        if !remaining_runs.is_empty() {
+            let handle = self.spawn_handle.clone();
+            handle.spawn(async move {
+                self.run_sibling_runs_async(
+                    pack_id,
+                    created_epoch,
+                    initial_pin_sync_gen,
+                    remaining_runs,
+                    active_guard,
+                )
+                .await;
+            });
+        }
+    }
+
+    /// Claim uncached, non-`in_flight` Chunks of `run` into `self.in_flight` and spawn a
+    /// `RemoteLane::Background` coalesced Range-GET. Returns `true` if a task was spawned.
+    fn claim_and_spawn_sibling_run(
+        &self,
+        pack_id: PackId,
+        created_epoch: u64,
+        initial_pin_sync_gen: u64,
+        run: CoalescedRun,
+        prefetch_permit: OwnedSemaphorePermit,
+        permit: BreakerPermit,
+    ) -> bool {
+        let (claimed_locs, senders): (Vec<ChunkLocation>, Vec<(ChunkId, OutcomeSender)>) = {
+            let mut map = self.in_flight.lock();
+            let mut locs_out = Vec::with_capacity(run.chunks.len());
+            let mut txs_out = Vec::with_capacity(run.chunks.len());
+            for loc in run.chunks {
+                if map.contains_key(&loc.chunk_id) {
+                    continue;
+                }
+                let (tx, rx) = watch::channel(None);
+                map.insert(loc.chunk_id, rx);
+                locs_out.push(loc);
+                txs_out.push((loc.chunk_id, tx));
+            }
+            (locs_out, txs_out)
+        };
+
+        if claimed_locs.is_empty() {
+            drop(prefetch_permit);
+            return false;
+        }
+
+        let run_start = claimed_locs
+            .iter()
+            .map(|l| l.pack_offset)
+            .min()
+            .unwrap_or(run.range_start);
+        let run_end = claimed_locs
+            .iter()
+            .map(|l| l.pack_offset.saturating_add(u64::from(l.pack_enc_len)))
+            .max()
+            .unwrap_or(run.range_end);
+
+        let claimed_ids: Vec<ChunkId> = claimed_locs.iter().map(|l| l.chunk_id).collect();
+        let cleanup = InFlightCleanup::new(self.in_flight.clone(), claimed_ids);
+
+        let meta = self.meta.clone();
+        let local_cache = self.local_cache.clone();
+        let remote = self.remote.clone();
+        let keys = self.keys.clone();
+        let clock = self.clock.clone();
+        let space_manager = self.space_manager.clone();
+        let evictor = self.evictor.clone();
+        let circuit_breaker = self.circuit_breaker.clone();
+        let sem = self.hydrate_sem.clone();
+        let bg_decode_sem = self.bg_decode_sem.clone();
+        let auth_error = self.auth_error.clone();
+        let pack_read_around = self.pack_read_around.clone();
+
+        self.spawn_handle
+            .spawn(with_remote_lane(RemoteLane::Background, async move {
+                execute_coalesced_run(
+                    pack_id,
+                    created_epoch,
+                    run_start,
+                    run_end,
+                    claimed_locs,
+                    senders,
+                    cleanup,
+                    initial_pin_sync_gen,
+                    Some(prefetch_permit),
+                    Some(bg_decode_sem),
+                    None,
+                    pack_read_around,
+                    meta,
+                    local_cache,
+                    remote,
+                    keys,
+                    clock,
+                    space_manager,
+                    evictor,
+                    circuit_breaker,
+                    sem,
+                    permit,
+                    auth_error,
+                    HydrateBudgetMode::Standard,
+                )
+                .await;
+            }));
+        true
+    }
+
+    async fn run_sibling_runs_async(
+        self,
+        pack_id: PackId,
+        created_epoch: u64,
+        initial_pin_sync_gen: u64,
+        runs: Vec<CoalescedRun>,
+        _active_guard: ActiveSiblingPrefetchGuard,
+    ) {
+        for run in runs {
+            let Ok(prefetch_permit) = self.prefetch_sem.clone().acquire_owned().await else {
+                break;
+            };
+            if !matches!(self.circuit_breaker.state(), BreakerState::Closed)
+                || !self.space_manager.should_allow_prefetch()
+            {
+                drop(prefetch_permit);
+                break;
+            }
+
+            let uncached_set = filter_uncached_non_ram_db(
+                &self.local_cache,
+                run.chunks.iter().map(|l| l.chunk_id),
+            );
+            let uncached_locs: Vec<ChunkLocation> = run
+                .chunks
+                .into_iter()
+                .filter(|l| uncached_set.contains(&l.chunk_id))
+                .collect();
+            if uncached_locs.is_empty() {
+                drop(prefetch_permit);
+                continue;
+            }
+
+            let Ok(permit) = self.circuit_breaker.acquire_closed_only() else {
+                drop(prefetch_permit);
+                break;
+            };
+
+            let filtered_run = CoalescedRun {
+                pack_id: run.pack_id,
+                created_epoch: run.created_epoch,
+                range_start: run.range_start,
+                range_end: run.range_end,
+                chunks: uncached_locs,
+            };
+            let _ = self.claim_and_spawn_sibling_run(
+                pack_id,
+                created_epoch,
+                initial_pin_sync_gen,
+                filtered_run,
+                prefetch_permit,
+                permit,
+            );
+        }
+    }
+}
+
+async fn await_hydrate_receivers(
+    local_cache: &Arc<LocalCache>,
+    receivers: Vec<(ChunkId, watch::Receiver<Option<SharedOutcome>>)>,
+    attempt: usize,
+    budget_mode: HydrateBudgetMode,
+    joined_existing: &HashSet<ChunkId>,
+    first_err: &mut Option<HydrateError>,
+    retry_ids: &mut Vec<ChunkId>,
+) {
+    let mut wait_futs: FuturesUnordered<_> = receivers
+        .into_iter()
+        .map(|(cid, mut rx)| {
+            let local_cache = local_cache.clone();
+            async move {
+                let res = loop {
+                    if let Some(outcome) = rx.borrow().clone() {
+                        break outcome.into_result();
+                    }
+                    if rx.changed().await.is_err() {
+                        if local_cache.is_chunk_cached(&cid) {
+                            break Ok(());
+                        }
+                        break Err(HydrateError::Shared(
+                            "detached hydrate task terminated unexpectedly".into(),
+                        ));
+                    }
+                };
+                (cid, res)
+            }
+        })
+        .collect();
+
+    while let Some((cid, res)) = wait_futs.next().await {
+        if let Err(err) = res {
+            if attempt == 0
+                && budget_mode == HydrateBudgetMode::BypassCacheMaxHonorHostFloor
+                && joined_existing.contains(&cid)
+                && matches!(err, HydrateError::Vfs(VfsError::NoSpace))
+            {
+                retry_ids.push(cid);
+            } else if first_err.is_none() {
+                *first_err = Some(err);
+            }
+        }
+    }
+}
+
 struct SingleHydrateLookup {
     initial_pin_sync_gen: u64,
     loc: ChunkLocation,
-    planned_span: Option<(u8, u64)>,
-    neighbors: Vec<ChunkLocation>,
+    planned_span: Option<(u8, u64, ReadAroundDirection)>,
+    before_neighbors: Vec<ChunkLocation>,
+    after_neighbors: Vec<ChunkLocation>,
+    sibling_parent: Option<InodeId>,
+    sibling_locs: Vec<ChunkLocation>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2249,6 +2867,7 @@ async fn execute_single_hydrate(
     mut cleanup: InFlightCleanup,
     in_flight: Arc<Mutex<InFlightMap>>,
     pack_read_around: Arc<PackReadAroundTracker>,
+    sibling_ctx: Option<SiblingPrefetchContext>,
     meta: Arc<MetaStore>,
     local_cache: Arc<LocalCache>,
     remote: Arc<dyn RemoteStore>,
@@ -2292,6 +2911,11 @@ async fn execute_single_hydrate(
     let meta_clone = meta.clone();
     let local_cache_for_lookup = local_cache.clone();
     let pack_ra_for_lookup = pack_read_around.clone();
+    let sibling_inode_for_lookup = if allow_read_around {
+        sibling_ctx.as_ref().map(|ctx| ctx.inode)
+    } else {
+        None
+    };
     let lookup_res =
         tokio::task::spawn_blocking(move || -> Result<Option<SingleHydrateLookup>, VfsError> {
             // Capture `pin_sync_gen` strictly BEFORE querying `meta.db` (OPT-45).
@@ -2313,28 +2937,75 @@ async fn execute_single_hydrate(
                 None
             };
 
-            let neighbors = if let Some((tier, span_bytes)) = planned_span {
-                let query_span = if tier >= 3 { max_pack_span } else { span_bytes };
-                let max_end = loc.pack_offset.saturating_add(query_span);
-                if chunk_end < max_end {
-                    meta_clone.list_pack_chunks_from_offset(
+            let (before_neighbors, after_neighbors) =
+                if let Some((tier, span_bytes, direction)) = planned_span {
+                    let query_span = if tier >= 3 { max_pack_span } else { span_bytes };
+                    let before = if matches!(
+                        direction,
+                        ReadAroundDirection::Bidirectional | ReadAroundDirection::Backward
+                    ) && loc.pack_offset > 0
+                    {
+                        let min_start = chunk_end.saturating_sub(query_span);
+                        if min_start < loc.pack_offset {
+                            meta_clone.list_pack_chunks_before_offset(
+                                loc.pack_id,
+                                loc.created_epoch,
+                                min_start,
+                                loc.pack_offset,
+                                PACK_READ_AROUND_MAX_CHUNKS,
+                            )?
+                        } else {
+                            Vec::new()
+                        }
+                    } else {
+                        Vec::new()
+                    };
+
+                    let after = if matches!(
+                        direction,
+                        ReadAroundDirection::Bidirectional | ReadAroundDirection::Forward
+                    ) {
+                        let max_end = loc.pack_offset.saturating_add(query_span);
+                        if chunk_end < max_end {
+                            meta_clone.list_pack_chunks_from_offset(
+                                loc.pack_id,
+                                loc.created_epoch,
+                                chunk_end,
+                                max_end,
+                                PACK_READ_AROUND_MAX_CHUNKS,
+                            )?
+                        } else {
+                            Vec::new()
+                        }
+                    } else {
+                        Vec::new()
+                    };
+                    (before, after)
+                } else {
+                    (Vec::new(), Vec::new())
+                };
+
+            let (sibling_parent, sibling_locs) = if let Some(ino) = sibling_inode_for_lookup {
+                meta_clone
+                    .list_sibling_pack_chunks(
+                        ino,
                         loc.pack_id,
                         loc.created_epoch,
-                        chunk_end,
-                        max_end,
-                        PACK_READ_AROUND_MAX_CHUNKS,
-                    )?
-                } else {
-                    Vec::new()
-                }
+                        SIBLING_PREFETCH_MAX_CHUNKS,
+                    )
+                    .unwrap_or((None, Vec::new()))
             } else {
-                Vec::new()
+                (None, Vec::new())
             };
+
             Ok(Some(SingleHydrateLookup {
                 initial_pin_sync_gen,
                 loc,
                 planned_span,
-                neighbors,
+                before_neighbors,
+                after_neighbors,
+                sibling_parent,
+                sibling_locs,
             }))
         })
         .await
@@ -2345,7 +3016,10 @@ async fn execute_single_hydrate(
         initial_pin_sync_gen,
         loc,
         planned_span,
-        neighbors: candidate_neighbors,
+        before_neighbors,
+        after_neighbors,
+        sibling_parent,
+        sibling_locs,
     } = match lookup_res {
         Ok(Some(found)) => found,
         Ok(None) => {
@@ -2360,56 +3034,123 @@ async fn execute_single_hydrate(
         }
     };
 
-    // Claim uncached, non-in-flight neighboring Chunks from the SAME Pack into this single
-    // Range-GET using the adaptive byte-span escalation (`256 KiB -> 1 MiB -> 4 MiB -> remaining
-    // live Pack span` up to `profile.pack_target_bytes`).
+    // Claim uncached, non-in-flight neighboring Chunks from the SAME Pack bidirectionally around
+    // `loc.pack_offset` using the adaptive byte-span escalation (`256 KiB -> 1 MiB -> 4 MiB ->
+    // remaining live Pack span` up to `profile.pack_target_bytes`).
+    let primary_start = loc.pack_offset;
     let primary_end = loc.pack_offset.saturating_add(u64::from(loc.pack_enc_len));
+    let mut range_start = primary_start;
     let mut range_end = primary_end;
     let mut extra_locs: Vec<ChunkLocation> = Vec::new();
     let mut extra_senders: Vec<(ChunkId, OutcomeSender)> = Vec::new();
 
-    if let Some((tier, span_bytes)) = planned_span
-        && !candidate_neighbors.is_empty()
+    if let Some((tier, span_bytes, direction)) = planned_span
+        && (!before_neighbors.is_empty() || !after_neighbors.is_empty())
     {
         let uncached_neighbors = filter_uncached_non_ram_db(
             &local_cache,
-            candidate_neighbors
+            before_neighbors
                 .iter()
+                .chain(after_neighbors.iter())
                 .filter(|nloc| nloc.chunk_id != chunk_id)
                 .map(|nloc| nloc.chunk_id),
         );
 
-        let mut eligible = Vec::new();
-        let mut cur_end = range_end;
-        for nloc in candidate_neighbors {
-            if nloc.chunk_id == chunk_id || !uncached_neighbors.contains(&nloc.chunk_id) {
-                continue;
-            }
-            let gap = nloc.pack_offset.saturating_sub(cur_end);
-            let n_end = nloc
-                .pack_offset
-                .saturating_add(u64::from(nloc.pack_enc_len));
-            let new_span = n_end.saturating_sub(loc.pack_offset);
-            // At tier 0 (first miss, `256 KiB`), strictly cap `new_span <= 256 KiB` so an isolated
-            // small-Chunk miss never pulls a large neighbor. At sequential tiers 1..=3, include
-            // neighbors starting within `span_bytes` up to `max_pack_span`.
-            let exceeds_span = if tier == 0 {
-                new_span > span_bytes
+        let span_limit = if tier == 0 { span_bytes } else { max_pack_span };
+        let before_uncached: Vec<ChunkLocation> = before_neighbors
+            .into_iter()
+            .filter(|n| n.chunk_id != chunk_id && uncached_neighbors.contains(&n.chunk_id))
+            .collect();
+        let after_uncached: Vec<ChunkLocation> = after_neighbors
+            .into_iter()
+            .filter(|n| n.chunk_id != chunk_id && uncached_neighbors.contains(&n.chunk_id))
+            .collect();
+
+        let mut eligible_before: Vec<ChunkLocation> = Vec::new();
+        let mut eligible_after: Vec<ChunkLocation> = Vec::new();
+        let mut cur_start = primary_start;
+        let mut cur_end = primary_end;
+        let mut b_idx = 0usize;
+        let mut a_idx = 0usize;
+        let mut b_stopped = matches!(direction, ReadAroundDirection::Forward);
+        let mut a_stopped = matches!(direction, ReadAroundDirection::Backward);
+
+        while eligible_before.len() + eligible_after.len() < PACK_READ_AROUND_MAX_CHUNKS {
+            let next_before = if !b_stopped {
+                before_uncached.get(b_idx).copied().and_then(|nloc| {
+                    let n_end = nloc
+                        .pack_offset
+                        .saturating_add(u64::from(nloc.pack_enc_len));
+                    let gap = cur_start.saturating_sub(n_end);
+                    let new_start = cur_start.min(nloc.pack_offset);
+                    let new_span = cur_end.saturating_sub(new_start);
+                    if gap > max_gap || new_span > span_limit {
+                        None
+                    } else {
+                        Some((nloc, primary_start.saturating_sub(nloc.pack_offset)))
+                    }
+                })
             } else {
-                new_span > max_pack_span
+                None
             };
-            if gap > max_gap || exceeds_span {
-                break;
+            if next_before.is_none() {
+                b_stopped = true;
             }
-            cur_end = cur_end.max(n_end);
-            eligible.push(nloc);
+
+            let next_after = if !a_stopped {
+                after_uncached.get(a_idx).copied().and_then(|nloc| {
+                    let gap = nloc.pack_offset.saturating_sub(cur_end);
+                    let n_end = nloc
+                        .pack_offset
+                        .saturating_add(u64::from(nloc.pack_enc_len));
+                    let new_end = cur_end.max(n_end);
+                    let new_span = new_end.saturating_sub(cur_start);
+                    if gap > max_gap || new_span > span_limit {
+                        None
+                    } else {
+                        Some((nloc, n_end.saturating_sub(primary_end)))
+                    }
+                })
+            } else {
+                None
+            };
+            if next_after.is_none() {
+                a_stopped = true;
+            }
+
+            match (next_before, next_after) {
+                (None, None) => break,
+                (Some((bn, _)), None) => {
+                    cur_start = cur_start.min(bn.pack_offset);
+                    eligible_before.push(bn);
+                    b_idx += 1;
+                }
+                (None, Some((an, _))) => {
+                    let n_end = an.pack_offset.saturating_add(u64::from(an.pack_enc_len));
+                    cur_end = cur_end.max(n_end);
+                    eligible_after.push(an);
+                    a_idx += 1;
+                }
+                (Some((bn, b_dist)), Some((an, a_dist))) => {
+                    if b_dist <= a_dist {
+                        cur_start = cur_start.min(bn.pack_offset);
+                        eligible_before.push(bn);
+                        b_idx += 1;
+                    } else {
+                        let n_end = an.pack_offset.saturating_add(u64::from(an.pack_enc_len));
+                        cur_end = cur_end.max(n_end);
+                        eligible_after.push(an);
+                        a_idx += 1;
+                    }
+                }
+            }
         }
 
-        if !eligible.is_empty() {
-            let mut claimed_ids = Vec::with_capacity(eligible.len());
+        if !eligible_before.is_empty() || !eligible_after.is_empty() {
+            let mut claimed_ids = Vec::with_capacity(eligible_before.len() + eligible_after.len());
             {
                 let mut map = in_flight.lock();
-                for nloc in eligible {
+                for nloc in eligible_after {
                     if map.contains_key(&nloc.chunk_id) {
                         continue;
                     }
@@ -2427,6 +3168,23 @@ async fn execute_single_hydrate(
                     extra_locs.push(nloc);
                     extra_senders.push((nloc.chunk_id, tx));
                 }
+                for nloc in eligible_before {
+                    if map.contains_key(&nloc.chunk_id) {
+                        continue;
+                    }
+                    let n_end = nloc
+                        .pack_offset
+                        .saturating_add(u64::from(nloc.pack_enc_len));
+                    if range_start.saturating_sub(n_end) > max_gap {
+                        break;
+                    }
+                    let (tx, rx) = watch::channel(None);
+                    map.insert(nloc.chunk_id, rx);
+                    range_start = range_start.min(nloc.pack_offset);
+                    claimed_ids.push(nloc.chunk_id);
+                    extra_locs.push(nloc);
+                    extra_senders.push((nloc.chunk_id, tx));
+                }
             }
             if !claimed_ids.is_empty() {
                 cleanup.extend(claimed_ids);
@@ -2434,12 +3192,18 @@ async fn execute_single_hydrate(
         }
     }
 
-    if range_end > primary_end {
-        pack_read_around.record_fetched_end(loc.pack_id, loc.created_epoch, primary_end, range_end);
+    if range_start < primary_start || range_end > primary_end {
+        pack_read_around.record_fetched_span(
+            loc.pack_id,
+            loc.created_epoch,
+            primary_start,
+            primary_end,
+            range_start,
+            range_end,
+        );
     }
 
     let path = pack_remote_path(loc.created_epoch, loc.pack_id);
-    let range_start = loc.pack_offset;
     let buf = match get_range_with_transient_retry(
         remote.as_ref(),
         &path,
@@ -2479,6 +3243,21 @@ async fn execute_single_hydrate(
     // Release the network concurrency permit before CPU decode + cache write so fetch `N+1`
     // can pipeline while this run decodes.
     drop(sem_permit);
+
+    // Strictly on a cold data read miss that succeeded over the network (never on `readdir`,
+    // `stat`, warm cache hits, or failed remote requests), claim and spawn background
+    // same-`(parent_inode, pack_id)` sibling prefetch while `[loc] ∪ read_around_neighbors` are
+    // still in `in_flight` and BEFORE waking `primary_tx` so immediate sibling reads join the
+    // unified singleflight rather than fracturing Range-GETs.
+    if allow_read_around && let Some(ctx) = sibling_ctx {
+        ctx.spawn_for_preloaded_siblings(
+            loc.pack_id,
+            loc.created_epoch,
+            initial_pin_sync_gen,
+            sibling_parent,
+            sibling_locs,
+        );
+    }
 
     let now_ns = clock.now_ns();
     if extra_locs.is_empty() {
@@ -2664,6 +3443,7 @@ async fn execute_coalesced_run(
     initial_pin_sync_gen: u64,
     prefetch_permit: Option<OwnedSemaphorePermit>,
     bg_decode_sem: Option<Arc<Semaphore>>,
+    sibling_ctx: Option<SiblingPrefetchContext>,
     pack_read_around: Arc<PackReadAroundTracker>,
     meta: Arc<MetaStore>,
     local_cache: Arc<LocalCache>,
@@ -2740,6 +3520,20 @@ async fn execute_coalesced_run(
         remote.profile().max_coalesce_gap_bytes,
     );
 
+    // Release the shared network concurrency permit BEFORE awaiting `bg_decode_sem` so a
+    // saturated background decode queue never holds a `hydrate_sem` slot needed by foreground
+    // demand `Hydrate`s.
+    drop(sem_permit);
+
+    // Strictly on a cold data read miss that succeeded over the network, dispatch background
+    // same-`(parent_inode, pack_id)` sibling prefetch while this run's chunks remain `in_flight`.
+    if budget_mode == HydrateBudgetMode::Standard
+        && !permit.is_probe()
+        && let Some(ctx) = sibling_ctx
+    {
+        ctx.spawn_for_pack(pack_id, created_epoch);
+    }
+
     // Pipeline remote fetch `N+1` while streaming-decoding window `N` on `codec_pool`:
     // For background prefetch runs, acquire a bounded `bg_decode_sem` permit BEFORE releasing
     // `prefetch_permit` so fetch `N+1` starts immediately while capping total in-memory raw Pack
@@ -2758,7 +3552,6 @@ async fn execute_coalesced_run(
     } else {
         None
     };
-    drop(sem_permit);
     drop(prefetch_permit);
 
     let now_ns = clock.now_ns();

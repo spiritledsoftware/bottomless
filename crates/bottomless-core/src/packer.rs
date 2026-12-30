@@ -232,11 +232,34 @@ impl PackerHandle {
     }
 }
 
+/// Age-bucket boundaries for directory/inode-clustered `Packer` locality (`0–5s`, `5–15s`,
+/// `15–60s`, `>= 60s`). Older age buckets sort ahead of younger buckets so `60s` max-age
+/// `Dirty Chunks` are never starved by continuous directory bursts.
+const PACKER_AGE_BUCKET_YOUNG_NS: i64 = 5_000_000_000;
+const PACKER_AGE_BUCKET_MID_NS: i64 = 15_000_000_000;
+const PACKER_AGE_BUCKET_OLD_NS: i64 = 60_000_000_000;
+
+#[inline]
+fn packer_age_bucket_priority(age_ns: i64, max_dirty_age_ns: i64) -> u8 {
+    if age_ns >= max_dirty_age_ns || age_ns >= PACKER_AGE_BUCKET_OLD_NS {
+        0
+    } else if age_ns >= PACKER_AGE_BUCKET_MID_NS {
+        1
+    } else if age_ns >= PACKER_AGE_BUCKET_YOUNG_NS {
+        2
+    } else {
+        3
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct DirtyCandidate {
     chunk_id: ChunkId,
     raw_len: u64,
     dirty_since_ns: i64,
+    parent_inode: u64,
+    inode: u64,
+    logical_offset: u64,
 }
 
 /// Coalescing background Packer and `.bpack` uploader.
@@ -328,7 +351,7 @@ impl Packer {
         self.ensure_not_fenced().await?;
 
         let now_ns = self.vfs.clock().now_ns();
-        let (mut candidates, staged_bytes) = self.snapshot_dirty_state().await?;
+        let (mut candidates, staged_bytes) = self.snapshot_dirty_state(now_ns).await?;
 
         let mut summary = PackerRunSummary::default();
         let dirty_chunk_bytes: u64 = candidates.iter().map(|c| c.raw_len).sum();
@@ -347,7 +370,7 @@ impl Packer {
             let sealed = spawn_blocking_vfs(move || vfs.seal_closed_staged_now()).await?;
             summary.sealed_inodes += sealed;
             if sealed > 0 {
-                candidates = self.collect_dirty_candidates_async().await?;
+                candidates = self.collect_dirty_candidates_async(now_ns).await?;
             }
         }
 
@@ -477,7 +500,8 @@ impl Packer {
             if cancelled.load(Ordering::Acquire) {
                 return Err(PackerError::Cancelled);
             }
-            let candidates = self.collect_dirty_candidates_async().await?;
+            let now_ns = self.vfs.clock().now_ns();
+            let candidates = self.collect_dirty_candidates_async(now_ns).await?;
             if candidates.is_empty() {
                 break;
             }
@@ -677,19 +701,28 @@ impl Packer {
             .unwrap_or(u64::MAX)
     }
 
-    async fn snapshot_dirty_state(&self) -> Result<(Vec<DirtyCandidate>, u64), PackerError> {
+    async fn snapshot_dirty_state(
+        &self,
+        now_ns: i64,
+    ) -> Result<(Vec<DirtyCandidate>, u64), PackerError> {
         let vfs = self.vfs.clone();
+        let max_dirty_age_ns = self.config.max_dirty_age_ns;
         spawn_blocking_packer(move || {
-            let candidates = collect_dirty_candidates_sync(&vfs)?;
+            let candidates = collect_dirty_candidates_sync(&vfs, now_ns, max_dirty_age_ns)?;
             let staged_bytes = vfs.total_staged_bytes();
             Ok((candidates, staged_bytes))
         })
         .await
     }
 
-    async fn collect_dirty_candidates_async(&self) -> Result<Vec<DirtyCandidate>, PackerError> {
+    async fn collect_dirty_candidates_async(
+        &self,
+        now_ns: i64,
+    ) -> Result<Vec<DirtyCandidate>, PackerError> {
         let vfs = self.vfs.clone();
-        spawn_blocking_packer(move || collect_dirty_candidates_sync(&vfs)).await
+        let max_dirty_age_ns = self.config.max_dirty_age_ns;
+        spawn_blocking_packer(move || collect_dirty_candidates_sync(&vfs, now_ns, max_dirty_age_ns))
+            .await
     }
 
     async fn pack_and_upload_batches(
@@ -1126,25 +1159,45 @@ fn map_lease_error(err: LeaseError) -> PackerError {
     }
 }
 
-fn collect_dirty_candidates_sync(vfs: &LocalVfs) -> Result<Vec<DirtyCandidate>, PackerError> {
+fn collect_dirty_candidates_sync(
+    vfs: &LocalVfs,
+    now_ns: i64,
+    max_dirty_age_ns: i64,
+) -> Result<Vec<DirtyCandidate>, PackerError> {
     let meta_dirty = vfs.meta_store().list_dirty_chunks()?;
     if meta_dirty.is_empty() {
         return Ok(Vec::new());
     }
     let chunk_ids: Vec<ChunkId> = meta_dirty.iter().map(|(chunk_id, _)| *chunk_id).collect();
-    let dirty_since = vfs.local_cache().dirty_since_for_chunks(&chunk_ids)?;
+    let dirty_meta = vfs.local_cache().dirty_meta_for_chunks(&chunk_ids)?;
 
-    // Never default a missing `dirty_since_ns` to `now_ns` (use `0` so it cannot starve).
+    // Never default a missing `dirty_since_ns` to `now_ns` (use `0` so it falls in the oldest
+    // `>= 60s` age bucket and cannot starve). Within each age bucket (`>=60s`, `15–60s`, `5–15s`,
+    // `0–5s`), cluster by `(parent_inode, inode, logical_offset)` so directory siblings pack
+    // contiguously without starving aged `Dirty Chunks`.
     let mut candidates: Vec<DirtyCandidate> = meta_dirty
         .into_iter()
-        .zip(dirty_since)
-        .map(|((chunk_id, raw_len), dirty_since_ns)| DirtyCandidate {
+        .zip(dirty_meta)
+        .map(|((chunk_id, raw_len), dm)| DirtyCandidate {
             chunk_id,
             raw_len,
-            dirty_since_ns,
+            dirty_since_ns: dm.dirty_since_ns,
+            parent_inode: dm.locality.parent_inode,
+            inode: dm.locality.inode,
+            logical_offset: dm.locality.logical_offset,
         })
         .collect();
-    candidates.sort_by_key(|c| c.dirty_since_ns);
+    candidates.sort_by_key(|c| {
+        let age_ns = now_ns.saturating_sub(c.dirty_since_ns);
+        (
+            packer_age_bucket_priority(age_ns, max_dirty_age_ns),
+            c.parent_inode,
+            c.inode,
+            c.logical_offset,
+            c.dirty_since_ns,
+            c.chunk_id,
+        )
+    });
     Ok(candidates)
 }
 

@@ -1754,3 +1754,197 @@ async fn packer_host_backpressure_floor_cap_preserves_quiet_window_on_large_disk
     assert_eq!(pressured_tick.packs_uploaded, 1);
     drop(tmp);
 }
+
+/// LD-04: Verify `Packer` sorts `Dirty Chunks` by age bucket (`>=60s`, `15–60s`, `5–15s`, `0–5s`)
+/// and then `(parent_inode, inode, logical_offset)` so directory siblings pack contiguously
+/// without starving aged `>=60s` `Dirty Chunks`, and verify legacy `local.db` schema migration.
+#[tokio::test]
+async fn packer_clusters_directory_inode_offset_within_age_buckets_without_starving_60s_dirty_chunks()
+ {
+    let (_tmp, clock, _keys, vfs) = setup_volume(1_000 * SEC_NS);
+
+    let owner = PrincipalId { uid: 0, gid: 0 };
+    let dir_a = vfs.mkdir(ROOT_INODE, b"dir_a", 0o755, owner).unwrap();
+    let dir_b = vfs.mkdir(ROOT_INODE, b"dir_b", 0o755, owner).unwrap();
+    assert!(dir_a.inode.0 < dir_b.inode.0);
+
+    let write_in_dir = |parent: InodeId, name: &str, data: &[u8]| -> InodeId {
+        let (attr, open) = vfs
+            .create(parent, name.as_bytes(), 0o644, OpenFlags::WRITE, owner)
+            .unwrap();
+        let written = vfs.write(open.fh, 0, data).unwrap();
+        assert_eq!(written as usize, data.len());
+        vfs.release(open.fh).unwrap();
+        vfs.seal_all_now().unwrap();
+        attr.inode
+    };
+
+    // 1. Seal an old `Dirty Chunk` in `dir_b` (higher `parent_inode`) at t = 1000s.
+    let old_b_ino = write_in_dir(
+        dir_b.inode,
+        "aged_b.bin",
+        &deterministic_random_bytes(141_001, 32 * 1024),
+    );
+    let old_b_cid = vfs.meta_store().read_extents(old_b_ino).unwrap()[0]
+        .chunk_id
+        .unwrap();
+
+    // 2. Advance clock by 61s so `old_b` is in the `>= 60s` age bucket, then seal interleaved
+    //    files across `dir_a` and `dir_b` within the `0–5s` age bucket (including a multi-chunk
+    //    file in `dir_a` to verify `(inode, logical_offset)` ordering).
+    clock.advance_ns(61 * SEC_NS);
+    let mut dir_a_inodes = Vec::new();
+    let mut dir_b_young_inodes = Vec::new();
+
+    for i in 0..4u64 {
+        let b_ino = write_in_dir(
+            dir_b.inode,
+            &format!("young_b_{i}.bin"),
+            &deterministic_random_bytes(141_100 + i, 32 * 1024),
+        );
+        dir_b_young_inodes.push(b_ino);
+
+        let a_ino = write_in_dir(
+            dir_a.inode,
+            &format!("young_a_{i}.bin"),
+            &deterministic_random_bytes(141_200 + i, 32 * 1024),
+        );
+        dir_a_inodes.push(a_ino);
+    }
+    let multi_a_ino = write_in_dir(
+        dir_a.inode,
+        "multi_a.bin",
+        &deterministic_random_bytes(141_300, 1536 * 1024),
+    );
+    let multi_a_cids: Vec<_> = vfs
+        .meta_store()
+        .read_extents(multi_a_ino)
+        .unwrap()
+        .into_iter()
+        .filter_map(|e| e.chunk_id)
+        .collect();
+    assert!(
+        multi_a_cids.len() >= 2,
+        "expected multi-chunk file in dir_a"
+    );
+
+    // Pack all Dirty Chunks into a single S3 Pack (`16 MiB` target) so `pack_offset` reflects
+    // exact `Packer` ordering.
+    let remote = Arc::new(OpenDalRemoteStore::in_memory().unwrap());
+    let packer = Packer::new(vfs.clone(), remote, stable_packer_config());
+    let summary = packer.flush().await.unwrap();
+    assert_eq!(summary.packs_uploaded, 1);
+
+    let old_b_loc = vfs
+        .meta_store()
+        .get_chunk_location(&old_b_cid)
+        .unwrap()
+        .unwrap();
+    let dir_a_locs: Vec<_> = dir_a_inodes
+        .iter()
+        .map(|&ino| {
+            let cid = vfs.meta_store().read_extents(ino).unwrap()[0]
+                .chunk_id
+                .unwrap();
+            vfs.meta_store().get_chunk_location(&cid).unwrap().unwrap()
+        })
+        .collect();
+    let multi_a_locs: Vec<_> = multi_a_cids
+        .iter()
+        .map(|cid| vfs.meta_store().get_chunk_location(cid).unwrap().unwrap())
+        .collect();
+    let dir_b_young_locs: Vec<_> = dir_b_young_inodes
+        .iter()
+        .map(|&ino| {
+            let cid = vfs.meta_store().read_extents(ino).unwrap()[0]
+                .chunk_id
+                .unwrap();
+            vfs.meta_store().get_chunk_location(&cid).unwrap().unwrap()
+        })
+        .collect();
+
+    // (a) Aged `>= 60s` `Dirty Chunk` in `dir_b` MUST pack BEFORE all younger `0–5s` chunks
+    //     (zero starvation even though `dir_a` has a smaller `parent_inode`).
+    let min_dir_a_off = dir_a_locs.iter().map(|l| l.pack_offset).min().unwrap();
+    assert!(
+        old_b_loc.pack_offset < min_dir_a_off,
+        "aged >=60s Dirty Chunk (offset {}) must pack ahead of younger dir_a chunks (min offset {min_dir_a_off})",
+        old_b_loc.pack_offset
+    );
+
+    // (b) Within the `0–5s` age bucket, ALL `dir_a` siblings (plus `multi_a`) must cluster
+    //     contiguously ahead of ALL younger `dir_b` siblings, and `multi_a`'s Chunks must be
+    //     strictly ascending by `logical_offset`.
+    let max_dir_a_off = dir_a_locs
+        .iter()
+        .chain(multi_a_locs.iter())
+        .map(|l| l.pack_offset)
+        .max()
+        .unwrap();
+    let min_dir_b_young_off = dir_b_young_locs
+        .iter()
+        .map(|l| l.pack_offset)
+        .min()
+        .unwrap();
+    assert!(
+        max_dir_a_off < min_dir_b_young_off,
+        "dir_a siblings (max offset {max_dir_a_off}) must pack contiguously before younger dir_b siblings (min offset {min_dir_b_young_off})"
+    );
+    for pair in multi_a_locs.windows(2) {
+        assert!(
+            pair[0].pack_offset < pair[1].pack_offset,
+            "multi-chunk file chunks must preserve logical_offset order inside Pack"
+        );
+    }
+
+    // (c) Verify additive migration on a pre-existing legacy `local.db` lacking `hint_*` columns.
+    let legacy_dir = tempdir().unwrap();
+    let legacy_db = legacy_dir.path().join("local.db");
+    {
+        let conn = rusqlite::Connection::open(&legacy_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE local_state (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                lease_epoch INTEGER NOT NULL,
+                lease_holder_id TEXT NOT NULL,
+                lease_verified_at_ns INTEGER NOT NULL,
+                lease_fenced INTEGER NOT NULL,
+                needs_full_snapshot INTEGER NOT NULL,
+                active_snap_gen INTEGER NOT NULL,
+                last_shipped_bwal_seq INTEGER NOT NULL,
+                last_shipped_frame INTEGER NOT NULL,
+                last_shipped_wal_salt1 INTEGER NOT NULL,
+                last_shipped_wal_salt2 INTEGER NOT NULL,
+                pin_sync_gen INTEGER NOT NULL
+            );
+            CREATE TABLE local_chunks (
+                chunk_id BLOB PRIMARY KEY,
+                disk_bytes INTEGER NOT NULL,
+                state INTEGER NOT NULL,
+                is_pinned INTEGER NOT NULL,
+                last_access_ns INTEGER NOT NULL,
+                dirty_since_ns INTEGER
+            ) WITHOUT ROWID;
+            CREATE TABLE active_write_files (
+                inode INTEGER PRIMARY KEY,
+                rel_path TEXT NOT NULL,
+                dirty_since_ns INTEGER NOT NULL
+            );",
+        )
+        .unwrap();
+    }
+    let migrated = bottomless_core::db::open_local_db(&legacy_db).unwrap();
+    let cols: Vec<String> = migrated
+        .prepare("PRAGMA table_info(local_chunks)")
+        .unwrap()
+        .query_map([], |r| r.get::<_, String>(1))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    for expected in ["hint_parent_inode", "hint_inode", "hint_logical_offset"] {
+        assert!(
+            cols.iter().any(|c| c == expected),
+            "legacy local.db migration missing column {expected}: {cols:?}"
+        );
+    }
+}

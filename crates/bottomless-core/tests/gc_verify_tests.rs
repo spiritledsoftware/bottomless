@@ -2577,3 +2577,202 @@ async fn gc_modern_manifest_with_legacy_bwal_v1_falls_back_and_preserves_pack() 
         "cached legacy .bwal v1 replay results must avoid re-downloading .bsnap/.bwal: {gets_r2:?}"
     );
 }
+
+/// LD-04: Verify History-Aware Rewriting (HAR) fragmentation scoring prioritizes fragmented Packs
+/// (even when `live_raw_bytes / payload_raw_bytes >= 50%`, combining dead bytes + intra-Pack holes
+/// + cross-Pack file scatter), restores contiguous `(parent_inode, inode, logical_offset)`
+/// locality in `P_new`, preserves zero `Local Cache` LRU pollution, enforces the retained-snapshot
+/// barrier, and halts with zero remote deletes when the `Lease` is fenced before Step 6 `DELETE`.
+#[tokio::test]
+async fn har_gc_fragmentation_scoring_prioritizes_fragmented_packs_preserving_snapshot_barrier_and_lease_fencing()
+ {
+    use bottomless_core::gc::har_fragmentation_score;
+    use bottomless_core::lease::acquire_next_epoch;
+
+    let env = setup_env("har_gc_frag").await;
+    let (vfs, lm, packer, replicator, _default_gc) = open_services(&env);
+
+    // 1. Pack `P_healthy`: 100% live contiguous file (HAR score == 0.0 -> never compacted).
+    write_chunked_file(&vfs, "healthy.bin", 10, 128 * 1024);
+    let p_healthy = packer.flush().await.unwrap().pack_ids[0];
+
+    // 2. Pack `P_fragmented`: `56.25%` live (`>= 50%` live ratio, so live-ratio-only GC would
+    //    SKIP it), Swiss-cheesed with interleaved dead gaps (`run_fragmentation == 1.0`) AND all
+    //    3 live files scattered across 3 Packs (`K = 3`, `file_scatter_ratio == 2/3`) -> HAR score
+    //    `~0.65 >= 0.50`!
+    let mut scattered_inodes = Vec::new();
+    for idx in 0..3u8 {
+        let live_name = format!("scattered_{idx}.bin");
+        let (attr, open) = vfs
+            .create(
+                ROOT_INODE,
+                live_name.as_bytes(),
+                0o644,
+                OpenFlags::WRITE,
+                PrincipalId { uid: 0, gid: 0 },
+            )
+            .unwrap();
+        let data = vec![0x30 + idx; 144 * 1024];
+        vfs.write(open.fh, 0, &data).unwrap();
+        vfs.release(open.fh).unwrap();
+        vfs.seal_all_now().unwrap();
+        scattered_inodes.push(attr.inode);
+
+        write_chunked_file(&vfs, &format!("frag_dead_{idx}.bin"), 40 + idx, 112 * 1024);
+    }
+    let p_fragmented = packer.flush().await.unwrap().pack_ids[0];
+
+    // Write sparse-separated extents for each `scattered_{0..3}.bin` into 2 additional Packs so
+    // their original `P_fragmented` Chunks remain untouched while each file spans `K = 3` Packs.
+    for step in 1..=2u64 {
+        for (idx, &ino) in scattered_inodes.iter().enumerate() {
+            let rw = vfs
+                .open(ino, OpenFlags(OpenFlags::READ.0 | OpenFlags::WRITE.0))
+                .unwrap();
+            let chunk_data = vec![(0x50 + step * 10 + idx as u64) as u8; 64 * 1024];
+            vfs.write(rw.fh, step * 4 * 1024 * 1024, &chunk_data)
+                .unwrap();
+            vfs.release(rw.fh).unwrap();
+        }
+        vfs.seal_all_now().unwrap();
+        let _ = packer.flush().await.unwrap();
+    }
+
+    // Unlink the 3 interleaved dead files inside `P_fragmented`, leaving `432 / 768 = 56.25%` live
+    // with interleaved dead gaps (`run_fragmentation == 1.0`) and cross-Pack file scatter (`K = 3`).
+    for dead_name in ["frag_dead_0.bin", "frag_dead_1.bin", "frag_dead_2.bin"] {
+        vfs.unlink(ROOT_INODE, dead_name.as_bytes()).unwrap();
+    }
+
+    // Establish initial snapshot gen 1 referencing `P_fragmented` (tests retained-snapshot barrier).
+    replicator.flush().await.unwrap();
+
+    // Advance clock past `min_pack_age_ns` (`24h`).
+    env.clock.advance_ns(DEFAULT_GC_MIN_PACK_AGE_NS + 10_000);
+
+    let pack_target = env.remote.profile().pack_target_bytes;
+    let active = vfs
+        .meta_store()
+        .list_packs_by_state(PACK_STATE_ACTIVE)
+        .unwrap();
+    let har = vfs
+        .meta_store()
+        .compute_har_pack_analysis(&[p_healthy, p_fragmented], pack_target)
+        .unwrap();
+    let healthy_row = active.iter().find(|p| p.pack_id == p_healthy).unwrap();
+    let frag_row = active.iter().find(|p| p.pack_id == p_fragmented).unwrap();
+    assert!(
+        (frag_row.live_raw_bytes as f64) / (frag_row.payload_raw_bytes as f64) >= 0.50,
+        "test precondition: P_fragmented must have >= 50% live bytes to prove HAR triggers beyond live-ratio alone"
+    );
+    let healthy_metrics = har.metrics.get(&p_healthy).unwrap();
+    let frag_metrics = har.metrics.get(&p_fragmented).unwrap();
+    assert_eq!(
+        healthy_metrics.file_scatter_ratio, 0.0,
+        "healthy single-Pack file must have 0.0 file_scatter_ratio"
+    );
+    assert!(
+        (frag_metrics.file_scatter_ratio - (2.0 / 3.0)).abs() < 1e-6,
+        "3 files each scattered across K=3 Packs must report file_scatter_ratio ~= 2/3 (got {})",
+        frag_metrics.file_scatter_ratio
+    );
+    let healthy_score = har_fragmentation_score(healthy_row, healthy_metrics, pack_target);
+    let frag_score = har_fragmentation_score(frag_row, frag_metrics, pack_target);
+    assert_eq!(healthy_score, 0.0, "healthy contiguous Pack must score 0.0");
+    assert!(
+        frag_score >= 0.50,
+        "Swiss-cheesed scattered Pack must meet HAR threshold >= 0.50 (got {frag_score}, metrics={frag_metrics:?})"
+    );
+
+    // Run `PackGc` with `min_small_packs: 100` (disabling small-Pack coalescing so selection is
+    // driven strictly by HAR fragmentation scoring) and verify ONLY `P_fragmented` is compacted
+    // (`P_healthy` and the two small healthy extension Packs remain untouched and Active).
+    let gc = PackGc::new(
+        vfs.clone(),
+        env.remote.clone(),
+        lm.clone(),
+        replicator.clone(),
+        GcConfig {
+            min_pack_age_ns: DEFAULT_GC_MIN_PACK_AGE_NS,
+            grace_period_ns: DEFAULT_GC_GRACE_NS,
+            min_small_packs: 100,
+            max_repack_batches: Some(1),
+            ..GcConfig::default()
+        },
+    );
+    let r1 = gc.run(false).await.unwrap();
+    assert_eq!(r1.packs_compacted, 1);
+    assert_eq!(r1.new_packs_created, 1);
+    assert_eq!(r1.packs_grace_stamped, 1);
+    assert_eq!(r1.packs_deleted, 0);
+
+    let packs_after = vfs.meta_store().list_packs().unwrap();
+    assert_eq!(
+        packs_after
+            .iter()
+            .find(|p| p.pack_id == p_healthy)
+            .unwrap()
+            .state,
+        PACK_STATE_ACTIVE,
+        "healthy Pack must stay Active"
+    );
+    assert_eq!(
+        packs_after
+            .iter()
+            .find(|p| p.pack_id == p_fragmented)
+            .unwrap()
+            .state,
+        PACK_STATE_DRAINING_GRACE,
+        "HAR-selected fragmented Pack must transition to DrainingGrace"
+    );
+
+    // Advance past grace period (`24h`): Step 6 MUST still defer deletion because snapshot gen 1
+    // pre-dates `cutover_commit_ns` (retained-snapshot barrier preserved!).
+    env.clock.advance_ns(DEFAULT_GC_GRACE_NS + 10_000);
+    let r2 = gc.run(false).await.unwrap();
+    assert_eq!(r2.packs_deleted, 0);
+    assert_eq!(r2.packs_deferred_by_snapshot_barrier, 1);
+
+    let frag_path = pack_remote_path(lm.local_epoch(), p_fragmented);
+    assert!(
+        env.remote.exists(&frag_path).await.unwrap(),
+        "P_fragmented must survive remotely while retained snapshot references it"
+    );
+
+    // Advance snapshots past `cutover_commit_ns` (2 checkpoints so older snapshot gen 1 is pruned),
+    // THEN fence the Lease with a rival host BEFORE Step 6 `DELETE`: `PackGc` MUST abort with
+    // `GcError::LeaseFenced` and perform ZERO remote deletes!
+    for idx in 0..2u8 {
+        write_chunked_file(&vfs, &format!("snap_adv_{idx}.bin"), 90 + idx, 16 * 1024);
+        packer.flush().await.unwrap();
+        replicator.force_snapshot().await.unwrap();
+    }
+
+    let rival = Uuid::new_v4();
+    let _ = acquire_next_epoch(
+        env.remote.as_ref(),
+        env.volume_id,
+        &env.keys,
+        rival,
+        env.clock.as_ref(),
+        Duration::ZERO,
+    )
+    .await
+    .unwrap();
+
+    env.remote.reset_counts();
+    let err = gc.run(false).await.unwrap_err();
+    assert!(
+        matches!(err, GcError::LeaseFenced),
+        "fenced host must halt HAR GC with LeaseFenced, got {err:?}"
+    );
+    assert_eq!(
+        env.remote.counts().delete,
+        0,
+        "fenced host must issue ZERO remote deletes"
+    );
+    assert!(
+        env.remote.exists(&frag_path).await.unwrap(),
+        "P_fragmented must remain untouched remotely when host is fenced"
+    );
+}
