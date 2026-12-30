@@ -38,6 +38,29 @@ pub const DEFAULT_CACHE_MAX_BYTES: u64 = 50 * 1024 * 1024 * 1024;
 /// Default host free-space floor minimum (`5 GiB`, DESIGN.md §6).
 pub const DEFAULT_HOST_FREE_FLOOR_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 
+/// Maximum host free-space floor used by the Packer's backpressure heuristic (`20 GiB`).
+///
+/// Capping the Packer's `host_free_floor_bytes` separately from `SpaceManager`'s `Local Cache`
+/// dual-guard safety floor prevents large disks with `< 10%` free from permanently tripping
+/// `backpressure_host` (`host_free < 2 * floor`) and defeating the seal debounce / quiet window.
+pub const MAX_PACKER_HOST_FREE_FLOOR_BYTES: u64 = 20 * 1024 * 1024 * 1024;
+
+/// Compute the Packer's host free-space backpressure floor for a filesystem of `total_bytes`:
+/// `max(5 GiB, min(20 GiB, total_bytes / 50))`.
+pub const fn packer_host_free_floor_bytes(total_bytes: u64) -> u64 {
+    let two_pct = total_bytes / 50;
+    let capped = if two_pct > MAX_PACKER_HOST_FREE_FLOOR_BYTES {
+        MAX_PACKER_HOST_FREE_FLOOR_BYTES
+    } else {
+        two_pct
+    };
+    if capped < DEFAULT_HOST_FREE_FLOOR_BYTES {
+        DEFAULT_HOST_FREE_FLOOR_BYTES
+    } else {
+        capped
+    }
+}
+
 /// Default maximum retry attempts after an initial upload failure.
 pub const DEFAULT_MAX_UPLOAD_RETRIES: usize = 3;
 
@@ -127,16 +150,20 @@ impl Default for PackerConfig {
 }
 
 impl PackerConfig {
-    /// Compute the DESIGN.md §6 dual-guard defaults for the filesystem hosting `data_dir`:
+    /// Compute the defaults for the filesystem hosting `data_dir`:
     /// - `cache_max_bytes = min(50 GiB, 25% of host fs)`
-    /// - `host_free_floor_bytes = max(5 GiB, 5% of host fs)`
+    /// - `host_free_floor_bytes = max(5 GiB, min(20 GiB, 2% of host fs))`
+    ///
+    /// Keeping the Packer backpressure floor capped at `20 GiB` avoids defeating the `2–5s` seal
+    /// debounce and `10s` quiet window on large disks with `< 10%` free, while leaving
+    /// `SpaceManager`'s `Local Cache` dual-guard safety floor intact.
     pub fn for_data_dir(data_dir: &Path) -> Self {
         let mut cfg = Self::default();
         if let Some((total_bytes, _avail)) = query_fs_space_bytes(data_dir)
             && total_bytes > 0
         {
             cfg.cache_max_bytes = DEFAULT_CACHE_MAX_BYTES.min(total_bytes / 4).max(1);
-            cfg.host_free_floor_bytes = DEFAULT_HOST_FREE_FLOOR_BYTES.max(total_bytes / 20);
+            cfg.host_free_floor_bytes = packer_host_free_floor_bytes(total_bytes);
         }
         cfg
     }
@@ -569,6 +596,9 @@ impl Packer {
     fn host_free_bytes(&self) -> u64 {
         if let Some(ref override_fn) = self.config.host_free_bytes_override {
             return override_fn();
+        }
+        if let Some(sm) = self.vfs.local_cache().space_manager() {
+            return sm.refresh_host_free_if_due(0);
         }
         query_fs_space_bytes(self.vfs.local_cache().data_dir())
             .map(|(_, avail)| avail)

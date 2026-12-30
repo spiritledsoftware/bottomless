@@ -204,6 +204,7 @@ import platform
 import random
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import time
@@ -710,10 +711,90 @@ if build_ns >= 10_000_000_000:
     )
     sys.exit(1)
 
+def log_ephemeral_anomaly_diagnostics(reason, flush_doc=None):
+    print(f"--- Anomaly-1 diagnostics ({reason}) ---", file=sys.stderr)
+    if flush_doc is not None:
+        print(f"  flush_json: {json.dumps(flush_doc, sort_keys=True)}", file=sys.stderr)
+
+    try:
+        st = os.statvfs(DATA_DIR)
+        block_size = st.f_frsize or st.f_bsize
+        total_b = st.f_blocks * block_size
+        avail_b = st.f_bavail * block_size
+        pct_free = (100.0 * avail_b / total_b) if total_b > 0 else 0.0
+        print(
+            f"  host_fs: avail={avail_b / (1024**3):.2f} GiB / total={total_b / (1024**3):.2f} GiB ({pct_free:.1f}% free)",
+            file=sys.stderr,
+        )
+    except OSError as exc:
+        print(f"  host_fs: statvfs failed ({exc})", file=sys.stderr)
+
+    try:
+        res = subprocess.run(
+            [BOTTOMLESS_BIN, "status", VOLUME_NAME, "--config-dir", CONFIG_DIR, "--json"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+        if res.returncode == 0:
+            status_doc = json.loads(res.stdout)
+            cache = status_doc.get("cache")
+            if isinstance(cache, dict):
+                print(f"  status.cache: {json.dumps(cache, sort_keys=True)}", file=sys.stderr)
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f"  status: unavailable ({exc})", file=sys.stderr)
+
+    for candidate_root in (DATA_DIR, os.path.join(DATA_DIR, "volumes", VOLUME_NAME)):
+        meta_db = os.path.join(candidate_root, "meta.db")
+        local_db = os.path.join(candidate_root, "local.db")
+        work_dir = os.path.join(candidate_root, "work")
+        if os.path.exists(meta_db):
+            try:
+                conn = sqlite3.connect(f"file:{meta_db}?mode=ro", uri=True, timeout=1.0)
+                unlinked_inodes = conn.execute("SELECT COUNT(*) FROM inodes WHERE nlink = 0").fetchone()[0]
+                dirty_chunks = conn.execute("SELECT COUNT(*) FROM chunks WHERE pack_id IS NULL").fetchone()[0]
+                packs_count = conn.execute("SELECT COUNT(*) FROM packs").fetchone()[0]
+                conn.close()
+                print(
+                    f"  meta.db: unlinked_inodes={unlinked_inodes} dirty_chunks={dirty_chunks} packs={packs_count}",
+                    file=sys.stderr,
+                )
+            except sqlite3.Error as exc:
+                print(f"  meta.db: query failed ({exc})", file=sys.stderr)
+        if os.path.exists(local_db):
+            try:
+                conn = sqlite3.connect(f"file:{local_db}?mode=ro", uri=True, timeout=1.0)
+                active_work = conn.execute("SELECT COUNT(*) FROM active_write_files").fetchone()[0]
+                conn.close()
+                print(f"  local.db: active_write_files={active_work}", file=sys.stderr)
+            except sqlite3.Error as exc:
+                print(f"  local.db: query failed ({exc})", file=sys.stderr)
+        if os.path.isdir(work_dir):
+            try:
+                work_entries = os.listdir(work_dir)
+                print(f"  work_dir: count={len(work_entries)} sample={work_entries[:10]}", file=sys.stderr)
+            except OSError as exc:
+                print(f"  work_dir: list failed ({exc})", file=sys.stderr)
+
+    if os.path.isfile(LOG_FILE):
+        try:
+            with open(LOG_FILE, "r", encoding="utf-8", errors="replace") as lf:
+                tail = lf.readlines()[-20:]
+            if tail:
+                print("  daemon.log (tail):", file=sys.stderr)
+                for line in tail:
+                    print(f"    {line.rstrip()}", file=sys.stderr)
+        except OSError as exc:
+            print(f"  daemon.log: read failed ({exc})", file=sys.stderr)
+    print("--- end Anomaly-1 diagnostics ---", file=sys.stderr)
+
+
 flush_res = run_cmd([BOTTOMLESS_BIN, "flush", VOLUME_NAME, "--config-dir", CONFIG_DIR, "--json"])
-packs_uploaded = json.loads(flush_res.stdout)["packs_uploaded"]
+flush_doc = json.loads(flush_res.stdout)
+packs_uploaded = flush_doc["packs_uploaded"]
 record_distribution("b_ephemeral_flush_packs_uploaded", "bottomless_quiet_10s", "pack_puts", [float(packs_uploaded)], "packs")
 if packs_uploaded != 0:
+    log_ephemeral_anomaly_diagnostics("b_ephemeral_flush_packs_uploaded > 0", flush_doc)
     print(
         f"error: expected flush packs_uploaded == 0 after ephemeral cargo build + rm -rf target, observed {packs_uploaded}",
         file=sys.stderr,
@@ -725,6 +806,7 @@ if packs_before != -1 and packs_after != -1:
     pack_delta = packs_after - packs_before
     record_distribution("b_ephemeral_remote_pack_puts", "bottomless_quiet_10s", "pack_puts", [float(pack_delta)], "packs")
     if pack_delta != 0:
+        log_ephemeral_anomaly_diagnostics("b_ephemeral_remote_pack_puts > 0", flush_doc)
         print(
             f"error: expected 0 remote Pack PUTs during ephemeral cargo build + rm -rf target, observed {pack_delta}",
             file=sys.stderr,

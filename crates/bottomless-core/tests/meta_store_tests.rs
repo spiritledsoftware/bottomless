@@ -5,7 +5,7 @@ use std::thread;
 use bottomless_core::bpack::{PackChunkEntry, PackId};
 use bottomless_core::clock::{Clock, ManualClock};
 use bottomless_core::crypto::{ChunkId, VolumeId};
-use bottomless_core::db::init_meta_db;
+use bottomless_core::db::{init_meta_db, open_meta_db};
 use bottomless_core::hot_cache::{
     CachedDentryEntry, CachedInode, HotCache, dentry_shard, inode_shard,
 };
@@ -901,5 +901,156 @@ fn read_pool_16_thread_race_with_passive_and_quiesced_truncate() {
     assert!(
         total_reads.load(Ordering::Relaxed) > reader_count,
         "all 16 concurrent readers must make progress across checkpoints"
+    );
+}
+
+#[test]
+fn existing_meta_db_gets_additive_partial_indexes_and_uses_indexed_plans() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("meta.db");
+    let now_ns = 1_700_000_000_000_000_000i64;
+    let conn = init_meta_db(
+        &db_path,
+        VolumeId::new_v4(),
+        CasePolicy::Sensitive,
+        now_ns,
+        true,
+    )
+    .unwrap();
+
+    // Simulate a pre-OPT-50 existing Volume by dropping all 5 additive indexes.
+    let expected_indexes = [
+        "idx_file_extents_chunk",
+        "idx_pending_pin_propagations_root",
+        "idx_chunks_pack_offset",
+        "idx_packs_state_created",
+        "idx_inodes_unlinked",
+    ];
+    for idx in expected_indexes {
+        conn.execute(&format!("DROP INDEX {idx}"), []).unwrap();
+    }
+    drop(conn);
+
+    // Reopening via `open_meta_db` must add all 5 indexes cleanly without errors.
+    let migrated = open_meta_db(&db_path).unwrap();
+    for idx in expected_indexes {
+        let exists: bool = migrated
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?1)",
+                [idx],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(exists, "expected additive index {idx} after open_meta_db");
+    }
+
+    let explain = |sql: &str| -> Vec<String> {
+        let mut stmt = migrated
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap();
+        stmt.query_map([], |r| r.get::<_, String>(3))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+
+    // 1. Mount-time O(1) inode count replacement must use PK seek (no full-table SCAN).
+    let max_inode_plan = explain("SELECT COALESCE(MAX(inode), 0) FROM inodes");
+    assert!(
+        !max_inode_plan.iter().any(|l| l.starts_with("SCAN ")),
+        "expected PK search for MAX(inode), got: {max_inode_plan:?}"
+    );
+
+    // 2. Mount-time orphan sweep uses partial index `idx_inodes_unlinked`.
+    let unlinked_plan = explain("SELECT inode FROM inodes WHERE nlink = 0");
+    assert!(
+        unlinked_plan
+            .iter()
+            .any(|l| l.contains("idx_inodes_unlinked")),
+        "expected idx_inodes_unlinked, got: {unlinked_plan:?}"
+    );
+
+    // 3. Pack read-around uses `idx_chunks_pack_offset` with zero temp B-tree sort.
+    let pack_offset_plan = explain(
+        "SELECT chunk_id, pack_offset, pack_enc_len, raw_len, compression, pinned_refcount > 0
+         FROM chunks
+         WHERE pack_id = X'0102030405060708090a0b0c0d0e0f10'
+           AND pack_id IS NOT NULL
+           AND refcount > 0
+           AND pack_offset >= 0
+           AND pack_offset < 1048576
+         ORDER BY pack_offset ASC
+         LIMIT 16",
+    );
+    assert!(
+        pack_offset_plan
+            .iter()
+            .any(|l| l.contains("idx_chunks_pack_offset")),
+        "expected idx_chunks_pack_offset, got: {pack_offset_plan:?}"
+    );
+    assert!(
+        !pack_offset_plan.iter().any(|l| l.contains("TEMP B-TREE")),
+        "unexpected temp B-tree sort in pack_offset_plan: {pack_offset_plan:?}"
+    );
+
+    // 4. `list_packs_by_state` uses `idx_packs_state_created` with zero temp B-tree sort.
+    let packs_state_plan =
+        explain("SELECT pack_id FROM packs WHERE state = 0 ORDER BY created_at_ns ASC");
+    assert!(
+        packs_state_plan
+            .iter()
+            .any(|l| l.contains("idx_packs_state_created")),
+        "expected idx_packs_state_created, got: {packs_state_plan:?}"
+    );
+    assert!(
+        !packs_state_plan.iter().any(|l| l.contains("TEMP B-TREE")),
+        "unexpected temp B-tree sort in packs_state_plan: {packs_state_plan:?}"
+    );
+
+    // 5. Filtered `list_dirty_chunks` uses `idx_chunks_dirty`, `idx_pending_extents_chunk`,
+    //    and `idx_file_extents_chunk`.
+    let dirty_chunks_plan = explain(
+        "SELECT c.chunk_id, c.raw_len
+         FROM chunks c
+         WHERE c.pack_id IS NULL
+           AND (
+               EXISTS (
+                   SELECT 1 FROM pending_file_extents pfe
+                   JOIN inodes i ON i.inode = pfe.inode
+                   WHERE pfe.chunk_id = c.chunk_id AND i.nlink > 0
+               )
+               OR EXISTS (
+                   SELECT 1 FROM file_extents fe
+                   JOIN inodes i ON i.inode = fe.inode
+                   WHERE fe.chunk_id = c.chunk_id AND i.nlink > 0
+               )
+           )",
+    );
+    assert!(
+        dirty_chunks_plan
+            .iter()
+            .any(|l| l.contains("idx_chunks_dirty")),
+        "expected idx_chunks_dirty, got: {dirty_chunks_plan:?}"
+    );
+    assert!(
+        dirty_chunks_plan
+            .iter()
+            .any(|l| l.contains("idx_file_extents_chunk")),
+        "expected idx_file_extents_chunk, got: {dirty_chunks_plan:?}"
+    );
+    assert!(
+        dirty_chunks_plan
+            .iter()
+            .any(|l| l.contains("idx_pending_extents_chunk")),
+        "expected idx_pending_extents_chunk, got: {dirty_chunks_plan:?}"
+    );
+
+    // 6. `pending_pin_propagations` lookup by `root_inode` uses `idx_pending_pin_propagations_root`.
+    let pin_prop_plan = explain("DELETE FROM pending_pin_propagations WHERE root_inode = 42");
+    assert!(
+        pin_prop_plan
+            .iter()
+            .any(|l| l.contains("idx_pending_pin_propagations_root")),
+        "expected idx_pending_pin_propagations_root, got: {pin_prop_plan:?}"
     );
 }

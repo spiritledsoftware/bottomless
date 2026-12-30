@@ -1988,6 +1988,21 @@ final class BottomlessVolume: FSVolume,
         replyHandler reply: @escaping (FSDeactivateItemResult?, (any Error)?) -> Void
     ) {
         let onceReply = OnceResultReply(reply)
+        if let active = activeSession(), let fsItem = item as? BottomlessFSItem {
+            // `itemDeactivationPolicy` is `.forRemovedItems`, so `item` is unlinked with zero
+            // remaining active references. Discard cached/dirty UBC pages strictly outside all
+            // locks, then close `WriteBackCoordinator` handles so `bottomless_vfs_release` sweeps
+            // `work/<inode>.dat` and the `nlink == 0` inode promptly.
+            if fsItem.kind == UInt8(BOTTOMLESS_NODE_REGULAR) {
+                _ = self.setCacheState(
+                    for: fsItem,
+                    cacheMode: .none,
+                    coherencyType: .noCache,
+                    action: .invalidate
+                )
+            }
+            active.coordinator.closeItem(inode: fsItem.inode)
+        }
         guard let result = FSDeactivateItemResult(freeSpace: .noUpdate) else {
             onceReply.fail(PosixErrno(EIO).nsError)
             return
