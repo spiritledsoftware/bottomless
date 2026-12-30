@@ -5,8 +5,9 @@ use std::sync::Arc;
 use ::aws_lc_rs::rand::SystemRandom;
 use ::aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
 use bottomless_core::tls::{
-    TlsError, TlsPolicy, build_rustls_client_config, build_rustls_client_config_with_roots,
-    crypto_provider, reqwest_client_builder_with_tls_config,
+    TlsError, TlsPolicy, build_fast_http_transporter, build_http_transporter,
+    build_rustls_client_config, build_rustls_client_config_with_roots, crypto_provider,
+    reqwest_client_builder, reqwest_client_builder_with_tls_config,
 };
 use rustls::crypto::aws_lc_rs::{self as rustls_aws_lc_rs, kx_group};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
@@ -277,6 +278,20 @@ fn default_offers_x25519mlkem768_first_and_platform_verifier_configs_build() {
     // Production OS-verifier client configs build cleanly in both modes.
     for policy in [TlsPolicy::PreferPq, TlsPolicy::StrictPq] {
         build_rustls_client_config(policy).expect("build platform rustls ClientConfig");
+    }
+}
+
+#[test]
+fn hardened_http_transporters_build_with_pq_tls_and_keepalive_config() {
+    for policy in [TlsPolicy::PreferPq, TlsPolicy::StrictPq] {
+        // Control-plane/OAuth/upgrade clients get PQ TLS + keepalive + bounded read timeout;
+        // bulk Pack/snapshot transporters keep keepalive only so slow uploads are not aborted.
+        build_http_transporter(policy).expect("control-plane transporter must build");
+        build_fast_http_transporter(policy).expect("bulk transporter must build");
+        reqwest_client_builder(policy)
+            .expect("control-plane reqwest builder must configure PQ TLS 1.3")
+            .build()
+            .expect("control-plane reqwest client must build");
     }
 }
 

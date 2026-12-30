@@ -1379,6 +1379,10 @@ impl IpcServerHandle {
         let _ = tokio::time::timeout(IPC_SHUTDOWN_DRAIN_TIMEOUT, async move {
             loop {
                 let notified = notify.notified();
+                tokio::pin!(notified);
+                // Register interest BEFORE re-checking the counter so a decrement between the
+                // load and the await cannot miss the `notify_waiters()` wakeup.
+                notified.as_mut().enable();
                 if active.load(Ordering::Acquire) == 0 {
                     break;
                 }
@@ -1601,8 +1605,8 @@ impl IpcServer {
         let join_handle = tokio::spawn(async move {
             loop {
                 tokio::select! {
-                    _ = shutdown_rx.changed() => {
-                        if *shutdown_rx.borrow() {
+                    res = shutdown_rx.changed() => {
+                        if res.is_err() || *shutdown_rx.borrow() {
                             break;
                         }
                     }
@@ -1807,6 +1811,27 @@ impl IpcClient {
         peer_uid(&stream).is_ok_and(|uid| uid == expected_uid)
     }
 
+    async fn connect_verified(&self) -> Result<UnixStream, IpcError> {
+        let stream = UnixStream::connect(&self.socket_path).await?;
+        // SAFETY: `geteuid()` is always safe to call on Unix.
+        let expected_uid = unsafe { libc::geteuid() };
+        let actual_uid = peer_uid(&stream)?;
+        if actual_uid != expected_uid {
+            return Err(IpcError::PeerUidMismatch {
+                expected: expected_uid,
+                actual: actual_uid,
+            });
+        }
+        Ok(stream)
+    }
+
+    /// Query `IpcRequest::Status` over a single connection and deserialize the typed
+    /// [`StatusReport`].
+    pub async fn status(&self) -> Result<StatusReport, IpcError> {
+        let data = self.request(&IpcRequest::Status, |_| {}).await?;
+        Ok(serde_json::from_value(data)?)
+    }
+
     /// Send an [`IpcRequest`], invoking `on_progress` for each streamed [`ProgressInfo`] frame,
     /// and return the terminal [`IpcMessage::Ok`] payload.
     ///
@@ -1819,16 +1844,7 @@ impl IpcClient {
     where
         F: FnMut(ProgressInfo),
     {
-        let stream = UnixStream::connect(&self.socket_path).await?;
-        // SAFETY: `geteuid()` is always safe to call on Unix.
-        let expected_uid = unsafe { libc::geteuid() };
-        let actual_uid = peer_uid(&stream)?;
-        if actual_uid != expected_uid {
-            return Err(IpcError::PeerUidMismatch {
-                expected: expected_uid,
-                actual: actual_uid,
-            });
-        }
+        let stream = self.connect_verified().await?;
 
         let (read_half, mut write_half) = stream.into_split();
 

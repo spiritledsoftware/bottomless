@@ -297,9 +297,6 @@ name = "asyncband"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5f8bb6c71aaeab1228c642815ce997b9a9a6ae8fe37f774afcf22361acbd349e"
-dependencies = [
- "hashbrown 0.17.2",
-]
 
 [[package]]
 name = "atomic-waker"
@@ -2102,8 +2099,6 @@ dependencies = [
  "opendal-core",
  "opendal-executor-tokio",
  "opendal-http-transport-reqwest",
- "opendal-service-fs",
- "opendal-service-gdrive",
  "opendal-service-s3",
 ]
 
@@ -2156,41 +2151,6 @@ dependencies = [
  "opendal-core",
  "reqwest",
  "serde",
-]
-
-[[package]]
-name = "opendal-service-fs"
-version = "0.60.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "af301a0e6a301cdbbe1959899007cc2ff8310836d8f833cb906d28237b6664e6"
-dependencies = [
- "bytes",
- "libc",
- "log",
- "opendal-core",
- "rustix",
- "serde",
- "tokio",
- "xattr",
-]
-
-[[package]]
-name = "opendal-service-gdrive"
-version = "0.60.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3d7ca8064fa6061a69a009fb86e3077b453c365aa77fc896a4a3e7c7dc5233af"
-dependencies = [
- "asyncband",
- "bytes",
- "http",
- "log",
- "opendal-core",
- "reqsign-command-execute-tokio",
- "reqsign-core",
- "reqsign-file-read-tokio",
- "reqsign-google",
- "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -2629,7 +2589,6 @@ checksum = "973cb8c06065ae231a314dc288cc0db85eed2bc7ae65b51c85b7548a709a279e"
 dependencies = [
  "reqsign-core",
  "reqsign-crypto-rustcrypto",
- "reqsign-google",
 ]
 
 [[package]]
@@ -2722,27 +2681,6 @@ checksum = "b03a6c8744287e22a6e6ccec9d5a6279ecf19dc82b390b02567b2d8ce6b9243d"
 dependencies = [
  "anyhow",
  "reqsign-core",
- "tokio",
-]
-
-[[package]]
-name = "reqsign-google"
-version = "4.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "770d3f8627dfb8a5dc4f46711d48c3fb73fe099e0f48e8652cf450af0e7bf4e0"
-dependencies = [
- "asyncband",
- "base64",
- "bytes",
- "form_urlencoded",
- "hex",
- "http",
- "log",
- "percent-encoding",
- "reqsign-aws-v4",
- "reqsign-core",
- "serde",
- "serde_json",
  "tokio",
 ]
 
@@ -2900,7 +2838,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4f50569e424c72a5b49c9f321ca3ecde65f8eb362d4e4c97d651575eb6bec11f"
 dependencies = [
  "aws-lc-rs",
- "log",
  "once_cell",
  "rustls-pki-types",
  "rustls-webpki",
@@ -3998,16 +3935,6 @@ name = "writeable"
 version = "0.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
-
-[[package]]
-name = "xattr"
-version = "1.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "963d6fab92d5504b971dc8bd90ca743c2575e590bc8071ea5bc571598667ae08"
-dependencies = [
- "libc",
- "rustix",
-]
 
 [[package]]
 name = "yoke"

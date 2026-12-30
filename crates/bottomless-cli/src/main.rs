@@ -9,11 +9,10 @@ use std::time::{Duration, Instant};
 use bottomless_cli::fskit::{
     ExtensionStatus, FSKIT_EXTENSION_BUNDLE_ID_SUFFIX, HostPlatform, IpcSocketKind, LiveIpcSocket,
     SelectedBackend, detect_host_platform, maybe_handle_macos_app_launch, probe_live_ipc_socket,
-    query_fskit_extension_status, resolve_requested_backend, run_doctor, run_mount_fskit,
-    select_mount_backend, unmount_fskit_volume,
+    probe_live_ipc_socket_with_status, query_fskit_extension_status, resolve_requested_backend,
+    run_doctor, run_mount_fskit, select_mount_backend, unmount_fskit_volume,
 };
 use bottomless_cli::paths::{absolutize_with_cwd, prepare_mountpoint, resolve_cli_volume_and_path};
-use bottomless_cli::resolve_cli_tls_policy;
 use bottomless_cli::service::{
     ServiceInstallOptions, ServicePlatform, ServiceStatusReport, ServiceTemplateOptions,
     install_service, query_service_status, render_service_template,
@@ -25,6 +24,9 @@ use bottomless_cli::setup::{
 };
 use bottomless_cli::upgrade::{
     DEFAULT_DOWNLOAD_BASE, DEFAULT_LATEST_URL, UpgradeOptions, format_upgrade_report, run_upgrade,
+};
+use bottomless_cli::{
+    READINESS_POLL_INITIAL, READINESS_POLL_MAX, ReadinessBackoff, resolve_cli_tls_policy,
 };
 use bottomless_core::clock::SystemClock;
 use bottomless_core::config::{
@@ -38,7 +40,7 @@ use bottomless_core::gdrive_auth::{
 use bottomless_core::init::{InitOptions, init_volume};
 use bottomless_core::ipc::{
     EvictReport, FlushReport, HydrateReport, IpcClient, IpcRequest, IpcServer, PinReport,
-    ProgressInfo, StatusReport, UnpinReport, VolumeIpcHandler,
+    ProgressInfo, UnpinReport, VolumeIpcHandler,
 };
 use bottomless_core::keystore::{
     EnvKeyStore, KeyStore, KeyfileKeyStore, OsKeychainKeyStore, RECOVERY_KEY_ENV_VAR,
@@ -70,7 +72,6 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 const DEFAULT_PASSPHRASE_ENV: &str = "BOTTOMLESS_KEYFILE_PASSPHRASE";
 const DAEMON_STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
-const DAEMON_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const DAEMON_LOG_TAIL_BYTES: usize = 4096;
 
 #[derive(Debug, Parser)]
@@ -808,10 +809,17 @@ fn main() -> ExitCode {
     }
 
     let cli = Cli::parse();
-    let rt = match tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-    {
+    let use_multi_thread = matches!(&cli.command, Commands::Mount(_));
+    let rt = if use_multi_thread {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+    } else {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+    };
+    let rt = match rt {
         Ok(rt) => rt,
         Err(err) => {
             eprintln!("error: failed to start async runtime: {err}");
@@ -1804,28 +1812,28 @@ async fn run_unmount(args: UnmountArgs) -> Result<(), String> {
 }
 
 async fn run_status(args: StatusArgs) -> Result<(), String> {
-    let live = resolve_live_ipc_socket_or_fallback(args.config_dir, &args.volume).await?;
-    let client = IpcClient::new(&live.path);
-    let data = client
-        .request(&IpcRequest::Status, |_| {})
-        .await
-        .map_err(|e| {
+    let report = if let Some((_live, report)) =
+        probe_live_ipc_socket_with_status(args.config_dir.clone(), &args.volume).await?
+    {
+        report
+    } else {
+        let live = resolve_live_ipc_socket_or_fallback(args.config_dir, &args.volume).await?;
+        IpcClient::new(&live.path).status().await.map_err(|e| {
             format!(
                 "failed to query live daemon for Volume '{}' ({}): {e}",
                 args.volume,
                 live.path.display()
             )
-        })?;
+        })?
+    };
 
     if args.json {
         println!(
             "{}",
-            serde_json::to_string_pretty(&data).map_err(|e| e.to_string())?
+            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
         );
         return Ok(());
     }
-
-    let report: StatusReport = serde_json::from_value(data).map_err(|e| e.to_string())?;
     println!("Bottomless Volume '{}'", report.volume_name);
     if let Some(mp) = &report.mountpoint {
         println!("  Mountpoint:       {mp}");
@@ -2614,6 +2622,7 @@ async fn run_mount_daemon(args: MountArgs, abs_mountpoint: PathBuf) -> Result<()
     let client = IpcClient::new(&socket_path);
     let deadline = Instant::now() + DAEMON_STARTUP_TIMEOUT;
     let expected_mountpoint = abs_mountpoint.display().to_string();
+    let mut readiness_backoff = ReadinessBackoff::new(READINESS_POLL_INITIAL, READINESS_POLL_MAX);
 
     loop {
         if let Some(status) = child
@@ -2629,8 +2638,7 @@ async fn run_mount_daemon(args: MountArgs, abs_mountpoint: PathBuf) -> Result<()
 
         let remaining = deadline.saturating_duration_since(Instant::now());
         if !remaining.is_zero()
-            && let Ok(Ok(data)) =
-                tokio::time::timeout(remaining, client.request(&IpcRequest::Status, |_| {})).await
+            && let Ok(Ok(report)) = tokio::time::timeout(remaining, client.status()).await
         {
             if let Some(status) = child
                 .try_wait()
@@ -2643,9 +2651,7 @@ async fn run_mount_daemon(args: MountArgs, abs_mountpoint: PathBuf) -> Result<()
                 ));
             }
 
-            if let Ok(report) = serde_json::from_value::<StatusReport>(data)
-                && report.mountpoint.as_deref() == Some(expected_mountpoint.as_str())
-            {
+            if report.mountpoint.as_deref() == Some(expected_mountpoint.as_str()) {
                 let mode = if report.read_only {
                     "read-only"
                 } else {
@@ -2672,8 +2678,9 @@ async fn run_mount_daemon(args: MountArgs, abs_mountpoint: PathBuf) -> Result<()
             ));
         }
 
-        let sleep_for =
-            DAEMON_POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now()));
+        let sleep_for = readiness_backoff
+            .next_delay()
+            .min(deadline.saturating_duration_since(Instant::now()));
         if !sleep_for.is_zero() {
             tokio::time::sleep(sleep_for).await;
         }

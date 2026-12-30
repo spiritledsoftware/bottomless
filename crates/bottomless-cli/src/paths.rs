@@ -4,9 +4,10 @@ use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 
 use bottomless_core::config::{AppConfig, PlatformPaths};
-use bottomless_core::ipc::{IpcClient, IpcRequest, StatusReport};
 
-use crate::fskit::{IpcSocketKind, LiveIpcSocket, probe_live_ipc_socket};
+use crate::fskit::{
+    IpcSocketKind, LiveIpcSocket, probe_live_ipc_socket, probe_live_ipc_socket_with_status,
+};
 
 /// A resolved CLI target identifying both the Volume (and its live IPC socket, if discovered)
 /// and the normalized Volume-relative path (always starting with `/`).
@@ -311,32 +312,47 @@ pub async fn discover_mounted_volumes(
         }
     }
 
-    let mut mounted_volumes = Vec::new();
-    for volume in candidate_volumes {
-        let Ok(Some(live_socket)) = probe_live_ipc_socket(config_dir.clone(), &volume).await else {
-            continue;
-        };
-        let client = IpcClient::new(&live_socket.path);
-        let Ok(data) = client.request(&IpcRequest::Status, |_| {}).await else {
-            continue;
-        };
-        let Ok(report) = serde_json::from_value::<StatusReport>(data) else {
-            continue;
-        };
-        if let Some(mp) = report.mountpoint {
+    // Probe all candidate Volume sockets concurrently, each over a single connect that both
+    // verifies liveness and fetches `StatusReport` (instead of probing then reconnecting).
+    let candidates: Vec<String> = candidate_volumes.into_iter().collect();
+    let candidate_count = candidates.len();
+    let mut tasks = tokio::task::JoinSet::new();
+    for (idx, volume) in candidates.into_iter().enumerate() {
+        let config_dir = config_dir.clone();
+        tasks.spawn(async move {
+            let Ok(Some((live_socket, report))) =
+                probe_live_ipc_socket_with_status(config_dir, &volume).await
+            else {
+                return (idx, None);
+            };
+            let Some(mp) = report.mountpoint else {
+                return (idx, None);
+            };
             let mountpoint = PathBuf::from(&mp);
             let canonical_mountpoint = std::fs::canonicalize(&mountpoint)
                 .unwrap_or_else(|_| lexical_normalize(&mountpoint));
-            mounted_volumes.push(MountedVolumeInfo {
-                volume,
-                mountpoint,
-                canonical_mountpoint,
-                live_socket,
-            });
+            (
+                idx,
+                Some(MountedVolumeInfo {
+                    volume,
+                    mountpoint,
+                    canonical_mountpoint,
+                    live_socket,
+                }),
+            )
+        });
+    }
+
+    let mut ordered: Vec<Option<MountedVolumeInfo>> = (0..candidate_count).map(|_| None).collect();
+    while let Some(joined) = tasks.join_next().await {
+        if let Ok((idx, info)) = joined
+            && let Some(info) = info
+        {
+            ordered[idx] = Some(info);
         }
     }
 
-    Ok(mounted_volumes)
+    Ok(ordered.into_iter().flatten().collect())
 }
 
 /// Resolve 1-arg `<host_path>` or 2-arg `<volume> <path>` CLI arguments for `pin`, `unpin`,
@@ -367,28 +383,30 @@ pub async fn resolve_cli_volume_and_path_with_cwd(
 ) -> Result<ResolvedVolumePath, String> {
     if let Some(raw_path) = optional_path {
         let volume = volume_or_path;
-        let live_socket = probe_live_ipc_socket(config_dir.clone(), volume).await?;
 
         // In 2-arg mode, only check whether `raw_path` is a host path under the live mountpoint
         // when `raw_path` is absolute; relative 2-arg paths (`bottomless pin work projects/a.bin`)
         // must always stay Volume-relative even if `cwd` is inside the mountpoint.
-        if Path::new(raw_path).is_absolute()
-            && let Some(ref sock) = live_socket
-        {
-            let client = IpcClient::new(&sock.path);
-            if let Ok(data) = client.request(&IpcRequest::Status, |_| {}).await
-                && let Ok(report) = serde_json::from_value::<StatusReport>(data)
-                && let Some(mp) = report.mountpoint
-                && let Some(stripped) =
-                    resolve_host_path_under_mount(Path::new(raw_path), Path::new(&mp), cwd)
-            {
-                return Ok(ResolvedVolumePath {
-                    volume: volume.to_owned(),
-                    volume_path: stripped,
-                    live_socket,
-                });
+        let live_socket = if Path::new(raw_path).is_absolute() {
+            match probe_live_ipc_socket_with_status(config_dir.clone(), volume).await? {
+                Some((live, report)) => {
+                    if let Some(mp) = report.mountpoint
+                        && let Some(stripped) =
+                            resolve_host_path_under_mount(Path::new(raw_path), Path::new(&mp), cwd)
+                    {
+                        return Ok(ResolvedVolumePath {
+                            volume: volume.to_owned(),
+                            volume_path: stripped,
+                            live_socket: Some(live),
+                        });
+                    }
+                    Some(live)
+                }
+                None => None,
             }
-        }
+        } else {
+            probe_live_ipc_socket(config_dir.clone(), volume).await?
+        };
 
         let paths = PlatformPaths::resolve(config_dir, None).map_err(|e| e.to_string())?;
         let fallback_socket = live_socket.unwrap_or(LiveIpcSocket {

@@ -4,6 +4,7 @@
 use std::fmt;
 use std::path::Path;
 use std::process::Command;
+use std::sync::OnceLock;
 
 use crate::error::MountError;
 use crate::types::{MountOption, SessionAcl};
@@ -96,8 +97,13 @@ pub const fn macos_session_acl(macos_major: u32) -> SessionAcl {
 }
 
 /// Detect the host macOS major version (e.g. `26` or `27`) via `sw_vers -productVersion`,
-/// falling back to `uname -r` Darwin major (`darwin_major + 1`).
+/// falling back to `uname -r` Darwin major (`darwin_major + 1`), cached per process.
 pub fn detect_macos_major_version() -> Option<u32> {
+    static MACOS_MAJOR_VERSION: OnceLock<Option<u32>> = OnceLock::new();
+    *MACOS_MAJOR_VERSION.get_or_init(query_macos_major_version)
+}
+
+fn query_macos_major_version() -> Option<u32> {
     #[cfg(target_os = "macos")]
     {
         if let Ok(out) = Command::new("sw_vers").arg("-productVersion").output()
