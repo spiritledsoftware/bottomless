@@ -1995,3 +1995,172 @@ fn savepoint_bl_op_rollback_isolates_failed_ops_and_releases_delete_guards() {
     .unwrap();
     assert_eq!(*finished_deletes.lock(), vec![keep]);
 }
+
+#[test]
+fn readdirplus_hot_cache_serves_warm_pages_with_exact_eof_and_stays_consistent_on_mutations() {
+    let (_dir, clock, vfs) = setup_vfs(CasePolicy::Sensitive);
+    let owner = PrincipalId { uid: 501, gid: 20 };
+
+    let sub = vfs.mkdir(ROOT_INODE, b"sub", 0o755, owner).unwrap();
+    let mut created = Vec::new();
+    for i in 0..4usize {
+        let name = format!("f{i}.txt");
+        let (attr, open) = vfs
+            .create(sub.inode, name.as_bytes(), 0o644, OpenFlags::WRITE, owner)
+            .unwrap();
+        vfs.release(open.fh).unwrap();
+        created.push(attr);
+    }
+
+    // Clear caches so the first `readdirplus_page` misses SQLite and warms dir_shards + inode_shards.
+    vfs.hot_cache().trim(true);
+    let cold_page = vfs.readdirplus_page(sub.inode, 0, Some(4)).unwrap();
+    assert_eq!(cold_page.entries.len(), 4);
+    assert!(cold_page.eof, "exact-multiple page must report eof=true");
+    assert_ne!(cold_page.verifier, 0);
+    assert!(
+        vfs.hot_cache().get_dir_listing(sub.inode).is_some(),
+        "offset=0 && eof readdirplus_page must warm dir_shards"
+    );
+
+    // Warm hit must serve directly from HotCache (dir_shards + inode_shards) with zero cache misses.
+    let misses_before = vfs.metrics().snapshot().hot_cache_misses;
+    let warm_p1 = vfs.readdirplus_page(sub.inode, 0, Some(2)).unwrap();
+    assert_eq!(warm_p1.entries.len(), 2);
+    assert!(!warm_p1.eof);
+    assert_eq!(warm_p1.verifier, cold_page.verifier);
+    let warm_p2 = vfs
+        .readdirplus_page(
+            sub.inode,
+            warm_p1.entries.last().unwrap().entry.cookie,
+            Some(2),
+        )
+        .unwrap();
+    assert_eq!(warm_p2.entries.len(), 2);
+    assert!(
+        warm_p2.eof,
+        "final exact-multiple warm page must report eof=true"
+    );
+    assert_eq!(warm_p2.verifier, cold_page.verifier);
+    assert_eq!(
+        vfs.metrics().snapshot().hot_cache_misses,
+        misses_before,
+        "warm readdirplus_page must not miss HotCache"
+    );
+
+    // Child metadata mutation (setattr + setxattr) must be immediately visible through warm dir_shards.
+    vfs.setattr(
+        created[0].inode,
+        SetAttr {
+            mode: Some(0o600),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    vfs.setxattr(created[0].inode, b"user.tag", b"v1", XattrFlags::Create)
+        .unwrap();
+    let after_attr = vfs.readdirplus_page(sub.inode, 0, Some(4)).unwrap();
+    let f0 = after_attr
+        .entries
+        .iter()
+        .find(|e| e.entry.inode == created[0].inode)
+        .unwrap();
+    assert_eq!(f0.attr.mode, 0o600);
+    assert!(f0.has_xattrs);
+
+    // Evicting one child inode forces SQLite fallback cleanly without stale data.
+    vfs.hot_cache().invalidate_inode(created[1].inode);
+    let after_evict = vfs.readdirplus_page(sub.inode, 0, Some(4)).unwrap();
+    assert_eq!(after_evict.entries.len(), 4);
+    assert!(after_evict.eof);
+
+    // Directory mutation (unlink + create) invalidates dir_shards and advances verifier.
+    clock.advance_ns(1_000_000_000);
+    vfs.unlink(sub.inode, b"f3.txt").unwrap();
+    let after_unlink = vfs.readdirplus_page(sub.inode, 0, Some(4)).unwrap();
+    assert_eq!(after_unlink.entries.len(), 3);
+    assert!(after_unlink.eof);
+    assert_ne!(after_unlink.verifier, cold_page.verifier);
+    assert!(
+        after_unlink
+            .entries
+            .iter()
+            .all(|e| e.entry.name != "f3.txt")
+    );
+}
+
+#[test]
+fn warm_lookup_dentry_skips_parent_inode_while_preserving_non_dir_checks() {
+    let (_dir, _clock, vfs) = setup_vfs(CasePolicy::Sensitive);
+    let owner = PrincipalId { uid: 501, gid: 20 };
+
+    let sub = vfs.mkdir(ROOT_INODE, b"dir", 0o755, owner).unwrap();
+    let (file, open) = vfs
+        .create(sub.inode, b"child.txt", 0o644, OpenFlags::WRITE, owner)
+        .unwrap();
+    vfs.release(open.fh).unwrap();
+    let link = vfs.symlink(sub.inode, b"sym", b"child.txt", owner).unwrap();
+
+    // Warm both positive (`child.txt`) and negative (`missing.txt`) dentries under `sub`.
+    assert_eq!(
+        vfs.lookup(sub.inode, b"child.txt").unwrap().inode,
+        file.inode
+    );
+    assert!(matches!(
+        vfs.lookup(sub.inode, b"missing.txt"),
+        Err(VfsError::NotFound)
+    ));
+
+    // Evict `sub` from `inode_cache` (without touching `dentry_shards`), then verify warm
+    // `lookup` and `lookup_with_name` succeed without fetching `sub` back into `inode_cache`.
+    vfs.hot_cache().invalidate_inode(sub.inode);
+    assert!(vfs.hot_cache().get_inode(sub.inode).is_none());
+
+    assert_eq!(
+        vfs.lookup(sub.inode, b"child.txt").unwrap().inode,
+        file.inode
+    );
+    let (looked, canonical) = vfs.lookup_with_name(sub.inode, b"child.txt").unwrap();
+    assert_eq!(looked.inode, file.inode);
+    assert_eq!(canonical, "child.txt");
+    assert!(matches!(
+        vfs.lookup(sub.inode, b"missing.txt"),
+        Err(VfsError::NotFound)
+    ));
+    assert!(
+        vfs.hot_cache().get_inode(sub.inode).is_none(),
+        "warm lookup_dentry hits must not fetch parent inode into HotCache"
+    );
+
+    // Non-directory parents (regular file and symlink) must still return NotDirectory,
+    // and nonexistent parents must still return NotFound.
+    assert!(matches!(
+        vfs.lookup(file.inode, b"anything"),
+        Err(VfsError::NotDirectory)
+    ));
+    assert!(matches!(
+        vfs.lookup_with_name(file.inode, b"anything"),
+        Err(VfsError::NotDirectory)
+    ));
+    assert!(matches!(
+        vfs.lookup(link.inode, b"anything"),
+        Err(VfsError::NotDirectory)
+    ));
+    assert!(matches!(
+        vfs.lookup(InodeId(999_999), b"anything"),
+        Err(VfsError::NotFound)
+    ));
+
+    // After unlinking children and removing `sub`, lookups under `sub` return NotFound.
+    vfs.unlink(sub.inode, b"child.txt").unwrap();
+    vfs.unlink(sub.inode, b"sym").unwrap();
+    vfs.rmdir(ROOT_INODE, b"dir").unwrap();
+    assert!(matches!(
+        vfs.lookup(sub.inode, b"child.txt"),
+        Err(VfsError::NotFound)
+    ));
+    assert!(matches!(
+        vfs.lookup(sub.inode, b"missing.txt"),
+        Err(VfsError::NotFound)
+    ));
+}

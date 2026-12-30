@@ -13,6 +13,7 @@ public struct ActivatedVolumeOptions: Equatable, Sendable {
     public var remoteURL: URL?
     public var mountpoint: String?
     public var readOnly: Bool
+    public var noXattr: Bool
 
     public init(
         volumeName: String? = nil,
@@ -25,7 +26,8 @@ public struct ActivatedVolumeOptions: Equatable, Sendable {
         remoteDirOverride: String? = nil,
         remoteURL: URL? = nil,
         mountpoint: String? = nil,
-        readOnly: Bool = false
+        readOnly: Bool = false,
+        noXattr: Bool = false
     ) {
         self.volumeName = volumeName
         self.bootstrapId = bootstrapId
@@ -38,6 +40,7 @@ public struct ActivatedVolumeOptions: Equatable, Sendable {
         self.remoteURL = remoteURL
         self.mountpoint = mountpoint
         self.readOnly = readOnly
+        self.noXattr = noXattr
     }
 }
 
@@ -121,6 +124,9 @@ public enum ActivateOptionsParser {
             case "--rdonly", "-ro", "--read-only":
                 result.readOnly = true
                 index += 1
+            case "--noxattr":
+                result.noXattr = true
+                index += 1
             default:
                 if arg.hasPrefix("-o") && arg.count > 2 {
                     parseCommaSeparated(String(arg.dropFirst(2)), into: &result)
@@ -186,6 +192,8 @@ public enum ActivateOptionsParser {
                     result.mountpoint = nonEmpty(value)
                 case "rdonly", "ro", "readonly":
                     result.readOnly = (value != "0" && value.lowercased() != "false")
+                case "noxattr":
+                    result.noXattr = (value != "0" && value.lowercased() != "false")
                 default:
                     break
                 }
@@ -193,6 +201,8 @@ public enum ActivateOptionsParser {
                 let flag = String(token)
                 if flag == "rdonly" || flag == "ro" || flag == "readonly" {
                     result.readOnly = true
+                } else if flag == "noxattr" {
+                    result.noXattr = true
                 }
             }
         }

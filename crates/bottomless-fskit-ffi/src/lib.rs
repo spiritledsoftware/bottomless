@@ -47,6 +47,8 @@ pub const BOTTOMLESS_XATTR_REPLACE: u32 = 2;
 pub const BOTTOMLESS_CASE_SENSITIVE: u8 = 0;
 pub const BOTTOMLESS_CASE_INSENSITIVE: u8 = 1;
 
+pub const BOTTOMLESS_ATTR_FLAG_HAS_XATTRS: u8 = 1 << 0;
+
 pub const BOTTOMLESS_READ_NEEDS_HYDRATE: i32 = -1;
 
 #[repr(C)]
@@ -66,6 +68,34 @@ pub struct BottomlessFileAttr {
     pub flags: u32,
     pub kind: u8,
     pub _pad: [u8; 3],
+}
+
+impl BottomlessFileAttr {
+    #[inline]
+    pub fn from_attr(attr: &FileAttr, has_xattrs: bool) -> Self {
+        let mut out = Self::from(attr);
+        if has_xattrs {
+            out._pad[0] |= BOTTOMLESS_ATTR_FLAG_HAS_XATTRS;
+        }
+        out
+    }
+
+    #[inline]
+    fn from_session_attr(session: &BottomlessSession, attr: &FileAttr) -> Self {
+        // Conservatively default to `true` if evicted from HotCache between lookup and encode
+        // so Swift never suppresses an existing extended attribute.
+        let has_xattrs = session
+            .vfs
+            .hot_cache()
+            .peek_has_xattrs(attr.inode)
+            .unwrap_or(true);
+        Self::from_attr(attr, has_xattrs)
+    }
+
+    #[inline]
+    pub const fn has_xattrs(&self) -> bool {
+        (self._pad[0] & BOTTOMLESS_ATTR_FLAG_HAS_XATTRS) != 0
+    }
 }
 
 impl From<&FileAttr> for BottomlessFileAttr {
@@ -172,6 +202,17 @@ pub struct BottomlessDirEntryHeader {
     pub attr: BottomlessFileAttr,
     pub name_len: u32,
     pub entry_stride: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BottomlessDirEntryLiteHeader {
+    pub cookie: u64,
+    pub inode: u64,
+    pub name_len: u32,
+    pub entry_stride: u32,
+    pub kind: u8,
+    pub _pad: [u8; 7],
 }
 
 #[repr(C)]
@@ -616,7 +657,7 @@ pub unsafe extern "C" fn bottomless_vfs_lookup(
         };
         match s.vfs.lookup_with_name(InodeId(parent_inode), name_bytes) {
             Ok((attr, canonical)) => {
-                *out = BottomlessFileAttr::from(&attr);
+                *out = BottomlessFileAttr::from_session_attr(s, &attr);
                 if let Some(name_out) = unsafe { out_canonical_name.as_mut() } {
                     *name_out = BottomlessByteBuf::from_vec(canonical.into_bytes());
                 }
@@ -640,7 +681,7 @@ pub unsafe extern "C" fn bottomless_vfs_getattr(
         };
         match s.vfs.getattr(InodeId(inode)) {
             Ok(attr) => {
-                *out = BottomlessFileAttr::from(&attr);
+                *out = BottomlessFileAttr::from_session_attr(s, &attr);
                 0
             }
             Err(e) => vfs_err_to_errno(&e),
@@ -668,7 +709,7 @@ pub unsafe extern "C" fn bottomless_vfs_setattr(
         match s.vfs.setattr(ino, set_attr.to_core()) {
             Ok(updated) => {
                 if let Some(out) = unsafe { out_attr.as_mut() } {
-                    *out = BottomlessFileAttr::from(&updated);
+                    *out = BottomlessFileAttr::from_session_attr(s, &updated);
                 }
                 0
             }
@@ -677,6 +718,87 @@ pub unsafe extern "C" fn bottomless_vfs_setattr(
     })
 }
 
+fn node_kind_to_u8(kind: NodeKind) -> u8 {
+    match kind {
+        NodeKind::RegularFile => BOTTOMLESS_NODE_REGULAR,
+        NodeKind::Directory => BOTTOMLESS_NODE_DIRECTORY,
+        NodeKind::Symlink => BOTTOMLESS_NODE_SYMLINK,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pack_readdir_lite(
+    s: &BottomlessSession,
+    dir_inode: u64,
+    offset: u64,
+    limit: Option<usize>,
+    packed_out: &mut BottomlessByteBuf,
+    cnt_out: Option<&mut usize>,
+    verifier_out: Option<&mut u64>,
+    eof_out: Option<&mut bool>,
+) -> i32 {
+    *packed_out = BottomlessByteBuf::empty();
+    let mut cnt_out = cnt_out;
+    if let Some(cnt) = cnt_out.as_deref_mut() {
+        *cnt = 0;
+    }
+    let mut verifier_out = verifier_out;
+    if let Some(v) = verifier_out.as_deref_mut() {
+        *v = 0;
+    }
+    let mut eof_out = eof_out;
+    if let Some(e) = eof_out.as_deref_mut() {
+        *e = false;
+    }
+    let page = match s.vfs.readdir_page(InodeId(dir_inode), offset, limit) {
+        Ok(p) => p,
+        Err(e) => return vfs_err_to_errno(&e),
+    };
+    let header_size = std::mem::size_of::<BottomlessDirEntryLiteHeader>();
+    let mut total_bytes = 0usize;
+    for entry in &page.entries {
+        let unaligned = header_size + entry.name.len();
+        let stride = (unaligned + 7) & !7;
+        total_bytes = total_bytes.saturating_add(stride);
+    }
+    let mut buf = Vec::with_capacity(total_bytes);
+    for entry in &page.entries {
+        let name_bytes = entry.name.as_bytes();
+        let unaligned = header_size + name_bytes.len();
+        let stride = (unaligned + 7) & !7;
+        let header = BottomlessDirEntryLiteHeader {
+            cookie: entry.cookie,
+            inode: entry.inode.0,
+            name_len: name_bytes.len() as u32,
+            entry_stride: stride as u32,
+            kind: node_kind_to_u8(entry.kind),
+            _pad: [0; 7],
+        };
+        // SAFETY: `BottomlessDirEntryLiteHeader` is `#[repr(C)]` with no uninitialized padding.
+        let hdr_bytes =
+            unsafe { std::slice::from_raw_parts((&raw const header).cast::<u8>(), header_size) };
+        buf.extend_from_slice(hdr_bytes);
+        buf.extend_from_slice(name_bytes);
+        let pad = stride - unaligned;
+        if pad > 0 {
+            buf.resize(buf.len() + pad, 0);
+        }
+    }
+    let count = page.entries.len();
+    *packed_out = BottomlessByteBuf::from_vec(buf);
+    if let Some(cnt) = cnt_out {
+        *cnt = count;
+    }
+    if let Some(v) = verifier_out {
+        *v = page.verifier;
+    }
+    if let Some(e) = eof_out {
+        *e = page.eof;
+    }
+    0
+}
+
+#[allow(clippy::too_many_arguments)]
 fn pack_readdirplus(
     s: &BottomlessSession,
     dir_inode: u64,
@@ -684,31 +806,41 @@ fn pack_readdirplus(
     limit: Option<usize>,
     packed_out: &mut BottomlessByteBuf,
     cnt_out: Option<&mut usize>,
+    verifier_out: Option<&mut u64>,
+    eof_out: Option<&mut bool>,
 ) -> i32 {
     *packed_out = BottomlessByteBuf::empty();
     let mut cnt_out = cnt_out;
     if let Some(cnt) = cnt_out.as_deref_mut() {
         *cnt = 0;
     }
-    let entries = match s.vfs.readdirplus_limited(InodeId(dir_inode), offset, limit) {
-        Ok(e) => e,
+    let mut verifier_out = verifier_out;
+    if let Some(v) = verifier_out.as_deref_mut() {
+        *v = 0;
+    }
+    let mut eof_out = eof_out;
+    if let Some(e) = eof_out.as_deref_mut() {
+        *e = false;
+    }
+    let page = match s.vfs.readdirplus_page(InodeId(dir_inode), offset, limit) {
+        Ok(p) => p,
         Err(e) => return vfs_err_to_errno(&e),
     };
     let header_size = std::mem::size_of::<BottomlessDirEntryHeader>();
     let mut total_bytes = 0usize;
-    for item in &entries {
+    for item in &page.entries {
         let unaligned = header_size + item.entry.name.len();
         let stride = (unaligned + 7) & !7;
         total_bytes = total_bytes.saturating_add(stride);
     }
     let mut buf = Vec::with_capacity(total_bytes);
-    for item in &entries {
+    for item in &page.entries {
         let name_bytes = item.entry.name.as_bytes();
         let unaligned = header_size + name_bytes.len();
         let stride = (unaligned + 7) & !7;
         let header = BottomlessDirEntryHeader {
             cookie: item.entry.cookie,
-            attr: BottomlessFileAttr::from(&item.attr),
+            attr: BottomlessFileAttr::from_attr(&item.attr, item.has_xattrs),
             name_len: name_bytes.len() as u32,
             entry_stride: stride as u32,
         };
@@ -722,12 +854,48 @@ fn pack_readdirplus(
             buf.resize(buf.len() + pad, 0);
         }
     }
-    let count = entries.len();
+    let count = page.entries.len();
     *packed_out = BottomlessByteBuf::from_vec(buf);
     if let Some(cnt) = cnt_out {
         *cnt = count;
     }
+    if let Some(v) = verifier_out {
+        *v = page.verifier;
+    }
+    if let Some(e) = eof_out {
+        *e = page.eof;
+    }
     0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bottomless_vfs_readdir_limited(
+    session: *const BottomlessSession,
+    dir_inode: u64,
+    offset: u64,
+    max_entries: usize,
+    out_packed: *mut BottomlessByteBuf,
+    out_entry_count: *mut usize,
+    out_verifier: *mut u64,
+    out_eof: *mut bool,
+) -> i32 {
+    ffi_guard(|| {
+        let (Some(s), Some(packed_out)) =
+            (unsafe { session.as_ref() }, unsafe { out_packed.as_mut() })
+        else {
+            return libc::EINVAL;
+        };
+        pack_readdir_lite(
+            s,
+            dir_inode,
+            offset,
+            Some(max_entries),
+            packed_out,
+            unsafe { out_entry_count.as_mut() },
+            unsafe { out_verifier.as_mut() },
+            unsafe { out_eof.as_mut() },
+        )
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -744,9 +912,16 @@ pub unsafe extern "C" fn bottomless_vfs_readdirplus(
         else {
             return libc::EINVAL;
         };
-        pack_readdirplus(s, dir_inode, offset, None, packed_out, unsafe {
-            out_entry_count.as_mut()
-        })
+        pack_readdirplus(
+            s,
+            dir_inode,
+            offset,
+            None,
+            packed_out,
+            unsafe { out_entry_count.as_mut() },
+            None,
+            None,
+        )
     })
 }
 
@@ -758,6 +933,8 @@ pub unsafe extern "C" fn bottomless_vfs_readdirplus_limited(
     max_entries: usize,
     out_packed: *mut BottomlessByteBuf,
     out_entry_count: *mut usize,
+    out_verifier: *mut u64,
+    out_eof: *mut bool,
 ) -> i32 {
     ffi_guard(|| {
         let (Some(s), Some(packed_out)) =
@@ -772,6 +949,8 @@ pub unsafe extern "C" fn bottomless_vfs_readdirplus_limited(
             Some(max_entries),
             packed_out,
             unsafe { out_entry_count.as_mut() },
+            unsafe { out_verifier.as_mut() },
+            unsafe { out_eof.as_mut() },
         )
     })
 }
@@ -882,7 +1061,7 @@ unsafe fn try_read_into_common(
                 let Some(file_attr) = attr else {
                     return libc::EIO;
                 };
-                *attr_out = BottomlessFileAttr::from(&file_attr);
+                *attr_out = BottomlessFileAttr::from_session_attr(s, &file_attr);
             }
             *read_out = n;
             0
@@ -972,7 +1151,7 @@ unsafe fn spawn_cold_read_common(
             };
             match res {
                 Ok((data, attr)) => {
-                    let raw_attr = BottomlessFileAttr::from(&attr);
+                    let raw_attr = BottomlessFileAttr::from_session_attr(&_sess, &attr);
                     guard.finish(0, data.as_ptr(), data.len(), &raw const raw_attr);
                 }
                 Err(e) => guard.finish(vfs_err_to_errno(&e), ptr::null(), 0, ptr::null()),
@@ -1059,7 +1238,7 @@ pub unsafe extern "C" fn bottomless_vfs_write(
                     *w_out = written;
                 }
                 if let Some(a_out) = unsafe { out_attr.as_mut() } {
-                    *a_out = BottomlessFileAttr::from(&attr);
+                    *a_out = BottomlessFileAttr::from_session_attr(s, &attr);
                 }
                 0
             }
@@ -1087,11 +1266,11 @@ unsafe fn write_item_and_dir_attrs(
     out_dir_attr: *mut BottomlessFileAttr,
 ) -> i32 {
     if let Some(out) = unsafe { out_attr.as_mut() } {
-        *out = BottomlessFileAttr::from(attr);
+        *out = BottomlessFileAttr::from_session_attr(s, attr);
     }
     if let Some(dir_out) = unsafe { out_dir_attr.as_mut() } {
         match s.vfs.getattr(parent_inode) {
-            Ok(dir_attr) => *dir_out = BottomlessFileAttr::from(&dir_attr),
+            Ok(dir_attr) => *dir_out = BottomlessFileAttr::from_session_attr(s, &dir_attr),
             Err(e) => return vfs_err_to_errno(&e),
         }
     }
@@ -1393,7 +1572,7 @@ pub unsafe extern "C" fn bottomless_vfs_readlink(
             Ok((target, attr)) => {
                 *out = BottomlessByteBuf::from_vec(target);
                 if let Some(attr_out) = unsafe { out_attr.as_mut() } {
-                    *attr_out = BottomlessFileAttr::from(&attr);
+                    *attr_out = BottomlessFileAttr::from_session_attr(s, &attr);
                 }
                 0
             }

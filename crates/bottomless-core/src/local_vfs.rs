@@ -44,6 +44,39 @@ use crate::vfs::{
     fold_filename_cow, validate_filename_bytes, validate_xattr_name,
 };
 
+/// Single bounded `readdir` page returned by [`LocalVfs::readdir_page`] carrying the directory's
+/// non-zero enumeration verifier and exact EOF state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReaddirPage {
+    pub entries: Vec<DirEntry>,
+    pub verifier: u64,
+    pub eof: bool,
+}
+
+/// Single entry in [`ReaddirPlusPage`] bundled with its `has_xattrs` flag for FSKit ABI
+/// short-circuiting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReaddirPlusItem {
+    pub entry: DirEntry,
+    pub attr: FileAttr,
+    pub has_xattrs: bool,
+}
+
+/// Single bounded `readdirplus` page returned by [`LocalVfs::readdirplus_page`] carrying the
+/// directory's non-zero enumeration verifier and exact EOF state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReaddirPlusPage {
+    pub entries: Vec<ReaddirPlusItem>,
+    pub verifier: u64,
+    pub eof: bool,
+}
+
+#[inline]
+fn dir_verifier(attr: &FileAttr) -> u64 {
+    let raw = (attr.mtime_ns as u64) ^ attr.generation;
+    if raw == 0 { 1 } else { raw }
+}
+
 /// Minimum interval (`1s`) between `last_activity_ns` atomic stores so high-frequency reads/writes
 /// do not bounce the `AtomicI64` cache line across FUSE worker threads.
 const ACTIVITY_UPDATE_THROTTLE_NS: i64 = 1_000_000_000;
@@ -2237,6 +2270,87 @@ impl LocalVfs {
         let target = self.meta.read_symlink(inode)?;
         Ok((target, entry.attr.clone()))
     }
+
+    /// Bounded `readdir` returning entries alongside the directory's non-zero verifier and exact
+    /// EOF flag so FSKit avoids both a separate `getattr` and an extra 128-multiple EOF call.
+    pub fn readdir_page(
+        &self,
+        inode: InodeId,
+        offset: u64,
+        limit: Option<usize>,
+    ) -> Result<ReaddirPage, VfsError> {
+        let dir = self.meta.get_inode(inode)?;
+        if dir.attr.kind != NodeKind::Directory {
+            return Err(VfsError::NotDirectory);
+        }
+        let verifier = dir_verifier(&dir.attr);
+        let (entries, eof) = self.meta.readdir_page(inode, offset, limit)?;
+        Ok(ReaddirPage {
+            entries,
+            verifier,
+            eof,
+        })
+    }
+
+    /// Bounded `readdirplus` returning entries (with `has_xattrs` and staging overlays applied)
+    /// alongside the directory's non-zero verifier and exact EOF flag.
+    pub fn readdirplus_page(
+        &self,
+        inode: InodeId,
+        offset: u64,
+        limit: Option<usize>,
+    ) -> Result<ReaddirPlusPage, VfsError> {
+        let dir = self.meta.get_inode(inode)?;
+        if dir.attr.kind != NodeKind::Directory {
+            return Err(VfsError::NotDirectory);
+        }
+        let verifier = dir_verifier(&dir.attr);
+        // Sample `stage_clear_epoch` BEFORE reading metadata so if any staged inode seals and
+        // clears its overlay mid-scan, we refresh entries without overlays via `meta.get_inode`
+        // rather than returning stale pre-seal sizes.
+        let epoch_before = self.staging.stage_clear_epoch();
+        let (raw_entries, eof) = self.meta.readdirplus_page(inode, offset, limit)?;
+        let mut entries = Vec::with_capacity(raw_entries.len());
+        for (entry, cached) in raw_entries {
+            let mut attr = cached.attr.clone();
+            if let Some((staged_size, mtime_ns, ctime_ns)) =
+                self.staging.staged_attr_overlay(entry.inode)
+            {
+                attr.size = staged_size;
+                attr.mtime_ns = mtime_ns;
+                attr.ctime_ns = ctime_ns;
+            }
+            entries.push(ReaddirPlusItem {
+                entry,
+                attr,
+                has_xattrs: cached.has_xattrs,
+            });
+        }
+        if self.staging.stage_clear_epoch() != epoch_before {
+            for item in &mut entries {
+                let overlay = self.staging.staged_attr_overlay(item.entry.inode);
+                if let Some((staged_size, mtime_ns, ctime_ns)) = overlay {
+                    item.attr.size = staged_size;
+                    item.attr.mtime_ns = mtime_ns;
+                    item.attr.ctime_ns = ctime_ns;
+                } else {
+                    match self.meta.get_inode(item.entry.inode) {
+                        Ok(fresh) => {
+                            item.attr = fresh.attr.clone();
+                            item.has_xattrs = fresh.has_xattrs;
+                        }
+                        Err(VfsError::NotFound) => {}
+                        Err(err) => return Err(err),
+                    }
+                }
+            }
+        }
+        Ok(ReaddirPlusPage {
+            entries,
+            verifier,
+            eof,
+        })
+    }
 }
 
 impl Vfs for LocalVfs {
@@ -2263,15 +2377,23 @@ impl Vfs for LocalVfs {
 
     fn lookup(&self, parent: InodeId, name: &[u8]) -> Result<FileAttr, VfsError> {
         let name_str = validate_filename_bytes(name)?;
+        let folded = fold_filename_cow(name_str, self.meta.case_policy());
+        // CS-05: Dentry cache entries are only populated under verified Directory parents (inodes
+        // are never reused and kind is immutable), so warm positive/negative hits can skip the
+        // redundant `get_inode(parent)` fetch while misses still enforce `ENOTDIR`/`ENOENT`.
+        if let Some(hit) = self.meta.cache().get_dentry_id(parent, &folded) {
+            let (child_inode, _) = hit.ok_or(VfsError::NotFound)?;
+            return self.getattr(child_inode);
+        }
+
         let parent_entry = self.meta.get_inode(parent)?;
         if parent_entry.attr.kind != NodeKind::Directory {
             return Err(VfsError::NotDirectory);
         }
 
-        let folded = fold_filename_cow(name_str, self.meta.case_policy());
-        let (child_inode, _) = self
+        let (child_inode, _, _) = self
             .meta
-            .lookup_dentry(parent, &folded)?
+            .lookup_dentry_miss(parent, &folded)?
             .ok_or(VfsError::NotFound)?;
         self.getattr(child_inode)
     }
@@ -2282,15 +2404,23 @@ impl Vfs for LocalVfs {
         name: &[u8],
     ) -> Result<(FileAttr, String), VfsError> {
         let name_str = validate_filename_bytes(name)?;
+        let folded = fold_filename_cow(name_str, self.meta.case_policy());
+        // CS-05: Skip redundant `get_inode(parent)` on warm dentry hits.
+        if let Some(hit) = self.meta.cache().get_dentry(parent, &folded) {
+            let entry = hit.ok_or(VfsError::NotFound)?;
+            let canonical_name = entry.canonical_name_or(&folded).to_owned();
+            let attr = self.getattr(entry.inode)?;
+            return Ok((attr, canonical_name));
+        }
+
         let parent_entry = self.meta.get_inode(parent)?;
         if parent_entry.attr.kind != NodeKind::Directory {
             return Err(VfsError::NotDirectory);
         }
 
-        let folded = fold_filename_cow(name_str, self.meta.case_policy());
         let (child_inode, _, canonical_name) = self
             .meta
-            .lookup_dentry_with_name(parent, &folded)?
+            .lookup_dentry_miss(parent, &folded)?
             .ok_or(VfsError::NotFound)?;
         let attr = self.getattr(child_inode)?;
         Ok((attr, canonical_name))
@@ -2469,11 +2599,7 @@ impl Vfs for LocalVfs {
         offset: u64,
         limit: Option<usize>,
     ) -> Result<Vec<DirEntry>, VfsError> {
-        let dir = self.meta.get_inode(inode)?;
-        if dir.attr.kind != NodeKind::Directory {
-            return Err(VfsError::NotDirectory);
-        }
-        self.meta.readdir_limited(inode, offset, limit)
+        self.readdir_page(inode, offset, limit).map(|p| p.entries)
     }
 
     fn readdirplus(&self, inode: InodeId, offset: u64) -> Result<Vec<DirEntryPlus>, VfsError> {
@@ -2486,42 +2612,15 @@ impl Vfs for LocalVfs {
         offset: u64,
         limit: Option<usize>,
     ) -> Result<Vec<DirEntryPlus>, VfsError> {
-        let dir = self.meta.get_inode(inode)?;
-        if dir.attr.kind != NodeKind::Directory {
-            return Err(VfsError::NotDirectory);
-        }
-        // Sample `stage_clear_epoch` BEFORE reading `meta.db` so if any staged inode seals and
-        // clears its overlay mid-scan, we refresh entries without overlays via `self.getattr`
-        // rather than returning stale pre-seal `meta.db` sizes.
-        let epoch_before = self.staging.stage_clear_epoch();
-        let mut entries = self.meta.readdirplus_limited(inode, offset, limit)?;
-        for item in &mut entries {
-            if let Some((staged_size, mtime_ns, ctime_ns)) =
-                self.staging.staged_attr_overlay(item.entry.inode)
-            {
-                item.attr.size = staged_size;
-                item.attr.mtime_ns = mtime_ns;
-                item.attr.ctime_ns = ctime_ns;
-            }
-        }
-        if self.staging.stage_clear_epoch() != epoch_before {
-            for item in &mut entries {
-                if let Some((staged_size, mtime_ns, ctime_ns)) =
-                    self.staging.staged_attr_overlay(item.entry.inode)
-                {
-                    item.attr.size = staged_size;
-                    item.attr.mtime_ns = mtime_ns;
-                    item.attr.ctime_ns = ctime_ns;
-                } else {
-                    match self.getattr(item.entry.inode) {
-                        Ok(fresh_attr) => item.attr = fresh_attr,
-                        Err(VfsError::NotFound) => {}
-                        Err(err) => return Err(err),
-                    }
-                }
-            }
-        }
-        Ok(entries)
+        self.readdirplus_page(inode, offset, limit).map(|page| {
+            page.entries
+                .into_iter()
+                .map(|item| DirEntryPlus {
+                    entry: item.entry,
+                    attr: item.attr,
+                })
+                .collect()
+        })
     }
 
     fn open(&self, inode: InodeId, flags: OpenFlags) -> Result<OpenResult, VfsError> {

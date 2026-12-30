@@ -275,6 +275,31 @@ private func packTestDirEntries(_ items: [(cookie: UInt64, inode: UInt64, kind: 
     return bytes
 }
 
+private func packTestLiteDirEntries(_ items: [(cookie: UInt64, inode: UInt64, kind: UInt8, name: String)]) -> Data {
+    var bytes = Data()
+    let headerSize = MemoryLayout<BottomlessDirEntryLiteHeader>.size
+    for item in items {
+        let nameData = Data(item.name.utf8)
+        let unaligned = headerSize + nameData.count
+        let stride = (unaligned + 7) & ~7
+        var hdr = BottomlessDirEntryLiteHeader(
+            cookie: item.cookie,
+            inode: item.inode,
+            name_len: UInt32(nameData.count),
+            entry_stride: UInt32(stride),
+            kind: item.kind,
+            _pad: (0, 0, 0, 0, 0, 0, 0)
+        )
+        withUnsafeBytes(of: &hdr) { bytes.append(contentsOf: $0) }
+        bytes.append(nameData)
+        let pad = stride - unaligned
+        if pad > 0 {
+            bytes.append(Data(repeating: 0, count: pad))
+        }
+    }
+    return bytes
+}
+
 @Suite("PackedDirEntryDecoder and streaming DirectoryEnumerator")
 struct PackedDirEntryDecoderTests {
     @Test("PackedDirEntryDecoder.forEach decodes aligned entries, supports early stop, and rejects malformed buffers")
@@ -355,10 +380,12 @@ struct PackedDirEntryDecoderTests {
                 let rc = DirectoryEnumerator.streamPages(
                     startOffset: vfsOffset,
                     pageSize: 4,
-                    fetchPage: { offset, maxEntries, consume in
+                    fetchPage: { offset, maxEntries, eof, consume in
                         fetchCalls += 1
                         #expect(maxEntries == 4)
-                        let slice = Array(backing.filter { $0.cookie > offset }.prefix(maxEntries))
+                        let remaining = backing.filter { $0.cookie > offset }
+                        let slice = Array(remaining.prefix(maxEntries))
+                        eof = remaining.count <= maxEntries
                         let packed = packTestDirEntries(slice)
                         try packed.withUnsafeBytes { raw in
                             try consume(raw)
@@ -391,7 +418,8 @@ struct PackedDirEntryDecoderTests {
             #expect(fetchCalls > 5)
         }
 
-        // Exact-multiple directory (8 entries, pageSize 4) finishes cleanly without duplicates.
+        // Exact-multiple directory (8 entries, pageSize 4) finishes in 2 calls when eof=true
+        // (eliminating the extra 0-entry EOF round-trip) for both full and lite streams.
         let exact = (1...8).map {
             (cookie: UInt64($0), inode: UInt64(200 + $0), kind: UInt8(BOTTOMLESS_NODE_REGULAR), name: "f\($0)")
         }
@@ -400,9 +428,11 @@ struct PackedDirEntryDecoderTests {
         let rcExact = DirectoryEnumerator.streamPages(
             startOffset: 0,
             pageSize: 4,
-            fetchPage: { offset, maxEntries, consume in
+            fetchPage: { offset, maxEntries, eof, consume in
                 exactCalls += 1
-                let slice = Array(exact.filter { $0.cookie > offset }.prefix(maxEntries))
+                let remaining = exact.filter { $0.cookie > offset }
+                let slice = Array(remaining.prefix(maxEntries))
+                eof = remaining.count <= maxEntries
                 let packed = packTestDirEntries(slice)
                 try packed.withUnsafeBytes { raw in try consume(raw) }
                 return 0
@@ -414,16 +444,112 @@ struct PackedDirEntryDecoderTests {
         )
         #expect(rcExact == 0)
         #expect(seenExact == (1...8).map { "f\($0)" })
-        #expect(exactCalls == 3) // 4 + 4 + 0 (EOF)
+        #expect(exactCalls == 2) // 4 (eof=false) + 4 (eof=true)
+
+        var seenLite: [(UInt64, UInt64, UInt8, String)] = []
+        var liteCalls = 0
+        let rcLite = DirectoryEnumerator.streamLitePages(
+            startOffset: 0,
+            pageSize: 4,
+            fetchPage: { offset, maxEntries, eof, consume in
+                liteCalls += 1
+                let remaining = exact.filter { $0.cookie > offset }
+                let slice = Array(remaining.prefix(maxEntries))
+                eof = remaining.count <= maxEntries
+                let packed = packTestLiteDirEntries(slice)
+                try packed.withUnsafeBytes { raw in try consume(raw) }
+                return 0
+            },
+            onEntry: { cookie, inode, kind, nameBytes in
+                seenLite.append((cookie, inode, kind, String(decoding: nameBytes, as: UTF8.self)))
+                return true
+            }
+        )
+        #expect(rcLite == 0)
+        #expect(seenLite.map(\.3) == (1...8).map { "f\($0)" })
+        #expect(seenLite.first?.1 == 201)
+        #expect(liteCalls == 2)
+
+        // Truncated lite payload must throw.
+        let truncatedLite = Data(packTestLiteDirEntries(Array(exact.prefix(2))).dropLast(3))
+        #expect(throws: PackedDirEntryError.self) {
+            _ = try truncatedLite.withUnsafeBytes { raw in
+                try PackedDirEntryDecoder.forEachLite(raw) { _, _, _, _ in true }
+            }
+        }
 
         // Backend errno propagates cleanly.
         let rcErr = DirectoryEnumerator.streamPages(
             startOffset: 0,
             pageSize: 4,
-            fetchPage: { _, _, _ in ENOENT },
+            fetchPage: { _, _, _, _ in ENOENT },
             onEntry: { _, _, _ in true }
         )
         #expect(rcErr == ENOENT)
+    }
+}
+
+@Suite("XattrHintTracker and ActivateOptionsParser noxattr")
+struct XattrHintAndOptionsTests {
+    @Test("XattrHintTracker never clears mayHaveXattrs on stale refresh racing setXattr")
+    func xattrHintRaceAndAbiFlag() {
+        var rawAttr = BottomlessFileAttr()
+        #expect(rawAttr.hasXattrs == false)
+        rawAttr._pad.0 = UInt8(BOTTOMLESS_ATTR_FLAG_HAS_XATTRS)
+        #expect(rawAttr.hasXattrs == true)
+
+        let epoch = XattrWriteEpoch()
+        let hint = XattrHintTracker(mayHaveXattrs: false)
+        #expect(hint.mayHaveXattrs == false)
+
+        // A lookup/getattr begins before setXattr starts.
+        let beforeEpoch = epoch.current()
+        hint.beginSetXattr()
+        #expect(hint.mayHaveXattrs == true)
+
+        // Stale refresh arriving while setXattr is still in flight MUST NOT clear mayHaveXattrs.
+        hint.refresh(hasXattrs: false, observedAtEpoch: beforeEpoch)
+        #expect(hint.mayHaveXattrs == true)
+
+        // Complete setXattr -> bumps epoch.
+        let afterEpoch = epoch.advance()
+        hint.endSetXattr(completedAtEpoch: afterEpoch)
+        #expect(hint.mayHaveXattrs == true)
+
+        // Stale refresh captured before setXattr completed MUST STILL NOT clear mayHaveXattrs.
+        hint.refresh(hasXattrs: false, observedAtEpoch: beforeEpoch)
+        #expect(hint.mayHaveXattrs == true)
+
+        // Fresh observation captured at/after completion cleanly clears mayHaveXattrs.
+        hint.refresh(hasXattrs: false, observedAtEpoch: epoch.current())
+        #expect(hint.mayHaveXattrs == false)
+
+        // Stale-construct race across setXattr + reclaimItem:
+        // T1 snapshots `staleEpoch` and reads `hasXattrs == false`; before T1 inserts a new item,
+        // T2+T3 complete `setXattr` (advancing `epoch`) and `reclaimItem` evicts the old item.
+        // Constructing the new tracker with `(mayHaveXattrs: true, initialEpoch: epoch.current())`
+        // prevents T1's trailing `refresh(false, staleEpoch)` from clearing `mayHaveXattrs`.
+        let staleEpoch = epoch.current()
+        let firstItemHint = XattrHintTracker(mayHaveXattrs: true, initialEpoch: epoch.current())
+        firstItemHint.beginSetXattr()
+        firstItemHint.endSetXattr(completedAtEpoch: epoch.advance())
+        // Reclaim evicts `firstItemHint`; T1 now constructs a fresh tracker and runs trailing refresh.
+        let recreatedHint = XattrHintTracker(mayHaveXattrs: true, initialEpoch: epoch.current())
+        recreatedHint.refresh(hasXattrs: false, observedAtEpoch: staleEpoch)
+        #expect(recreatedHint.mayHaveXattrs == true)
+
+        // When no setXattr advanced the epoch between snapshot and construction, trailing refresh
+        // clears `mayHaveXattrs` to `false` immediately.
+        let uncontestedEpoch = epoch.current()
+        let freshItemHint = XattrHintTracker(mayHaveXattrs: true, initialEpoch: epoch.current())
+        freshItemHint.refresh(hasXattrs: false, observedAtEpoch: uncontestedEpoch)
+        #expect(freshItemHint.mayHaveXattrs == false)
+
+        // Opt-in noxattr option parsing defaults to false and enables on `-o noxattr` / `--noxattr`.
+        #expect(ActivateOptionsParser.parse(taskOptions: []).noXattr == false)
+        #expect(ActivateOptionsParser.parse(taskOptions: ["-o", "noxattr"]).noXattr == true)
+        #expect(ActivateOptionsParser.parse(taskOptions: ["--noxattr"]).noXattr == true)
+        #expect(ActivateOptionsParser.parse(taskOptions: ["-o", "noxattr=0"]).noXattr == false)
     }
 }
 

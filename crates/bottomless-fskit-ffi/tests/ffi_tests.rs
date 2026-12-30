@@ -60,13 +60,25 @@ fn c_header_struct_layouts_match_rust_repr_c_byte_for_byte() {
 #include "bottomless_fskit.h"
 
 /* Compile-time prototype verification without referencing the symbols at link time. */
+extern int32_t bottomless_vfs_readdir_limited(
+    const BottomlessSession *,
+    uint64_t,
+    uint64_t,
+    size_t,
+    BottomlessByteBuf *,
+    size_t *,
+    uint64_t *,
+    bool *
+);
 extern int32_t bottomless_vfs_readdirplus_limited(
     const BottomlessSession *,
     uint64_t,
     uint64_t,
     size_t,
     BottomlessByteBuf *,
-    size_t *
+    size_t *,
+    uint64_t *,
+    bool *
 );
 extern int32_t bottomless_vfs_try_read_inline_into(
     const BottomlessSession *,
@@ -156,11 +168,14 @@ extern int32_t bottomless_vfs_readlink(
 
 int main(void) {{
     CHECK(sizeof(BottomlessFileAttr) == {s_attr});
+    CHECK(sizeof(BottomlessFileAttr) == 80);
     CHECK(offsetof(BottomlessFileAttr, inode) == {o_attr_inode});
     CHECK(offsetof(BottomlessFileAttr, size) == {o_attr_size});
     CHECK(offsetof(BottomlessFileAttr, mtime_ns) == {o_attr_mtime});
     CHECK(offsetof(BottomlessFileAttr, mode) == {o_attr_mode});
     CHECK(offsetof(BottomlessFileAttr, kind) == {o_attr_kind});
+    CHECK(offsetof(BottomlessFileAttr, _pad) == {o_attr_pad});
+    CHECK(BOTTOMLESS_ATTR_FLAG_HAS_XATTRS == {f_has_xattrs});
 
     CHECK(sizeof(BottomlessSetAttr) == {s_setattr});
     CHECK(offsetof(BottomlessSetAttr, size) == {o_setattr_size});
@@ -176,6 +191,13 @@ int main(void) {{
     CHECK(offsetof(BottomlessDirEntryHeader, attr) == {o_dirent_attr});
     CHECK(offsetof(BottomlessDirEntryHeader, name_len) == {o_dirent_name_len});
     CHECK(offsetof(BottomlessDirEntryHeader, entry_stride) == {o_dirent_stride});
+
+    CHECK(sizeof(BottomlessDirEntryLiteHeader) == {s_dirent_lite});
+    CHECK(offsetof(BottomlessDirEntryLiteHeader, cookie) == {o_dirent_lite_cookie});
+    CHECK(offsetof(BottomlessDirEntryLiteHeader, inode) == {o_dirent_lite_inode});
+    CHECK(offsetof(BottomlessDirEntryLiteHeader, name_len) == {o_dirent_lite_name_len});
+    CHECK(offsetof(BottomlessDirEntryLiteHeader, entry_stride) == {o_dirent_lite_stride});
+    CHECK(offsetof(BottomlessDirEntryLiteHeader, kind) == {o_dirent_lite_kind});
 
     CHECK(sizeof(BottomlessByteBuf) == {s_buf});
     CHECK(offsetof(BottomlessByteBuf, ptr) == {o_buf_ptr});
@@ -202,6 +224,8 @@ int main(void) {{
         o_attr_mtime = offset_of!(BottomlessFileAttr, mtime_ns),
         o_attr_mode = offset_of!(BottomlessFileAttr, mode),
         o_attr_kind = offset_of!(BottomlessFileAttr, kind),
+        o_attr_pad = offset_of!(BottomlessFileAttr, _pad),
+        f_has_xattrs = BOTTOMLESS_ATTR_FLAG_HAS_XATTRS,
         s_setattr = size_of::<BottomlessSetAttr>(),
         o_setattr_size = offset_of!(BottomlessSetAttr, size),
         o_setattr_mask = offset_of!(BottomlessSetAttr, valid_mask),
@@ -214,6 +238,12 @@ int main(void) {{
         o_dirent_attr = offset_of!(BottomlessDirEntryHeader, attr),
         o_dirent_name_len = offset_of!(BottomlessDirEntryHeader, name_len),
         o_dirent_stride = offset_of!(BottomlessDirEntryHeader, entry_stride),
+        s_dirent_lite = size_of::<BottomlessDirEntryLiteHeader>(),
+        o_dirent_lite_cookie = offset_of!(BottomlessDirEntryLiteHeader, cookie),
+        o_dirent_lite_inode = offset_of!(BottomlessDirEntryLiteHeader, inode),
+        o_dirent_lite_name_len = offset_of!(BottomlessDirEntryLiteHeader, name_len),
+        o_dirent_lite_stride = offset_of!(BottomlessDirEntryLiteHeader, entry_stride),
+        o_dirent_lite_kind = offset_of!(BottomlessDirEntryLiteHeader, kind),
         s_buf = size_of::<BottomlessByteBuf>(),
         o_buf_ptr = offset_of!(BottomlessByteBuf, ptr),
         o_buf_len = offset_of!(BottomlessByteBuf, len),
@@ -627,7 +657,15 @@ fn full_c_abi_round_trip_lifecycle() {
     assert_eq!(cb_attr.size as usize, payload.len());
     assert_eq!(unsafe { bottomless_vfs_release(session, ro_fh) }, 0);
 
-    // 9. xattrs
+    // 9. xattrs + HAS_XATTRS ABI flag bit transitions in BottomlessFileAttr._pad[0]
+    assert!(!file_attr.has_xattrs());
+    let mut pre_xattr = BottomlessFileAttr::default();
+    assert_eq!(
+        unsafe { bottomless_vfs_getattr(session, file_attr.inode, &raw mut pre_xattr) },
+        0
+    );
+    assert!(!pre_xattr.has_xattrs());
+
     let xname = b"user.test";
     let xval = b"xattr-value";
     assert_eq!(
@@ -644,6 +682,14 @@ fn full_c_abi_round_trip_lifecycle() {
         },
         0
     );
+    let mut post_xattr = BottomlessFileAttr::default();
+    assert_eq!(
+        unsafe { bottomless_vfs_getattr(session, file_attr.inode, &raw mut post_xattr) },
+        0
+    );
+    assert!(post_xattr.has_xattrs());
+    assert_eq!(post_xattr._pad[0] & BOTTOMLESS_ATTR_FLAG_HAS_XATTRS, 1);
+
     let mut xout = BottomlessByteBuf::empty();
     assert_eq!(
         unsafe {
@@ -675,6 +721,12 @@ fn full_c_abi_round_trip_lifecycle() {
         },
         0
     );
+    let mut cleared_xattr = BottomlessFileAttr::default();
+    assert_eq!(
+        unsafe { bottomless_vfs_getattr(session, file_attr.inode, &raw mut cleared_xattr) },
+        0
+    );
+    assert!(!cleared_xattr.has_xattrs());
 
     // 10. mkdir, symlink/readlink, hardlink, readdirplus packed decoding, rename, unlink, rmdir
     let mut dir_attr = BottomlessFileAttr::default();
@@ -1305,6 +1357,26 @@ fn readdirplus_limited_streams_packed_pages_with_exact_cookies_and_bounds() {
         decoded
     };
 
+    let decode_packed_lite = |packed: BottomlessByteBuf| -> Vec<(u64, u64, u8, String)> {
+        let mut decoded = Vec::new();
+        let mut off = 0usize;
+        let hdr_sz = size_of::<BottomlessDirEntryLiteHeader>();
+        while off < packed.len {
+            let hdr =
+                unsafe { ptr::read(packed.ptr.add(off).cast::<BottomlessDirEntryLiteHeader>()) };
+            assert!(hdr.entry_stride as usize >= hdr_sz + hdr.name_len as usize);
+            assert_eq!(hdr.entry_stride % 8, 0);
+            let name_slice = unsafe {
+                std::slice::from_raw_parts(packed.ptr.add(off + hdr_sz), hdr.name_len as usize)
+            };
+            let name = std::str::from_utf8(name_slice).unwrap().to_owned();
+            decoded.push((hdr.cookie, hdr.inode, hdr.kind, name));
+            off += hdr.entry_stride as usize;
+        }
+        assert_eq!(off, packed.len);
+        decoded
+    };
+
     // Baseline unbounded listing.
     let mut full_packed = BottomlessByteBuf::empty();
     let mut full_count = 0usize;
@@ -1324,13 +1396,19 @@ fn readdirplus_limited_streams_packed_pages_with_exact_cookies_and_bounds() {
     let expected = decode_packed(full_packed);
     unsafe { bottomless_byte_buf_free(full_packed) };
 
-    // Page through with multiple page sizes (1, non-divisor, exact divisor, larger than dir).
+    // Page through with both `readdirplus_limited` and `readdir_limited` across multiple page
+    // sizes (1, non-divisor, exact divisor 13 & 65, larger than dir), verifying exact `(verifier, eof)`
+    // so exact-divisor directories never need an extra EOF round-trip.
+    let mut baseline_verifier = 0u64;
     for page_size in [1usize, 7, 13, 65, 128] {
-        let mut walked = Vec::new();
+        let mut walked_plus = Vec::new();
         let mut offset = 0u64;
+        let mut plus_calls = 0usize;
         loop {
             let mut packed = BottomlessByteBuf::empty();
             let mut count = usize::MAX;
+            let mut verifier = 0u64;
+            let mut eof = false;
             let rc = unsafe {
                 bottomless_vfs_readdirplus_limited(
                     session,
@@ -1339,28 +1417,91 @@ fn readdirplus_limited_streams_packed_pages_with_exact_cookies_and_bounds() {
                     page_size,
                     &raw mut packed,
                     &raw mut count,
+                    &raw mut verifier,
+                    &raw mut eof,
                 )
             };
+            plus_calls += 1;
             assert_eq!(rc, 0);
+            assert!(verifier != 0);
+            if baseline_verifier == 0 {
+                baseline_verifier = verifier;
+            } else {
+                assert_eq!(verifier, baseline_verifier);
+            }
             assert!(count <= page_size);
             let page = decode_packed(packed);
             unsafe { bottomless_byte_buf_free(packed) };
             assert_eq!(page.len(), count);
-            if page.is_empty() {
-                break;
+            if let Some(last) = page.last() {
+                offset = last.0;
             }
-            offset = page.last().unwrap().0;
-            walked.extend(page);
-            if count < page_size {
+            walked_plus.extend(page);
+            if eof {
                 break;
             }
         }
-        assert_eq!(walked, expected, "mismatch for page_size={page_size}");
+        assert_eq!(
+            walked_plus, expected,
+            "readdirplus mismatch for page_size={page_size}"
+        );
+        assert_eq!(
+            plus_calls,
+            65usize.div_ceil(page_size),
+            "exact EOF must prevent extra round-trip for page_size={page_size}"
+        );
+
+        let mut walked_lite = Vec::new();
+        let mut lite_offset = 0u64;
+        let mut lite_calls = 0usize;
+        loop {
+            let mut packed = BottomlessByteBuf::empty();
+            let mut count = usize::MAX;
+            let mut verifier = 0u64;
+            let mut eof = false;
+            let rc = unsafe {
+                bottomless_vfs_readdir_limited(
+                    session,
+                    dir_attr.inode,
+                    lite_offset,
+                    page_size,
+                    &raw mut packed,
+                    &raw mut count,
+                    &raw mut verifier,
+                    &raw mut eof,
+                )
+            };
+            lite_calls += 1;
+            assert_eq!(rc, 0);
+            assert_eq!(verifier, baseline_verifier);
+            assert!(count <= page_size);
+            let page = decode_packed_lite(packed);
+            unsafe { bottomless_byte_buf_free(packed) };
+            assert_eq!(page.len(), count);
+            if let Some(last) = page.last() {
+                lite_offset = last.0;
+            }
+            walked_lite.extend(page);
+            if eof {
+                break;
+            }
+        }
+        assert_eq!(
+            walked_lite, expected,
+            "readdir_lite mismatch for page_size={page_size}"
+        );
+        assert_eq!(
+            lite_calls,
+            65usize.div_ceil(page_size),
+            "exact EOF must prevent extra lite round-trip for page_size={page_size}"
+        );
     }
 
     // max_entries == 0 succeeds with 0 entries on a valid directory, and still validates inode kind.
     let mut zero_packed = BottomlessByteBuf::empty();
     let mut zero_count = 99usize;
+    let mut zero_verifier = 0u64;
+    let mut zero_eof = true;
     assert_eq!(
         unsafe {
             bottomless_vfs_readdirplus_limited(
@@ -1370,6 +1511,8 @@ fn readdirplus_limited_streams_packed_pages_with_exact_cookies_and_bounds() {
                 0,
                 &raw mut zero_packed,
                 &raw mut zero_count,
+                &raw mut zero_verifier,
+                &raw mut zero_eof,
             )
         },
         0
@@ -1377,6 +1520,8 @@ fn readdirplus_limited_streams_packed_pages_with_exact_cookies_and_bounds() {
     assert_eq!(zero_count, 0);
     assert_eq!(zero_packed.len, 0);
     assert!(zero_packed.ptr.is_null());
+    assert_eq!(zero_verifier, baseline_verifier);
+    assert!(!zero_eof);
 
     assert_eq!(
         unsafe {
@@ -1387,6 +1532,23 @@ fn readdirplus_limited_streams_packed_pages_with_exact_cookies_and_bounds() {
                 16,
                 &raw mut zero_packed,
                 &raw mut zero_count,
+                &raw mut zero_verifier,
+                &raw mut zero_eof,
+            )
+        },
+        libc::ENOTDIR
+    );
+    assert_eq!(
+        unsafe {
+            bottomless_vfs_readdir_limited(
+                session,
+                first_file_inode,
+                0,
+                16,
+                &raw mut zero_packed,
+                &raw mut zero_count,
+                &raw mut zero_verifier,
+                &raw mut zero_eof,
             )
         },
         libc::ENOTDIR
@@ -1400,6 +1562,8 @@ fn readdirplus_limited_streams_packed_pages_with_exact_cookies_and_bounds() {
                 16,
                 &raw mut zero_packed,
                 &raw mut zero_count,
+                &raw mut zero_verifier,
+                &raw mut zero_eof,
             )
         },
         libc::ENOENT

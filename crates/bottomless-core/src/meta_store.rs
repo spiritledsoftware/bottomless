@@ -939,7 +939,7 @@ impl MetaStore {
         Ok(stored)
     }
 
-    fn lookup_dentry_miss(
+    pub(crate) fn lookup_dentry_miss(
         &self,
         parent: InodeId,
         name_folded: &str,
@@ -983,6 +983,12 @@ impl MetaStore {
     }
 
     /// Read-through cached dentry lookup (caches both positive and negative `ENOENT` hits).
+    ///
+    /// # Precondition
+    /// Callers MUST verify `parent` has `kind == NodeKind::Directory` before invoking this on a
+    /// cold miss; negative (`None`) entries inserted into `HotCache::dentry_shards` rely on that
+    /// invariant so `LocalVfs::lookup` can skip `get_inode(parent)` on warm hits without masking
+    /// `VfsError::NotDirectory`.
     pub fn lookup_dentry(
         &self,
         parent: InodeId,
@@ -1001,6 +1007,10 @@ impl MetaStore {
     /// Serves both positive and negative (`ENOENT`) hits directly from [`HotCache`] for all
     /// [`CasePolicy`] values and Unicode filenames (storing an optional canonical name in
     /// [`CachedDentryEntry`] whenever `dentries.name != dentries.name_folded`).
+    ///
+    /// # Precondition
+    /// Same as [`Self::lookup_dentry`]: callers MUST verify `parent` is a `NodeKind::Directory`
+    /// before populating negative entries into `HotCache::dentry_shards`.
     pub fn lookup_dentry_with_name(
         &self,
         parent: InodeId,
@@ -1025,18 +1035,38 @@ impl MetaStore {
         offset: u64,
         limit: Option<usize>,
     ) -> Result<Vec<DirEntry>, VfsError> {
-        if offset >= i64::MAX as u64 || limit == Some(0) {
-            return Ok(Vec::new());
+        self.readdir_page(parent, offset, limit).map(|(e, _)| e)
+    }
+
+    /// Read up to `limit` directory entries strictly after `offset` and return `(entries, eof)`.
+    ///
+    /// Serves warm directories directly from `HotCache::dir_shards` without querying SQLite.
+    /// On a bounded miss, queries `LIMIT (limit + 1)` so `eof` is exact even when the directory
+    /// size is an exact multiple of `limit`, and populates `dir_shards` when `offset == 0 && eof`.
+    pub fn readdir_page(
+        &self,
+        parent: InodeId,
+        offset: u64,
+        limit: Option<usize>,
+    ) -> Result<(Vec<DirEntry>, bool), VfsError> {
+        if offset >= i64::MAX as u64 {
+            return Ok((Vec::new(), true));
+        }
+        if limit == Some(0) {
+            return Ok((Vec::new(), false));
         }
         if let Some(cached) = self.cache.get_dir_listing(parent) {
             let start = cached.partition_point(|e| e.cookie <= offset);
             let slice = &cached[start..];
-            let take = limit.map_or(slice.len(), |n| n.min(slice.len()));
-            return Ok(slice[..take].to_vec());
+            let (take, eof) = match limit {
+                Some(lim) if slice.len() > lim => (lim, false),
+                _ => (slice.len(), true),
+            };
+            return Ok((slice[..take].to_vec(), eof));
         }
         let epoch = self.cache.dir_epoch(parent);
         if let Some(lim) = limit {
-            let lim_i64 = i64::try_from(lim).unwrap_or(i64::MAX);
+            let query_lim = i64::try_from(lim.saturating_add(1)).unwrap_or(i64::MAX);
             let conn = self.read_pool.checkout();
             let mut stmt = conn
                 .prepare_cached(
@@ -1048,7 +1078,7 @@ impl MetaStore {
                 )
                 .map_err(sqlite_err)?;
             let rows = stmt
-                .query_map(params![parent.0 as i64, offset as i64, lim_i64], |r| {
+                .query_map(params![parent.0 as i64, offset as i64, query_lim], |r| {
                     Ok((
                         r.get::<_, i64>(0)?,
                         r.get::<_, i64>(1)?,
@@ -1059,8 +1089,13 @@ impl MetaStore {
                 .map_err(sqlite_err)?;
 
             let mut out = Vec::with_capacity(lim.min(1024));
+            let mut eof = true;
             for row in rows {
                 let (cookie, child_inode, child_kind, name) = row.map_err(sqlite_err)?;
+                if out.len() == lim {
+                    eof = false;
+                    break;
+                }
                 out.push(DirEntry {
                     cookie: cookie as u64,
                     inode: InodeId(child_inode as u64),
@@ -1071,15 +1106,15 @@ impl MetaStore {
             drop(stmt);
             drop(conn);
 
-            // When starting at offset 0 and SQLite returned strictly fewer rows than `LIMIT`,
-            // we observed the complete directory listing and can populate `dir_shards` safely.
-            if offset == 0 && (out.len() as u64) < (lim_i64 as u64) {
+            // When starting at offset 0 and we observed the complete directory listing (`eof`),
+            // populate `dir_shards` safely guarded by the pre-query seqlock epoch.
+            if offset == 0 && eof {
                 let arc: Arc<[DirEntry]> = out.as_slice().into();
                 let _ = self
                     .cache
                     .insert_dir_listing_if_epoch_matches(parent, arc, epoch);
             }
-            return Ok(out);
+            return Ok((out, eof));
         }
 
         let conn = self.read_pool.checkout();
@@ -1120,7 +1155,7 @@ impl MetaStore {
             .cache
             .insert_dir_listing_if_epoch_matches(parent, arc.clone(), epoch);
         let start = arc.partition_point(|e| e.cookie <= offset);
-        Ok(arc[start..].to_vec())
+        Ok((arc[start..].to_vec(), true))
     }
 
     pub fn readdirplus(&self, parent: InodeId, offset: u64) -> Result<Vec<DirEntryPlus>, VfsError> {
@@ -1133,11 +1168,64 @@ impl MetaStore {
         offset: u64,
         limit: Option<usize>,
     ) -> Result<Vec<DirEntryPlus>, VfsError> {
-        if offset >= i64::MAX as u64 || limit == Some(0) {
-            return Ok(Vec::new());
+        let (entries, _) = self.readdirplus_page(parent, offset, limit)?;
+        Ok(entries
+            .into_iter()
+            .map(|(entry, cached)| DirEntryPlus {
+                entry,
+                attr: cached.attr.clone(),
+            })
+            .collect())
+    }
+
+    /// Read up to `limit` directory entries paired with shared [`Arc<CachedInode>`] metadata
+    /// strictly after `offset`, returning `(entries, eof)`.
+    ///
+    /// Serves warm directories directly from `HotCache::dir_shards` + `inode_shards` with zero
+    /// SQLite queries; falls back to a single SQLite `JOIN` on any directory or child inode miss
+    /// and warms `inode_shards`, `dentry_shards`, and (when `offset == 0 && eof`) `dir_shards`.
+    #[allow(clippy::type_complexity)]
+    pub fn readdirplus_page(
+        &self,
+        parent: InodeId,
+        offset: u64,
+        limit: Option<usize>,
+    ) -> Result<(Vec<(DirEntry, Arc<CachedInode>)>, bool), VfsError> {
+        if offset >= i64::MAX as u64 {
+            return Ok((Vec::new(), true));
         }
-        // Snapshot all 64 inode & dentry shard seqlock epochs BEFORE querying SQLite so any
+        if limit == Some(0) {
+            return Ok((Vec::new(), false));
+        }
+
+        // Fast path: serve from HotCache::dir_shards + inode_shards (Arc<CachedInode>) with zero
+        // SQLite queries whenever the full page is warm.
+        if let Some(cached_dir) = self.cache.get_dir_listing(parent) {
+            let start = cached_dir.partition_point(|e| e.cookie <= offset);
+            let slice = &cached_dir[start..];
+            let (take, eof) = match limit {
+                Some(lim) if slice.len() > lim => (lim, false),
+                _ => (slice.len(), true),
+            };
+            let page = &slice[..take];
+            let mut out = Vec::with_capacity(page.len());
+            let mut all_warm = true;
+            for entry in page {
+                if let Some(cached_inode) = self.cache.get_inode(entry.inode) {
+                    out.push((entry.clone(), cached_inode));
+                } else {
+                    all_warm = false;
+                    break;
+                }
+            }
+            if all_warm {
+                return Ok((out, eof));
+            }
+        }
+
+        // Snapshot dir, inode, and dentry shard seqlock epochs BEFORE querying SQLite so any
         // concurrent writer mutation aborts stale HotCache inserts (ADR-0004).
+        let dir_epoch = self.cache.dir_epoch(parent);
         let inode_epochs = self.cache.snapshot_inode_epochs();
         let dentry_epochs = self.cache.snapshot_dentry_epochs();
 
@@ -1166,8 +1254,8 @@ impl MetaStore {
         let conn = self.read_pool.checkout();
         let mut stmt = conn.prepare_cached(sql).map_err(sqlite_err)?;
         let mut rows = if let Some(lim) = limit {
-            let lim_i64 = i64::try_from(lim).unwrap_or(i64::MAX);
-            stmt.query(params![parent.0 as i64, offset as i64, lim_i64])
+            let query_lim = i64::try_from(lim.saturating_add(1)).unwrap_or(i64::MAX);
+            stmt.query(params![parent.0 as i64, offset as i64, query_lim])
                 .map_err(sqlite_err)?
         } else {
             stmt.query(params![parent.0 as i64, offset as i64])
@@ -1177,7 +1265,12 @@ impl MetaStore {
         let init_cap = limit.map_or(0, |n| n.min(1024));
         let mut out = Vec::with_capacity(init_cap);
         let mut cache_fills = Vec::with_capacity(init_cap);
+        let mut eof = true;
         while let Some(r) = rows.next().map_err(sqlite_err)? {
+            if limit.is_some_and(|lim| out.len() == lim) {
+                eof = false;
+                break;
+            }
             let cookie = r.get::<_, i64>(0).map_err(sqlite_err)?;
             let child_inode = r.get::<_, i64>(1).map_err(sqlite_err)?;
             let child_kind_raw = r.get::<_, i64>(2).map_err(sqlite_err)?;
@@ -1229,14 +1322,14 @@ impl MetaStore {
                 flags: InodeFlags(flags as u32),
                 generation: generation as u64,
             };
-            let cached_inode = CachedInode {
-                attr: attr.clone(),
+            let cached_inode = Arc::new(CachedInode {
+                attr,
                 write_generation: write_generation as u64,
                 has_pending,
                 committed_storage_kind,
                 inline_extents,
                 has_xattrs,
-            };
+            });
             let dentry_entry = CachedDentryEntry::new(inode, child_kind, &name, &name_folded);
             let entry = DirEntry {
                 cookie: cookie as u64,
@@ -1244,8 +1337,8 @@ impl MetaStore {
                 kind: child_kind,
                 name,
             };
-            cache_fills.push((name_folded, dentry_entry, cached_inode));
-            out.push(DirEntryPlus { entry, attr });
+            cache_fills.push((name_folded, dentry_entry, Arc::clone(&cached_inode)));
+            out.push((entry, cached_inode));
         }
         drop(rows);
         drop(stmt);
@@ -1253,7 +1346,7 @@ impl MetaStore {
 
         for (name_folded, dentry_entry, cached_inode) in cache_fills {
             let inode = cached_inode.attr.inode;
-            let _ = self.cache.insert_inode_if_epoch_matches(
+            let _ = self.cache.insert_inode_arc_if_epoch_matches(
                 inode,
                 cached_inode,
                 inode_epochs[inode_shard(inode)],
@@ -1266,7 +1359,20 @@ impl MetaStore {
             );
         }
 
-        Ok(out)
+        // When starting at offset 0 and we observed the complete directory listing (`eof`),
+        // populate `dir_shards` so subsequent `readdir` and `readdirplus` calls hit HotCache.
+        if offset == 0 && eof {
+            let dir_entries: Arc<[DirEntry]> = out
+                .iter()
+                .map(|(entry, _)| entry.clone())
+                .collect::<Vec<_>>()
+                .into();
+            let _ = self
+                .cache
+                .insert_dir_listing_if_epoch_matches(parent, dir_entries, dir_epoch);
+        }
+
+        Ok((out, eof))
     }
 
     pub fn read_inline_payload(&self, inode: InodeId) -> Result<Vec<u8>, VfsError> {
