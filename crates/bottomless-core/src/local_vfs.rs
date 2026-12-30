@@ -3096,7 +3096,6 @@ impl LocalVfs {
         allow_prefetch: bool,
     ) -> Result<(Vec<u8>, FileAttr), VfsError> {
         self.note_activity();
-        let mut hydrated_any = false;
         const MAX_HYDRATE_ATTEMPTS: usize = 3;
         for _ in 0..MAX_HYDRATE_ATTEMPTS {
             if !pending_missing.is_empty() {
@@ -3107,7 +3106,6 @@ impl LocalVfs {
                     .hydrate_chunks(&pending_missing)
                     .await
                     .map_err(HydrateError::into_vfs_error)?;
-                hydrated_any = true;
                 pending_missing.clear();
             }
 
@@ -3144,35 +3142,12 @@ impl LocalVfs {
                         && let Some(hydrator) = self.hydrator()
                     {
                         let exts_slice = exts.as_slice();
-                        let triggered = hydrator.maybe_prefetch_after_read(
+                        let _ = hydrator.maybe_prefetch_after_read(
                             inode,
                             exts_slice,
                             offset,
                             data.len() as u64,
                         );
-                        // On the first cold read of a multi-extent file, proactively
-                        // coalesce-prefetch upcoming chunks instead of waiting for read #2.
-                        // Use a wider window (8) at offset 0 and a modest window (2) at
-                        // offset > 0 to help mid-file streaming without over-fetching on seeks.
-                        if triggered == 0 && hydrated_any && exts_slice.len() >= 2 {
-                            let max_proactive = if offset == 0 { 8 } else { 2 };
-                            let read_end = offset.saturating_add(data.len() as u64);
-                            let start_idx = exts_slice.partition_point(|e| e.end() <= read_end);
-                            let mut upcoming = Vec::with_capacity(max_proactive);
-                            for ext in &exts_slice[start_idx..] {
-                                if let Some(cid) = ext.chunk_id
-                                    && !upcoming.contains(&cid)
-                                {
-                                    upcoming.push(cid);
-                                    if upcoming.len() >= max_proactive {
-                                        break;
-                                    }
-                                }
-                            }
-                            if !upcoming.is_empty() {
-                                let _ = hydrator.spawn_coalesced_prefetch(upcoming);
-                            }
-                        }
                     }
                     let file_attr = match attr {
                         Some(a) => a,

@@ -2658,3 +2658,524 @@ async fn hydrate_stale_db_row_recovers_cleanly_on_missing_disk_file() {
         "hydrate_chunks must probe disk on DB-present cold chunks and recover stale-DB ENOENT"
     );
 }
+
+/// LD-03: Verify sequential cold reads of incompressible multi-Chunk files (`~512 KiB` FastCDC
+/// Chunks) escalate adaptively up to whole-Pack Range-GETs without fracturing prefetch windows
+/// when Chunks are already `in_flight`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sequential_incompressible_cold_hydrate_escalates_whole_pack_without_in_flight_fracture() {
+    use std::sync::atomic::AtomicUsize;
+
+    use bottomless_core::remote::RemoteLane;
+    use parking_lot::Mutex;
+    use tokio::sync::{Notify, watch};
+
+    // S3 profile (`pack_target_bytes = 16 MiB`): a 28 MiB incompressible file spans 2 Packs
+    // (~55 FastCDC Chunks averaging ~512 KiB, well above the removed 256 KiB read-around gate).
+    let env = setup_runtime_env(
+        1_750_000_000 * SEC_NS,
+        BackendProfile::S3,
+        default_space_config(256 * 1024 * 1024),
+    );
+    let vfs = &env.vfs;
+    let remote = &env.remote;
+    let evictor = vfs.evictor().unwrap();
+    let hydrator = vfs.hydrator().unwrap();
+
+    // Build a 28 MiB incompressible file across 2 distinct Packs on S3 (`pack_target = 16 MiB`):
+    // Pack 1 holds bytes `0..14 MiB` (~26 FastCDC Chunks) and Pack 2 holds `14..28 MiB` (~26
+    // FastCDC Chunks), all averaging ~512 KiB (above the removed 256 KiB read-around gate).
+    let payload = deterministic_bytes(140_001, 28 * 1024 * 1024);
+    let half = 14 * 1024 * 1024usize;
+    let inode = write_and_seal(vfs, b"incompressible_28m.bin", &payload[..half]);
+    let pack1_summary = env.packer.flush().await.unwrap();
+    assert_eq!(pack1_summary.packs_uploaded, 1);
+
+    let rw = vfs
+        .open(inode, OpenFlags(OpenFlags::READ.0 | OpenFlags::WRITE.0))
+        .unwrap();
+    vfs.write(rw.fh, half as u64, &payload[half..]).unwrap();
+    vfs.release(rw.fh).unwrap();
+    vfs.seal_all_now().unwrap();
+    let pack2_summary = env.packer.flush().await.unwrap();
+    assert_eq!(pack2_summary.packs_uploaded, 1);
+
+    let exts = vfs.meta_store().read_extents(inode).unwrap();
+    let cids: Vec<_> = exts.iter().filter_map(|e| e.chunk_id).collect();
+    assert!(
+        cids.len() >= 40,
+        "expected >= 40 FastCDC chunks in 28 MiB incompressible file, got {}",
+        cids.len()
+    );
+    let locs = vfs.meta_store().get_chunk_locations_batch(&cids).unwrap();
+    let pack1_id = locs[&cids[0]].pack_id;
+    let mut pack1_cids: Vec<_> = cids
+        .iter()
+        .copied()
+        .filter(|cid| locs[cid].pack_id == pack1_id)
+        .collect();
+    let pack2_cids: Vec<_> = cids
+        .iter()
+        .copied()
+        .filter(|cid| locs[cid].pack_id != pack1_id)
+        .collect();
+    assert!(
+        pack1_cids.len() >= 20 && pack2_cids.len() >= 20,
+        "expected multi-chunk Packs (pack1={}, pack2={})",
+        pack1_cids.len(),
+        pack2_cids.len()
+    );
+    let pack1_path =
+        bottomless_core::bpack::pack_remote_path(locs[&pack1_cids[0]].created_epoch, pack1_id);
+    let pack2_path = bottomless_core::bpack::pack_remote_path(
+        locs[&pack2_cids[0]].created_epoch,
+        locs[&pack2_cids[0]].pack_id,
+    );
+
+    // --- Part 1: `in_flight` Chunks are counted INSIDE the prefetch window (zero fracturing) ---
+    let _ = evictor.evict_to_target(0).unwrap();
+    hydrator.read_ahead().reset(inode);
+    remote.reset_counts();
+
+    let (release_tx, release_rx) = watch::channel(false);
+    let bg_entered = Arc::new(AtomicUsize::new(0));
+    let bg_notify = Arc::new(Notify::new());
+    {
+        let bg_entered = bg_entered.clone();
+        let bg_notify = bg_notify.clone();
+        remote.set_get_range_async_hook(Some(Arc::new(move |_path, _range, lane| {
+            let bg_entered = bg_entered.clone();
+            let bg_notify = bg_notify.clone();
+            let mut rx = release_rx.clone();
+            Box::pin(async move {
+                if lane == RemoteLane::Background {
+                    bg_entered.fetch_add(1, Ordering::SeqCst);
+                    bg_notify.notify_waiters();
+                    while !*rx.borrow() {
+                        if rx.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            })
+        })));
+    }
+
+    // Hydrate Chunk 0 first so it sits in RAM like after a cold read at offset 0.
+    hydrator.hydrate_chunk(cids[0]).await.unwrap();
+    assert_eq!(
+        hydrator.maybe_prefetch_after_read(inode, &exts, 0, 128 * 1024),
+        0,
+        "initial read should not prefetch yet"
+    );
+    let submitted = hydrator.maybe_prefetch_after_read(inode, &exts, 128 * 1024, 128 * 1024);
+    assert!(
+        submitted >= 1,
+        "first sequential read must launch Tier-1 prefetch"
+    );
+
+    // Deterministically wait until all submitted Tier-1 Chunks are registered `in_flight`.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while hydrator.in_flight_count() < submitted || bg_entered.load(Ordering::SeqCst) < 1 {
+        let notified = bg_notify.notified();
+        if hydrator.in_flight_count() >= submitted && bg_entered.load(Ordering::SeqCst) >= 1 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for Tier-1 prefetch to enter get_range"
+        );
+        tokio::select! {
+            _ = notified => {}
+            _ = tokio::time::sleep(Duration::from_millis(5)) => {}
+        }
+    }
+    let bg_before = bg_entered.load(Ordering::SeqCst);
+
+    // (a) Repeated sequential reads within the active prefetch window while Chunks are held
+    // `in_flight` MUST return 0 and MUST NOT spawn fractured Range-GETs past `in_flight`.
+    for step in 2..6u64 {
+        let off = step * 128 * 1024;
+        let extra = hydrator.maybe_prefetch_after_read(inode, &exts, off, 128 * 1024);
+        assert_eq!(
+            extra, 0,
+            "read at offset {off} while window is in_flight must not fracture prefetch"
+        );
+    }
+
+    // (b) Even with a freshly reset cursor (no prior `active_prefetch`), `in_flight` Chunks
+    // ahead of `read_end` MUST be counted *inside* `window` rather than skipped past!
+    hydrator.read_ahead().reset(inode);
+    assert_eq!(
+        hydrator.maybe_prefetch_after_read(inode, &exts, 0, 128 * 1024),
+        0
+    );
+    assert_eq!(
+        hydrator.maybe_prefetch_after_read(inode, &exts, 128 * 1024, 128 * 1024),
+        0,
+        "fresh sequential read must count already-in_flight Chunks inside its window (zero skip/fracture)"
+    );
+    assert_eq!(
+        bg_entered.load(Ordering::SeqCst),
+        bg_before,
+        "no additional Range-GETs may launch while Tier-1 window is already in flight"
+    );
+
+    let _ = release_tx.send(true);
+    let wait_done = tokio::time::Instant::now() + Duration::from_secs(5);
+    while hydrator.in_flight_count() > 0 {
+        assert!(tokio::time::Instant::now() < wait_done);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    remote.set_get_range_async_hook(None);
+
+    // --- Part 2: Full sequential cold read via `vfs.read_async` escalates to whole-Pack GETs ---
+    let _ = evictor.evict_to_target(0).unwrap();
+    hydrator.read_ahead().reset(inode);
+    remote.reset_counts();
+
+    type RecordedRanges = Arc<Mutex<Vec<(String, u64, u64, RemoteLane)>>>;
+    let recorded_ranges: RecordedRanges = Arc::new(Mutex::new(Vec::new()));
+    {
+        let recorded = recorded_ranges.clone();
+        remote.set_get_range_async_hook(Some(Arc::new(move |path, range, lane| {
+            recorded
+                .lock()
+                .push((path.to_string(), range.start, range.end, lane));
+            Box::pin(async {})
+        })));
+    }
+
+    let open = vfs.open(inode, OpenFlags::READ).unwrap();
+    let mut read_back = Vec::with_capacity(payload.len());
+    let mut off = 0u64;
+    while (off as usize) < payload.len() {
+        let chunk = vfs.read_async(open.fh, off, 256 * 1024).await.unwrap();
+        assert!(!chunk.is_empty());
+        off += chunk.len() as u64;
+        read_back.extend_from_slice(&chunk);
+    }
+    vfs.release(open.fh).unwrap();
+    assert_eq!(read_back, payload);
+
+    let wait_bg = tokio::time::Instant::now() + Duration::from_secs(5);
+    while hydrator.in_flight_count() > 0 {
+        assert!(tokio::time::Instant::now() < wait_bg);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    remote.set_get_range_async_hook(None);
+
+    let ops = recorded_ranges.lock().clone();
+    let pack1_ops: Vec<_> = ops.iter().filter(|(p, ..)| p == &pack1_path).collect();
+    let pack2_ops: Vec<_> = ops.iter().filter(|(p, ..)| p == &pack2_path).collect();
+    assert!(
+        pack1_ops.len() < pack1_cids.len(),
+        "Pack 1 ({} chunks) must coalesce significantly via adaptive escalation (got {} Range-GETs)",
+        pack1_cids.len(),
+        pack1_ops.len()
+    );
+    assert!(
+        pack2_ops.len() <= 2,
+        "Pack 2 ({} chunks) once escalated must hydrate in 1-2 whole-Pack Range-GETs (got {} Range-GETs: {pack2_ops:?})",
+        pack2_cids.len(),
+        pack2_ops.len()
+    );
+    assert!(
+        ops.iter()
+            .any(|(_, _, _, lane)| *lane == RemoteLane::Background),
+        "speculative sequential prefetch must stay on RemoteLane::Background"
+    );
+
+    // --- Part 3: Direct sequential `hydrate_chunk` across ~512 KiB Chunks escalates Pack read-around ---
+    let _ = evictor.evict_to_target(0).unwrap();
+    remote.reset_counts();
+    pack1_cids.sort_by_key(|cid| locs[cid].pack_offset);
+    for &cid in &pack1_cids {
+        hydrator.hydrate_chunk(cid).await.unwrap();
+    }
+    let direct_gets = remote.counts().get_range;
+    assert!(
+        direct_gets <= 4,
+        "sequential hydrate_chunk across {} incompressible ~512 KiB Chunks in 1 Pack must escalate adaptively (`256 KiB -> 1 MiB -> 4 MiB -> remaining Pack`, got {direct_gets} Range-GETs)",
+        pack1_cids.len()
+    );
+}
+
+/// LD-03: Verify sparse random seeks on both large incompressible Chunks and small (< 256 KiB)
+/// Chunks stay tightly bounded and do NOT trigger whole-Pack read-around amplification.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sparse_random_seeks_suppress_whole_pack_read_around_amplification() {
+    use bottomless_core::remote::RemoteLane;
+    use parking_lot::Mutex;
+
+    let env = setup_runtime_env(
+        1_760_000_000 * SEC_NS,
+        BackendProfile::GDRIVE,
+        default_space_config(256 * 1024 * 1024),
+    );
+    let vfs = &env.vfs;
+    let remote = &env.remote;
+    let lc = vfs.local_cache();
+    let evictor = vfs.evictor().unwrap();
+    let hydrator = vfs.hydrator().unwrap();
+
+    // --- Part 1: Large incompressible file (12 MiB, >= 20 FastCDC Chunks in 1 Drive Pack) ---
+    let payload = deterministic_bytes(140_002, 12 * 1024 * 1024);
+    let large_ino = write_and_seal(vfs, b"random_12m.bin", &payload);
+    env.packer.flush().await.unwrap();
+
+    let exts = vfs.meta_store().read_extents(large_ino).unwrap();
+    let cids: Vec<_> = exts.iter().filter_map(|e| e.chunk_id).collect();
+    assert!(
+        cids.len() >= 18,
+        "expected >= 18 chunks, got {}",
+        cids.len()
+    );
+    let locs = vfs.meta_store().get_chunk_locations_batch(&cids).unwrap();
+
+    let _ = evictor.evict_to_target(0).unwrap();
+    hydrator.read_ahead().reset(large_ino);
+
+    type RecordedRanges = Arc<Mutex<Vec<(String, u64, u64, RemoteLane)>>>;
+    let recorded: RecordedRanges = Arc::new(Mutex::new(Vec::new()));
+    {
+        let rec = recorded.clone();
+        remote.set_get_range_async_hook(Some(Arc::new(move |path, range, lane| {
+            rec.lock()
+                .push((path.to_string(), range.start, range.end, lane));
+            Box::pin(async {})
+        })));
+    }
+
+    // Sparse non-sequential 4 KiB seeks across distant Chunks in the same Pack.
+    let seek_indices = [0usize, cids.len() - 3, 5, cids.len() - 1];
+    let open = vfs.open(large_ino, OpenFlags::READ).unwrap();
+    let mut expected_bytes = 0u64;
+    for &idx in &seek_indices {
+        let ext = exts[idx];
+        let got = vfs
+            .read_async(open.fh, ext.logical_offset, 4096)
+            .await
+            .unwrap();
+        let off = ext.logical_offset as usize;
+        assert_eq!(got, payload[off..off + got.len()]);
+        expected_bytes += u64::from(locs[&cids[idx]].pack_enc_len);
+    }
+    vfs.release(open.fh).unwrap();
+
+    // Let any hypothetical accidental background task surface before asserting.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let ops = recorded.lock().clone();
+    let fetched_bytes: u64 = ops.iter().map(|(_, s, e, _)| e.saturating_sub(*s)).sum();
+    assert_eq!(
+        ops.len(),
+        seek_indices.len(),
+        "sparse random seeks must issue exactly 1 Range-GET per seek with 0 prefetch (ops: {ops:?})"
+    );
+    assert_eq!(
+        fetched_bytes, expected_bytes,
+        "sparse random seeks must not amplify beyond the requested Chunks"
+    );
+    assert!(
+        !lc.is_chunk_cached(&cids[1]) && !lc.is_chunk_cached(&cids[6]),
+        "unrequested neighboring Chunks must remain uncached after sparse random seeks"
+    );
+
+    // --- Part 2: Small-Chunk Pack (32 x 64 KiB files in 1 Pack): random seeks stay suppressed ---
+    let mut small_cids = Vec::new();
+    for idx in 0..32u64 {
+        let data = deterministic_bytes(140_100 + idx, 64 * 1024);
+        let name = format!("small_{idx:02}.bin");
+        let ino = write_and_seal(vfs, name.as_bytes(), &data);
+        let cid = vfs.meta_store().read_extents(ino).unwrap()[0]
+            .chunk_id
+            .unwrap();
+        small_cids.push(cid);
+    }
+    env.packer.flush().await.unwrap();
+    let small_locs = vfs
+        .meta_store()
+        .get_chunk_locations_batch(&small_cids)
+        .unwrap();
+    // Order by actual `pack_offset` so indices 0, 24, 12 are guaranteed non-contiguous Pack seeks.
+    small_cids.sort_by_key(|cid| small_locs[cid].pack_offset);
+
+    let _ = evictor.evict_to_target(0).unwrap();
+    recorded.lock().clear();
+
+    // First miss (index 0): Tier-0 read-around strictly bounded to <= 256 KiB (not 2 MiB!).
+    hydrator.hydrate_chunk(small_cids[0]).await.unwrap();
+    {
+        let ops = recorded.lock();
+        assert_eq!(ops.len(), 1);
+        let span = ops[0].2.saturating_sub(ops[0].1);
+        assert!(
+            span <= 256 * 1024,
+            "Tier-0 initial read-around must stay <= 256 KiB, got {span}"
+        );
+    }
+
+    // Subsequent non-contiguous random seeks (index 24, then index 12) must suppress read-around
+    // completely and download ONLY the single requested 64 KiB Chunk.
+    for &idx in &[24usize, 12usize] {
+        recorded.lock().clear();
+        hydrator.hydrate_chunk(small_cids[idx]).await.unwrap();
+        let ops = recorded.lock();
+        assert_eq!(ops.len(), 1);
+        let span = ops[0].2.saturating_sub(ops[0].1);
+        let exact_enc_len = u64::from(small_locs[&small_cids[idx]].pack_enc_len);
+        assert_eq!(
+            span, exact_enc_len,
+            "random seek to small chunk {idx} must suppress read-around completely (got {span}, want {exact_enc_len})"
+        );
+        assert!(
+            !lc.is_chunk_cached(&small_cids[idx + 1]),
+            "neighboring small chunk {} must not be fetched on suppressed random seek",
+            idx + 1
+        );
+    }
+    remote.set_get_range_async_hook(None);
+}
+
+/// OPT-45: Verify `is_pinned` + `pin_sync_gen` pass-through from the initial `Hydrate` location
+/// query preserves `Pin` durability both on steady-state pinned hydrates and when a concurrent
+/// `Pin` races while `get_range` is in flight.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hydrate_is_pinned_passthrough_and_concurrent_pin_race_preserves_durability() {
+    use std::sync::atomic::AtomicBool;
+
+    use tokio::sync::{Notify, watch};
+
+    let env = setup_runtime_env(
+        1_770_000_000 * SEC_NS,
+        BackendProfile::S3,
+        default_space_config(128 * 1024 * 1024),
+    );
+    let vfs = &env.vfs;
+    let remote = &env.remote;
+    let lc = vfs.local_cache();
+    let sm = vfs.space_manager().unwrap();
+    let evictor = vfs.evictor().unwrap();
+    let hydrator = vfs.hydrator().unwrap();
+
+    // --- Part 1: Steady-state pinned cold Hydrate via `hydrate_chunk` + `hydrate_chunks` ---
+    let steady_payload = deterministic_bytes(140_200, 3 * 1024 * 1024);
+    let steady_ino = write_and_seal(vfs, b"pinned_steady.bin", &steady_payload);
+    let race_payload = deterministic_bytes(140_201, 3 * 1024 * 1024);
+    let race_ino = write_and_seal(vfs, b"pinned_race.bin", &race_payload);
+    env.packer.flush().await.unwrap();
+
+    let steady_cids: Vec<_> = vfs
+        .meta_store()
+        .read_extents(steady_ino)
+        .unwrap()
+        .into_iter()
+        .filter_map(|e| e.chunk_id)
+        .collect();
+    let race_cids: Vec<_> = vfs
+        .meta_store()
+        .read_extents(race_ino)
+        .unwrap()
+        .into_iter()
+        .filter_map(|e| e.chunk_id)
+        .collect();
+    assert!(steady_cids.len() >= 4 && race_cids.len() >= 4);
+
+    // Evict everything while unpinned.
+    let _ = evictor.evict_to_target(0).unwrap();
+    assert_eq!(sm.clean_pinned_bytes(), 0);
+    assert_eq!(sm.clean_unpinned_bytes(), 0);
+
+    // Pin `steady_ino` while its Chunks are cold (`meta.db` + `pin_sync_gen` updated, no auto-hydrate).
+    vfs.meta_store()
+        .pin_inode(steady_ino, "/pinned_steady.bin".into(), env.clock.now_ns())
+        .unwrap();
+
+    hydrator.hydrate_chunk(steady_cids[0]).await.unwrap();
+    hydrator.hydrate_chunks(&steady_cids[1..]).await.unwrap();
+
+    assert_eq!(
+        sm.clean_pinned_bytes(),
+        steady_payload.len() as u64,
+        "steady-state pinned chunks must land in SpaceManager clean_pinned_bytes via OPT-45 pass-through"
+    );
+    assert_eq!(sm.clean_unpinned_bytes(), 0);
+    let evicted = evictor.evict_to_target(0).unwrap();
+    assert_eq!(
+        evicted.chunks_evicted, 0,
+        "Evictor must never evict hydrated pinned chunks"
+    );
+
+    // --- Part 2: Concurrent `Pin` mid-flight during `get_range` forces `pin_sync_gen` retry ---
+    let (release_tx, release_rx) = watch::channel(false);
+    let entered = Arc::new(AtomicBool::new(false));
+    let entered_notify = Arc::new(Notify::new());
+    {
+        let entered = entered.clone();
+        let entered_notify = entered_notify.clone();
+        remote.set_get_range_async_hook(Some(Arc::new(move |_path, _range, _lane| {
+            let entered = entered.clone();
+            let entered_notify = entered_notify.clone();
+            let mut rx = release_rx.clone();
+            Box::pin(async move {
+                entered.store(true, Ordering::SeqCst);
+                entered_notify.notify_waiters();
+                while !*rx.borrow() {
+                    if rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            })
+        })));
+    }
+
+    // Start `hydrate_chunks` on `race_cids` while `race_ino` is still UNPINNED so initial lookup
+    // observes `(is_pinned = false, old_pin_sync_gen)`.
+    let hydrate_task = {
+        let h = hydrator.clone();
+        let cids = race_cids.clone();
+        tokio::spawn(async move { h.hydrate_chunks(&cids).await })
+    };
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !entered.load(Ordering::SeqCst) {
+        let notified = entered_notify.notified();
+        if entered.load(Ordering::SeqCst) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for hydrate_chunks get_range to pause"
+        );
+        tokio::select! {
+            _ = notified => {}
+            _ = tokio::time::sleep(Duration::from_millis(5)) => {}
+        }
+    }
+
+    // Flip `race_ino` to PINNED mid-flight (bumping `local.db` `pin_sync_gen`).
+    vfs.pin_propagator()
+        .pin_inode(race_ino, "/pinned_race.bin")
+        .unwrap();
+
+    // Release `get_range` and await completion.
+    let _ = release_tx.send(true);
+    hydrate_task.await.unwrap().unwrap();
+    remote.set_get_range_async_hook(None);
+
+    let expected_pinned = (steady_payload.len() + race_payload.len()) as u64;
+    assert_eq!(
+        sm.clean_pinned_bytes(),
+        expected_pinned,
+        "mid-flight Pin race must be caught by pin_sync_gen retry so all chunks commit as pinned"
+    );
+    assert_eq!(sm.clean_unpinned_bytes(), 0);
+    let evicted_after_race = evictor.evict_to_target(0).unwrap();
+    assert_eq!(
+        evicted_after_race.chunks_evicted, 0,
+        "Evictor must never evict chunks pinned concurrently during Hydrate"
+    );
+    for cid in steady_cids.iter().chain(race_cids.iter()) {
+        assert!(lc.is_chunk_cached(cid));
+    }
+}

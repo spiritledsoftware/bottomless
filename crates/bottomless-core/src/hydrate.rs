@@ -5,9 +5,10 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures::stream::{FuturesUnordered, StreamExt};
 use parking_lot::{Mutex, RwLock};
 use thiserror::Error;
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
 use crate::bpack::{
     BpackError, PackId, decode_chunk_record, decode_chunk_records_parallel, pack_remote_path,
@@ -31,17 +32,35 @@ pub const S3_COALESCE_MAX_GAP_BYTES: u64 = BackendProfile::S3.max_coalesce_gap_b
 /// Maximum inter-chunk gap coalesced into a single Range-GET on Google Drive (`512 KiB`).
 pub const GDRIVE_COALESCE_MAX_GAP_BYTES: u64 = BackendProfile::GDRIVE.max_coalesce_gap_bytes;
 
-/// Maximum total byte span of a single coalesced Range-GET (`16 MiB`).
-pub const MAX_COALESCED_RANGE_BYTES: u64 = 16 * 1024 * 1024;
+/// Maximum total byte span of a single coalesced Range-GET (`24 MiB`, matching Google Drive's
+/// `pack_target_bytes`).
+pub const MAX_COALESCED_RANGE_BYTES: u64 = BackendProfile::GDRIVE.pack_target_bytes;
 
-/// Maximum raw size of a single Chunk miss that triggers Pack-locality speculative read-around.
-const PACK_READ_AROUND_MAX_CHUNK_BYTES: u32 = 256 * 1024;
+/// Extra byte headroom added to `profile.pack_target_bytes` when coalescing a full Pack so
+/// `.bpack` per-Chunk AEAD record headers/tags (`48 B` each) never split a `pack_target`-sized
+/// Pack into two Range-GETs.
+const PACK_RECORD_FRAMING_HEADROOM_BYTES: u64 = 64 * 1024;
 
-/// Maximum byte span for Pack-locality speculative read-around on a small-Chunk miss (`2 MiB`).
-const PACK_READ_AROUND_MAX_SPAN_BYTES: u64 = 2 * 1024 * 1024;
+/// Adaptive byte-span escalation ladder for Pack-locality read-around and sequential prefetch:
+/// `256 KiB -> 1 MiB -> 4 MiB -> remaining live Pack span` (up to `profile.pack_target_bytes`).
+const ADAPTIVE_SPAN_TIER_0_BYTES: u64 = 256 * 1024;
+const ADAPTIVE_SPAN_TIER_1_BYTES: u64 = 1024 * 1024;
+const ADAPTIVE_SPAN_TIER_2_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Maximum number of neighboring Chunks folded into a Pack-locality read-around Range-GET.
-const PACK_READ_AROUND_MAX_CHUNKS: usize = 64;
+const PACK_READ_AROUND_MAX_CHUNKS: usize = 512;
+
+/// Target raw byte ceiling for the first streaming-decode batch of a coalesced run (`2 MiB`) so
+/// foreground waiters on the leading Chunk wake promptly while remaining Chunks stream in.
+const STREAM_DECODE_FIRST_BATCH_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Target raw byte ceiling for subsequent streaming-decode batches of a coalesced run (`4 MiB`),
+/// bounding peak decoded plaintext memory while keeping `codec_pool` workers saturated.
+const STREAM_DECODE_BATCH_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Maximum number of concurrent background prefetch decode pipelines, bounding raw in-memory Pack
+/// buffers while allowing remote fetch `N+1` to pipeline ahead of streaming decode `N`.
+const MAX_CONCURRENT_BG_DECODES: usize = 2;
 
 /// Maximum sequential prefetch window in Chunks on S3 / local remotes (`1 -> 2 -> 4`).
 pub const S3_MAX_PREFETCH_WINDOW: usize = BackendProfile::S3.max_prefetch_window;
@@ -51,6 +70,25 @@ pub const GDRIVE_MAX_PREFETCH_WINDOW: usize = BackendProfile::GDRIVE.max_prefetc
 
 /// Tolerance for slightly out-of-order async kernel readahead windows (`2 MiB`).
 const SEQUENTIAL_REORDER_TOLERANCE_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Maximum coalesced Range-GET span for `profile` (`pack_target_bytes` plus `.bpack` record
+/// framing headroom).
+pub const fn max_coalesced_range_bytes(profile: BackendProfile) -> u64 {
+    profile
+        .pack_target_bytes
+        .saturating_add(PACK_RECORD_FRAMING_HEADROOM_BYTES)
+}
+
+#[inline]
+fn adaptive_span_for_tier(tier: u8, pack_target_bytes: u64) -> u64 {
+    let cap = pack_target_bytes.max(ADAPTIVE_SPAN_TIER_0_BYTES);
+    match tier {
+        0 => ADAPTIVE_SPAN_TIER_0_BYTES.min(cap),
+        1 => ADAPTIVE_SPAN_TIER_1_BYTES.min(cap),
+        2 => ADAPTIVE_SPAN_TIER_2_BYTES.min(cap),
+        _ => cap,
+    }
+}
 
 /// Cache-budget admission policy for [`Hydrator`] writes into `Local Cache`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -222,7 +260,35 @@ impl InFlightCleanup {
             for cid in &self.chunk_ids {
                 map.remove(cid);
             }
+            self.chunk_ids.clear();
             self.disarmed = true;
+        }
+    }
+
+    /// Remove a completed streaming-decode subset of `ids` from `in_flight` BEFORE waking their
+    /// `watch::Sender`s, keeping all remaining IDs guarded by Drop on panic/cancellation.
+    fn remove_subset(&mut self, ids: &[ChunkId]) {
+        if self.disarmed || ids.is_empty() {
+            return;
+        }
+        {
+            let mut map = self.in_flight.lock();
+            for cid in ids {
+                map.remove(cid);
+            }
+        }
+        let removed: HashSet<ChunkId> = ids.iter().copied().collect();
+        self.chunk_ids.retain(|cid| !removed.contains(cid));
+        if self.chunk_ids.is_empty() {
+            self.disarmed = true;
+        }
+    }
+
+    /// Extend this guard to cover additional `ChunkId`s claimed into `in_flight` after creation.
+    fn extend(&mut self, extra_ids: impl IntoIterator<Item = ChunkId>) {
+        self.chunk_ids.extend(extra_ids);
+        if !self.chunk_ids.is_empty() {
+            self.disarmed = false;
         }
     }
 }
@@ -238,7 +304,7 @@ pub const fn max_prefetch_window(profile: BackendProfile) -> usize {
     profile.max_prefetch_window
 }
 
-/// Maximum inter-chunk gap coalesced into a single Range-GET (`128 KiB` S3/local, `256 KiB` Drive).
+/// Maximum inter-chunk gap coalesced into a single Range-GET (`256 KiB` S3/local, `512 KiB` Drive).
 pub const fn max_coalesce_gap_bytes(profile: BackendProfile) -> u64 {
     profile.max_coalesce_gap_bytes
 }
@@ -247,14 +313,51 @@ pub const fn max_coalesce_gap_bytes(profile: BackendProfile) -> u64 {
 struct InodeReadAheadState {
     last_end: u64,
     window_chunks: usize,
+    /// Adaptive byte-span tier (`0`: 256 KiB, `1`: 1 MiB, `2`: 4 MiB, `3`: `pack_target_bytes`).
+    span_tier: u8,
+    /// Per-inode `active_prefetch` cursor: exclusive file offset already covered by an active or
+    /// recently submitted sequential prefetch window.
+    active_prefetch_end: u64,
+    /// File byte offset at which the next pipelined prefetch window should fire.
+    active_prefetch_trigger: u64,
+    /// Monotonic generation bumped on seek/reset so completing tasks from a prior seek never
+    /// clobber a newer cursor.
+    prefetch_gen: u64,
+    /// Number of spawned prefetch tasks currently running for this inode's active cursor.
+    active_prefetch_tasks: u32,
 }
 
-/// Per-inode sequential read-ahead tracker escalating `1 -> 2 -> 4` (S3/local) or
-/// `1 -> 2 -> 4 -> 8` (Google Drive) on contiguous or slightly reordered kernel readahead reads,
-/// and resetting on random seeks or mutations.
+#[derive(Debug, Clone, Copy)]
+enum PrefetchPlan {
+    /// Non-sequential or initial read: do not prefetch.
+    None,
+    /// Current read is still behind `active_prefetch_trigger`; skip unless the prefetched chunk
+    /// was evicted after all active tasks finished (`active_prefetch_tasks == 0`).
+    CoveredByCursor {
+        prefetch_gen: u64,
+        active_tasks: u32,
+        active_prefetch_end: u64,
+        next_window_chunks: usize,
+        next_tier: u8,
+        target_span_bytes: u64,
+    },
+    /// Sequential read crossed the cursor trigger (or has no active cursor): scan and prefetch.
+    Trigger {
+        prefetch_gen: u64,
+        window_chunks: usize,
+        next_tier: u8,
+        target_span_bytes: u64,
+        active_tasks: u32,
+    },
+}
+
+/// Per-inode sequential read-ahead tracker escalating chunk windows (`1 -> 2 -> 4 [-> 8]`) and
+/// adaptive byte-spans (`256 KiB -> 1 MiB -> 4 MiB -> pack_target_bytes`) with one
+/// `active_prefetch` cursor per inode/stream, resetting immediately on random seeks or mutations.
 #[derive(Debug)]
 pub struct ReadAheadTracker {
     max_window: usize,
+    pack_target_bytes: u64,
     inodes: Mutex<HashMap<InodeId, InodeReadAheadState>>,
 }
 
@@ -262,8 +365,17 @@ impl ReadAheadTracker {
     pub fn new(profile: BackendProfile) -> Self {
         Self {
             max_window: profile.max_prefetch_window,
+            pack_target_bytes: profile.pack_target_bytes,
             inodes: Mutex::new(HashMap::new()),
         }
+    }
+
+    #[inline]
+    fn is_sequential_advance(last_end: u64, offset: u64, end: u64) -> bool {
+        offset == last_end
+            || (end > last_end
+                && offset > 0
+                && offset.abs_diff(last_end) <= SEQUENTIAL_REORDER_TOLERANCE_BYTES)
     }
 
     /// Record a read of `[offset, offset + len)` on `inode` and return the number of upcoming
@@ -275,13 +387,7 @@ impl ReadAheadTracker {
         let end = offset.saturating_add(len);
         let mut map = self.inodes.lock();
         if let Some(state) = map.get_mut(&inode) {
-            // Sequential if exact continuation OR slightly out-of-order async kernel readahead
-            // advancing past `last_end` within `SEQUENTIAL_REORDER_TOLERANCE_BYTES`.
-            let is_sequential = offset == state.last_end
-                || (end > state.last_end
-                    && offset > 0
-                    && offset.abs_diff(state.last_end) <= SEQUENTIAL_REORDER_TOLERANCE_BYTES);
-            if is_sequential {
+            if Self::is_sequential_advance(state.last_end, offset, end) {
                 let next_window = if state.window_chunks == 0 {
                     1
                 } else {
@@ -293,6 +399,11 @@ impl ReadAheadTracker {
             }
             state.last_end = end;
             state.window_chunks = 0;
+            state.span_tier = 0;
+            state.active_prefetch_end = 0;
+            state.active_prefetch_trigger = 0;
+            state.prefetch_gen = state.prefetch_gen.wrapping_add(1);
+            state.active_prefetch_tasks = 0;
             0
         } else {
             // Keep tracker memory bounded if many inodes are read transiently.
@@ -304,9 +415,143 @@ impl ReadAheadTracker {
                 InodeReadAheadState {
                     last_end: end,
                     window_chunks: 0,
+                    span_tier: 0,
+                    active_prefetch_end: 0,
+                    active_prefetch_trigger: 0,
+                    prefetch_gen: 0,
+                    active_prefetch_tasks: 0,
                 },
             );
             0
+        }
+    }
+
+    /// Record a read on `inode` and decide whether the per-stream `active_prefetch` cursor is
+    /// already covering upcoming bytes or whether a new escalated prefetch window should fire.
+    fn plan_prefetch_after_read(&self, inode: InodeId, offset: u64, len: u64) -> PrefetchPlan {
+        if len == 0 {
+            return PrefetchPlan::None;
+        }
+        let end = offset.saturating_add(len);
+        let mut map = self.inodes.lock();
+        if let Some(state) = map.get_mut(&inode) {
+            if Self::is_sequential_advance(state.last_end, offset, end) {
+                state.last_end = state.last_end.max(end);
+                let next_window = if state.window_chunks == 0 {
+                    1
+                } else {
+                    state.window_chunks.saturating_mul(2).min(self.max_window)
+                };
+                let next_tier = state.span_tier.saturating_add(1).min(3);
+                let target_span_bytes = adaptive_span_for_tier(next_tier, self.pack_target_bytes);
+
+                if state.active_prefetch_end > end && end < state.active_prefetch_trigger {
+                    return PrefetchPlan::CoveredByCursor {
+                        prefetch_gen: state.prefetch_gen,
+                        active_tasks: state.active_prefetch_tasks,
+                        active_prefetch_end: state.active_prefetch_end,
+                        next_window_chunks: next_window,
+                        next_tier,
+                        target_span_bytes,
+                    };
+                }
+
+                return PrefetchPlan::Trigger {
+                    prefetch_gen: state.prefetch_gen,
+                    window_chunks: next_window,
+                    next_tier,
+                    target_span_bytes,
+                    active_tasks: state.active_prefetch_tasks,
+                };
+            }
+
+            // Random/backward seek: reset sequential streak and invalidate any prior cursor.
+            state.last_end = end;
+            state.window_chunks = 0;
+            state.span_tier = 0;
+            state.active_prefetch_end = 0;
+            state.active_prefetch_trigger = 0;
+            state.prefetch_gen = state.prefetch_gen.wrapping_add(1);
+            state.active_prefetch_tasks = 0;
+            PrefetchPlan::None
+        } else {
+            if map.len() >= 16_384 {
+                map.clear();
+            }
+            map.insert(
+                inode,
+                InodeReadAheadState {
+                    last_end: end,
+                    window_chunks: 0,
+                    span_tier: 0,
+                    active_prefetch_end: 0,
+                    active_prefetch_trigger: 0,
+                    prefetch_gen: 0,
+                    active_prefetch_tasks: 0,
+                },
+            );
+            PrefetchPlan::None
+        }
+    }
+
+    /// Clear a stale cursor when previously prefetched chunks have been evicted before the reader
+    /// reached them.
+    fn clear_stale_cursor(&self, inode: InodeId, expected_gen: u64) {
+        let mut map = self.inodes.lock();
+        if let Some(state) = map.get_mut(&inode)
+            && state.prefetch_gen == expected_gen
+            && state.active_prefetch_tasks == 0
+        {
+            state.active_prefetch_end = 0;
+            state.active_prefetch_trigger = 0;
+        }
+    }
+
+    /// Commit an advanced `active_prefetch` cursor atomically before spawning the background task.
+    /// Returns `true` if `expected_gen` still matched and the cursor was committed.
+    #[allow(clippy::too_many_arguments)]
+    fn commit_prefetch_cursor(
+        &self,
+        inode: InodeId,
+        expected_gen: u64,
+        window_chunks: usize,
+        span_tier: u8,
+        active_prefetch_end: u64,
+        active_prefetch_trigger: u64,
+        spawn_task: bool,
+    ) -> bool {
+        let mut map = self.inodes.lock();
+        let Some(state) = map.get_mut(&inode) else {
+            return false;
+        };
+        if state.prefetch_gen != expected_gen {
+            return false;
+        }
+        // If another concurrent reader already advanced the cursor to or beyond this window,
+        // skip spawning a duplicate prefetch.
+        if spawn_task && state.active_prefetch_end >= active_prefetch_end {
+            return false;
+        }
+        state.window_chunks = state.window_chunks.max(window_chunks);
+        state.span_tier = state.span_tier.max(span_tier);
+        state.active_prefetch_end = state.active_prefetch_end.max(active_prefetch_end);
+        state.active_prefetch_trigger = state.active_prefetch_trigger.max(active_prefetch_trigger);
+        if spawn_task {
+            state.active_prefetch_tasks = state.active_prefetch_tasks.saturating_add(1);
+        }
+        true
+    }
+
+    fn finish_prefetch_task(&self, inode: InodeId, expected_gen: u64, claimed_any: bool) {
+        let mut map = self.inodes.lock();
+        if let Some(state) = map.get_mut(&inode)
+            && state.prefetch_gen == expected_gen
+        {
+            state.active_prefetch_tasks = state.active_prefetch_tasks.saturating_sub(1);
+            if !claimed_any && state.active_prefetch_tasks == 0 {
+                state.active_prefetch_end = 0;
+                state.active_prefetch_trigger = 0;
+            }
         }
     }
 
@@ -316,8 +561,148 @@ impl ReadAheadTracker {
     }
 }
 
+/// RAII guard tracking a spawned per-inode prefetch task against [`ReadAheadTracker`].
+struct PrefetchCursorGuard {
+    read_ahead: Arc<ReadAheadTracker>,
+    inode: InodeId,
+    prefetch_gen: u64,
+    claimed_any: bool,
+}
+
+impl PrefetchCursorGuard {
+    fn mark_claimed(&mut self) {
+        self.claimed_any = true;
+    }
+}
+
+impl Drop for PrefetchCursorGuard {
+    fn drop(&mut self) {
+        self.read_ahead
+            .finish_prefetch_task(self.inode, self.prefetch_gen, self.claimed_any);
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PackReadAroundState {
+    last_end: u64,
+    /// Adaptive byte-span tier (`0`: 256 KiB, `1`: 1 MiB, `2`: 4 MiB, `3`: `pack_target_bytes`).
+    tier: u8,
+    /// Suppresses speculative read-around after a sparse random seek until sequential access
+    /// resumes.
+    suppressed: bool,
+}
+
+/// Per-Pack adaptive read-around tracker replacing the fixed `256 KiB` Chunk-size cap.
+///
+/// Escalates read-around byte-spans `256 KiB -> 1 MiB -> 4 MiB -> remaining live Pack span`
+/// (up to `profile.pack_target_bytes`) on forward-contiguous misses within a Pack, and suppresses
+/// read-around on sparse random seeks so random reads never trigger whole-Pack amplification.
+#[derive(Debug, Default)]
+struct PackReadAroundTracker {
+    packs: Mutex<HashMap<(PackId, u64), PackReadAroundState>>,
+}
+
+impl PackReadAroundTracker {
+    /// Plan an adaptive read-around `(tier, span_bytes)` for a single-Chunk cold miss at
+    /// `[chunk_start, chunk_end)` inside `(pack_id, created_epoch)`.
+    ///
+    /// Returns `None` when a sparse random seek is detected (read-around suppressed).
+    fn plan_span(
+        &self,
+        pack_id: PackId,
+        created_epoch: u64,
+        chunk_start: u64,
+        chunk_end: u64,
+        max_gap_bytes: u64,
+        pack_target_bytes: u64,
+    ) -> Option<(u8, u64)> {
+        let key = (pack_id, created_epoch);
+        let mut map = self.packs.lock();
+        if let Some(state) = map.get_mut(&key) {
+            let is_forward_sequential = chunk_start >= state.last_end
+                && chunk_start.saturating_sub(state.last_end) <= max_gap_bytes;
+            if is_forward_sequential {
+                let next_tier = if state.suppressed {
+                    1
+                } else {
+                    state.tier.saturating_add(1).min(3)
+                };
+                state.suppressed = false;
+                state.tier = next_tier;
+                state.last_end = chunk_end;
+                return Some((
+                    next_tier,
+                    adaptive_span_for_tier(next_tier, pack_target_bytes),
+                ));
+            }
+
+            // Non-contiguous forward jump (> max_gap) or backward seek: suppress read-around.
+            state.suppressed = true;
+            state.tier = 0;
+            state.last_end = chunk_end;
+            None
+        } else {
+            if map.len() >= 4_096 {
+                map.clear();
+            }
+            map.insert(
+                key,
+                PackReadAroundState {
+                    last_end: chunk_end,
+                    tier: 0,
+                    suppressed: false,
+                },
+            );
+            Some((0, adaptive_span_for_tier(0, pack_target_bytes)))
+        }
+    }
+
+    /// Record the actual exclusive byte end fetched by a read-around Range-GET so the next
+    /// contiguous miss advances from the end of the fetched span.
+    fn record_fetched_end(
+        &self,
+        pack_id: PackId,
+        created_epoch: u64,
+        expected_chunk_end: u64,
+        fetched_end: u64,
+    ) {
+        let mut map = self.packs.lock();
+        if let Some(state) = map.get_mut(&(pack_id, created_epoch))
+            && state.last_end == expected_chunk_end
+        {
+            state.last_end = state.last_end.max(fetched_end);
+        }
+    }
+
+    /// Keep per-Pack cursor in sync when a coalesced run hydrates a forward-contiguous span from
+    /// the same Pack.
+    fn observe_coalesced_run(
+        &self,
+        pack_id: PackId,
+        created_epoch: u64,
+        range_start: u64,
+        range_end: u64,
+        max_gap_bytes: u64,
+    ) {
+        let key = (pack_id, created_epoch);
+        let mut map = self.packs.lock();
+        if let Some(state) = map.get_mut(&key) {
+            if range_start >= state.last_end
+                && range_start.saturating_sub(state.last_end) <= max_gap_bytes
+            {
+                state.suppressed = false;
+                state.tier = state.tier.saturating_add(1).min(3);
+                state.last_end = state.last_end.max(range_end);
+            } else if range_end > state.last_end && range_start <= state.last_end {
+                state.last_end = range_end;
+            }
+        }
+    }
+}
+
 /// A group of Chunks residing in the same remote `.bpack` whose encrypted byte ranges are
-/// close enough (`<= max_gap`, total span `<= 8 MiB`) to coalesce into a single HTTP Range-GET.
+/// close enough (`<= max_gap`, total span `<= max_span_bytes`) to coalesce into a single HTTP
+/// Range-GET.
 #[derive(Debug, Clone)]
 pub struct CoalescedRun {
     pub pack_id: PackId,
@@ -328,8 +713,21 @@ pub struct CoalescedRun {
 }
 
 /// Partition `locations` by `(pack_id, created_epoch)`, sort by `pack_offset`, and coalesce
-/// nearby records within `max_gap_bytes` and `MAX_COALESCED_RANGE_BYTES` into [`CoalescedRun`]s.
+/// nearby records within `max_gap_bytes` and [`MAX_COALESCED_RANGE_BYTES`] into [`CoalescedRun`]s.
 pub fn plan_coalesced_runs(locations: &[ChunkLocation], max_gap_bytes: u64) -> Vec<CoalescedRun> {
+    plan_coalesced_runs_with_max_span(
+        locations,
+        max_gap_bytes,
+        MAX_COALESCED_RANGE_BYTES.saturating_add(PACK_RECORD_FRAMING_HEADROOM_BYTES),
+    )
+}
+
+/// Like [`plan_coalesced_runs`], with an explicit per-run maximum byte span (`max_span_bytes`).
+pub fn plan_coalesced_runs_with_max_span(
+    locations: &[ChunkLocation],
+    max_gap_bytes: u64,
+    max_span_bytes: u64,
+) -> Vec<CoalescedRun> {
     if locations.is_empty() {
         return Vec::new();
     }
@@ -375,7 +773,7 @@ pub fn plan_coalesced_runs(locations: &[ChunkLocation], max_gap_bytes: u64) -> V
             let new_end = current.range_end.max(loc_end);
             let new_span = new_end.saturating_sub(current.range_start);
 
-            if gap <= max_gap_bytes && new_span <= MAX_COALESCED_RANGE_BYTES {
+            if gap <= max_gap_bytes && new_span <= max_span_bytes {
                 current.range_end = new_end;
                 current.chunks.push(loc);
             } else {
@@ -410,8 +808,12 @@ pub struct Hydrator {
     /// Dedicated concurrency cap (`max(2, max_hydrates / 4)`) acquired ONLY by speculative
     /// background prefetch tasks so read-ahead never starves foreground demand `Hydrate`s.
     prefetch_sem: Arc<Semaphore>,
+    /// Bounds concurrent background prefetch streaming-decode pipelines so remote fetch `N+1`
+    /// pipelines ahead of decode `N` while capping peak in-memory raw Pack buffers.
+    bg_decode_sem: Arc<Semaphore>,
     in_flight: Arc<Mutex<InFlightMap>>,
-    read_ahead: ReadAheadTracker,
+    read_ahead: Arc<ReadAheadTracker>,
+    pack_read_around: Arc<PackReadAroundTracker>,
     /// Persistent Tokio runtime handle (e.g. `BottomlessFs::remote_handle().clone()`)
     /// so inline OS-thread reads can still dispatch background prefetch onto `remote_rt`.
     runtime_handle: RwLock<Option<tokio::runtime::Handle>>,
@@ -457,8 +859,10 @@ impl Hydrator {
             circuit_breaker,
             hydrate_sem: Arc::new(Semaphore::new(max_hydrates)),
             prefetch_sem: Arc::new(Semaphore::new(max_prefetches)),
+            bg_decode_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_BG_DECODES)),
             in_flight: Arc::new(Mutex::new(HashMap::new())),
-            read_ahead: ReadAheadTracker::new(profile),
+            read_ahead: Arc::new(ReadAheadTracker::new(profile)),
+            pack_read_around: Arc::new(PackReadAroundTracker::default()),
             runtime_handle: RwLock::new(None),
             auth_error: Arc::new(RwLock::new(None)),
         }
@@ -571,7 +975,7 @@ impl Hydrator {
 
                     // Construct cleanup guard BEFORE releasing `map` and spawning so an
                     // unpolled/cancelled task can NEVER wedge `in_flight` permanently.
-                    let mut cleanup = InFlightCleanup::new(self.in_flight.clone(), vec![chunk_id]);
+                    let cleanup = InFlightCleanup::new(self.in_flight.clone(), vec![chunk_id]);
                     drop(map);
 
                     let meta = self.meta.clone();
@@ -585,11 +989,15 @@ impl Hydrator {
                     let sem = self.hydrate_sem.clone();
                     let auth_error = self.auth_error.clone();
                     let in_flight = self.in_flight.clone();
+                    let pack_read_around = self.pack_read_around.clone();
 
                     spawn_handle.spawn(with_remote_lane(RemoteLane::Foreground, async move {
-                        let outcome = execute_single_hydrate(
+                        execute_single_hydrate(
                             chunk_id,
+                            tx,
+                            cleanup,
                             in_flight,
+                            pack_read_around,
                             meta,
                             local_cache,
                             remote,
@@ -604,10 +1012,6 @@ impl Hydrator {
                             budget_mode,
                         )
                         .await;
-                        // Remove from `in_flight` BEFORE waking waiters so an immediate retry cannot
-                        // clone a stale terminal `watch::Receiver`.
-                        cleanup.remove_now();
-                        let _ = tx.send(Some(outcome));
                     }));
 
                     (rx, false)
@@ -733,11 +1137,16 @@ impl Hydrator {
             })?;
 
             if !to_lookup.is_empty() {
-                // Look up all Pack locations in ONE SQLite read transaction.
+                // Capture `pin_sync_gen` strictly BEFORE querying `meta.db` so `ChunkLocation::is_pinned`
+                // can be passed straight through to cache commit without a redundant `meta.db` query
+                // (OPT-45), falling back to a fresh re-query only if `Pin`/`Unpin` bumps `pin_sync_gen`.
                 let meta = self.meta.clone();
+                let local_cache = self.local_cache.clone();
                 let lookup_ids = to_lookup.clone();
-                let loc_map = tokio::task::spawn_blocking(move || {
-                    meta.get_chunk_locations_batch(&lookup_ids)
+                let (initial_pin_sync_gen, loc_map) = tokio::task::spawn_blocking(move || {
+                    let pin_sync_gen = local_cache.pin_sync_gen()?;
+                    let locs = meta.get_chunk_locations_batch(&lookup_ids)?;
+                    Ok::<_, VfsError>((pin_sync_gen, locs))
                 })
                 .await
                 .map_err(|e| {
@@ -759,8 +1168,12 @@ impl Hydrator {
                     }
                 }
 
-                let max_gap = self.remote.profile().max_coalesce_gap_bytes;
-                let runs = plan_coalesced_runs(&locs, max_gap);
+                let profile = self.remote.profile();
+                let runs = plan_coalesced_runs_with_max_span(
+                    &locs,
+                    profile.max_coalesce_gap_bytes,
+                    max_coalesced_range_bytes(profile),
+                );
 
                 for run in runs {
                     let mut claimed_locs = Vec::with_capacity(run.chunks.len());
@@ -815,6 +1228,7 @@ impl Hydrator {
                     let circuit_breaker = self.circuit_breaker.clone();
                     let sem = self.hydrate_sem.clone();
                     let auth_error = self.auth_error.clone();
+                    let pack_read_around = self.pack_read_around.clone();
                     let pack_id = run.pack_id;
                     let created_epoch = run.created_epoch;
                     let is_probe = permit.is_probe();
@@ -829,6 +1243,10 @@ impl Hydrator {
                                 claimed_locs,
                                 senders,
                                 cleanup,
+                                initial_pin_sync_gen,
+                                None,
+                                None,
+                                pack_read_around,
                                 meta,
                                 local_cache,
                                 remote,
@@ -854,8 +1272,8 @@ impl Hydrator {
                 }
             }
 
-            // Await all singleflight receivers concurrently.
-            let wait_futs: Vec<_> = receivers
+            // Await all singleflight receivers concurrently in O(N) via `FuturesUnordered` (OPT-45).
+            let mut wait_futs: FuturesUnordered<_> = receivers
                 .into_iter()
                 .map(|(cid, mut rx)| {
                     let local_cache = self.local_cache.clone();
@@ -880,7 +1298,7 @@ impl Hydrator {
 
             let mut first_err: Option<HydrateError> = None;
             let mut retry_ids: Vec<ChunkId> = Vec::new();
-            for (cid, res) in join_all_futures(wait_futs).await {
+            while let Some((cid, res)) = wait_futs.next().await {
                 if let Err(err) = res {
                     if attempt == 0
                         && budget_mode == HydrateBudgetMode::BypassCacheMaxHonorHostFloor
@@ -908,6 +1326,10 @@ impl Hydrator {
     /// Record a read on `inode` and, if sequential read-ahead triggers, asynchronously prefetch
     /// upcoming uncached `Chunks` in the background using same-`Pack` Range-GET coalescing.
     ///
+    /// Tracks one `active_prefetch` cursor per inode/stream, escalates prefetch spans adaptively
+    /// (`256 KiB -> 1 MiB -> 4 MiB -> pack_target_bytes`), and counts `in_flight` `Chunks` inside
+    /// the window rather than skipping past them so sequential prefetch never fractures.
+    ///
     /// Non-blocking: returns immediately after spawning onto `remote_rt` (or current Tokio
     /// runtime). Returns the number of candidate chunks submitted for background prefetch.
     pub fn maybe_prefetch_after_read(
@@ -917,10 +1339,67 @@ impl Hydrator {
         read_offset: u64,
         read_len: u64,
     ) -> usize {
-        let window = self.read_ahead.record_read(inode, read_offset, read_len);
-        if window == 0 {
-            return 0;
-        }
+        let plan = self
+            .read_ahead
+            .plan_prefetch_after_read(inode, read_offset, read_len);
+        let read_end = read_offset.saturating_add(read_len);
+        let start_idx = extents.partition_point(|e| e.end() <= read_end);
+
+        let (prefetch_gen, window_chunks, next_tier, target_span_bytes, active_tasks) = match plan {
+            PrefetchPlan::None => return 0,
+            PrefetchPlan::CoveredByCursor {
+                prefetch_gen,
+                active_tasks,
+                active_prefetch_end,
+                next_window_chunks,
+                next_tier,
+                target_span_bytes,
+            } => {
+                if active_tasks > 0 {
+                    return 0;
+                }
+                // Verify the prefetched Chunk covering `[read_end .. active_prefetch_end)` wasn't
+                // evicted after the previous prefetch handed off to `in_flight`. Fast path checks
+                // lock-free RAM cache first.
+                let next_cid = extents[start_idx..]
+                    .iter()
+                    .take_while(|e| e.logical_offset < active_prefetch_end)
+                    .find_map(|e| e.chunk_id);
+                let Some(cid) = next_cid else {
+                    return 0;
+                };
+                if self.local_cache.has_chunk_in_ram(&cid)
+                    || self.in_flight.lock().contains_key(&cid)
+                    || self.local_cache.is_chunk_cached_db(&cid).unwrap_or(false)
+                {
+                    return 0;
+                }
+                // Prefetched data was evicted before the reader reached it: reset cursor and
+                // fall through to re-prefetch.
+                self.read_ahead.clear_stale_cursor(inode, prefetch_gen);
+                (
+                    prefetch_gen,
+                    next_window_chunks,
+                    next_tier,
+                    target_span_bytes,
+                    0,
+                )
+            }
+            PrefetchPlan::Trigger {
+                prefetch_gen,
+                window_chunks,
+                next_tier,
+                target_span_bytes,
+                active_tasks,
+            } => (
+                prefetch_gen,
+                window_chunks,
+                next_tier,
+                target_span_bytes,
+                active_tasks,
+            ),
+        };
+
         // Gate prefetch strictly on `BreakerState::Closed` and cache `< 80%` / above floor margin.
         if !matches!(self.circuit_breaker.state(), BreakerState::Closed)
             || !self.space_manager.should_allow_prefetch()
@@ -928,11 +1407,13 @@ impl Hydrator {
             return 0;
         }
 
-        let read_end = read_offset.saturating_add(read_len);
-        let start_idx = extents.partition_point(|e| e.end() <= read_end);
-        let scan_limit = window.saturating_mul(8).max(32);
-        let mut raw_candidates: Vec<ChunkId> = Vec::with_capacity(window);
-        let mut seen = HashSet::with_capacity(window);
+        let max_window_chunks =
+            (target_span_bytes / (64 * 1024)).clamp(window_chunks as u64, 512) as usize;
+        let scan_limit = max_window_chunks.saturating_mul(2).clamp(64, 1024);
+
+        let mut raw_candidates: Vec<(ChunkId, u64, u64)> =
+            Vec::with_capacity(max_window_chunks.min(64));
+        let mut seen = HashSet::with_capacity(max_window_chunks.min(64));
         for ext in &extents[start_idx..] {
             let Some(cid) = ext.chunk_id else {
                 continue;
@@ -943,7 +1424,7 @@ impl Hydrator {
             if self.local_cache.has_chunk_in_ram(&cid) {
                 continue;
             }
-            raw_candidates.push(cid);
+            raw_candidates.push((cid, ext.logical_offset, ext.end()));
             if raw_candidates.len() >= scan_limit {
                 break;
             }
@@ -952,27 +1433,122 @@ impl Hydrator {
             return 0;
         }
 
-        let not_in_flight: Vec<ChunkId> = {
-            let map = self.in_flight.lock();
-            raw_candidates
-                .into_iter()
-                .filter(|cid| !map.contains_key(cid))
-                .collect()
-        };
-        if not_in_flight.is_empty() {
-            return 0;
-        }
-
-        let mut upcoming = self
+        let raw_ids: Vec<ChunkId> = raw_candidates.iter().map(|(cid, _, _)| *cid).collect();
+        let uncached_db: HashSet<ChunkId> = self
             .local_cache
-            .filter_uncached_chunks_db(&not_in_flight)
-            .unwrap_or(not_in_flight);
-        upcoming.truncate(window);
-        if upcoming.is_empty() {
+            .filter_uncached_chunks_db(&raw_ids)
+            .unwrap_or(raw_ids)
+            .into_iter()
+            .collect();
+        if uncached_db.is_empty() {
             return 0;
         }
 
-        self.spawn_coalesced_prefetch_filtered(upcoming)
+        // Build the prefetch window from uncached Chunks (counting `in_flight` Chunks *inside*
+        // the window budget rather than filtering them out beforehand so sequential prefetch
+        // never skips past in-flight Chunks and fractures into tiny Range-GETs).
+        let mut window_items: Vec<(ChunkId, u64, u64)> = Vec::new();
+        let mut window_bytes: u64 = 0;
+        for (cid, ext_start, ext_end) in raw_candidates {
+            if !uncached_db.contains(&cid) {
+                continue;
+            }
+            let ext_len = ext_end.saturating_sub(ext_start);
+            window_items.push((cid, ext_start, ext_end));
+            window_bytes = window_bytes.saturating_add(ext_len);
+            if window_items.len() >= max_window_chunks
+                || (window_bytes >= target_span_bytes && window_items.len() >= window_chunks)
+            {
+                break;
+            }
+        }
+        if window_items.is_empty() {
+            return 0;
+        }
+
+        let window_start_off = window_items.first().map(|(_, s, _)| *s).unwrap_or(read_end);
+        let window_end_off = window_items.last().map(|(_, _, e)| *e).unwrap_or(read_end);
+
+        // Now filter out Chunks already `in_flight` from the bounded window.
+        let mut upcoming: Vec<ChunkId> = Vec::with_capacity(window_items.len());
+        let mut upcoming_bytes: u64 = 0;
+        let mut upcoming_start_off: Option<u64> = None;
+        let mut upcoming_end_off: u64 = read_end;
+        {
+            let map = self.in_flight.lock();
+            for (cid, ext_start, ext_end) in &window_items {
+                if !map.contains_key(cid) {
+                    upcoming.push(*cid);
+                    upcoming_bytes =
+                        upcoming_bytes.saturating_add(ext_end.saturating_sub(*ext_start));
+                    if upcoming_start_off.is_none() {
+                        upcoming_start_off = Some(*ext_start);
+                    }
+                    upcoming_end_off = upcoming_end_off.max(*ext_end);
+                }
+            }
+        }
+
+        if upcoming.is_empty() {
+            // Entire window is already `in_flight`: anchor cursor to the in-flight window without
+            // advancing `span_tier` or spawning any fractured Range-GET.
+            let trigger = window_start_off
+                .saturating_add(window_end_off.saturating_sub(window_start_off) / 2);
+            let _ = self.read_ahead.commit_prefetch_cursor(
+                inode,
+                prefetch_gen,
+                window_chunks,
+                next_tier.saturating_sub(1),
+                window_end_off,
+                trigger,
+                false,
+            );
+            return 0;
+        }
+
+        // If `in_flight` already covers more than half of the target window (and we haven't
+        // reached EOF), let the in-flight fetch advance rather than fragmenting into a tiny
+        // trailing Range-GET.
+        let hits_eof = extents.last().is_some_and(|e| e.end() <= window_end_off);
+        if !hits_eof
+            && upcoming.len() < window_items.len()
+            && upcoming_bytes < target_span_bytes / 2
+        {
+            return 0;
+        }
+        let _ = active_tasks;
+
+        let Some(handle) = self.resolve_runtime_handle() else {
+            return 0;
+        };
+
+        let span_start = upcoming_start_off.unwrap_or(window_start_off);
+        let trigger = span_start.saturating_add(upcoming_end_off.saturating_sub(span_start) / 2);
+        if !self.read_ahead.commit_prefetch_cursor(
+            inode,
+            prefetch_gen,
+            window_chunks,
+            next_tier,
+            upcoming_end_off,
+            trigger,
+            true,
+        ) {
+            return 0;
+        }
+
+        let cursor_guard = PrefetchCursorGuard {
+            read_ahead: self.read_ahead.clone(),
+            inode,
+            prefetch_gen,
+            claimed_any: false,
+        };
+        let expand_whole_pack = next_tier >= 3;
+        self.spawn_coalesced_prefetch_with_guard(
+            upcoming,
+            handle,
+            Some(cursor_guard),
+            expand_whole_pack,
+        )
     }
 
     /// Explicitly schedule coalesced same-`Pack` background prefetch for `chunk_ids`, checking
@@ -1013,20 +1589,30 @@ impl Hydrator {
             return 0;
         }
 
-        self.spawn_coalesced_prefetch_filtered(candidates)
-    }
-
-    fn spawn_coalesced_prefetch_filtered(self: &Arc<Self>, candidates: Vec<ChunkId>) -> usize {
         let Some(handle) = self.resolve_runtime_handle() else {
             return 0;
         };
+        self.spawn_coalesced_prefetch_with_guard(candidates, handle, None, false)
+    }
 
+    fn spawn_coalesced_prefetch_with_guard(
+        self: &Arc<Self>,
+        candidates: Vec<ChunkId>,
+        handle: tokio::runtime::Handle,
+        cursor_guard: Option<PrefetchCursorGuard>,
+        expand_whole_pack: bool,
+    ) -> usize {
         let count = candidates.len();
         let this = self.clone();
         let spawn_handle = handle.clone();
         handle.spawn(async move {
-            this.run_coalesced_prefetch_async(candidates, spawn_handle)
-                .await;
+            this.run_coalesced_prefetch_async(
+                candidates,
+                spawn_handle,
+                cursor_guard,
+                expand_whole_pack,
+            )
+            .await;
         });
         count
     }
@@ -1035,6 +1621,8 @@ impl Hydrator {
         self: Arc<Self>,
         candidates: Vec<ChunkId>,
         handle: tokio::runtime::Handle,
+        mut cursor_guard: Option<PrefetchCursorGuard>,
+        expand_whole_pack: bool,
     ) {
         if !matches!(self.circuit_breaker.state(), BreakerState::Closed)
             || !self.space_manager.should_allow_prefetch()
@@ -1042,24 +1630,60 @@ impl Hydrator {
             return;
         }
 
+        let profile = self.remote.profile();
+        let max_pack_span = max_coalesced_range_bytes(profile);
         let meta = self.meta.clone();
+        let local_cache = self.local_cache.clone();
         let cands_for_db = candidates.clone();
-        let Ok(Ok(loc_map)) =
-            tokio::task::spawn_blocking(move || meta.get_chunk_locations_batch(&cands_for_db))
-                .await
+        let Ok(Ok((initial_pin_sync_gen, locs))) = tokio::task::spawn_blocking(move || {
+            let pin_sync_gen = local_cache.pin_sync_gen()?;
+            let loc_map = meta.get_chunk_locations_batch(&cands_for_db)?;
+            let mut locs: Vec<ChunkLocation> = cands_for_db
+                .iter()
+                .filter_map(|cid| loc_map.get(cid).copied())
+                .collect();
+
+            // At Tier 3 (whole-Pack sequential escalation), expand each touched Pack to its
+            // remaining live Chunks (up to `max_pack_span`) so a Pack crossed mid-window is
+            // hydrated in a single contiguous Range-GET rather than split into fragmented halves.
+            if expand_whole_pack && !locs.is_empty() {
+                let mut seen_packs: HashSet<(PackId, u64)> = HashSet::new();
+                let mut seen_cids: HashSet<ChunkId> = locs.iter().map(|l| l.chunk_id).collect();
+                let initial_packs: Vec<(PackId, u64)> = locs
+                    .iter()
+                    .filter_map(|l| {
+                        let key = (l.pack_id, l.created_epoch);
+                        seen_packs.insert(key).then_some(key)
+                    })
+                    .collect();
+                for (pack_id, created_epoch) in initial_packs {
+                    let pack_chunks = meta.list_pack_chunks_from_offset(
+                        pack_id,
+                        created_epoch,
+                        0,
+                        max_pack_span.saturating_add(64 * 1024),
+                        PACK_READ_AROUND_MAX_CHUNKS,
+                    )?;
+                    for ploc in pack_chunks {
+                        if seen_cids.insert(ploc.chunk_id) {
+                            locs.push(ploc);
+                        }
+                    }
+                }
+            }
+
+            Ok::<_, VfsError>((pin_sync_gen, locs))
+        })
+        .await
         else {
             return;
         };
-        if loc_map.is_empty() {
+        if locs.is_empty() {
             return;
         }
 
-        let locs: Vec<ChunkLocation> = candidates
-            .iter()
-            .filter_map(|cid| loc_map.get(cid).copied())
-            .collect();
-        let max_gap = self.remote.profile().max_coalesce_gap_bytes;
-        let runs = plan_coalesced_runs(&locs, max_gap);
+        let runs =
+            plan_coalesced_runs_with_max_span(&locs, profile.max_coalesce_gap_bytes, max_pack_span);
 
         for run in runs {
             // Acquire the dedicated prefetch sub-semaphore permit BEFORE claiming `in_flight` so
@@ -1120,6 +1744,10 @@ impl Hydrator {
                 continue;
             }
 
+            if let Some(ref mut guard) = cursor_guard {
+                guard.mark_claimed();
+            }
+
             let run_start = claimed_locs
                 .iter()
                 .map(|l| l.pack_offset)
@@ -1144,12 +1772,13 @@ impl Hydrator {
             let evictor = self.evictor.clone();
             let circuit_breaker = self.circuit_breaker.clone();
             let sem = self.hydrate_sem.clone();
+            let bg_decode_sem = self.bg_decode_sem.clone();
             let auth_error = self.auth_error.clone();
+            let pack_read_around = self.pack_read_around.clone();
             let pack_id = run.pack_id;
             let created_epoch = run.created_epoch;
 
             handle.spawn(with_remote_lane(RemoteLane::Background, async move {
-                let _prefetch_permit = prefetch_permit;
                 execute_coalesced_run(
                     pack_id,
                     created_epoch,
@@ -1158,6 +1787,10 @@ impl Hydrator {
                     claimed_locs,
                     senders,
                     cleanup,
+                    initial_pin_sync_gen,
+                    Some(prefetch_permit),
+                    Some(bg_decode_sem),
+                    pack_read_around,
                     meta,
                     local_cache,
                     remote,
@@ -1253,6 +1886,11 @@ const PIN_SYNC_GEN_MAX_RETRIES: usize = 16;
 /// Write a hydrated `Chunk` to `Local Cache` while closing the `meta.db` -> `local.db`
 /// `is_pinned` TOCTOU using `local_state.pin_sync_gen` without any lock inversion.
 ///
+/// When `initial_pin_state` (`(is_pinned, pin_sync_gen)` captured strictly before the initial
+/// `meta.db` location query, `OPT-45`) is supplied, attempt 0 skips the redundant `meta.db`
+/// re-query and commits directly if `pin_sync_gen` is unchanged; any concurrent `Pin`/`Unpin`
+/// triggers a fresh `pin_sync_gen` + `meta.db` lookup reusing the already-staged temp file.
+///
 /// Stages the temp file ONCE before the `pin_sync_gen` retry loop so concurrent `Pin`/`Unpin`
 /// races reuse the staged file without rewriting disk bytes; dropping the batch cleans up any
 /// unconsumed temp file on error, panic, or retry exhaustion.
@@ -1264,23 +1902,31 @@ fn write_hydrated_chunk_pin_safe(
     evictor: &Evictor,
     chunk_id: ChunkId,
     plaintext: &[u8],
+    initial_pin_state: Option<(bool, u64)>,
     now_ns: i64,
     budget_mode: HydrateBudgetMode,
 ) -> Result<(), VfsError> {
     admit_hydrated_bytes(space_manager, evictor, plaintext.len() as u64, budget_mode)?;
     let mut staged = local_cache.stage_clean_chunks_batch(&[(chunk_id, Arc::from(plaintext))])?;
-    // Capture `pin_sync_gen` before querying `meta.db`, then verify it is unchanged under
-    // `local_db.lock()` on commit. Retry up to `PIN_SYNC_GEN_MAX_RETRIES` times reusing the
+    // Attempt 0 uses `(is_pinned, pin_sync_gen)` from the initial location query (OPT-45).
+    // Subsequent attempts re-capture `pin_sync_gen` before querying `meta.db` and reuse the
     // already-staged temp file without rewriting disk bytes.
-    for _attempt in 0..PIN_SYNC_GEN_MAX_RETRIES {
-        let gen_before = local_cache.pin_sync_gen()?;
-        let Some(fresh_loc) = meta.get_chunk_location(&chunk_id)? else {
-            return Err(VfsError::NotFound);
+    for attempt in 0..PIN_SYNC_GEN_MAX_RETRIES {
+        let (gen_before, is_pinned) = if attempt == 0
+            && let Some((initial_pinned, initial_gen)) = initial_pin_state
+        {
+            (initial_gen, initial_pinned)
+        } else {
+            let gen_before = local_cache.pin_sync_gen()?;
+            let Some(fresh_loc) = meta.get_chunk_location(&chunk_id)? else {
+                return Err(VfsError::NotFound);
+            };
+            (gen_before, fresh_loc.is_pinned)
         };
         if local_cache
             .commit_staged_clean_chunks_if_pin_gen_matches(
                 &mut staged,
-                |_| Some(fresh_loc.is_pinned),
+                |_| Some(is_pinned),
                 Some(gen_before),
                 now_ns,
             )?
@@ -1295,15 +1941,18 @@ fn write_hydrated_chunk_pin_safe(
 /// Write a batch of hydrated `Chunks` to `Local Cache` in one batched transaction while closing
 /// the `meta.db` -> `local.db` `is_pinned` TOCTOU via `local_state.pin_sync_gen`.
 ///
-/// Stages all temp files ONCE before the `pin_sync_gen` retry loop so retries never rewrite up
-/// to 16 MiB of clean `Chunk`s on disk; RAII drop cleans up all unconsumed temp files.
+/// When `initial_pin_sync_gen` (captured strictly before the initial `meta.db` query, `OPT-45`)
+/// is supplied, attempt 0 uses each Chunk's initial `is_pinned` flag with zero `meta.db`
+/// re-queries; any concurrent `Pin`/`Unpin` bumps `pin_sync_gen` and falls back to re-querying
+/// `meta.db` while reusing the already-staged temp files.
 #[allow(clippy::too_many_arguments)]
 fn write_hydrated_chunks_batch_pin_safe(
     meta: &MetaStore,
     local_cache: &LocalCache,
     space_manager: &SpaceManager,
     evictor: &Evictor,
-    chunks: Vec<(ChunkId, Vec<u8>)>,
+    chunks: Vec<(ChunkId, bool, Vec<u8>)>,
+    initial_pin_sync_gen: Option<u64>,
     now_ns: i64,
     budget_mode: HydrateBudgetMode,
 ) -> Vec<(ChunkId, Result<(), VfsError>)> {
@@ -1311,7 +1960,7 @@ fn write_hydrated_chunks_batch_pin_safe(
         return Vec::new();
     }
     if chunks.len() == 1 {
-        let (cid, plain) = chunks.into_iter().next().expect("1 item");
+        let (cid, is_pinned, plain) = chunks.into_iter().next().expect("1 item");
         let res = write_hydrated_chunk_pin_safe(
             meta,
             local_cache,
@@ -1319,18 +1968,19 @@ fn write_hydrated_chunks_batch_pin_safe(
             evictor,
             cid,
             &plain,
+            initial_pin_sync_gen.map(|g| (is_pinned, g)),
             now_ns,
             budget_mode,
         );
         return vec![(cid, res)];
     }
 
-    let total_bytes: u64 = chunks.iter().map(|(_, b)| b.len() as u64).sum();
+    let total_bytes: u64 = chunks.iter().map(|(_, _, b)| b.len() as u64).sum();
     if let Err(err) = admit_hydrated_bytes(space_manager, evictor, total_bytes, budget_mode) {
         // Fall back to per-chunk admission if the combined batch exceeds remaining headroom.
         return chunks
             .into_iter()
-            .map(|(cid, plain)| {
+            .map(|(cid, is_pinned, plain)| {
                 let res = if matches!(err, VfsError::NoSpace) {
                     write_hydrated_chunk_pin_safe(
                         meta,
@@ -1339,6 +1989,7 @@ fn write_hydrated_chunks_batch_pin_safe(
                         evictor,
                         cid,
                         &plain,
+                        initial_pin_sync_gen.map(|g| (is_pinned, g)),
                         now_ns,
                         budget_mode,
                     )
@@ -1350,10 +2001,12 @@ fn write_hydrated_chunks_batch_pin_safe(
             .collect();
     }
 
-    let arc_chunks: Vec<(ChunkId, Arc<[u8]>)> = chunks
-        .into_iter()
-        .map(|(cid, plain)| (cid, Arc::<[u8]>::from(plain)))
-        .collect();
+    let mut initial_pinned_map: HashMap<ChunkId, bool> = HashMap::with_capacity(chunks.len());
+    let mut arc_chunks: Vec<(ChunkId, Arc<[u8]>)> = Vec::with_capacity(chunks.len());
+    for (cid, is_pinned, plain) in chunks {
+        initial_pinned_map.insert(cid, is_pinned);
+        arc_chunks.push((cid, Arc::<[u8]>::from(plain)));
+    }
     let all_ids: Vec<ChunkId> = arc_chunks.iter().map(|(cid, _)| *cid).collect();
 
     let mut staged = match local_cache.stage_clean_chunks_batch(&arc_chunks) {
@@ -1366,7 +2019,29 @@ fn write_hydrated_chunks_batch_pin_safe(
         }
     };
 
-    for _attempt in 0..PIN_SYNC_GEN_MAX_RETRIES {
+    for attempt in 0..PIN_SYNC_GEN_MAX_RETRIES {
+        if attempt == 0
+            && let Some(initial_gen) = initial_pin_sync_gen
+        {
+            match local_cache.commit_staged_clean_chunks_if_pin_gen_matches(
+                &mut staged,
+                |cid| initial_pinned_map.get(cid).copied(),
+                Some(initial_gen),
+                now_ns,
+            ) {
+                Ok(Some(_)) => {
+                    return all_ids.into_iter().map(|cid| (cid, Ok(()))).collect();
+                }
+                Ok(None) => continue,
+                Err(e) => {
+                    return all_ids
+                        .into_iter()
+                        .map(|cid| (cid, Err(e.clone())))
+                        .collect();
+                }
+            }
+        }
+
         let gen_before = match local_cache.pin_sync_gen() {
             Ok(g) => g,
             Err(e) => {
@@ -1420,10 +2095,160 @@ fn write_hydrated_chunks_batch_pin_safe(
         .collect()
 }
 
+/// Partition `locs` into bounded streaming-decode batches (`2 MiB` first batch so leading
+/// foreground waiters wake quickly, `4 MiB` subsequent batches to keep `codec_pool` saturated
+/// while bounding peak plaintext memory).
+fn partition_decode_batches(locs: &[ChunkLocation]) -> Vec<Range<usize>> {
+    let mut batches = Vec::new();
+    let mut start = 0usize;
+    while start < locs.len() {
+        let limit = if batches.is_empty() {
+            STREAM_DECODE_FIRST_BATCH_BYTES
+        } else {
+            STREAM_DECODE_BATCH_BYTES
+        };
+        let mut end = start;
+        let mut batch_raw_bytes = 0u64;
+        while end < locs.len() {
+            let chunk_raw = u64::from(locs[end].raw_len);
+            if end > start && batch_raw_bytes.saturating_add(chunk_raw) > limit {
+                break;
+            }
+            batch_raw_bytes = batch_raw_bytes.saturating_add(chunk_raw);
+            end += 1;
+        }
+        batches.push(start..end);
+        start = end;
+    }
+    batches
+}
+
+/// Stream-decode a coalesced Range-GET buffer in bounded `2–4 MiB` batches on `codec_pool`,
+/// committing each batch pin-safely, removing its `ChunkId`s from `in_flight`, and waking its
+/// `watch::Sender`s immediately before decoding the next batch.
+#[allow(clippy::too_many_arguments)]
+async fn stream_decode_and_wake_batches(
+    pack_id: PackId,
+    run_start: u64,
+    buf: Vec<u8>,
+    locs: Vec<ChunkLocation>,
+    senders: Vec<(ChunkId, OutcomeSender)>,
+    mut cleanup: InFlightCleanup,
+    initial_pin_sync_gen: u64,
+    meta: Arc<MetaStore>,
+    local_cache: Arc<LocalCache>,
+    keys: Arc<VolumeKeys>,
+    space_manager: Arc<SpaceManager>,
+    evictor: Arc<Evictor>,
+    permit: BreakerPermit,
+    now_ns: i64,
+    budget_mode: HydrateBudgetMode,
+) {
+    let batches = partition_decode_batches(&locs);
+    let buf = Arc::new(buf);
+    let locs = Arc::new(locs);
+    let mut sender_map: HashMap<ChunkId, OutcomeSender> = senders.into_iter().collect();
+    let mut permit = Some(permit);
+    let mut any_ok = false;
+    let mut any_integrity_err = false;
+
+    for batch_range in batches {
+        let batch_ids: Vec<ChunkId> = locs[batch_range.clone()]
+            .iter()
+            .map(|l| l.chunk_id)
+            .collect();
+        let buf_c = buf.clone();
+        let locs_c = locs.clone();
+        let keys_c = keys.clone();
+        let meta_c = meta.clone();
+        let local_cache_c = local_cache.clone();
+        let space_manager_c = space_manager.clone();
+        let evictor_c = evictor.clone();
+
+        let decode_res = tokio::task::spawn_blocking(move || {
+            decode_and_write_coalesced_run(
+                pack_id,
+                run_start,
+                &buf_c,
+                &locs_c[batch_range],
+                initial_pin_sync_gen,
+                &keys_c,
+                &meta_c,
+                &local_cache_c,
+                &space_manager_c,
+                &evictor_c,
+                now_ns,
+                budget_mode,
+            )
+        })
+        .await;
+
+        match decode_res {
+            Ok((outcomes, batch_ok, batch_integrity_err)) => {
+                if batch_ok {
+                    any_ok = true;
+                    if let Some(p) = permit.take() {
+                        p.record_success();
+                    }
+                }
+                if batch_integrity_err {
+                    any_integrity_err = true;
+                }
+                let mut outcome_map: HashMap<ChunkId, SharedOutcome> =
+                    outcomes.into_iter().collect();
+                cleanup.remove_subset(&batch_ids);
+                for cid in batch_ids {
+                    if let Some(tx) = sender_map.remove(&cid) {
+                        let res = outcome_map
+                            .remove(&cid)
+                            .unwrap_or_else(|| SharedOutcome::vfs_io("missing coalesced outcome"));
+                        let _ = tx.send(Some(res));
+                    }
+                }
+            }
+            Err(e) => {
+                let msg = format!("coalesced decode join failed: {e}");
+                cleanup.remove_subset(&batch_ids);
+                for cid in batch_ids {
+                    if let Some(tx) = sender_map.remove(&cid) {
+                        let _ = tx.send(Some(SharedOutcome::vfs_io(msg.clone())));
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(p) = permit.take() {
+        if any_ok {
+            p.record_success();
+        } else if any_integrity_err {
+            p.record_integrity_error();
+        } else {
+            p.record_success();
+        }
+    }
+
+    // Defensive final sweep for any unexpected sender not covered by `locs`.
+    cleanup.remove_now();
+    for (_, tx) in sender_map {
+        let _ = tx.send(Some(SharedOutcome::vfs_io("missing coalesced outcome")));
+    }
+}
+
+struct SingleHydrateLookup {
+    initial_pin_sync_gen: u64,
+    loc: ChunkLocation,
+    planned_span: Option<(u8, u64)>,
+    neighbors: Vec<ChunkLocation>,
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_single_hydrate(
     chunk_id: ChunkId,
+    primary_tx: OutcomeSender,
+    mut cleanup: InFlightCleanup,
     in_flight: Arc<Mutex<InFlightMap>>,
+    pack_read_around: Arc<PackReadAroundTracker>,
     meta: Arc<MetaStore>,
     local_cache: Arc<LocalCache>,
     remote: Arc<dyn RemoteStore>,
@@ -1436,16 +2261,22 @@ async fn execute_single_hydrate(
     permit: BreakerPermit,
     auth_error: Arc<RwLock<Option<String>>>,
     budget_mode: HydrateBudgetMode,
-) -> SharedOutcome {
-    let _sem_permit = match sem.acquire_owned().await {
+) {
+    let sem_permit = match sem.acquire_owned().await {
         Ok(p) => p,
-        Err(_) => return SharedOutcome::vfs_io("hydrate semaphore closed"),
+        Err(_) => {
+            cleanup.remove_now();
+            let _ = primary_tx.send(Some(SharedOutcome::vfs_io("hydrate semaphore closed")));
+            return;
+        }
     };
 
     // Re-check circuit breaker after semaphore wait for non-probe permits so queued requests
     // fail fast if the breaker tripped while waiting.
     if !permit.is_probe() && circuit_breaker.is_open_now() {
-        return SharedOutcome::Offline;
+        cleanup.remove_now();
+        let _ = primary_tx.send(Some(SharedOutcome::Offline));
+        return;
     }
 
     let allow_read_around = budget_mode == HydrateBudgetMode::Standard
@@ -1453,50 +2284,93 @@ async fn execute_single_hydrate(
         && matches!(circuit_breaker.state(), BreakerState::Closed)
         && space_manager.should_allow_prefetch();
 
+    let profile = remote.profile();
+    let max_gap = profile.max_coalesce_gap_bytes;
+    let pack_target_bytes = profile.pack_target_bytes;
+    let max_pack_span = max_coalesced_range_bytes(profile);
+
     let meta_clone = meta.clone();
-    let lookup_res = tokio::task::spawn_blocking(
-        move || -> Result<Option<(ChunkLocation, Vec<ChunkLocation>)>, VfsError> {
+    let local_cache_for_lookup = local_cache.clone();
+    let pack_ra_for_lookup = pack_read_around.clone();
+    let lookup_res =
+        tokio::task::spawn_blocking(move || -> Result<Option<SingleHydrateLookup>, VfsError> {
+            // Capture `pin_sync_gen` strictly BEFORE querying `meta.db` (OPT-45).
+            let initial_pin_sync_gen = local_cache_for_lookup.pin_sync_gen()?;
             let Some(loc) = meta_clone.get_chunk_location(&chunk_id)? else {
                 return Ok(None);
             };
-            let neighbors = if allow_read_around && loc.raw_len <= PACK_READ_AROUND_MAX_CHUNK_BYTES
-            {
-                let start_after = loc.pack_offset.saturating_add(u64::from(loc.pack_enc_len));
-                let max_end = loc
-                    .pack_offset
-                    .saturating_add(PACK_READ_AROUND_MAX_SPAN_BYTES);
-                meta_clone.list_pack_chunks_from_offset(
+            let chunk_end = loc.pack_offset.saturating_add(u64::from(loc.pack_enc_len));
+            let planned_span = if allow_read_around {
+                pack_ra_for_lookup.plan_span(
                     loc.pack_id,
                     loc.created_epoch,
-                    start_after,
-                    max_end,
-                    PACK_READ_AROUND_MAX_CHUNKS,
-                )?
+                    loc.pack_offset,
+                    chunk_end,
+                    max_gap,
+                    pack_target_bytes,
+                )
+            } else {
+                None
+            };
+
+            let neighbors = if let Some((tier, span_bytes)) = planned_span {
+                let query_span = if tier >= 3 { max_pack_span } else { span_bytes };
+                let max_end = loc.pack_offset.saturating_add(query_span);
+                if chunk_end < max_end {
+                    meta_clone.list_pack_chunks_from_offset(
+                        loc.pack_id,
+                        loc.created_epoch,
+                        chunk_end,
+                        max_end,
+                        PACK_READ_AROUND_MAX_CHUNKS,
+                    )?
+                } else {
+                    Vec::new()
+                }
             } else {
                 Vec::new()
             };
-            Ok(Some((loc, neighbors)))
-        },
-    )
-    .await
-    .map_err(|e| VfsError::Io(format!("spawn_blocking get_chunk_location failed: {e}")))
-    .and_then(|r| r);
+            Ok(Some(SingleHydrateLookup {
+                initial_pin_sync_gen,
+                loc,
+                planned_span,
+                neighbors,
+            }))
+        })
+        .await
+        .map_err(|e| VfsError::Io(format!("spawn_blocking get_chunk_location failed: {e}")))
+        .and_then(|r| r);
 
-    let (loc, candidate_neighbors) = match lookup_res {
-        Ok(Some(pair)) => pair,
-        Ok(None) => return SharedOutcome::NoRemoteLocation(chunk_id),
-        Err(e) => return SharedOutcome::from_vfs_error(e),
+    let SingleHydrateLookup {
+        initial_pin_sync_gen,
+        loc,
+        planned_span,
+        neighbors: candidate_neighbors,
+    } = match lookup_res {
+        Ok(Some(found)) => found,
+        Ok(None) => {
+            cleanup.remove_now();
+            let _ = primary_tx.send(Some(SharedOutcome::NoRemoteLocation(chunk_id)));
+            return;
+        }
+        Err(e) => {
+            cleanup.remove_now();
+            let _ = primary_tx.send(Some(SharedOutcome::from_vfs_error(e)));
+            return;
+        }
     };
 
     // Claim uncached, non-in-flight neighboring Chunks from the SAME Pack into this single
-    // Range-GET (Pack-locality speculative read-around for small-file workloads).
-    let max_gap = remote.profile().max_coalesce_gap_bytes;
-    let mut range_end = loc.pack_offset.saturating_add(u64::from(loc.pack_enc_len));
+    // Range-GET using the adaptive byte-span escalation (`256 KiB -> 1 MiB -> 4 MiB -> remaining
+    // live Pack span` up to `profile.pack_target_bytes`).
+    let primary_end = loc.pack_offset.saturating_add(u64::from(loc.pack_enc_len));
+    let mut range_end = primary_end;
     let mut extra_locs: Vec<ChunkLocation> = Vec::new();
     let mut extra_senders: Vec<(ChunkId, OutcomeSender)> = Vec::new();
-    let mut extra_cleanup: Option<InFlightCleanup> = None;
 
-    if !candidate_neighbors.is_empty() {
+    if let Some((tier, span_bytes)) = planned_span
+        && !candidate_neighbors.is_empty()
+    {
         let uncached_neighbors = filter_uncached_non_ram_db(
             &local_cache,
             candidate_neighbors
@@ -1516,7 +2390,15 @@ async fn execute_single_hydrate(
                 .pack_offset
                 .saturating_add(u64::from(nloc.pack_enc_len));
             let new_span = n_end.saturating_sub(loc.pack_offset);
-            if gap > max_gap || new_span > PACK_READ_AROUND_MAX_SPAN_BYTES {
+            // At tier 0 (first miss, `256 KiB`), strictly cap `new_span <= 256 KiB` so an isolated
+            // small-Chunk miss never pulls a large neighbor. At sequential tiers 1..=3, include
+            // neighbors starting within `span_bytes` up to `max_pack_span`.
+            let exceeds_span = if tier == 0 {
+                new_span > span_bytes
+            } else {
+                new_span > max_pack_span
+            };
+            if gap > max_gap || exceeds_span {
                 break;
             }
             cur_end = cur_end.max(n_end);
@@ -1545,11 +2427,15 @@ async fn execute_single_hydrate(
                     extra_locs.push(nloc);
                     extra_senders.push((nloc.chunk_id, tx));
                 }
-                if !claimed_ids.is_empty() {
-                    extra_cleanup = Some(InFlightCleanup::new(in_flight.clone(), claimed_ids));
-                }
+            }
+            if !claimed_ids.is_empty() {
+                cleanup.extend(claimed_ids);
             }
         }
+    }
+
+    if range_end > primary_end {
+        pack_read_around.record_fetched_end(loc.pack_id, loc.created_epoch, primary_end, range_end);
     }
 
     let path = pack_remote_path(loc.created_epoch, loc.pack_id);
@@ -1568,13 +2454,12 @@ async fn execute_single_hydrate(
             bytes
         }
         Err(HydrateRangeError::Offline) => {
-            if let Some(mut c) = extra_cleanup {
-                c.remove_now();
-            }
+            cleanup.remove_now();
+            let _ = primary_tx.send(Some(SharedOutcome::Offline));
             for (_, tx) in extra_senders {
                 let _ = tx.send(Some(SharedOutcome::Offline));
             }
-            return SharedOutcome::Offline;
+            return;
         }
         Err(HydrateRangeError::Remote(err)) => {
             if matches!(err, RemoteError::InvalidGrant(_)) {
@@ -1582,15 +2467,18 @@ async fn execute_single_hydrate(
             }
             permit.record_remote_error(&err);
             let outcome = SharedOutcome::from_remote_error(&err);
-            if let Some(mut c) = extra_cleanup {
-                c.remove_now();
-            }
+            cleanup.remove_now();
+            let _ = primary_tx.send(Some(outcome.clone()));
             for (_, tx) in extra_senders {
                 let _ = tx.send(Some(outcome.clone()));
             }
-            return outcome;
+            return;
         }
     };
+
+    // Release the network concurrency permit before CPU decode + cache write so fetch `N+1`
+    // can pipeline while this run decodes.
+    drop(sem_permit);
 
     let now_ns = clock.now_ns();
     if extra_locs.is_empty() {
@@ -1608,6 +2496,7 @@ async fn execute_single_hydrate(
                 &evictor,
                 chunk_id,
                 &plaintext,
+                Some((loc.is_pinned, initial_pin_sync_gen)),
                 now_ns,
                 budget_mode,
             ) {
@@ -1617,7 +2506,7 @@ async fn execute_single_hydrate(
         })
         .await;
 
-        return match res {
+        let outcome = match res {
             Ok(Ok(())) => {
                 permit.record_success();
                 SharedOutcome::Ok
@@ -1637,64 +2526,38 @@ async fn execute_single_hydrate(
             }
             Err(e) => SharedOutcome::vfs_io(format!("hydrate decode/write join failed: {e}")),
         };
+        cleanup.remove_now();
+        let _ = primary_tx.send(Some(outcome));
+        return;
     }
 
-    // Coalesced primary + Pack-locality read-around neighbors path.
+    // Coalesced primary + adaptive Pack-locality read-around neighbors path: stream-decode in
+    // bounded `2–4 MiB` batches on `codec_pool` so Batch 0 wakes `primary_tx` immediately.
     let mut all_locs = Vec::with_capacity(1 + extra_locs.len());
     all_locs.push(loc);
     all_locs.extend(extra_locs);
+    let mut all_senders = Vec::with_capacity(1 + extra_senders.len());
+    all_senders.push((chunk_id, primary_tx));
+    all_senders.extend(extra_senders);
 
-    let decode_write_res = tokio::task::spawn_blocking(move || {
-        decode_and_write_coalesced_run(
-            loc.pack_id,
-            range_start,
-            &buf,
-            &all_locs,
-            &keys,
-            &meta,
-            &local_cache,
-            &space_manager,
-            &evictor,
-            now_ns,
-            budget_mode,
-        )
-    })
+    stream_decode_and_wake_batches(
+        loc.pack_id,
+        range_start,
+        buf,
+        all_locs,
+        all_senders,
+        cleanup,
+        initial_pin_sync_gen,
+        meta,
+        local_cache,
+        keys,
+        space_manager,
+        evictor,
+        permit,
+        now_ns,
+        budget_mode,
+    )
     .await;
-
-    match decode_write_res {
-        Ok((outcomes, any_ok, any_integrity_err)) => {
-            if any_ok {
-                permit.record_success();
-            } else if any_integrity_err {
-                permit.record_integrity_error();
-            } else {
-                permit.record_success();
-            }
-            let mut outcome_map: HashMap<ChunkId, SharedOutcome> = outcomes.into_iter().collect();
-            if let Some(mut c) = extra_cleanup {
-                c.remove_now();
-            }
-            for (cid, tx) in extra_senders {
-                let res = outcome_map
-                    .remove(&cid)
-                    .unwrap_or_else(|| SharedOutcome::vfs_io("missing read-around outcome"));
-                let _ = tx.send(Some(res));
-            }
-            outcome_map
-                .remove(&chunk_id)
-                .unwrap_or_else(|| SharedOutcome::vfs_io("missing primary hydrate outcome"))
-        }
-        Err(e) => {
-            let msg = format!("read-around decode join failed: {e}");
-            if let Some(mut c) = extra_cleanup {
-                c.remove_now();
-            }
-            for (_, tx) in extra_senders {
-                let _ = tx.send(Some(SharedOutcome::vfs_io(msg.clone())));
-            }
-            SharedOutcome::vfs_io(msg)
-        }
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1703,6 +2566,7 @@ fn decode_and_write_coalesced_run(
     run_start: u64,
     buf: &[u8],
     locs: &[ChunkLocation],
+    initial_pin_sync_gen: u64,
     keys: &VolumeKeys,
     meta: &MetaStore,
     local_cache: &LocalCache,
@@ -1713,6 +2577,7 @@ fn decode_and_write_coalesced_run(
 ) -> (Vec<(ChunkId, SharedOutcome)>, bool, bool) {
     let mut outcomes: Vec<(ChunkId, SharedOutcome)> = Vec::with_capacity(locs.len());
     let mut valid_records: Vec<(ChunkId, u64, &[u8])> = Vec::with_capacity(locs.len());
+    let mut pinned_by_cid: HashMap<ChunkId, bool> = HashMap::with_capacity(locs.len());
     let mut any_integrity_err = false;
 
     for loc in locs {
@@ -1729,18 +2594,32 @@ fn decode_and_write_coalesced_run(
             ));
             continue;
         }
+        pinned_by_cid.insert(loc.chunk_id, loc.is_pinned);
         valid_records.push((loc.chunk_id, loc.pack_offset, &buf[rel_start..rel_end]));
     }
 
     // Parallel decode fast path; fall back to per-chunk isolation if any chunk fails integrity.
-    let decoded_ok: Vec<(ChunkId, Vec<u8>)> =
+    let decoded_ok: Vec<(ChunkId, bool, Vec<u8>)> =
         match decode_chunk_records_parallel(keys, pack_id, &valid_records) {
-            Ok(all) => all,
+            Ok(all) => all
+                .into_iter()
+                .map(|(cid, plain)| {
+                    (
+                        cid,
+                        pinned_by_cid.get(&cid).copied().unwrap_or(false),
+                        plain,
+                    )
+                })
+                .collect(),
             Err(_) => {
                 let mut ok_list = Vec::with_capacity(valid_records.len());
                 for (cid, offset, slice) in valid_records {
                     match decode_chunk_record(keys, pack_id, cid, offset, slice) {
-                        Ok(plain) => ok_list.push((cid, plain)),
+                        Ok(plain) => ok_list.push((
+                            cid,
+                            pinned_by_cid.get(&cid).copied().unwrap_or(false),
+                            plain,
+                        )),
                         Err(err) => {
                             any_integrity_err = true;
                             outcomes.push((cid, SharedOutcome::Integrity(err.to_string())));
@@ -1758,6 +2637,7 @@ fn decode_and_write_coalesced_run(
         space_manager,
         evictor,
         decoded_ok,
+        Some(initial_pin_sync_gen),
         now_ns,
         budget_mode,
     );
@@ -1781,6 +2661,10 @@ async fn execute_coalesced_run(
     locs: Vec<ChunkLocation>,
     senders: Vec<(ChunkId, OutcomeSender)>,
     mut cleanup: InFlightCleanup,
+    initial_pin_sync_gen: u64,
+    prefetch_permit: Option<OwnedSemaphorePermit>,
+    bg_decode_sem: Option<Arc<Semaphore>>,
+    pack_read_around: Arc<PackReadAroundTracker>,
     meta: Arc<MetaStore>,
     local_cache: Arc<LocalCache>,
     remote: Arc<dyn RemoteStore>,
@@ -1794,7 +2678,7 @@ async fn execute_coalesced_run(
     auth_error: Arc<RwLock<Option<String>>>,
     budget_mode: HydrateBudgetMode,
 ) {
-    let _sem_permit = match sem.acquire_owned().await {
+    let sem_permit = match sem.acquire_owned().await {
         Ok(p) => p,
         Err(_) => {
             cleanup.remove_now();
@@ -1848,106 +2732,52 @@ async fn execute_coalesced_run(
         }
     };
 
-    let now_ns = clock.now_ns();
-    let results = tokio::task::spawn_blocking(move || {
-        decode_and_write_coalesced_run(
-            pack_id,
-            run_start,
-            &buf,
-            &locs,
-            &keys,
-            &meta,
-            &local_cache,
-            &space_manager,
-            &evictor,
-            now_ns,
-            budget_mode,
-        )
-    })
-    .await;
+    pack_read_around.observe_coalesced_run(
+        pack_id,
+        created_epoch,
+        run_start,
+        run_end,
+        remote.profile().max_coalesce_gap_bytes,
+    );
 
-    match results {
-        Ok((outcomes, any_ok, any_integrity_err)) => {
-            if any_ok {
-                permit.record_success();
-            } else if any_integrity_err {
-                permit.record_integrity_error();
-            } else {
-                permit.record_success();
-            }
-            let mut outcome_map: HashMap<ChunkId, SharedOutcome> = outcomes.into_iter().collect();
-            cleanup.remove_now();
-            for (cid, tx) in senders {
-                let res = outcome_map
-                    .remove(&cid)
-                    .unwrap_or_else(|| SharedOutcome::vfs_io("missing coalesced outcome"));
-                let _ = tx.send(Some(res));
-            }
-        }
-        Err(e) => {
-            let msg = format!("coalesced decode join failed: {e}");
-            cleanup.remove_now();
-            for (_, tx) in senders {
-                let _ = tx.send(Some(SharedOutcome::vfs_io(msg.clone())));
-            }
-        }
-    }
-}
-
-/// Concurrently poll a small vector of futures to completion without an extra `futures` dep.
-async fn join_all_futures<F>(futs: Vec<F>) -> Vec<F::Output>
-where
-    F: std::future::Future,
-{
-    use std::pin::Pin;
-    use std::task::{Context, Poll};
-
-    struct JoinAll<F: std::future::Future> {
-        futs: Vec<Option<Pin<Box<F>>>>,
-        outputs: Vec<Option<F::Output>>,
-    }
-
-    impl<F: std::future::Future> Unpin for JoinAll<F> {}
-
-    impl<F: std::future::Future> std::future::Future for JoinAll<F> {
-        type Output = Vec<F::Output>;
-
-        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-            let this = self.get_mut();
-            let mut all_done = true;
-            let len = this.futs.len();
-            for i in 0..len {
-                if let Some(fut) = this.futs[i].as_mut() {
-                    match fut.as_mut().poll(cx) {
-                        Poll::Ready(val) => {
-                            this.outputs[i] = Some(val);
-                            this.futs[i] = None;
-                        }
-                        Poll::Pending => {
-                            all_done = false;
-                        }
-                    }
+    // Pipeline remote fetch `N+1` while streaming-decoding window `N` on `codec_pool`:
+    // For background prefetch runs, acquire a bounded `bg_decode_sem` permit BEFORE releasing
+    // `prefetch_permit` so fetch `N+1` starts immediately while capping total in-memory raw Pack
+    // buffers to `max_prefetches + MAX_CONCURRENT_BG_DECODES`.
+    let _bg_decode_permit = if let Some(decode_sem) = bg_decode_sem {
+        match decode_sem.acquire_owned().await {
+            Ok(p) => Some(p),
+            Err(_) => {
+                cleanup.remove_now();
+                for (_, tx) in senders {
+                    let _ = tx.send(Some(SharedOutcome::vfs_io("decode semaphore closed")));
                 }
-            }
-            if all_done {
-                let out = this
-                    .outputs
-                    .iter_mut()
-                    .map(|o| o.take().expect("all futures completed"))
-                    .collect();
-                Poll::Ready(out)
-            } else {
-                Poll::Pending
+                return;
             }
         }
-    }
+    } else {
+        None
+    };
+    drop(sem_permit);
+    drop(prefetch_permit);
 
-    let len = futs.len();
-    let boxed: Vec<Option<Pin<Box<F>>>> = futs.into_iter().map(|f| Some(Box::pin(f))).collect();
-    let outputs: Vec<Option<F::Output>> = (0..len).map(|_| None).collect();
-    JoinAll {
-        futs: boxed,
-        outputs,
-    }
-    .await
+    let now_ns = clock.now_ns();
+    stream_decode_and_wake_batches(
+        pack_id,
+        run_start,
+        buf,
+        locs,
+        senders,
+        cleanup,
+        initial_pin_sync_gen,
+        meta,
+        local_cache,
+        keys,
+        space_manager,
+        evictor,
+        permit,
+        now_ns,
+        budget_mode,
+    )
+    .await;
 }
