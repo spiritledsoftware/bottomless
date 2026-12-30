@@ -610,6 +610,8 @@ pub async fn restore_volume(
                 gdrive_account: opts.gdrive_account.clone(),
                 default_backend: None,
                 tls_policy: opts.tls_policy,
+                hydration: None,
+                redirects: Vec::new(),
             },
         );
         app_config.save(&config_path)?;

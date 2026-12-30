@@ -14,6 +14,7 @@ use bottomless_cli::fskit::{
     select_mount_backend, unmount_fskit_volume,
 };
 use bottomless_cli::paths::{absolutize_with_cwd, prepare_mountpoint, resolve_cli_volume_and_path};
+use bottomless_cli::redirect::{RedirectApplyOutcome, apply_redirect, remove_redirect};
 use bottomless_cli::service::{
     ServiceInstallOptions, ServicePlatform, ServiceStatusReport, ServiceTemplateOptions,
     install_service, query_service_status, render_service_template,
@@ -32,13 +33,15 @@ use bottomless_cli::{
 };
 use bottomless_core::clock::SystemClock;
 use bottomless_core::config::{
-    AppConfig, KeyStoreConfig, MountBackend, PlatformPaths, VolumeConfig, resolve_app_group_id,
+    AppConfig, KeyStoreConfig, MountBackend, PlatformPaths, VolumeConfig, is_redirect_active,
+    join_volume_subdir, resolve_app_group_id, validate_redirect_subdir,
 };
 use bottomless_core::crypto::{VolumeId, VolumeKeys};
 use bottomless_core::gc::{GcConfig, GcReport, PackGc};
 use bottomless_core::gdrive_auth::{
     DEFAULT_OAUTH_CALLBACK_TIMEOUT, GDRIVE_AUTH_ENDPOINT, GDRIVE_TOKEN_ENDPOINT,
 };
+use bottomless_core::hydrate::HydrateSettings;
 use bottomless_core::init::{InitOptions, init_volume};
 use bottomless_core::ipc::{
     EvictReport, FlushReport, HydrateReport, IpcClient, IpcRequest, IpcServer, PinReport,
@@ -64,7 +67,7 @@ use bottomless_core::verify::verify_volume;
 use bottomless_core::vfs::{CasePolicy, Vfs};
 use bottomless_fuse::platform::unmount_path;
 use bottomless_fuse::{MountConfig, mount_volume};
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use zeroize::Zeroize;
 
 // Install `mimalloc` exclusively in the standalone `bottomless` CLI binary (never in
@@ -123,6 +126,8 @@ enum Commands {
     Doctor(DoctorArgs),
     /// Upgrade bottomless to the latest release (or a specific version)
     Upgrade(UpgradeArgs),
+    /// Wire host-local symlink redirections for build directories inside a mounted Volume
+    Redirect(RedirectArgs),
     /// Git core.fsmonitor Hook v2 backed by MetaStore's in-memory mutation ring
     #[command(
         long_about = "Git core.fsmonitor Hook v2 querying the mounted Bottomless daemon over Unix IPC.\n\n\
@@ -552,6 +557,91 @@ struct StatusArgs {
     json: bool,
 }
 
+#[derive(Debug, Args)]
+struct RedirectArgs {
+    #[command(subcommand)]
+    action: RedirectCommands,
+}
+
+#[derive(Debug, Subcommand)]
+enum RedirectCommands {
+    /// Create the host-local target directory and wire `<mountpoint>/<subdir>` as a symlink
+    Add(RedirectAddArgs),
+    /// Remove a configured redirect symlink from the mounted Volume
+    Remove(RedirectRemoveArgs),
+    /// List configured host-local build redirections
+    List(RedirectListArgs),
+}
+
+#[derive(Debug, Args)]
+struct RedirectAddArgs {
+    /// Volume-relative subdirectory to redirect (e.g. `target` or `node_modules`)
+    subdir: String,
+
+    /// Volume name in config.toml (defaults to the only configured Volume)
+    #[arg(long)]
+    volume: Option<String>,
+
+    /// Override configuration directory (defaults to platform config dir)
+    #[arg(long, env = "BOTTOMLESS_CONFIG_DIR")]
+    config_dir: Option<PathBuf>,
+
+    /// Override the mounted Volume mountpoint path (defaults to the live daemon report)
+    #[arg(long)]
+    mountpoint: Option<PathBuf>,
+
+    /// Override host-local redirect cache root (defaults to platform cache dir)
+    #[arg(long, env = "BOTTOMLESS_REDIRECT_CACHE_DIR")]
+    cache_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+struct RedirectRemoveArgs {
+    /// Volume-relative subdirectory redirection to remove
+    subdir: String,
+
+    /// Volume name in config.toml (defaults to the only configured Volume)
+    #[arg(long)]
+    volume: Option<String>,
+
+    /// Override configuration directory (defaults to platform config dir)
+    #[arg(long, env = "BOTTOMLESS_CONFIG_DIR")]
+    config_dir: Option<PathBuf>,
+
+    /// Override the mounted Volume mountpoint path (defaults to the live daemon report)
+    #[arg(long)]
+    mountpoint: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+struct RedirectListArgs {
+    /// Volume name in config.toml (defaults to all configured Volumes)
+    #[arg(long)]
+    volume: Option<String>,
+
+    /// Override configuration directory (defaults to platform config dir)
+    #[arg(long, env = "BOTTOMLESS_CONFIG_DIR")]
+    config_dir: Option<PathBuf>,
+
+    /// Override the mounted Volume mountpoint path (used to report live symlink status)
+    #[arg(long)]
+    mountpoint: Option<PathBuf>,
+
+    /// Emit machine-readable JSON output
+    #[arg(long, default_value_t = false)]
+    json: bool,
+}
+
+#[derive(Debug, serde::Serialize)]
+struct RedirectListEntry {
+    volume: String,
+    subdir: String,
+    target: PathBuf,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source: Option<String>,
+    active: bool,
+}
+
 #[derive(Debug, Parser)]
 struct PinArgs {
     /// Volume name (2-arg form) or full host path inside a mounted Volume (1-arg form)
@@ -914,6 +1004,7 @@ async fn run(cli: Cli) -> Result<(), String> {
         },
         Commands::Doctor(args) => run_doctor(args.open_settings, args.config_dir, args.json),
         Commands::Upgrade(args) => run_upgrade_cmd(args).await,
+        Commands::Redirect(args) => run_redirect(args).await,
         Commands::Fsmonitor(args) => run_fsmonitor(args).await,
     }
 }
@@ -1341,6 +1432,7 @@ async fn parallel_cold_start(
     remote: Arc<OpenDalRemoteStore>,
     allow_offline: bool,
     check_remote_lease: bool,
+    hydration: HydrateSettings,
 ) -> Result<
     (
         Arc<LocalVfs>,
@@ -1387,13 +1479,14 @@ async fn parallel_cold_start(
     let clock_for_open = clock.clone();
     let remote_for_open = remote.clone();
     let local_vfs_fut = tokio::task::spawn_blocking(move || {
-        LocalVfs::open_with_runtime_deferred_recovery(
+        LocalVfs::open_with_runtime_deferred_recovery_with_hydration(
             &data_dir_for_open,
             keys_for_open,
             clock_for_open,
             DEFAULT_SEAL_DEBOUNCE_NS,
             remote_for_open,
             SpaceManagerConfig::for_data_dir(&data_dir_for_open),
+            hydration,
         )
     });
 
@@ -1482,8 +1575,11 @@ async fn run_mount(args: MountArgs) -> Result<(), String> {
         }
 
         if selection.backend == SelectedBackend::Fskit {
+            let effective_hydration = app_cfg.effective_hydration(&args.volume);
+            effective_hydration.validate().map_err(|e| e.to_string())?;
             let mut effective_vol_cfg = vol_cfg.clone();
             effective_vol_cfg.tls_policy = Some(tls_policy);
+            effective_vol_cfg.hydration = Some(effective_hydration);
             return run_mount_fskit(
                 &args.volume,
                 &effective_vol_cfg,
@@ -1520,6 +1616,9 @@ async fn run_mount(args: MountArgs) -> Result<(), String> {
         .map_err(|e| e.to_string())?,
     );
     let clock = Arc::new(SystemClock::new());
+    let effective_hydration = app_cfg.effective_hydration(&args.volume);
+    effective_hydration.validate().map_err(|e| e.to_string())?;
+    let hydration_settings: HydrateSettings = effective_hydration.into();
     let (local_vfs, lease_manager, lease_winner_res) = parallel_cold_start(
         &vol_cfg.data_dir,
         vol_cfg.volume_id,
@@ -1528,6 +1627,7 @@ async fn run_mount(args: MountArgs) -> Result<(), String> {
         remote.clone(),
         true,
         !args.readonly,
+        hydration_settings,
     )
     .await?;
 
@@ -1711,7 +1811,8 @@ async fn run_mount(args: MountArgs) -> Result<(), String> {
         bg_services.as_ref().map(|(p, _, _, _, _, _)| Arc::clone(p)),
         Some(Arc::clone(&lease_manager)),
         Some(ipc_unmount_tx),
-    );
+    )
+    .with_redirects(vol_cfg.redirects.clone());
     if let Some((_, _, ref replicator, _, ref pack_gc, _)) = bg_services {
         ipc_handler = ipc_handler
             .with_replicator(Arc::clone(replicator))
@@ -1909,6 +2010,240 @@ async fn run_unmount(args: UnmountArgs) -> Result<(), String> {
     Ok(())
 }
 
+async fn run_redirect(args: RedirectArgs) -> Result<(), String> {
+    match args.action {
+        RedirectCommands::Add(args) => run_redirect_add(args).await,
+        RedirectCommands::Remove(args) => run_redirect_remove(args).await,
+        RedirectCommands::List(args) => run_redirect_list(args).await,
+    }
+}
+
+fn resolve_redirect_volume(
+    app_cfg: &AppConfig,
+    requested: Option<&str>,
+    config_path: &Path,
+) -> Result<(String, VolumeConfig), String> {
+    if let Some(name) = requested {
+        let cfg = app_cfg
+            .volumes
+            .get(name)
+            .ok_or_else(|| format!("volume '{name}' not found in {}", config_path.display()))?;
+        return Ok((name.to_owned(), cfg.clone()));
+    }
+    match app_cfg.volumes.len() {
+        0 => Err(format!(
+            "no Volumes configured in {}; run `bottomless init` first",
+            config_path.display()
+        )),
+        1 => {
+            let (name, cfg) = app_cfg.volumes.iter().next().expect("len == 1");
+            Ok((name.clone(), cfg.clone()))
+        }
+        _ => Err(format!(
+            "multiple Volumes configured ({}); pass --volume <name>",
+            app_cfg
+                .volumes
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    }
+}
+
+async fn resolve_redirect_mountpoint(
+    config_dir: Option<PathBuf>,
+    volume: &str,
+    explicit: Option<PathBuf>,
+) -> Result<PathBuf, String> {
+    if let Some(mp) = explicit {
+        return absolutize_path(&mp);
+    }
+    if let Some((_, report)) = probe_live_ipc_socket_with_status(config_dir, volume).await?
+        && let Some(mp) = report.mountpoint
+    {
+        return Ok(PathBuf::from(mp));
+    }
+    Err(format!(
+        "Volume '{volume}' is not mounted; mount it first or pass --mountpoint <path>"
+    ))
+}
+
+async fn run_redirect_add(args: RedirectAddArgs) -> Result<(), String> {
+    let subdir = validate_redirect_subdir(&args.subdir).map_err(|e| e.to_string())?;
+    let paths = PlatformPaths::resolve_with_cache_override(
+        args.config_dir.clone(),
+        None,
+        args.cache_dir.as_deref().map(absolutize_path).transpose()?,
+    )
+    .map_err(|e| e.to_string())?;
+    let config_path = paths.config_file();
+    let mut app_cfg = AppConfig::load(&config_path).map_err(|e| e.to_string())?;
+    let (volume, vol_cfg) =
+        resolve_redirect_volume(&app_cfg, args.volume.as_deref(), &config_path)?;
+    let mountpoint = resolve_redirect_mountpoint(args.config_dir, &volume, args.mountpoint).await?;
+    let target = paths.redirect_target_dir(&vol_cfg.volume_id, &subdir);
+    let mountpoint_for_apply = mountpoint.clone();
+    let subdir_for_apply = subdir.clone();
+    let target_for_apply = target.clone();
+    let (normalized, outcome) = tokio::task::spawn_blocking(move || {
+        apply_redirect(&mountpoint_for_apply, &subdir_for_apply, &target_for_apply)
+    })
+    .await
+    .map_err(|e| format!("redirect task failed: {e}"))??;
+
+    let volume_cfg = app_cfg
+        .volumes
+        .get_mut(&volume)
+        .ok_or_else(|| format!("volume '{volume}' disappeared from configuration"))?;
+    if let Some(existing) = volume_cfg
+        .redirects
+        .iter_mut()
+        .find(|r| r.subdir == normalized)
+    {
+        existing.target = target.clone();
+    } else {
+        volume_cfg
+            .redirects
+            .push(bottomless_core::config::RedirectConfig {
+                subdir: normalized.clone(),
+                target: target.clone(),
+            });
+        volume_cfg.redirects.sort_by(|a, b| a.subdir.cmp(&b.subdir));
+    }
+    app_cfg.save(&config_path).map_err(|e| e.to_string())?;
+
+    match outcome {
+        RedirectApplyOutcome::Created => {
+            println!(
+                "Redirected '{volume}:{normalized}' -> {} (symlink at {})",
+                target.display(),
+                join_volume_subdir(&mountpoint, &normalized).display()
+            );
+        }
+        RedirectApplyOutcome::AlreadyRedirected => {
+            println!(
+                "Redirect '{volume}:{normalized}' is already wired to {}",
+                target.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+async fn run_redirect_remove(args: RedirectRemoveArgs) -> Result<(), String> {
+    let subdir = validate_redirect_subdir(&args.subdir).map_err(|e| e.to_string())?;
+    let paths = PlatformPaths::resolve(args.config_dir.clone(), None).map_err(|e| e.to_string())?;
+    let config_path = paths.config_file();
+    let mut app_cfg = AppConfig::load(&config_path).map_err(|e| e.to_string())?;
+    let (volume, vol_cfg) =
+        resolve_redirect_volume(&app_cfg, args.volume.as_deref(), &config_path)?;
+    let target = vol_cfg
+        .redirects
+        .iter()
+        .find(|r| r.subdir == subdir)
+        .map(|r| r.target.clone())
+        .ok_or_else(|| format!("no redirect configured for '{subdir}' in Volume '{volume}'"))?;
+    let mountpoint = resolve_redirect_mountpoint(args.config_dir, &volume, args.mountpoint).await?;
+    let mountpoint_for_remove = mountpoint.clone();
+    let subdir_for_remove = subdir.clone();
+    let target_for_remove = target.clone();
+    let (_normalized, removed) = tokio::task::spawn_blocking(move || {
+        remove_redirect(
+            &mountpoint_for_remove,
+            &subdir_for_remove,
+            &target_for_remove,
+        )
+    })
+    .await
+    .map_err(|e| format!("redirect task failed: {e}"))??;
+
+    let volume_cfg = app_cfg
+        .volumes
+        .get_mut(&volume)
+        .ok_or_else(|| format!("volume '{volume}' disappeared from configuration"))?;
+    volume_cfg.redirects.retain(|r| r.subdir != subdir);
+    app_cfg.save(&config_path).map_err(|e| e.to_string())?;
+
+    if removed {
+        println!(
+            "Removed redirect '{volume}:{subdir}' (symlink at {}; host-local data at {} left intact)",
+            join_volume_subdir(&mountpoint, &subdir).display(),
+            target.display()
+        );
+    } else {
+        println!(
+            "Removed redirect '{volume}:{subdir}' from config (symlink {} was already absent)",
+            join_volume_subdir(&mountpoint, &subdir).display()
+        );
+    }
+    Ok(())
+}
+
+async fn run_redirect_list(args: RedirectListArgs) -> Result<(), String> {
+    let paths = PlatformPaths::resolve(args.config_dir.clone(), None).map_err(|e| e.to_string())?;
+    let config_path = paths.config_file();
+    let app_cfg = AppConfig::load(&config_path).map_err(|e| e.to_string())?;
+
+    let mut entries = Vec::new();
+    let selected: Vec<(String, VolumeConfig)> = match args.volume.as_deref() {
+        Some(name) => {
+            let (name, cfg) = resolve_redirect_volume(&app_cfg, Some(name), &config_path)?;
+            vec![(name, cfg)]
+        }
+        None => app_cfg
+            .volumes
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
+    };
+    for (volume, vol_cfg) in selected {
+        let mountpoint =
+            resolve_redirect_mountpoint(args.config_dir.clone(), &volume, args.mountpoint.clone())
+                .await
+                .ok();
+        for redirect in &vol_cfg.redirects {
+            let source = mountpoint.as_ref().map(|mp| {
+                join_volume_subdir(mp, &redirect.subdir)
+                    .display()
+                    .to_string()
+            });
+            let active = mountpoint
+                .as_ref()
+                .is_some_and(|mp| is_redirect_active(mp, &redirect.subdir, &redirect.target));
+            entries.push(RedirectListEntry {
+                volume: volume.clone(),
+                subdir: redirect.subdir.clone(),
+                target: redirect.target.clone(),
+                source,
+                active,
+            });
+        }
+    }
+
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&entries).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+    if entries.is_empty() {
+        println!("No redirects configured.");
+        return Ok(());
+    }
+    for entry in entries {
+        println!(
+            "Volume '{}'  {}  ->  {}  ({})",
+            entry.volume,
+            entry.subdir,
+            entry.target.display(),
+            if entry.active { "active" } else { "inactive" }
+        );
+    }
+    Ok(())
+}
+
 async fn run_status(args: StatusArgs) -> Result<(), String> {
     let report = if let Some((_live, report)) =
         probe_live_ipc_socket_with_status(args.config_dir.clone(), &args.volume).await?
@@ -1973,6 +2308,24 @@ async fn run_status(args: StatusArgs) -> Result<(), String> {
     );
     if let Some(auth_err) = &report.auth_error {
         println!("  Auth Error:       {auth_err}");
+    }
+    println!(
+        "  Hydration:        adaptive_read_around={}, sibling_prefetch={}, read_around_max_span_bytes={}",
+        report.hydration.adaptive_read_around,
+        report.hydration.sibling_prefetch,
+        report.hydration.read_around_max_span_bytes
+    );
+    if report.redirects.is_empty() {
+        println!("  Redirects:        none");
+    } else {
+        for r in &report.redirects {
+            println!(
+                "  Redirect:         {} -> {} ({})",
+                r.subdir,
+                r.target.display(),
+                if r.active { "active" } else { "inactive" }
+            );
+        }
     }
     Ok(())
 }
@@ -2209,6 +2562,8 @@ async fn run_flush(args: FlushArgs) -> Result<(), String> {
         false,
     )?);
     let clock = Arc::new(SystemClock::new());
+    let effective_hydration = app_cfg.effective_hydration(&args.volume);
+    effective_hydration.validate().map_err(|e| e.to_string())?;
     let (vfs, lease_manager, lease_winner_res) = parallel_cold_start(
         &vol_cfg.data_dir,
         vol_cfg.volume_id,
@@ -2217,6 +2572,7 @@ async fn run_flush(args: FlushArgs) -> Result<(), String> {
         remote.clone(),
         false,
         true,
+        effective_hydration.into(),
     )
     .await?;
     if lease_manager.is_fenced() {

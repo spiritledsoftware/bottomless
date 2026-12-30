@@ -1,5 +1,6 @@
 pub mod fskit;
 pub mod paths;
+pub mod redirect;
 pub mod service;
 pub mod setup;
 pub mod upgrade;

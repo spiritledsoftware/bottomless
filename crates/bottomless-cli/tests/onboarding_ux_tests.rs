@@ -212,6 +212,8 @@ fn doctor_macfuse_cask_pkg_pluginkit_linux_fuse_and_keystore_health() {
             gdrive_account: None,
             default_backend: None,
             tls_policy: None,
+            hydration: None,
+            redirects: Vec::new(),
         },
     );
     cfg.volumes.insert(
@@ -227,6 +229,8 @@ fn doctor_macfuse_cask_pkg_pluginkit_linux_fuse_and_keystore_health() {
             gdrive_account: None,
             default_backend: None,
             tls_policy: None,
+            hydration: None,
+            redirects: Vec::new(),
         },
     );
     cfg.volumes.insert(
@@ -242,6 +246,8 @@ fn doctor_macfuse_cask_pkg_pluginkit_linux_fuse_and_keystore_health() {
             gdrive_account: None,
             default_backend: None,
             tls_policy: None,
+            hydration: None,
+            redirects: Vec::new(),
         },
     );
     let cfg_path = tmp.path().join("config.toml");

@@ -7,8 +7,10 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bottomless_core::clock::{Clock, ManualClock};
+use bottomless_core::config::RedirectConfig;
 use bottomless_core::crypto::{MasterKey, VolumeId, VolumeKeys};
 use bottomless_core::db::{init_local_db, init_meta_db, open_meta_db};
+use bottomless_core::hydrate::HydrateSettings;
 use bottomless_core::ipc::{
     CancellationToken, IpcClient, IpcError, IpcHandler, IpcHandlerError, IpcRequest, IpcServer,
     ProgressSender, StatusReport, VolumeIpcHandler,
@@ -1285,4 +1287,105 @@ async fn ipc_fsmonitor_roundtrip_prefix_overflow_and_restart() {
     assert_ne!(restarted.token, overflow.token);
 
     server2.shutdown().await;
+}
+
+#[tokio::test]
+async fn ipc_status_reports_hydration_settings_and_redirects() {
+    let tmp = tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(1_700_000_000_000_000_000));
+    let volume_id = VolumeId::new_v4();
+    let keys = VolumeKeys::derive(&MasterKey::from_bytes([0x24; 32]), &volume_id);
+    init_meta_db(
+        &tmp.path().join("meta.db"),
+        volume_id,
+        CasePolicy::Sensitive,
+        clock.now_ns(),
+        true,
+    )
+    .unwrap();
+    init_local_db(&tmp.path().join("local.db"), Uuid::new_v4(), clock.now_ns()).unwrap();
+    let remote = Arc::new(OpenDalRemoteStore::in_memory().unwrap());
+    let hydration = HydrateSettings {
+        adaptive_read_around: false,
+        sibling_prefetch: true,
+        read_around_max_span_bytes: 3 * 1024 * 1024,
+    };
+    let vfs = Arc::new(
+        LocalVfs::open_with_runtime_with_hydration(
+            tmp.path(),
+            keys,
+            clock,
+            0,
+            remote,
+            SpaceManagerConfig::for_data_dir(tmp.path()),
+            hydration,
+        )
+        .unwrap(),
+    );
+
+    let mountpoint = tmp.path().join("mnt");
+    let target = tmp.path().join("host-target");
+    fs::create_dir_all(&mountpoint).unwrap();
+    fs::create_dir_all(&target).unwrap();
+    std::os::unix::fs::symlink(&target, mountpoint.join("target")).unwrap();
+    let redirects = vec![
+        RedirectConfig {
+            subdir: "target".into(),
+            target: target.clone(),
+        },
+        RedirectConfig {
+            subdir: "node_modules".into(),
+            target: target.clone(),
+        },
+    ];
+
+    let sock_dir = tempdir().unwrap();
+    let sock_path = sock_dir.path().join("status-redirect.sock");
+    let handler = Arc::new(
+        VolumeIpcHandler::new(
+            "redirect-vol",
+            Some(mountpoint.clone()),
+            false,
+            vfs.clone(),
+            vfs.pin_propagator(),
+            None,
+            None,
+            None,
+        )
+        .with_redirects(redirects),
+    );
+    let server = IpcServer::bind(&sock_path, handler).unwrap();
+    let client = IpcClient::new(&sock_path);
+    let report = client.status().await.unwrap();
+
+    assert_eq!(
+        report.hydration,
+        bottomless_core::ipc::HydrationStatus {
+            adaptive_read_around: false,
+            sibling_prefetch: true,
+            read_around_max_span_bytes: 3 * 1024 * 1024,
+        }
+    );
+    assert_eq!(report.redirects.len(), 2);
+    assert_eq!(report.redirects[0].subdir, "target");
+    assert!(report.redirects[0].active);
+    assert_eq!(
+        report.redirects[0].source,
+        mountpoint.join("target").display().to_string()
+    );
+    assert_eq!(report.redirects[1].subdir, "node_modules");
+    assert!(!report.redirects[1].active);
+
+    let json = serde_json::to_value(&report).unwrap();
+    assert_eq!(json["hydration"]["adaptive_read_around"], false);
+    assert_eq!(json["hydration"]["sibling_prefetch"], true);
+    assert_eq!(
+        json["hydration"]["read_around_max_span_bytes"],
+        3 * 1024 * 1024
+    );
+    assert_eq!(json["redirects"][0]["subdir"], "target");
+    assert_eq!(json["redirects"][0]["active"], true);
+    assert_eq!(json["redirects"][1]["active"], false);
+
+    server.shutdown().await;
 }

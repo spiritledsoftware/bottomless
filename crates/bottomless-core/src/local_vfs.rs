@@ -21,7 +21,7 @@ use crate::clock::Clock;
 use crate::crypto::{ChunkId, MasterKey, VolumeKeys};
 use crate::evictor::Evictor;
 use crate::hot_cache::HotCache;
-use crate::hydrate::{HydrateBudgetMode, HydrateError, Hydrator};
+use crate::hydrate::{HydrateBudgetMode, HydrateError, HydrateSettings, Hydrator};
 use crate::local_cache::{
     ChunkLocalityHint, ChunkSyncMode, InFlightChunkGuard, LocalCache, pread_exact_into_read_buf,
 };
@@ -621,6 +621,30 @@ impl LocalVfs {
             remote,
             space_config,
             true,
+            HydrateSettings::default(),
+        )
+    }
+
+    /// Like [`LocalVfs::open_with_runtime`] with explicit hydration tuning settings.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_with_runtime_with_hydration(
+        data_dir: &Path,
+        keys: VolumeKeys,
+        clock: Arc<dyn Clock>,
+        seal_debounce_ns: i64,
+        remote: Arc<dyn RemoteStore>,
+        space_config: SpaceManagerConfig,
+        hydration: HydrateSettings,
+    ) -> Result<Self, VfsError> {
+        Self::open_with_runtime_inner(
+            data_dir,
+            keys,
+            clock,
+            seal_debounce_ns,
+            remote,
+            space_config,
+            true,
+            hydration,
         )
     }
 
@@ -648,9 +672,34 @@ impl LocalVfs {
             remote,
             space_config,
             false,
+            HydrateSettings::default(),
         )
     }
 
+    /// Like [`LocalVfs::open_with_runtime_deferred_recovery`] with explicit hydration settings.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_with_runtime_deferred_recovery_with_hydration(
+        data_dir: &Path,
+        keys: VolumeKeys,
+        clock: Arc<dyn Clock>,
+        seal_debounce_ns: i64,
+        remote: Arc<dyn RemoteStore>,
+        space_config: SpaceManagerConfig,
+        hydration: HydrateSettings,
+    ) -> Result<Self, VfsError> {
+        Self::open_with_runtime_inner(
+            data_dir,
+            keys,
+            clock,
+            seal_debounce_ns,
+            remote,
+            space_config,
+            false,
+            hydration,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn open_with_runtime_inner(
         data_dir: &Path,
         keys: VolumeKeys,
@@ -659,6 +708,7 @@ impl LocalVfs {
         remote: Arc<dyn RemoteStore>,
         space_config: SpaceManagerConfig,
         run_recovery: bool,
+        hydration: HydrateSettings,
     ) -> Result<Self, VfsError> {
         let metrics = remote
             .metrics()
@@ -683,7 +733,7 @@ impl LocalVfs {
             clock.clone(),
         ));
         let circuit_breaker = Arc::new(CircuitBreaker::new(clock.clone()));
-        let hydrator = Arc::new(Hydrator::new(
+        let hydrator = Arc::new(Hydrator::new_with_settings(
             vfs.meta.clone(),
             vfs.local_cache.clone(),
             remote,
@@ -692,6 +742,7 @@ impl LocalVfs {
             space_manager.clone(),
             evictor.clone(),
             circuit_breaker,
+            hydration,
         ));
         vfs.attach_runtime(space_manager, evictor, hydrator);
         Ok(vfs)
