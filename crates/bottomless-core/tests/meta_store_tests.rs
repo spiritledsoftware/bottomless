@@ -1100,3 +1100,898 @@ fn existing_meta_db_gets_additive_partial_indexes_and_uses_indexed_plans() {
         "expected idx_pending_pin_propagations_root, got: {pin_prop_plan:?}"
     );
 }
+
+fn chunk_id_u32(n: u32) -> ChunkId {
+    let mut bytes = [0u8; 32];
+    bytes[..4].copy_from_slice(&n.to_le_bytes());
+    bytes[28..32].copy_from_slice(&n.wrapping_mul(2_654_435_761).to_le_bytes());
+    ChunkId::from_bytes(bytes)
+}
+
+#[test]
+fn batched_seal_pack_commit_promote_and_release_preserve_refcount_and_pin_parity_over_500_chunks() {
+    use std::collections::{HashMap, HashSet};
+
+    let dir = TempDir::new().unwrap();
+    let clock = Arc::new(ManualClock::new(1_700_000_000_000_000_000));
+    let now_ns = clock.now_ns();
+    let conn = init_meta_db(
+        &dir.path().join("meta.db"),
+        VolumeId::new_v4(),
+        CasePolicy::Sensitive,
+        now_ns,
+        true,
+    )
+    .unwrap();
+    drop(conn);
+
+    type PinChangeLog = Arc<Mutex<Vec<(Vec<ChunkId>, Vec<ChunkId>)>>>;
+
+    let dead_dirty_log: Arc<Mutex<Vec<ChunkId>>> = Arc::new(Mutex::new(Vec::new()));
+    let pin_events: PinChangeLog = Arc::new(Mutex::new(Vec::new()));
+    let dead_dirty_hook = dead_dirty_log.clone();
+    let pin_events_hook = pin_events.clone();
+
+    let hooks = HandleHooks {
+        retain_if_open: Arc::new(|_| false),
+        finish_delete: Arc::new(|_| {}),
+        reserve_on_create: Arc::new(|_| {}),
+        cancel_reservation: Arc::new(|_| {}),
+        on_dead_dirty_chunks: Arc::new(move |dead| dead_dirty_hook.lock().extend(dead)),
+        on_chunk_states_changed: Arc::new(|_, _, _| {}),
+        on_chunk_pins_changed: Arc::new(move |pinned, unpinned| {
+            pin_events_hook.lock().push((pinned, unpinned));
+        }),
+        on_pending_pin_state_changed: Arc::new(|_, _| {}),
+    };
+
+    let meta =
+        MetaStore::open(dir.path(), Arc::new(HotCache::new()), hooks, clock.clone()).unwrap();
+    let owner = PrincipalId { uid: 501, gid: 20 };
+
+    let create_file = |name: &str| -> InodeId {
+        match meta
+            .submit(WriteOp::Create {
+                parent: ROOT_INODE,
+                name: name.into(),
+                mode: 0o644,
+                flags: OpenFlags::WRITE.union(OpenFlags::CREATE),
+                owner,
+                now_ns,
+            })
+            .unwrap()
+        {
+            WriteOutcome::Created { entry, .. } => entry.attr.inode,
+            _ => panic!("expected Created"),
+        }
+    };
+
+    let f_pinned = create_file("pinned_big.bin");
+    let f_unpinned = create_file("unpinned_big.bin");
+    let f_partial = create_file("partial_multi_gen.bin");
+    let f_partial_2 = create_file("partial_multi_gen_2.bin");
+    let f_trunc = create_file("trunc_dirty.bin");
+    meta.pin_inode(f_pinned, "/pinned_big.bin".into(), now_ns)
+        .unwrap();
+
+    // 1. Seal >500 chunks on `f_pinned` including a 5x deduplicated chunk and a sparse hole.
+    let dup_cid = chunk_id_u32(99_999);
+    let mut pinned_extents = Vec::with_capacity(560);
+    let mut pinned_raw_lens = Vec::with_capacity(555);
+    let mut offset = 0u64;
+    for i in 0..550u32 {
+        let cid = chunk_id_u32(i);
+        pinned_extents.push(FileExtent {
+            logical_offset: offset,
+            length: 4096,
+            chunk_id: Some(cid),
+            chunk_offset: 0,
+        });
+        pinned_raw_lens.push((cid, 4096));
+        offset += 4096;
+    }
+    for _ in 0..5 {
+        pinned_extents.push(FileExtent {
+            logical_offset: offset,
+            length: 4096,
+            chunk_id: Some(dup_cid),
+            chunk_offset: 0,
+        });
+        offset += 4096;
+    }
+    pinned_raw_lens.push((dup_cid, 4096));
+    // Sparse hole (`chunk_id: None`).
+    pinned_extents.push(FileExtent {
+        logical_offset: offset,
+        length: 8192,
+        chunk_id: None,
+        chunk_offset: 0,
+    });
+    offset += 8192;
+
+    meta.submit(WriteOp::SealChunks {
+        inode: f_pinned,
+        size: offset,
+        mtime_ns: now_ns + 1,
+        ctime_ns: now_ns + 1,
+        now_ns: now_ns + 1,
+        extents: pinned_extents,
+        chunk_raw_lens: pinned_raw_lens,
+        fdatasync_wal: false,
+        mark_uncommitted: false,
+    })
+    .unwrap();
+
+    // 2. Seal >500 chunks on `f_unpinned`: shares chunks 0..100 with `f_pinned` + 450 new chunks.
+    let mut unpinned_extents = Vec::with_capacity(550);
+    let mut unpinned_raw_lens = Vec::with_capacity(550);
+    for idx in 0..550u32 {
+        let cid = if idx < 100 {
+            chunk_id_u32(idx)
+        } else {
+            chunk_id_u32(1_000 + idx)
+        };
+        unpinned_extents.push(FileExtent {
+            logical_offset: u64::from(idx) * 4096,
+            length: 4096,
+            chunk_id: Some(cid),
+            chunk_offset: 0,
+        });
+        unpinned_raw_lens.push((cid, 4096));
+    }
+    meta.submit(WriteOp::SealChunks {
+        inode: f_unpinned,
+        size: 550 * 4096,
+        mtime_ns: now_ns + 2,
+        ctime_ns: now_ns + 2,
+        now_ns: now_ns + 2,
+        extents: unpinned_extents,
+        chunk_raw_lens: unpinned_raw_lens,
+        fdatasync_wal: false,
+        mark_uncommitted: false,
+    })
+    .unwrap();
+
+    // 3. Seal 530 small 1-chunk files (>500 inodes in a single promotion batch!) plus a
+    //    multi-generation file (`f_partial`: gen 1 packed, gen 2 stays dirty).
+    let mut small_inodes = Vec::with_capacity(530);
+    let mut create_small_ops = Vec::with_capacity(530);
+    for i in 0..530u32 {
+        create_small_ops.push(WriteOp::Create {
+            parent: ROOT_INODE,
+            name: format!("small_{i:04}.bin"),
+            mode: 0o644,
+            flags: OpenFlags::WRITE.union(OpenFlags::CREATE),
+            owner,
+            now_ns,
+        });
+    }
+    for res in meta.submit_batch(create_small_ops) {
+        match res.unwrap() {
+            WriteOutcome::Created { entry, .. } => small_inodes.push(entry.attr.inode),
+            _ => panic!("expected Created"),
+        }
+    }
+    let mut small_seal_ops = Vec::with_capacity(530);
+    let mut small_cids = Vec::with_capacity(530);
+    for (i, &ino) in small_inodes.iter().enumerate() {
+        let cid = chunk_id_u32(10_000 + i as u32);
+        small_cids.push(cid);
+        small_seal_ops.push(WriteOp::SealChunks {
+            inode: ino,
+            size: 4096,
+            mtime_ns: now_ns + 3,
+            ctime_ns: now_ns + 3,
+            now_ns: now_ns + 3,
+            extents: vec![FileExtent {
+                logical_offset: 0,
+                length: 4096,
+                chunk_id: Some(cid),
+                chunk_offset: 0,
+            }],
+            chunk_raw_lens: vec![(cid, 4096)],
+            fdatasync_wal: false,
+            mark_uncommitted: false,
+        });
+    }
+    assert!(meta.submit_batch(small_seal_ops).iter().all(Result::is_ok));
+
+    let partial_g1_cid = chunk_id_u32(20_001);
+    let partial_g2_cid = chunk_id_u32(20_002);
+    let partial2_g1_cid = chunk_id_u32(20_003);
+    let partial2_g2_cid = chunk_id_u32(20_004);
+    for (ino, g1_cid, g2_cid) in [
+        (f_partial, partial_g1_cid, partial_g2_cid),
+        (f_partial_2, partial2_g1_cid, partial2_g2_cid),
+    ] {
+        meta.submit(WriteOp::SealChunks {
+            inode: ino,
+            size: 4096,
+            mtime_ns: now_ns + 4,
+            ctime_ns: now_ns + 4,
+            now_ns: now_ns + 4,
+            extents: vec![FileExtent {
+                logical_offset: 0,
+                length: 4096,
+                chunk_id: Some(g1_cid),
+                chunk_offset: 0,
+            }],
+            chunk_raw_lens: vec![(g1_cid, 4096)],
+            fdatasync_wal: false,
+            mark_uncommitted: false,
+        })
+        .unwrap();
+        meta.submit(WriteOp::SealChunks {
+            inode: ino,
+            size: 8192,
+            mtime_ns: now_ns + 5,
+            ctime_ns: now_ns + 5,
+            now_ns: now_ns + 5,
+            extents: vec![
+                FileExtent {
+                    logical_offset: 0,
+                    length: 4096,
+                    chunk_id: Some(g1_cid),
+                    chunk_offset: 0,
+                },
+                FileExtent {
+                    logical_offset: 4096,
+                    length: 4096,
+                    chunk_id: Some(g2_cid),
+                    chunk_offset: 0,
+                },
+            ],
+            chunk_raw_lens: vec![(g1_cid, 4096), (g2_cid, 4096)],
+            fdatasync_wal: false,
+            mark_uncommitted: false,
+        })
+        .unwrap();
+    }
+
+    // Verify pre-pack refcounts directly in SQLite.
+    {
+        let raw = open_meta_db(&dir.path().join("meta.db")).unwrap();
+        let (rc, prc): (i64, i64) = raw
+            .query_row(
+                "SELECT refcount, pinned_refcount FROM chunks WHERE chunk_id = ?1",
+                [dup_cid.as_bytes().as_slice()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((rc, prc), (5, 5), "5x deduplicated pinned chunk refcounts");
+
+        let (shared_rc, shared_prc): (i64, i64) = raw
+            .query_row(
+                "SELECT refcount, pinned_refcount FROM chunks WHERE chunk_id = ?1",
+                [chunk_id_u32(42).as_bytes().as_slice()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (shared_rc, shared_prc),
+            (2, 1),
+            "chunk shared between pinned and unpinned files"
+        );
+    }
+
+    // 4. Commit a Pack with >1,500 chunks (multi-batch `op_commit_pack` + >500-inode promotion)
+    //    plus a stale/unreferenced chunk entry that must be ignored cleanly.
+    let mut pack_entries = Vec::new();
+    let mut pack_off = 0u64;
+    let mut push_pack_entry = |cid: ChunkId| {
+        pack_entries.push(PackChunkEntry {
+            chunk_id: cid,
+            pack_offset: pack_off,
+            pack_enc_len: 4128,
+            raw_len: 4096,
+            compression: 0,
+        });
+        pack_off += 4128;
+    };
+    for i in 0..550u32 {
+        push_pack_entry(chunk_id_u32(i));
+    }
+    push_pack_entry(dup_cid);
+    for idx in 100..550u32 {
+        push_pack_entry(chunk_id_u32(1_000 + idx));
+    }
+    for &cid in &small_cids {
+        push_pack_entry(cid);
+    }
+    push_pack_entry(partial_g1_cid);
+    push_pack_entry(partial2_g1_cid);
+    // Non-existent chunk (simulates concurrent unlink during upload) + duplicate entry.
+    push_pack_entry(chunk_id_u32(999_999));
+    push_pack_entry(dup_cid);
+
+    let expected_live_chunks = (550 + 1 + 450 + 530 + 2) as u64;
+    let pack_id = PackId::new_v7();
+    let commit_out = meta
+        .commit_pack(CommitPackRequest {
+            pack_id,
+            created_epoch: 1,
+            total_bytes: pack_off + 128,
+            payload_raw_bytes: expected_live_chunks * 4096,
+            created_at_ns: now_ns + 10,
+            entries: pack_entries,
+        })
+        .unwrap();
+
+    assert_eq!(commit_out.live_chunks, expected_live_chunks);
+    assert_eq!(commit_out.live_raw_bytes, expected_live_chunks * 4096);
+    assert_eq!(
+        commit_out.packed_chunk_ids.len() as u64,
+        expected_live_chunks
+    );
+    // f_pinned + f_unpinned + 530 small files + f_partial & f_partial_2 (gen 1) = 534 promoted.
+    assert_eq!(commit_out.promoted_inodes.len(), 534);
+
+    // Verify HotCache state after batched promotion.
+    let cached_pinned = meta.get_inode(f_pinned).unwrap();
+    assert!(!cached_pinned.has_pending);
+    assert!(
+        cached_pinned.inline_extents.is_none(),
+        ">2-extent promoted file must not inline extents in HotCache"
+    );
+    let cached_small = meta.get_inode(small_inodes[512]).unwrap();
+    assert!(!cached_small.has_pending);
+    assert_eq!(
+        cached_small.inline_extents.as_ref().map(|v| v.len()),
+        Some(1),
+        "1-extent promoted file must retain inline_extents in HotCache"
+    );
+    let cached_partial = meta.get_inode(f_partial).unwrap();
+    assert!(
+        cached_partial.has_pending,
+        "partial promotion must keep has_pending=1 for newer dirty gen"
+    );
+    assert!(meta.get_inode(f_partial_2).unwrap().has_pending);
+    assert_eq!(meta.read_extents(f_pinned).unwrap().len(), 556);
+
+    // 5. Unlink `f_pinned`: releases >550 chunks (including 5x dup_cid and 100 shared chunks).
+    pin_events.lock().clear();
+    meta.submit(WriteOp::Unlink {
+        parent: ROOT_INODE,
+        name: "pinned_big.bin".into(),
+        now_ns: now_ns + 20,
+    })
+    .unwrap();
+
+    let unpinned_reported: HashSet<ChunkId> = pin_events
+        .lock()
+        .iter()
+        .flat_map(|(_, unpinned)| unpinned.iter().copied())
+        .collect();
+    // Every unique chunk of f_pinned (550 + dup_cid = 551) must transition pinned -> unpinned.
+    assert_eq!(unpinned_reported.len(), 551);
+    assert!(unpinned_reported.contains(&dup_cid));
+    assert!(unpinned_reported.contains(&chunk_id_u32(42)));
+
+    // 451 exclusive chunks (100..550 + dup_cid) must be deleted; 100 shared chunks remain rc=1, prc=0.
+    let expected_after_pinned_unlink = expected_live_chunks - 451;
+    {
+        let raw = open_meta_db(&dir.path().join("meta.db")).unwrap();
+        let (pack_live_chunks, pack_live_bytes): (i64, i64) = raw
+            .query_row(
+                "SELECT live_chunks, live_raw_bytes FROM packs WHERE pack_id = ?1",
+                [pack_id.as_bytes().as_slice()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(pack_live_chunks as u64, expected_after_pinned_unlink);
+        assert_eq!(pack_live_bytes as u64, expected_after_pinned_unlink * 4096);
+
+        let dup_exists: bool = raw
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM chunks WHERE chunk_id = ?1)",
+                [dup_cid.as_bytes().as_slice()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            !dup_exists,
+            "5x deduplicated chunk must be deleted on unlink"
+        );
+
+        let (shared_rc, shared_prc): (i64, i64) = raw
+            .query_row(
+                "SELECT refcount, pinned_refcount FROM chunks WHERE chunk_id = ?1",
+                [chunk_id_u32(42).as_bytes().as_slice()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((shared_rc, shared_prc), (1, 0));
+    }
+
+    // 6. Unlink `f_unpinned`: drops remaining 550 chunks (100 shared + 450 exclusive).
+    meta.submit(WriteOp::Unlink {
+        parent: ROOT_INODE,
+        name: "unpinned_big.bin".into(),
+        now_ns: now_ns + 21,
+    })
+    .unwrap();
+    let expected_after_both = expected_after_pinned_unlink - 550;
+    {
+        let raw = open_meta_db(&dir.path().join("meta.db")).unwrap();
+        let (pack_live_chunks, pack_live_bytes): (i64, i64) = raw
+            .query_row(
+                "SELECT live_chunks, live_raw_bytes FROM packs WHERE pack_id = ?1",
+                [pack_id.as_bytes().as_slice()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(pack_live_chunks as u64, expected_after_both);
+        assert_eq!(pack_live_bytes as u64, expected_after_both * 4096);
+    }
+
+    // 7. Pending shrink (truncation) of >500 dirty chunks must reclaim truncated-away dirty chunks
+    //    via batched `release_chunk_refs` while keeping surviving chunks alive.
+    let mut trunc_extents_v1 = Vec::with_capacity(520);
+    let mut trunc_lens_v1 = Vec::with_capacity(520);
+    for i in 0..520u32 {
+        let cid = chunk_id_u32(50_000 + i);
+        trunc_extents_v1.push(FileExtent {
+            logical_offset: u64::from(i) * 4096,
+            length: 4096,
+            chunk_id: Some(cid),
+            chunk_offset: 0,
+        });
+        trunc_lens_v1.push((cid, 4096));
+    }
+    meta.submit(WriteOp::SealChunks {
+        inode: f_trunc,
+        size: 520 * 4096,
+        mtime_ns: now_ns + 30,
+        ctime_ns: now_ns + 30,
+        now_ns: now_ns + 30,
+        extents: trunc_extents_v1,
+        chunk_raw_lens: trunc_lens_v1,
+        fdatasync_wal: false,
+        mark_uncommitted: false,
+    })
+    .unwrap();
+
+    dead_dirty_log.lock().clear();
+    let keep_cid = chunk_id_u32(50_000);
+    meta.submit(WriteOp::SealChunks {
+        inode: f_trunc,
+        size: 4096,
+        mtime_ns: now_ns + 31,
+        ctime_ns: now_ns + 31,
+        now_ns: now_ns + 31,
+        extents: vec![FileExtent {
+            logical_offset: 0,
+            length: 4096,
+            chunk_id: Some(keep_cid),
+            chunk_offset: 0,
+        }],
+        chunk_raw_lens: vec![(keep_cid, 4096)],
+        fdatasync_wal: false,
+        mark_uncommitted: false,
+    })
+    .unwrap();
+
+    let dead_set: HashSet<ChunkId> = dead_dirty_log.lock().iter().copied().collect();
+    assert_eq!(
+        dead_set.len(),
+        519,
+        "all 519 truncated-away dirty chunks must be reported dead"
+    );
+    assert!(!dead_set.contains(&keep_cid));
+    let dirty_map: HashMap<ChunkId, u64> = meta.list_dirty_chunks().unwrap().into_iter().collect();
+    assert!(dirty_map.contains_key(&keep_cid));
+    assert!(!dirty_map.contains_key(&chunk_id_u32(50_519)));
+}
+
+#[test]
+fn list_subtree_inodes_and_chunks_batches_over_500_files_hardlinks_and_cancellation() {
+    use std::collections::{HashMap, HashSet};
+
+    let (_dir, clock, meta, _syncs) = open_meta_with_sync_spy(CasePolicy::Sensitive);
+    let owner = PrincipalId { uid: 501, gid: 20 };
+    let now_ns = clock.now_ns();
+
+    let mkdir = |parent: InodeId, name: &str| -> InodeId {
+        match meta
+            .submit(WriteOp::Mkdir {
+                parent,
+                name: name.into(),
+                mode: 0o755,
+                owner,
+                now_ns,
+            })
+            .unwrap()
+        {
+            WriteOutcome::Attr(entry) => entry.attr.inode,
+            _ => panic!("expected Attr"),
+        }
+    };
+
+    let subtree_root = mkdir(ROOT_INODE, "node_modules");
+    let pkg_a = mkdir(subtree_root, "pkg_a");
+    let pkg_a_nested = mkdir(pkg_a, "deep");
+    let pkg_b = mkdir(subtree_root, "pkg_b");
+    let _empty_dir = mkdir(subtree_root, "empty_sub");
+
+    // Symlink inside subtree must be excluded from `file_inodes`.
+    meta.submit(WriteOp::Symlink {
+        parent: subtree_root,
+        name: "link_to_a".into(),
+        target: b"pkg_a".to_vec(),
+        owner,
+        now_ns,
+    })
+    .unwrap();
+
+    // Create 560 regular files (> SQLITE_MAX_BATCH_PARAMS = 500) across nested dirs.
+    let mut create_ops = Vec::with_capacity(560);
+    let mut parents = Vec::with_capacity(560);
+    for i in 0..560usize {
+        let parent = match i % 3 {
+            0 => pkg_a,
+            1 => pkg_a_nested,
+            _ => pkg_b,
+        };
+        parents.push((parent, format!("file_{i:04}.js")));
+        create_ops.push(WriteOp::Create {
+            parent,
+            name: format!("file_{i:04}.js"),
+            mode: 0o644,
+            flags: OpenFlags::WRITE.union(OpenFlags::CREATE),
+            owner,
+            now_ns,
+        });
+    }
+    let file_inodes: Vec<InodeId> = meta
+        .submit_batch(create_ops)
+        .into_iter()
+        .map(|r| match r.unwrap() {
+            WriteOutcome::Created { entry, .. } => entry.attr.inode,
+            _ => panic!("expected Created"),
+        })
+        .collect();
+
+    // Add a hardlink to file_0 inside pkg_b: subtree scan must visit the inode only once.
+    meta.submit(WriteOp::Link {
+        inode: file_inodes[0],
+        new_parent: pkg_b,
+        new_name: "hardlink_file_0.js".into(),
+        now_ns,
+    })
+    .unwrap();
+
+    // Seal all 560 files: share a deduplicated chunk across batch 1 (idx 10) and batch 2 (idx 540),
+    // add a sparse hole on file 1, and pack the first 300 chunks so we mix committed + pending.
+    let shared_across_batches = chunk_id_u32(77_777);
+    let mut seal_ops = Vec::with_capacity(560);
+    let mut expected_chunks: HashMap<ChunkId, (u64, bool, bool)> = HashMap::new();
+    let mut to_pack = Vec::new();
+    for (i, &ino) in file_inodes.iter().enumerate() {
+        let cid = if i == 10 || i == 540 {
+            shared_across_batches
+        } else {
+            chunk_id_u32(30_000 + i as u32)
+        };
+        let mut extents = vec![FileExtent {
+            logical_offset: 0,
+            length: 4096,
+            chunk_id: Some(cid),
+            chunk_offset: 0,
+        }];
+        let mut size = 4096u64;
+        if i == 1 {
+            extents.push(FileExtent {
+                logical_offset: 4096,
+                length: 4096,
+                chunk_id: None,
+                chunk_offset: 0,
+            });
+            size = 8192;
+        }
+        seal_ops.push(WriteOp::SealChunks {
+            inode: ino,
+            size,
+            mtime_ns: now_ns + 1,
+            ctime_ns: now_ns + 1,
+            now_ns: now_ns + 1,
+            extents,
+            chunk_raw_lens: vec![(cid, 4096)],
+            fdatasync_wal: false,
+            mark_uncommitted: false,
+        });
+        let will_pack = i < 300 && cid != shared_across_batches;
+        if will_pack {
+            to_pack.push(cid);
+        }
+        expected_chunks
+            .entry(cid)
+            .or_insert((4096, will_pack, false));
+    }
+    assert!(meta.submit_batch(seal_ops).iter().all(Result::is_ok));
+
+    // Pack first batch of chunks so those files move to committed `file_extents` while the rest
+    // remain in `pending_file_extents`.
+    let entries: Vec<PackChunkEntry> = to_pack
+        .iter()
+        .enumerate()
+        .map(|(idx, &cid)| PackChunkEntry {
+            chunk_id: cid,
+            pack_offset: idx as u64 * 4128,
+            pack_enc_len: 4128,
+            raw_len: 4096,
+            compression: 0,
+        })
+        .collect();
+    meta.commit_pack(CommitPackRequest {
+        pack_id: PackId::new_v7(),
+        created_epoch: 1,
+        total_bytes: entries.len() as u64 * 4128 + 64,
+        payload_raw_bytes: entries.len() as u64 * 4096,
+        created_at_ns: now_ns + 2,
+        entries,
+    })
+    .unwrap();
+
+    // Pin file 0 so its chunk has `is_pinned = true`.
+    meta.pin_inode(
+        file_inodes[0],
+        "/node_modules/pkg_a/file_0000.js".into(),
+        now_ns + 3,
+    )
+    .unwrap();
+    expected_chunks.get_mut(&chunk_id_u32(30_000)).unwrap().2 = true;
+
+    let (scanned_inodes, scanned_chunks) =
+        meta.list_subtree_inodes_and_chunks(subtree_root).unwrap();
+    let scanned_inode_set: HashSet<InodeId> = scanned_inodes.iter().copied().collect();
+    assert_eq!(scanned_inodes.len(), 560);
+    assert_eq!(
+        scanned_inode_set.len(),
+        560,
+        "hardlinked file must be deduplicated"
+    );
+    assert_eq!(scanned_chunks.len(), expected_chunks.len());
+    for info in &scanned_chunks {
+        let &(exp_len, exp_packed, exp_pinned) = expected_chunks
+            .get(&info.chunk_id)
+            .expect("unexpected chunk in subtree scan");
+        assert_eq!(info.raw_len, exp_len);
+        assert_eq!(info.is_packed, exp_packed);
+        assert_eq!(info.is_pinned, exp_pinned);
+    }
+
+    // Cancellation flag must abort cleanly with `WouldBlock`.
+    let cancelled = AtomicBool::new(true);
+    assert!(matches!(
+        meta.list_subtree_inodes_and_chunks_cancellable(subtree_root, &cancelled),
+        Err(VfsError::WouldBlock)
+    ));
+
+    // Delete the entire subtree and verify zero remaining files or leaked chunks.
+    let mut unlink_ops = Vec::with_capacity(parents.len() + 2);
+    unlink_ops.push(WriteOp::Unlink {
+        parent: pkg_b,
+        name: "hardlink_file_0.js".into(),
+        now_ns: now_ns + 10,
+    });
+    unlink_ops.push(WriteOp::Unlink {
+        parent: subtree_root,
+        name: "link_to_a".into(),
+        now_ns: now_ns + 10,
+    });
+    for (parent, name) in parents {
+        unlink_ops.push(WriteOp::Unlink {
+            parent,
+            name,
+            now_ns: now_ns + 10,
+        });
+    }
+    assert!(meta.submit_batch(unlink_ops).iter().all(Result::is_ok));
+
+    let rmdir_ops = vec![
+        WriteOp::Rmdir {
+            parent: pkg_a,
+            name: "deep".into(),
+            now_ns: now_ns + 11,
+        },
+        WriteOp::Rmdir {
+            parent: subtree_root,
+            name: "pkg_a".into(),
+            now_ns: now_ns + 11,
+        },
+        WriteOp::Rmdir {
+            parent: subtree_root,
+            name: "pkg_b".into(),
+            now_ns: now_ns + 11,
+        },
+        WriteOp::Rmdir {
+            parent: subtree_root,
+            name: "empty_sub".into(),
+            now_ns: now_ns + 11,
+        },
+        WriteOp::Rmdir {
+            parent: ROOT_INODE,
+            name: "node_modules".into(),
+            now_ns: now_ns + 11,
+        },
+    ];
+    assert!(meta.submit_batch(rmdir_ops).iter().all(Result::is_ok));
+    assert!(matches!(
+        meta.list_subtree_inodes_and_chunks(subtree_root),
+        Err(VfsError::NotFound)
+    ));
+    assert!(meta.list_dirty_chunks().unwrap().is_empty());
+}
+
+#[test]
+fn savepoint_bl_op_rollback_isolates_failed_ops_and_releases_delete_guards() {
+    let dir = TempDir::new().unwrap();
+    let clock = Arc::new(ManualClock::new(1_700_000_000_000_000_000));
+    let now_ns = clock.now_ns();
+    let conn = init_meta_db(
+        &dir.path().join("meta.db"),
+        VolumeId::new_v4(),
+        CasePolicy::Sensitive,
+        now_ns,
+        true,
+    )
+    .unwrap();
+    drop(conn);
+
+    let retained_calls: Arc<Mutex<Vec<InodeId>>> = Arc::new(Mutex::new(Vec::new()));
+    let finished_deletes: Arc<Mutex<Vec<InodeId>>> = Arc::new(Mutex::new(Vec::new()));
+    let rc_hook = retained_calls.clone();
+    let fd_hook = finished_deletes.clone();
+
+    let hooks = HandleHooks {
+        retain_if_open: Arc::new(move |inode| {
+            rc_hook.lock().push(inode);
+            false
+        }),
+        finish_delete: Arc::new(move |inode| {
+            fd_hook.lock().push(inode);
+        }),
+        reserve_on_create: Arc::new(|_| {}),
+        cancel_reservation: Arc::new(|_| {}),
+        on_dead_dirty_chunks: Arc::new(|_| {}),
+        on_chunk_states_changed: Arc::new(|_, _, _| {}),
+        on_chunk_pins_changed: Arc::new(|_, _| {}),
+        on_pending_pin_state_changed: Arc::new(|_, _| {}),
+    };
+
+    let meta =
+        MetaStore::open(dir.path(), Arc::new(HotCache::new()), hooks, clock.clone()).unwrap();
+    let owner = PrincipalId { uid: 501, gid: 20 };
+
+    // Seed a non-empty directory and three files.
+    let dir_ino = match meta
+        .submit(WriteOp::Mkdir {
+            parent: ROOT_INODE,
+            name: "nonempty".into(),
+            mode: 0o755,
+            owner,
+            now_ns,
+        })
+        .unwrap()
+    {
+        WriteOutcome::Attr(e) => e.attr.inode,
+        _ => panic!("expected Attr"),
+    };
+    let f1 = match meta
+        .submit(WriteOp::Create {
+            parent: ROOT_INODE,
+            name: "del1.txt".into(),
+            mode: 0o644,
+            flags: OpenFlags::WRITE.union(OpenFlags::CREATE),
+            owner,
+            now_ns,
+        })
+        .unwrap()
+    {
+        WriteOutcome::Created { entry, .. } => entry.attr.inode,
+        _ => panic!("expected Created"),
+    };
+    let f2 = match meta
+        .submit(WriteOp::Create {
+            parent: ROOT_INODE,
+            name: "del2.txt".into(),
+            mode: 0o644,
+            flags: OpenFlags::WRITE.union(OpenFlags::CREATE),
+            owner,
+            now_ns,
+        })
+        .unwrap()
+    {
+        WriteOutcome::Created { entry, .. } => entry.attr.inode,
+        _ => panic!("expected Created"),
+    };
+    let keep = match meta
+        .submit(WriteOp::Create {
+            parent: dir_ino,
+            name: "inside.txt".into(),
+            mode: 0o644,
+            flags: OpenFlags::WRITE.union(OpenFlags::CREATE),
+            owner,
+            now_ns,
+        })
+        .unwrap()
+    {
+        WriteOutcome::Created { entry, .. } => entry.attr.inode,
+        _ => panic!("expected Created"),
+    };
+
+    // Non-delete ops must never invoke `retain_if_open` or `finish_delete`.
+    assert!(retained_calls.lock().is_empty());
+    assert!(finished_deletes.lock().is_empty());
+
+    // Mixed multi-op batch: valid non-delete, valid delete, two failing ops that must roll back
+    // to `SAVEPOINT bl_op`, and a final valid delete.
+    let results = meta.submit_batch(vec![
+        WriteOp::WriteInline {
+            inode: keep,
+            offset: 0,
+            append: false,
+            data: b"kept".to_vec(),
+            now_ns: now_ns + 1,
+            preserve_mtime: false,
+        },
+        WriteOp::Unlink {
+            parent: ROOT_INODE,
+            name: "del1.txt".into(),
+            now_ns: now_ns + 2,
+        },
+        WriteOp::Rmdir {
+            parent: ROOT_INODE,
+            name: "nonempty".into(),
+            now_ns: now_ns + 3,
+        },
+        WriteOp::Rename {
+            parent: dir_ino,
+            name: "inside.txt".into(),
+            new_parent: ROOT_INODE,
+            new_name: "del2.txt".into(),
+            no_replace: true,
+            now_ns: now_ns + 4,
+        },
+        WriteOp::Unlink {
+            parent: ROOT_INODE,
+            name: "del2.txt".into(),
+            now_ns: now_ns + 5,
+        },
+    ]);
+
+    assert!(results[0].is_ok());
+    assert!(results[1].is_ok());
+    assert!(matches!(results[2], Err(VfsError::NotEmpty)));
+    assert!(matches!(results[3], Err(VfsError::AlreadyExists)));
+    assert!(results[4].is_ok());
+
+    assert_eq!(meta.read_inline_payload(keep).unwrap(), b"kept");
+    assert_eq!(meta.lookup_dentry(ROOT_INODE, "del1.txt").unwrap(), None);
+    assert_eq!(meta.lookup_dentry(ROOT_INODE, "del2.txt").unwrap(), None);
+    assert_eq!(
+        meta.lookup_dentry(dir_ino, "inside.txt").unwrap(),
+        Some((keep, NodeKind::RegularFile))
+    );
+    assert_eq!(*finished_deletes.lock(), vec![f1, f2]);
+
+    // Single-op fast path: valid delete releases its guard, failing delete does not leak.
+    finished_deletes.lock().clear();
+    assert!(matches!(
+        meta.submit(WriteOp::Unlink {
+            parent: ROOT_INODE,
+            name: "missing.txt".into(),
+            now_ns: now_ns + 6,
+        }),
+        Err(VfsError::NotFound)
+    ));
+    assert!(finished_deletes.lock().is_empty());
+
+    meta.submit(WriteOp::Unlink {
+        parent: dir_ino,
+        name: "inside.txt".into(),
+        now_ns: now_ns + 7,
+    })
+    .unwrap();
+    assert_eq!(*finished_deletes.lock(), vec![keep]);
+}
