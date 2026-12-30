@@ -326,7 +326,8 @@ fn full_c_abi_round_trip_lifecycle() {
     // 4. statfs
     let mut st = BottomlessStatFs::default();
     assert_eq!(unsafe { bottomless_vfs_statfs(session, &raw mut st) }, 0);
-    assert_eq!(st.bsize, 4096);
+    assert_eq!(st.frsize, 4096);
+    assert_eq!(st.bsize, 1_048_576);
 
     // 5. create + lookup canonical name
     let mut file_attr = BottomlessFileAttr::default();
