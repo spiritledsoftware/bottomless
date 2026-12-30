@@ -153,6 +153,10 @@ impl HandleTable {
         self.write_counts.get(&inode).copied().unwrap_or(0) > 0
     }
 
+    fn is_pending_unlink(&self, inode: InodeId) -> bool {
+        self.pending_unlinks.contains(&inode)
+    }
+
     /// Downgrade an open handle to read-only by stripping `WRITE | APPEND` and decrementing
     /// `write_counts[inode]` without decrementing `inode_counts[inode]` (preserving readability
     /// for open-unlinked `nlink == 0` files). Returns `(inode, last_writer_closed)`.
@@ -841,11 +845,23 @@ impl LocalVfs {
 
     /// Bypass the debounce timer and seal all live (`nlink > 0`) staged inodes immediately
     /// (used by `bottomless flush`, clean `unmount`, backpressure, and tests).
+    ///
+    /// Explicitly skips open-unlinked (`nlink == 0`) staged files per DESIGN.md §5.
     pub fn seal_all_now(&self) -> Result<usize, VfsError> {
-        let inodes = self.staging.active_inodes();
+        let mut live_inodes = Vec::new();
+        for inode in self.staging.active_inodes() {
+            if self.handles.read().is_pending_unlink(inode) {
+                continue;
+            }
+            match self.meta.get_inode(inode) {
+                Ok(entry) if entry.attr.nlink == 0 => continue,
+                Ok(_) | Err(VfsError::NotFound) => live_inodes.push(inode),
+                Err(e) => return Err(e),
+            }
+        }
         seal_inodes_batched(
             &self.sealer_shared,
-            inodes,
+            live_inodes,
             true,
             false,
             ChunkSyncMode::Full,
@@ -1326,6 +1342,9 @@ fn seal_inodes_batched(
                     }
                 }
                 // DESIGN.md §5: NEVER seal nlink == 0 open-unlinked inodes!
+                if shared.handles.read().is_pending_unlink(inode) {
+                    continue;
+                }
                 let entry = match shared.meta.get_inode(inode) {
                     Ok(e) => e,
                     Err(VfsError::NotFound) => {
@@ -1550,6 +1569,11 @@ fn seal_inodes_batched(
                             continue;
                         }
 
+                        if shared.handles.read().is_pending_unlink(cand.inode) {
+                            // Open-unlinked (`nlink == 0`): preserve working file until final release.
+                            cleanup_cids.extend(cids);
+                            continue;
+                        }
                         match shared.meta.get_inode(cand.inode) {
                             Ok(e) if e.attr.nlink > 0 => {}
                             Ok(_) => {

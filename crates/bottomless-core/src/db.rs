@@ -108,6 +108,9 @@ CREATE TABLE IF NOT EXISTS file_extents (
     PRIMARY KEY (inode, logical_offset)
 ) WITHOUT ROWID;
 
+CREATE INDEX IF NOT EXISTS idx_file_extents_chunk
+    ON file_extents (chunk_id);
+
 CREATE TABLE IF NOT EXISTS pending_file_extents (
     inode INTEGER NOT NULL,
     pending_generation INTEGER NOT NULL,
@@ -136,6 +139,8 @@ CREATE INDEX IF NOT EXISTS idx_chunks_dirty
     ON chunks (chunk_id) WHERE pack_id IS NULL;
 CREATE INDEX IF NOT EXISTS idx_chunks_packed
     ON chunks (pack_id) WHERE pack_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_chunks_pack_offset
+    ON chunks (pack_id, pack_offset) WHERE pack_id IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS packs (
     pack_id BLOB PRIMARY KEY,
@@ -152,6 +157,8 @@ CREATE TABLE IF NOT EXISTS packs (
 
 CREATE INDEX IF NOT EXISTS idx_packs_state_grace
     ON packs (state, grace_until_ns);
+CREATE INDEX IF NOT EXISTS idx_packs_state_created
+    ON packs (state, created_at_ns);
 
 CREATE TABLE IF NOT EXISTS pins (
     inode INTEGER PRIMARY KEY,
@@ -166,6 +173,25 @@ CREATE TABLE IF NOT EXISTS pending_pin_propagations (
     last_cookie INTEGER NOT NULL DEFAULT 0,
     max_cookie INTEGER NOT NULL DEFAULT 0
 );
+
+CREATE INDEX IF NOT EXISTS idx_pending_pin_propagations_root
+    ON pending_pin_propagations (root_inode);
+CREATE INDEX IF NOT EXISTS idx_inodes_unlinked
+    ON inodes (inode) WHERE nlink = 0;
+"#;
+
+/// Additive indexes applied to existing `meta.db` files on open (OPT-50).
+const META_DB_ADDITIVE_INDEXES: &str = r#"
+CREATE INDEX IF NOT EXISTS idx_file_extents_chunk
+    ON file_extents (chunk_id);
+CREATE INDEX IF NOT EXISTS idx_pending_pin_propagations_root
+    ON pending_pin_propagations (root_inode);
+CREATE INDEX IF NOT EXISTS idx_chunks_pack_offset
+    ON chunks (pack_id, pack_offset) WHERE pack_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_packs_state_created
+    ON packs (state, created_at_ns);
+CREATE INDEX IF NOT EXISTS idx_inodes_unlinked
+    ON inodes (inode) WHERE nlink = 0;
 "#;
 
 const LOCAL_DB_SCHEMA: &str = r#"
@@ -339,6 +365,7 @@ fn migrate_meta_db(conn: &Connection) -> Result<(), DbError> {
             [],
         )?;
     }
+    conn.execute_batch(META_DB_ADDITIVE_INDEXES)?;
     Ok(())
 }
 

@@ -38,6 +38,40 @@ pub const DEFAULT_CACHE_MAX_BYTES: u64 = 50 * 1024 * 1024 * 1024;
 /// Default host free-space floor minimum (`5 GiB`, DESIGN.md §6).
 pub const DEFAULT_HOST_FREE_FLOOR_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 
+/// Maximum extra host free-space margin above `SpaceManager`'s `ENOSPC` floor that triggers
+/// `Packer` host backpressure (`20 GiB`).
+pub const MAX_PACKER_HOST_BACKPRESSURE_MARGIN_BYTES: u64 = 20 * 1024 * 1024 * 1024;
+
+/// Compute the Packer's capped host backpressure margin above `SpaceManager`'s `ENOSPC` floor:
+/// `(total_bytes / 50).clamp(5 GiB, 20 GiB)`.
+pub const fn packer_host_backpressure_margin_bytes(total_bytes: u64) -> u64 {
+    let two_pct = total_bytes / 50;
+    if two_pct < DEFAULT_HOST_FREE_FLOOR_BYTES {
+        DEFAULT_HOST_FREE_FLOOR_BYTES
+    } else if two_pct > MAX_PACKER_HOST_BACKPRESSURE_MARGIN_BYTES {
+        MAX_PACKER_HOST_BACKPRESSURE_MARGIN_BYTES
+    } else {
+        two_pct
+    }
+}
+
+/// Compute the host free-space threshold below which `Packer` triggers host backpressure:
+/// `max(5 GiB, total_bytes / 20) + (total_bytes / 50).clamp(5 GiB, 20 GiB)`.
+///
+/// This always sits `5–20 GiB` strictly above `SpaceManagerConfig::for_data_dir`'s hard `ENOSPC`
+/// floor (`max(5 GiB, total_bytes / 20)`) so `Packer` drains `Dirty Chunks` before writes fail
+/// with `ENOSPC`, while capping the extra margin at `20 GiB` on multi-TB disks so `< 10%` free
+/// does not defeat the `2–5s` seal debounce and `10s` quiet window.
+pub const fn packer_host_backpressure_threshold_bytes(total_bytes: u64) -> u64 {
+    let five_pct = total_bytes / 20;
+    let floor = if five_pct > DEFAULT_HOST_FREE_FLOOR_BYTES {
+        five_pct
+    } else {
+        DEFAULT_HOST_FREE_FLOOR_BYTES
+    };
+    floor.saturating_add(packer_host_backpressure_margin_bytes(total_bytes))
+}
+
 /// Default maximum retry attempts after an initial upload failure.
 pub const DEFAULT_MAX_UPLOAD_RETRIES: usize = 3;
 
@@ -88,6 +122,9 @@ pub struct PackerConfig {
     pub max_dirty_age_ns: i64,
     pub cache_max_bytes: u64,
     pub host_free_floor_bytes: u64,
+    /// Optional explicit margin above `host_free_floor_bytes` that triggers `backpressure_host`.
+    /// When `None`, defaults to `host_free_floor_bytes` (so threshold = `2 * host_free_floor_bytes`).
+    pub host_free_backpressure_margin_bytes: Option<u64>,
     pub max_upload_retries: usize,
     pub retry_base_backoff: Duration,
     pub poll_interval: Duration,
@@ -102,6 +139,10 @@ impl std::fmt::Debug for PackerConfig {
             .field("max_dirty_age_ns", &self.max_dirty_age_ns)
             .field("cache_max_bytes", &self.cache_max_bytes)
             .field("host_free_floor_bytes", &self.host_free_floor_bytes)
+            .field(
+                "host_free_backpressure_margin_bytes",
+                &self.host_free_backpressure_margin_bytes,
+            )
             .field("max_upload_retries", &self.max_upload_retries)
             .field("retry_base_backoff", &self.retry_base_backoff)
             .field("poll_interval", &self.poll_interval)
@@ -117,6 +158,7 @@ impl Default for PackerConfig {
             max_dirty_age_ns: DEFAULT_MAX_DIRTY_AGE_NS,
             cache_max_bytes: DEFAULT_CACHE_MAX_BYTES,
             host_free_floor_bytes: DEFAULT_HOST_FREE_FLOOR_BYTES,
+            host_free_backpressure_margin_bytes: None,
             max_upload_retries: DEFAULT_MAX_UPLOAD_RETRIES,
             retry_base_backoff: DEFAULT_RETRY_BASE_BACKOFF,
             poll_interval: DEFAULT_PACKER_POLL_INTERVAL,
@@ -127,18 +169,41 @@ impl Default for PackerConfig {
 }
 
 impl PackerConfig {
-    /// Compute the DESIGN.md §6 dual-guard defaults for the filesystem hosting `data_dir`:
+    /// Compute the defaults for a host filesystem of `total_bytes`:
     /// - `cache_max_bytes = min(50 GiB, 25% of host fs)`
-    /// - `host_free_floor_bytes = max(5 GiB, 5% of host fs)`
-    pub fn for_data_dir(data_dir: &Path) -> Self {
+    /// - `host_free_floor_bytes = max(5 GiB, 5% of host fs)` (matching `SpaceManagerConfig`)
+    /// - `host_free_backpressure_margin_bytes = Some((total_bytes / 50).clamp(5 GiB, 20 GiB))`
+    ///
+    /// Keeping the backpressure threshold at `floor + margin` guarantees `Packer` triggers host
+    /// backpressure `5–20 GiB` *above* `SpaceManager`'s hard `ENOSPC` floor while preventing
+    /// multi-TB disks with `< 10%` free from defeating the seal debounce / `10s` quiet window.
+    pub fn for_host_fs_total_bytes(total_bytes: u64) -> Self {
         let mut cfg = Self::default();
+        if total_bytes > 0 {
+            cfg.cache_max_bytes = DEFAULT_CACHE_MAX_BYTES.min(total_bytes / 4).max(1);
+            cfg.host_free_floor_bytes = DEFAULT_HOST_FREE_FLOOR_BYTES.max(total_bytes / 20);
+            cfg.host_free_backpressure_margin_bytes =
+                Some(packer_host_backpressure_margin_bytes(total_bytes));
+        }
+        cfg
+    }
+
+    /// Compute the defaults for the filesystem hosting `data_dir`.
+    pub fn for_data_dir(data_dir: &Path) -> Self {
         if let Some((total_bytes, _avail)) = query_fs_space_bytes(data_dir)
             && total_bytes > 0
         {
-            cfg.cache_max_bytes = DEFAULT_CACHE_MAX_BYTES.min(total_bytes / 4).max(1);
-            cfg.host_free_floor_bytes = DEFAULT_HOST_FREE_FLOOR_BYTES.max(total_bytes / 20);
+            return Self::for_host_fs_total_bytes(total_bytes);
         }
-        cfg
+        Self::default()
+    }
+
+    /// Host free-space threshold below which `backpressure_host` triggers.
+    pub const fn host_backpressure_threshold_bytes(&self) -> u64 {
+        match self.host_free_backpressure_margin_bytes {
+            Some(margin) => self.host_free_floor_bytes.saturating_add(margin),
+            None => self.host_free_floor_bytes.saturating_mul(2),
+        }
     }
 }
 
@@ -256,8 +321,8 @@ impl Packer {
     ///    leaving smaller remainders for future coalescing), OR
     /// 2. Oldest `Dirty Chunk` reaches `max_dirty_age_ns` (`60s`), OR
     /// 3. Backpressure bypass (`dirty_bytes >= 50%` of `cache_max_bytes` OR host free space
-    ///    `< 2 * host_free_floor_bytes`, including staged working-file bytes and sealing closed
-    ///    staged files immediately).
+    ///    `< config.host_backpressure_threshold_bytes()`, including staged working-file bytes and
+    ///    sealing closed staged files immediately).
     pub async fn tick(&self) -> Result<PackerRunSummary, PackerError> {
         let _guard = self.run_lock.lock().await;
         self.ensure_not_fenced().await?;
@@ -273,7 +338,7 @@ impl Packer {
 
         let backpressure_cache = self.config.cache_max_bytes > 0
             && total_dirty_bytes.saturating_mul(2) >= self.config.cache_max_bytes;
-        let backpressure_host = host_free < self.config.host_free_floor_bytes.saturating_mul(2);
+        let backpressure_host = host_free < self.config.host_backpressure_threshold_bytes();
         let backpressure = backpressure_cache || backpressure_host;
 
         // Under backpressure, bypass the `2–5s` seal debounce and seal closed staged files now.
@@ -603,6 +668,9 @@ impl Packer {
     fn host_free_bytes(&self) -> u64 {
         if let Some(ref override_fn) = self.config.host_free_bytes_override {
             return override_fn();
+        }
+        if let Some(sm) = self.vfs.local_cache().space_manager() {
+            return sm.refresh_host_free_if_due(0);
         }
         query_fs_space_bytes(self.vfs.local_cache().data_dir())
             .map(|(_, avail)| avail)

@@ -727,8 +727,11 @@ impl MetaStore {
             .map_err(sqlite_err)?;
         let initial_commit_ts_ns = max_cutover_ts_ns.max(min_commit_ts_ns);
 
+        // O(1) primary-key rightmost seek instead of a mount-time full-table `COUNT(*)` scan.
         let initial_inode_count: i64 = writer_conn
-            .query_row("SELECT COUNT(*) FROM inodes", [], |r| r.get(0))
+            .query_row("SELECT COALESCE(MAX(inode), 0) FROM inodes", [], |r| {
+                r.get(0)
+            })
             .map_err(sqlite_err)?;
         let inode_count = Arc::new(AtomicU64::new(initial_inode_count.max(0) as u64));
 
@@ -1357,16 +1360,40 @@ impl MetaStore {
         Ok(out)
     }
 
+    /// Return the advisory inode count (seeded in O(1) from `MAX(inode)` on mount and maintained
+    /// via atomic deltas on inode create/delete).
     #[inline]
     pub fn count_inodes(&self) -> Result<u64, VfsError> {
         Ok(self.inode_count.load(Ordering::Relaxed))
     }
 
-    /// List all currently dirty (`pack_id IS NULL`) Chunks and their `raw_len` from `meta.db`.
+    /// List all currently dirty (`pack_id IS NULL`) `Dirty Chunks` referenced by at least one live
+    /// (`inodes.nlink > 0`) inode and their `raw_len` from `meta.db`.
+    ///
+    /// Enforces DESIGN.md §5: `Dirty Chunks` belonging exclusively to open-unlinked (`nlink == 0`)
+    /// inodes are excluded so deleted open files are never packed or uploaded to remote storage.
     pub fn list_dirty_chunks(&self) -> Result<Vec<(ChunkId, u64)>, VfsError> {
         let conn = self.read_pool.checkout();
         let mut stmt = conn
-            .prepare_cached("SELECT chunk_id, raw_len FROM chunks WHERE pack_id IS NULL")
+            .prepare_cached(
+                "SELECT c.chunk_id, c.raw_len
+                 FROM chunks c
+                 WHERE c.pack_id IS NULL
+                   AND (
+                       EXISTS (
+                           SELECT 1
+                           FROM pending_file_extents pfe
+                           JOIN inodes i ON i.inode = pfe.inode
+                           WHERE pfe.chunk_id = c.chunk_id AND i.nlink > 0
+                       )
+                       OR EXISTS (
+                           SELECT 1
+                           FROM file_extents fe
+                           JOIN inodes i ON i.inode = fe.inode
+                           WHERE fe.chunk_id = c.chunk_id AND i.nlink > 0
+                       )
+                   )",
+            )
             .map_err(sqlite_err)?;
         let mut rows = stmt.query([]).map_err(sqlite_err)?;
         let mut out = Vec::new();
@@ -1744,7 +1771,7 @@ impl MetaStore {
                         c.raw_len, c.compression, c.pinned_refcount > 0
                  FROM chunks c
                  INNER JOIN packs p ON p.pack_id = c.pack_id
-                 WHERE c.pack_id = ?1 AND c.refcount > 0
+                 WHERE c.pack_id = ?1 AND c.pack_id IS NOT NULL AND c.refcount > 0
                  ORDER BY c.pack_offset ASC",
             )
             .map_err(sqlite_err)?;

@@ -17,7 +17,10 @@ use bottomless_core::db::{
 };
 use bottomless_core::local_vfs::{DEFAULT_SEAL_DEBOUNCE_NS, LocalVfs};
 use bottomless_core::meta_store::CommitPackRequest;
-use bottomless_core::packer::{Packer, PackerConfig, PackerError};
+use bottomless_core::packer::{
+    DEFAULT_HOST_FREE_FLOOR_BYTES, MAX_PACKER_HOST_BACKPRESSURE_MARGIN_BYTES, Packer, PackerConfig,
+    PackerError, packer_host_backpressure_margin_bytes, packer_host_backpressure_threshold_bytes,
+};
 use bottomless_core::remote::{
     BackendProfile, FaultInjectingRemoteStore, OpenDalRemoteStore, RemoteStore,
 };
@@ -1569,4 +1572,185 @@ async fn packer_bounds_concurrent_encodes_allows_concurrent_uploads_and_verifies
         0,
         "corrupted Dirty Chunk must never be uploaded to remote storage"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unlinked_open_file_is_never_sealed_or_packed_on_flush() {
+    let (tmp, clock, _keys, vfs) = setup_volume(1_700_000_000 * SEC_NS);
+    let remote: Arc<dyn RemoteStore> = Arc::new(OpenDalRemoteStore::in_memory().unwrap());
+    let packer = Packer::new(vfs.clone(), remote.clone(), stable_packer_config());
+    let owner = PrincipalId {
+        uid: 1000,
+        gid: 1000,
+    };
+    let rw_flags = OpenFlags(OpenFlags::READ.0 | OpenFlags::WRITE.0);
+
+    // 1. Staged file unlinked while still open (`nlink == 0`): `flush_all_staged()` and
+    //    `Packer::flush()` must skip it completely while preserving readability until `release`.
+    let staged_payload = deterministic_random_bytes(9701, 200 * 1024);
+    let (staged_attr, staged_open) = vfs
+        .create(ROOT_INODE, b"ephemeral_staged.bin", 0o644, rw_flags, owner)
+        .unwrap();
+    vfs.write(staged_open.fh, 0, &staged_payload).unwrap();
+    vfs.unlink(ROOT_INODE, b"ephemeral_staged.bin").unwrap();
+    assert_eq!(vfs.getattr(staged_attr.inode).unwrap().nlink, 0);
+
+    assert_eq!(
+        vfs.flush_all_staged().unwrap(),
+        0,
+        "flush_all_staged must skip nlink == 0 staged inodes"
+    );
+    let summary = packer.flush().await.unwrap();
+    assert_eq!(summary.sealed_inodes, 0);
+    assert_eq!(summary.packs_uploaded, 0);
+    assert!(remote.list("packs/").await.unwrap().is_empty());
+    assert_eq!(
+        vfs.read(staged_open.fh, 0, staged_payload.len() as u32)
+            .unwrap(),
+        staged_payload,
+        "open-unlinked staged file must remain readable until final release"
+    );
+    vfs.release(staged_open.fh).unwrap();
+    assert!(vfs.getattr(staged_attr.inode).is_err());
+
+    // 2. File sealed into `Dirty Chunks`, then unlinked while a reader handle remains open
+    //    (`nlink == 0`): `list_dirty_chunks()` must exclude its exclusive chunks so `Packer::flush`
+    //    uploads zero Packs (Anomaly 1 / DESIGN.md §5).
+    let sealed_payload = deterministic_random_bytes(9702, 200 * 1024);
+    let (sealed_attr, sealed_w) = vfs
+        .create(ROOT_INODE, b"ephemeral_sealed.bin", 0o644, rw_flags, owner)
+        .unwrap();
+    vfs.write(sealed_w.fh, 0, &sealed_payload).unwrap();
+    let sealed_r = vfs.open(sealed_attr.inode, OpenFlags::READ).unwrap();
+    vfs.release(sealed_w.fh).unwrap();
+    assert_eq!(vfs.seal_all_now().unwrap(), 1);
+    assert!(!vfs.meta_store().list_dirty_chunks().unwrap().is_empty());
+
+    vfs.unlink(ROOT_INODE, b"ephemeral_sealed.bin").unwrap();
+    assert_eq!(vfs.getattr(sealed_attr.inode).unwrap().nlink, 0);
+    assert!(
+        vfs.meta_store().list_dirty_chunks().unwrap().is_empty(),
+        "list_dirty_chunks must exclude Dirty Chunks referenced only by nlink == 0 inodes"
+    );
+
+    let summary_after_unlink = packer.flush().await.unwrap();
+    assert_eq!(summary_after_unlink.packs_uploaded, 0);
+    assert!(remote.list("packs/").await.unwrap().is_empty());
+
+    // 3. Shared deduplicated Dirty Chunk referenced by BOTH the open-unlinked inode and a live
+    //    (`nlink == 1`) inode MUST still be listed and packed.
+    let (_live_attr, live_w) = vfs
+        .create(
+            ROOT_INODE,
+            b"live_shared.bin",
+            0o644,
+            OpenFlags::WRITE,
+            owner,
+        )
+        .unwrap();
+    vfs.write(live_w.fh, 0, &sealed_payload).unwrap();
+    vfs.release(live_w.fh).unwrap();
+    clock.advance_ns(DEFAULT_SEAL_DEBOUNCE_NS + SEC_NS);
+    assert_eq!(vfs.seal_all_now().unwrap(), 1);
+    assert!(
+        !vfs.meta_store().list_dirty_chunks().unwrap().is_empty(),
+        "Dirty Chunk shared with a live nlink > 0 inode must still be packable"
+    );
+    let summary_shared = packer.flush().await.unwrap();
+    assert_eq!(summary_shared.packs_uploaded, 1);
+
+    vfs.release(sealed_r.fh).unwrap();
+    drop(tmp);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn packer_host_backpressure_floor_cap_preserves_quiet_window_on_large_disk() {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    const TIB: u64 = 1024 * GIB;
+
+    assert_eq!(
+        packer_host_backpressure_margin_bytes(50 * GIB),
+        DEFAULT_HOST_FREE_FLOOR_BYTES
+    );
+    assert_eq!(packer_host_backpressure_margin_bytes(500 * GIB), 10 * GIB);
+    assert_eq!(
+        packer_host_backpressure_margin_bytes(TIB),
+        MAX_PACKER_HOST_BACKPRESSURE_MARGIN_BYTES
+    );
+    assert_eq!(
+        packer_host_backpressure_margin_bytes(4 * TIB),
+        MAX_PACKER_HOST_BACKPRESSURE_MARGIN_BYTES
+    );
+
+    // Threshold always stays `5–20 GiB` strictly above `SpaceManager`'s `max(5 GiB, total / 20)`
+    // hard `ENOSPC` floor while capping the extra margin at `20 GiB`.
+    let floor_4tib = (4 * TIB) / 20; // 204.8 GiB
+    assert_eq!(packer_host_backpressure_threshold_bytes(50 * GIB), 10 * GIB);
+    assert_eq!(
+        packer_host_backpressure_threshold_bytes(500 * GIB),
+        (500 * GIB) / 20 + 10 * GIB
+    );
+    assert_eq!(
+        packer_host_backpressure_threshold_bytes(4 * TIB),
+        floor_4tib + MAX_PACKER_HOST_BACKPRESSURE_MARGIN_BYTES
+    );
+
+    let (tmp, _clock, _keys, vfs) = setup_volume(1_700_000_000 * SEC_NS);
+    let remote: Arc<dyn RemoteStore> = Arc::new(OpenDalRemoteStore::in_memory().unwrap());
+    // Start 25 GiB above `SpaceManager`'s 4 TiB `ENOSPC` floor (~5.6% free, < 10%): must NOT trip
+    // `backpressure_host` inside the seal debounce / 10s quiet window.
+    let simulated_free = Arc::new(AtomicU64::new(floor_4tib + 25 * GIB));
+    let free_for_sm = simulated_free.clone();
+    let sm = Arc::new(
+        bottomless_core::space_manager::SpaceManager::from_local_cache(
+            vfs.local_cache(),
+            vfs.clock().clone(),
+            SpaceManagerConfig {
+                cache_max_bytes: 50 * GIB,
+                host_free_floor_bytes: floor_4tib,
+                host_free_bytes_override: Some(Arc::new(move || {
+                    free_for_sm.load(Ordering::Acquire)
+                })),
+            },
+        )
+        .unwrap(),
+    );
+    vfs.local_cache().attach_space_manager(sm.clone());
+
+    let cfg = PackerConfig::for_host_fs_total_bytes(4 * TIB);
+    assert_eq!(cfg.host_free_floor_bytes, floor_4tib);
+    assert_eq!(
+        cfg.host_backpressure_threshold_bytes(),
+        floor_4tib + 20 * GIB
+    );
+    let packer = Packer::new(vfs.clone(), remote.clone(), cfg);
+
+    let owner = PrincipalId {
+        uid: 1000,
+        gid: 1000,
+    };
+    let payload = deterministic_random_bytes(9703, 200 * 1024);
+    let (_attr, open) = vfs
+        .create(ROOT_INODE, b"ephemeral.o", 0o644, OpenFlags::WRITE, owner)
+        .unwrap();
+    vfs.write(open.fh, 0, &payload).unwrap();
+    vfs.release(open.fh).unwrap();
+
+    let quiet_tick = packer.tick().await.unwrap();
+    assert_eq!(quiet_tick.sealed_inodes, 0);
+    assert_eq!(quiet_tick.packs_uploaded, 0);
+
+    // Dropping host free to `floor + 19 GiB` (still cleanly *above* `SpaceManager`'s hard `ENOSPC`
+    // floor, but below `floor + 20 GiB`) must trigger `backpressure_host` via `SpaceManager`'s
+    // shared free-space probe so Dirty Chunks pack before writes can fail with `ENOSPC`.
+    simulated_free.store(floor_4tib + 19 * GIB, Ordering::Release);
+    sm.force_refresh_host_free();
+    assert!(
+        !sm.needs_sync_reclaim(0),
+        "host free is still 19 GiB above SpaceManager's hard ENOSPC floor"
+    );
+    let pressured_tick = packer.tick().await.unwrap();
+    assert_eq!(pressured_tick.sealed_inodes, 1);
+    assert_eq!(pressured_tick.packs_uploaded, 1);
+    drop(tmp);
 }
