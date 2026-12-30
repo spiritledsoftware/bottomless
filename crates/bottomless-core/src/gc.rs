@@ -35,11 +35,12 @@ use crate::circuit_breaker::{BreakerState, CircuitBreaker};
 use crate::crypto::{ChunkId, VolumeId, VolumeKeys};
 use crate::hydrate::plan_coalesced_runs;
 use crate::lease::{LeaseError, LeaseManager, list_verified_leases};
-use crate::local_cache::{CachedSnapshotPackEntry, LocalCache};
+use crate::local_cache::{CachedSnapshotPackEntry, ChunkLocalityHint, LocalCache};
 use crate::local_vfs::LocalVfs;
 use crate::meta_store::{
-    ChunkLocation, GcCutoverRequest, GcNewPackMeta, PACK_STATE_ACTIVE, PACK_STATE_DRAINING_GRACE,
-    PackRow, collect_referenced_pack_ids_from_conn,
+    ChunkLocation, GcCutoverRequest, GcNewPackMeta, HarPackAnalysis, PACK_STATE_ACTIVE,
+    PACK_STATE_DRAINING_GRACE, PackFragmentationMetrics, PackRow,
+    collect_referenced_pack_ids_from_conn,
 };
 use crate::remote::{RemoteError, RemoteLane, RemoteStore, with_remote_lane};
 use crate::replicator::{
@@ -66,6 +67,10 @@ pub const DEFAULT_ORPHAN_MIN_AGE_NS: i64 = 24 * 3600 * 1_000_000_000;
 
 /// Live byte ratio threshold (`< 50%`) triggering compaction for `Pack`s aged `>= 24h`.
 pub const DEFAULT_GC_LIVE_RATIO_THRESHOLD: f64 = 0.50;
+
+/// History-Aware Rewriting (HAR) fragmentation score threshold (`>= 0.50`) triggering compaction
+/// for fragmented `Pack`s aged `>= 24h` even when `live_raw_bytes / payload_raw_bytes >= 50%`.
+pub const DEFAULT_GC_FRAGMENTATION_THRESHOLD: f64 = 0.50;
 
 /// Small-Pack payload ratio threshold (`< 25%` of `pack_target`).
 pub const DEFAULT_GC_SMALL_PACK_RATIO: f64 = 0.25;
@@ -149,8 +154,10 @@ pub struct GcConfig {
     pub grace_period_ns: i64,
     pub orphan_min_age_ns: i64,
     pub live_ratio_threshold: f64,
+    pub fragmentation_score_threshold: f64,
     pub small_pack_ratio: f64,
     pub min_small_packs: usize,
+    pub max_repack_batches: Option<usize>,
     pub idle_threshold_ns: i64,
     pub poll_interval: Duration,
     pub max_upload_retries: usize,
@@ -166,14 +173,45 @@ impl Default for GcConfig {
             grace_period_ns: DEFAULT_GC_GRACE_NS,
             orphan_min_age_ns: DEFAULT_ORPHAN_MIN_AGE_NS,
             live_ratio_threshold: DEFAULT_GC_LIVE_RATIO_THRESHOLD,
+            fragmentation_score_threshold: DEFAULT_GC_FRAGMENTATION_THRESHOLD,
             small_pack_ratio: DEFAULT_GC_SMALL_PACK_RATIO,
             min_small_packs: DEFAULT_GC_MIN_SMALL_PACKS,
+            max_repack_batches: None,
             idle_threshold_ns: DEFAULT_GC_IDLE_THRESHOLD_NS,
             poll_interval: DEFAULT_GC_POLL_INTERVAL,
             max_upload_retries: DEFAULT_GC_MAX_UPLOAD_RETRIES,
             retry_base_backoff: DEFAULT_GC_RETRY_BACKOFF,
         }
     }
+}
+
+/// Compute the deterministic History-Aware Rewriting (HAR) fragmentation score in `[0.0, 1.0]`
+/// for an `Active` `Pack` by combining dead-byte ratio (`0.45`), intra-Pack hole/discontiguity
+/// fragmentation (`0.25`), and cross-Pack file scatter (`0.30`).
+///
+/// Higher scores indicate worse fragmentation and higher compaction priority. Healthy contiguous
+/// Packs (including full Packs of large sequential files) score `0.0`.
+pub fn har_fragmentation_score(
+    pack: &PackRow,
+    metrics: &PackFragmentationMetrics,
+    _pack_target: u64,
+) -> f64 {
+    if pack.live_chunks == 0 {
+        return 1.0;
+    }
+    let dead_ratio = if pack.payload_raw_bytes > 0 {
+        1.0 - (pack.live_raw_bytes as f64 / pack.payload_raw_bytes as f64).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let hole_ratio = metrics.hole_ratio.clamp(0.0, 1.0);
+    let run_frag = metrics.run_fragmentation.clamp(0.0, 1.0);
+    let file_scatter = metrics.file_scatter_ratio.clamp(0.0, 1.0);
+    let intra_pack_frag = hole_ratio.max(run_frag);
+
+    (0.45 * dead_ratio + 0.25 * intra_pack_frag + 0.30 * file_scatter)
+        .max(dead_ratio)
+        .clamp(0.0, 1.0)
 }
 
 /// Structured summary returned by [`PackGc::run`] and `bottomless gc`.
@@ -447,12 +485,35 @@ impl PackGc {
             return Err(GcError::Cancelled);
         }
 
-        // Candidate selection from `Active` (`state = 0`) Packs.
+        // Candidate selection from `Active` (`state = 0`) Packs with History-Aware Rewriting
+        // (HAR) fragmentation scoring so fragmented Packs are prioritized for compaction.
         let now_ns = self.vfs.clock().now_ns();
         let pack_target = self.remote.profile().pack_target_bytes;
         let active_packs = self.list_packs_by_state(PACK_STATE_ACTIVE).await?;
+        let aged_non_empty_ids: Vec<PackId> = active_packs
+            .iter()
+            .filter(|p| {
+                p.live_chunks > 0
+                    && now_ns.saturating_sub(p.created_at_ns) >= self.config.min_pack_age_ns
+            })
+            .map(|p| p.pack_id)
+            .collect();
+        let har_analysis = if aged_non_empty_ids.is_empty() {
+            HarPackAnalysis::default()
+        } else {
+            let meta = self.vfs.meta_store().clone();
+            tokio::task::spawn_blocking(move || {
+                meta.compute_har_pack_analysis(&aged_non_empty_ids, pack_target)
+            })
+            .await
+            .map_err(|e| {
+                GcError::Vfs(VfsError::Io(format!(
+                    "compute_har_pack_analysis join error: {e}"
+                )))
+            })??
+        };
         let (empty_packs, repack_batches) =
-            self.select_candidates(&active_packs, now_ns, pack_target);
+            self.select_candidates(&active_packs, &har_analysis.metrics, now_ns, pack_target);
 
         let mut newly_draining: Vec<PackId> = Vec::new();
 
@@ -497,7 +558,9 @@ impl PackGc {
                     GcError::Vfs(VfsError::Io(format!("gc mark compacting join error: {e}")))
                 })??;
 
-            let step2_res = self.repack_batch_in_memory(&batch_ids, cancel_flag).await;
+            let step2_res = self
+                .repack_batch_in_memory(&batch_ids, &har_analysis.chunk_locality, cancel_flag)
+                .await;
             let new_pack_meta = match step2_res {
                 Ok(meta_opt) => meta_opt,
                 Err(err) => {
@@ -695,12 +758,13 @@ impl PackGc {
     fn select_candidates(
         &self,
         active_packs: &[PackRow],
+        har_metrics: &HashMap<PackId, PackFragmentationMetrics>,
         now_ns: i64,
         pack_target: u64,
     ) -> (Vec<PackRow>, Vec<Vec<PackRow>>) {
         let mut empty_packs = Vec::new();
-        let mut sparse_packs = Vec::new();
-        let mut small_candidates = Vec::new();
+        let mut priority_packs: Vec<(PackRow, f64)> = Vec::new();
+        let mut small_candidates: Vec<(PackRow, f64)> = Vec::new();
         let mut total_small_count = 0usize;
 
         let small_threshold = ((pack_target as f64) * self.config.small_pack_ratio) as u64;
@@ -716,26 +780,30 @@ impl PackGc {
                 continue;
             }
 
+            let metrics = har_metrics.get(&p.pack_id).copied().unwrap_or_default();
+            let har_score = har_fragmentation_score(&p, &metrics, pack_target);
+
             let is_sparse = p.payload_raw_bytes > 0
                 && (p.live_raw_bytes as f64) / (p.payload_raw_bytes as f64)
                     < self.config.live_ratio_threshold;
+            let is_fragmented = har_score >= self.config.fragmentation_score_threshold;
             let is_small = p.payload_raw_bytes < small_threshold;
 
             if is_small {
                 total_small_count += 1;
             }
 
-            if is_sparse {
-                sparse_packs.push(p);
+            if is_sparse || is_fragmented {
+                priority_packs.push((p, har_score));
                 continue;
             }
 
             if is_small {
-                small_candidates.push(p);
+                small_candidates.push((p, har_score));
             }
         }
 
-        let mut to_repack = sparse_packs;
+        let mut to_repack = priority_packs;
         if total_small_count >= self.config.min_small_packs {
             to_repack.extend(small_candidates);
         }
@@ -744,13 +812,21 @@ impl PackGc {
             return (empty_packs, Vec::new());
         }
 
-        // Group repacking candidates into `pack_target`-sized batches so small/sparse Packs
-        // coalesce into well-sized `P_new` Packs.
-        let mut batches: Vec<Vec<PackRow>> = Vec::new();
-        let mut cur_batch: Vec<PackRow> = Vec::new();
+        // Prioritize the most fragmented Packs first (descending HAR fragmentation score),
+        // breaking ties deterministically by `(created_at_ns ASC, pack_id ASC)`.
+        to_repack.sort_by(|(pa, sa), (pb, sb)| {
+            sb.total_cmp(sa)
+                .then_with(|| pa.created_at_ns.cmp(&pb.created_at_ns))
+                .then_with(|| pa.pack_id.cmp(&pb.pack_id))
+        });
+
+        // Group repacking candidates into `pack_target`-sized batches so fragmented and small
+        // Packs coalesce into well-sized `P_new` Packs.
+        let mut batches: Vec<Vec<(PackRow, f64)>> = Vec::new();
+        let mut cur_batch: Vec<(PackRow, f64)> = Vec::new();
         let mut cur_live_bytes: u64 = 0;
 
-        for p in to_repack {
+        for (p, score) in to_repack {
             if !cur_batch.is_empty()
                 && cur_live_bytes.saturating_add(p.live_raw_bytes) > pack_target
             {
@@ -758,42 +834,55 @@ impl PackGc {
                 cur_live_bytes = 0;
             }
             cur_live_bytes = cur_live_bytes.saturating_add(p.live_raw_bytes);
-            cur_batch.push(p);
+            cur_batch.push((p, score));
         }
         if !cur_batch.is_empty() {
             batches.push(cur_batch);
         }
 
-        // Drop any trailing 1-Pack batch unless that single Pack is itself sparse
-        // (`live_raw_bytes / payload_raw_bytes < live_ratio_threshold`).
+        // Drop any trailing 1-Pack batch unless that single Pack is itself sparse or meets the
+        // HAR fragmentation threshold.
         if let Some(last) = batches.last()
             && last.len() == 1
         {
-            let p = last[0];
-            if p.payload_raw_bytes == 0
-                || (p.live_raw_bytes as f64) / (p.payload_raw_bytes as f64)
-                    >= self.config.live_ratio_threshold
-            {
+            let (p, score) = last[0];
+            let is_sparse = p.payload_raw_bytes > 0
+                && (p.live_raw_bytes as f64) / (p.payload_raw_bytes as f64)
+                    < self.config.live_ratio_threshold;
+            let is_fragmented = score >= self.config.fragmentation_score_threshold;
+            if !is_sparse && !is_fragmented {
                 batches.pop();
             }
         }
 
-        (empty_packs, batches)
+        if let Some(limit) = self.config.max_repack_batches {
+            batches.truncate(limit);
+        }
+
+        let pack_batches: Vec<Vec<PackRow>> = batches
+            .into_iter()
+            .map(|b| b.into_iter().map(|(p, _)| p).collect())
+            .collect();
+
+        (empty_packs, pack_batches)
     }
 
     /// Step 2: Read live Chunks of `batch_pack_ids` directly into memory WITHOUT touching
     /// `Local Cache` LRU (`last_access_ns`), hot RAM `Chunk` cache insertion, `local_chunks`, or
     /// `SpaceManager`; coalesce remote Range-GETs per `(epoch, pack_id)` with bounded background
-    /// concurrency and batch-decode via `CodecPool`; encode `P_new`, and upload `P_new` with an
-    /// immutable retry buffer on `RemoteLane::Background`.
+    /// concurrency and batch-decode via `CodecPool`; order repacked live Chunks by
+    /// `(parent_inode, inode, logical_offset)` to restore contiguous file/directory locality in
+    /// `P_new`, encode `P_new`, and upload `P_new` with an immutable retry buffer on
+    /// `RemoteLane::Background`.
     async fn repack_batch_in_memory(
         &self,
         batch_pack_ids: &[PackId],
+        chunk_locality: &HashMap<ChunkId, ChunkLocalityHint>,
         cancel_flag: &AtomicBool,
     ) -> Result<Option<GcNewPackMeta>, GcError> {
         let meta = self.vfs.meta_store().clone();
         let ids_owned = batch_pack_ids.to_vec();
-        let live_locs: Vec<ChunkLocation> =
+        let mut live_locs: Vec<ChunkLocation> =
             tokio::task::spawn_blocking(move || meta.list_live_chunks_in_packs(&ids_owned))
                 .await
                 .map_err(|e| {
@@ -803,6 +892,24 @@ impl PackGc {
         if live_locs.is_empty() {
             return Ok(None);
         }
+
+        // Order live Chunks for `P_new` by `(parent_inode, inode, logical_offset)` (falling back
+        // to `(pack_id, pack_offset)` for any unmapped Chunk) so repacking fragmented Packs
+        // restores contiguous directory/file locality inside `P_new`.
+        live_locs.sort_by_key(|loc| {
+            let hint = chunk_locality.get(&loc.chunk_id).copied();
+            match hint {
+                Some(h) if h.inode != 0 => (
+                    0u8,
+                    h.parent_inode,
+                    h.inode,
+                    h.logical_offset,
+                    loc.pack_id,
+                    loc.pack_offset,
+                ),
+                _ => (1u8, 0, 0, 0, loc.pack_id, loc.pack_offset),
+            }
+        });
 
         for loc in &live_locs {
             loc.pack_offset

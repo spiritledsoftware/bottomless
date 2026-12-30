@@ -23,7 +23,7 @@ use crate::evictor::Evictor;
 use crate::hot_cache::HotCache;
 use crate::hydrate::{HydrateBudgetMode, HydrateError, Hydrator};
 use crate::local_cache::{
-    ChunkSyncMode, InFlightChunkGuard, LocalCache, pread_exact_into_read_buf,
+    ChunkLocalityHint, ChunkSyncMode, InFlightChunkGuard, LocalCache, pread_exact_into_read_buf,
 };
 use crate::locks::LockManager;
 use crate::meta_store::{HandleHooks, MetaStore, WriteOp, WriteOutcome};
@@ -1641,18 +1641,65 @@ fn seal_inodes_batched(
 
                 let mut in_flight_guard = None;
                 if !plan_ok.is_empty() {
+                    let chunked_inodes: Vec<InodeId> = plan_ok
+                        .iter()
+                        .filter_map(|(idx, plan)| match plan {
+                            SealPlan::Chunks { new_chunks, .. } if !new_chunks.is_empty() => {
+                                Some(candidates[*idx].inode)
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    let parent_by_inode = if chunked_inodes.is_empty() {
+                        HashMap::new()
+                    } else {
+                        shared
+                            .meta
+                            .get_parent_inodes_batch(&chunked_inodes)
+                            .unwrap_or_default()
+                    };
+
                     let mut all_chunk_ids: Vec<ChunkId> = Vec::new();
-                    let mut all_slices: Vec<(ChunkId, &[u8], ChunkSyncMode)> = Vec::new();
+                    let mut all_slices: Vec<(ChunkId, &[u8], ChunkSyncMode, ChunkLocalityHint)> =
+                        Vec::new();
                     for (idx, plan) in &plan_ok {
                         let inode_sync = if candidates[*idx].snapshot.was_fsynced {
                             ChunkSyncMode::Full
                         } else {
                             sync_mode
                         };
-                        if let SealPlan::Chunks { new_chunks, .. } = plan {
+                        if let SealPlan::Chunks {
+                            extents,
+                            new_chunks,
+                        } = plan
+                        {
+                            let inode = candidates[*idx].inode;
+                            let parent_inode =
+                                parent_by_inode.get(&inode).map(|p| p.0).unwrap_or(0);
+                            let mut first_offset_by_cid: HashMap<ChunkId, u64> =
+                                HashMap::with_capacity(extents.len());
+                            for ext in extents {
+                                if let Some(cid) = ext.chunk_id {
+                                    first_offset_by_cid
+                                        .entry(cid)
+                                        .and_modify(|off| *off = (*off).min(ext.logical_offset))
+                                        .or_insert(ext.logical_offset);
+                                }
+                            }
                             for (cid, bytes) in new_chunks {
+                                let logical_offset =
+                                    first_offset_by_cid.get(cid).copied().unwrap_or(0);
                                 all_chunk_ids.push(*cid);
-                                all_slices.push((*cid, bytes.as_slice(), inode_sync));
+                                all_slices.push((
+                                    *cid,
+                                    bytes.as_slice(),
+                                    inode_sync,
+                                    ChunkLocalityHint {
+                                        parent_inode,
+                                        inode: inode.0,
+                                        logical_offset,
+                                    },
+                                ));
                             }
                         }
                     }
@@ -1666,7 +1713,10 @@ fn seal_inodes_batched(
                     if !all_slices.is_empty()
                         && let Err(write_err) = shared
                             .local_cache
-                            .write_dirty_chunks_batch_with_modes(&all_slices, post_phase2_now_ns)
+                            .write_dirty_chunks_batch_with_modes_and_hints(
+                                &all_slices,
+                                post_phase2_now_ns,
+                            )
                     {
                         if let Some(guard) = guard_opt {
                             cleanup_aborted_seal_chunks(
@@ -2018,11 +2068,39 @@ fn commit_seal_plan(
             let chunk_ids: Vec<_> = new_chunks.iter().map(|(cid, _)| *cid).collect();
             let in_flight_guard = local_cache.acquire_in_flight_chunks(&chunk_ids);
 
+            let parent_inode = meta
+                .get_parent_inodes_batch(&[inode])
+                .ok()
+                .and_then(|m| m.get(&inode).copied())
+                .map(|p| p.0)
+                .unwrap_or(0);
+            let mut first_offset_by_cid: HashMap<ChunkId, u64> =
+                HashMap::with_capacity(extents.len());
+            for ext in &extents {
+                if let Some(cid) = ext.chunk_id {
+                    first_offset_by_cid
+                        .entry(cid)
+                        .and_modify(|off| *off = (*off).min(ext.logical_offset))
+                        .or_insert(ext.logical_offset);
+                }
+            }
+
             let batch_slices: Vec<_> = new_chunks
                 .iter()
-                .map(|(cid, bytes)| (*cid, bytes.as_slice()))
+                .map(|(cid, bytes)| {
+                    (
+                        *cid,
+                        bytes.as_slice(),
+                        ChunkLocalityHint {
+                            parent_inode,
+                            inode: inode.0,
+                            logical_offset: first_offset_by_cid.get(cid).copied().unwrap_or(0),
+                        },
+                    )
+                })
                 .collect();
-            if let Err(err) = local_cache.write_dirty_chunks_batch(&batch_slices, sync_mode, now_ns)
+            if let Err(err) =
+                local_cache.write_dirty_chunks_batch_with_hints(&batch_slices, sync_mode, now_ns)
             {
                 cleanup_aborted_seal_chunks(meta, local_cache, in_flight_guard, &chunk_ids, now_ns);
                 return Err(err);
@@ -3307,15 +3385,27 @@ impl LocalVfs {
     ) -> Result<(Vec<u8>, FileAttr), VfsError> {
         self.note_activity();
         const MAX_HYDRATE_ATTEMPTS: usize = 3;
+        let cold_read_inode = if allow_prefetch {
+            target.resolve_inode(&self.handles).ok()
+        } else {
+            None
+        };
         for _ in 0..MAX_HYDRATE_ATTEMPTS {
             if !pending_missing.is_empty() {
                 let hydrator = self.hydrator().ok_or_else(|| {
                     VfsError::Io("chunk missing from Local Cache and no Hydrator attached".into())
                 })?;
-                hydrator
-                    .hydrate_chunks(&pending_missing)
-                    .await
-                    .map_err(HydrateError::into_vfs_error)?;
+                if let Some(inode) = cold_read_inode {
+                    hydrator
+                        .hydrate_chunks_for_cold_read(inode, &pending_missing)
+                        .await
+                        .map_err(HydrateError::into_vfs_error)?;
+                } else {
+                    hydrator
+                        .hydrate_chunks(&pending_missing)
+                        .await
+                        .map_err(HydrateError::into_vfs_error)?;
+                }
                 pending_missing.clear();
             }
 

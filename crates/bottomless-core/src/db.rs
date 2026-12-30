@@ -217,7 +217,10 @@ CREATE TABLE IF NOT EXISTS local_chunks (
     state INTEGER NOT NULL,
     is_pinned INTEGER NOT NULL,
     last_access_ns INTEGER NOT NULL,
-    dirty_since_ns INTEGER
+    dirty_since_ns INTEGER,
+    hint_parent_inode INTEGER NOT NULL DEFAULT 0,
+    hint_inode INTEGER NOT NULL DEFAULT 0,
+    hint_logical_offset INTEGER NOT NULL DEFAULT 0
 ) WITHOUT ROWID;
 
 CREATE INDEX IF NOT EXISTS idx_local_chunks_evict
@@ -478,6 +481,22 @@ fn migrate_local_db(conn: &Connection) -> Result<(), DbError> {
         |r| r.get(0),
     )?;
     if local_chunks_exists {
+        let local_chunk_cols: Vec<String> = conn
+            .prepare("PRAGMA table_info(local_chunks)")?
+            .query_map([], |r| r.get::<_, String>(1))?
+            .filter_map(Result::ok)
+            .collect();
+        for col in ["hint_parent_inode", "hint_inode", "hint_logical_offset"] {
+            if !local_chunk_cols.iter().any(|c| c == col) {
+                conn.execute(
+                    &format!(
+                        "ALTER TABLE local_chunks ADD COLUMN {col} INTEGER NOT NULL DEFAULT 0"
+                    ),
+                    [],
+                )?;
+            }
+        }
+
         let evict_idx_cols: Vec<String> = conn
             .prepare("PRAGMA index_info(idx_local_chunks_evict)")?
             .query_map([], |r| r.get::<_, String>(2))?

@@ -3179,3 +3179,262 @@ async fn hydrate_is_pinned_passthrough_and_concurrent_pin_race_preserves_durabil
         assert!(lc.is_chunk_cached(cid));
     }
 }
+
+/// LD-04: Verify (1) cold-miss bidirectional Pack read-around + same-`(parent_inode, pack_id)`
+/// sibling prefetch reduces 200-small-file cold reads (including reverse/mid-directory reads) to
+/// 1–2 Range-GETs on `RemoteLane::Background` and NEVER triggers on `readdir`/`stat` or when the
+/// circuit breaker is Open / budget blocks prefetch; (2) Forward Assembly Area (FAA) Pack-ordered
+/// assembly in `hydrate_chunks` and `Pin` hydration visits each Pack once in forward Pack order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cold_miss_bidirectional_sibling_prefetch_and_faa_pack_ordered_hydration() {
+    use bottomless_core::crypto::ChunkId;
+    use bottomless_core::hydrate::{max_coalesced_range_bytes, plan_faa_coalesced_runs};
+    use bottomless_core::remote::RemoteLane;
+    use parking_lot::Mutex;
+
+    let env = setup_runtime_env(
+        1_780_000_000 * SEC_NS,
+        BackendProfile::S3,
+        default_space_config(128 * 1024 * 1024),
+    );
+    let vfs = &env.vfs;
+    let remote = &env.remote;
+    let lc = vfs.local_cache();
+    let evictor = vfs.evictor().unwrap();
+    let hydrator = vfs.hydrator().unwrap();
+    let owner = PrincipalId { uid: 0, gid: 0 };
+
+    // --- Part 1: 200 small chunked files (`8 KiB` each = `1.6 MiB` > 256 KiB Tier-0 span) ---
+    let src_dir = vfs.mkdir(ROOT_INODE, b"src_dir", 0o755, owner).unwrap();
+    let other_dir = vfs.mkdir(ROOT_INODE, b"other_dir", 0o755, owner).unwrap();
+
+    let mut src_files: Vec<(InodeId, Vec<u8>)> = Vec::with_capacity(200);
+    for i in 0..200u64 {
+        let data = deterministic_bytes(141_500 + i, 8 * 1024);
+        let name = format!("f_{i:03}.rs");
+        let (attr, open) = vfs
+            .create(
+                src_dir.inode,
+                name.as_bytes(),
+                0o644,
+                OpenFlags::WRITE,
+                owner,
+            )
+            .unwrap();
+        vfs.write(open.fh, 0, &data).unwrap();
+        vfs.release(open.fh).unwrap();
+        src_files.push((attr.inode, data));
+    }
+    let other_data = deterministic_bytes(141_900, 32 * 1024);
+    let (_other_attr, other_open) = vfs
+        .create(
+            other_dir.inode,
+            b"unrelated.bin",
+            0o644,
+            OpenFlags::WRITE,
+            owner,
+        )
+        .unwrap();
+    vfs.write(other_open.fh, 0, &other_data).unwrap();
+    vfs.release(other_open.fh).unwrap();
+
+    vfs.seal_all_now().unwrap();
+    let pack_summary = env.packer.flush().await.unwrap();
+    assert_eq!(
+        pack_summary.packs_uploaded, 1,
+        "200 x 8 KiB files + 32 KiB file should pack into 1 S3 Pack"
+    );
+
+    // Evict everything so all 200 files are cold.
+    let _ = evictor.evict_to_target(0).unwrap();
+    remote.reset_counts();
+
+    // (a) `readdir` + `getattr` (`stat`) across all 200 files MUST trigger ZERO Range-GETs.
+    let entries = vfs.readdir(src_dir.inode, 0).unwrap();
+    assert_eq!(entries.len(), 200);
+    for entry in &entries {
+        let _ = vfs.getattr(entry.inode).unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(
+        remote.counts().get_range,
+        0,
+        "readdir/stat must NEVER trigger cold-miss sibling prefetch or Hydrate"
+    );
+
+    // (b) Cold-read starting from the MIDDLE (index 100) then walking in REVERSE & FORWARD
+    //     across all 200 files: bidirectional read-around + background sibling prefetch must
+    //     collapse all 200 small-file cold reads into 1–2 Range-GETs total!
+    type RecordedRanges = Arc<Mutex<Vec<(String, u64, u64, RemoteLane)>>>;
+    let recorded: RecordedRanges = Arc::new(Mutex::new(Vec::new()));
+    {
+        let rec = recorded.clone();
+        remote.set_get_range_async_hook(Some(Arc::new(move |path, range, lane| {
+            rec.lock()
+                .push((path.to_string(), range.start, range.end, lane));
+            Box::pin(async {})
+        })));
+    }
+
+    // Start at index 100 (mid-directory) and read reverse 100..=0, then forward 101..200.
+    let mut read_order: Vec<usize> = (0..=100).rev().collect();
+    read_order.extend(101..200);
+    for &idx in &read_order {
+        let (ino, ref expected) = src_files[idx];
+        let open = vfs.open(ino, OpenFlags::READ).unwrap();
+        let got = vfs
+            .read_async(open.fh, 0, expected.len() as u32)
+            .await
+            .unwrap();
+        vfs.release(open.fh).unwrap();
+        assert_eq!(&got, expected, "content mismatch on file index {idx}");
+    }
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while hydrator.in_flight_count() > 0 {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    remote.set_get_range_async_hook(None);
+
+    let ops = recorded.lock().clone();
+    assert!(
+        (1..=2).contains(&ops.len()),
+        "200 small-file mid/reverse cold reads must collapse into 1–2 Range-GETs via bidirectional read-around + sibling prefetch (got {} ops: {ops:?})",
+        ops.len()
+    );
+    if ops.len() == 2 {
+        assert!(
+            ops.iter()
+                .any(|(_, _, _, lane)| *lane == RemoteLane::Background),
+            "sibling prefetch Range-GET must run on RemoteLane::Background (ops: {ops:?})"
+        );
+    }
+
+    // Verify the initial mid-Pack Range-GET was bidirectional (extended BEFORE index 100's offset).
+    let mid_cid = vfs.meta_store().read_extents(src_files[100].0).unwrap()[0]
+        .chunk_id
+        .unwrap();
+    let mid_loc = vfs
+        .meta_store()
+        .get_chunk_location(&mid_cid)
+        .unwrap()
+        .unwrap();
+    assert!(
+        ops[0].1 < mid_loc.pack_offset,
+        "mid-Pack initial cold read at offset {} must expand bidirectionally before offset (got range {}..{})",
+        mid_loc.pack_offset,
+        ops[0].1,
+        ops[0].2
+    );
+
+    // (c) Gate check: when the circuit breaker is Open, cold reads fail immediately with 0
+    //     remote Range-GETs and sibling prefetch does NOT fire.
+    let _ = evictor.evict_to_target(0).unwrap();
+    remote.reset_counts();
+    for _ in 0..3 {
+        hydrator
+            .circuit_breaker()
+            .record_external_remote_error(&RemoteError::Backend("simulated offline".into()));
+    }
+    assert!(hydrator.circuit_breaker().is_open_now());
+    let open0 = vfs.open(src_files[0].0, OpenFlags::READ).unwrap();
+    let offline_err = vfs
+        .read_async(open0.fh, 0, src_files[0].1.len() as u32)
+        .await
+        .unwrap_err();
+    vfs.release(open0.fh).unwrap();
+    assert!(matches!(offline_err, VfsError::Io(_)));
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(
+        remote.counts().get_range,
+        0,
+        "Open circuit breaker must block both demand Hydrate and sibling prefetch"
+    );
+    // Reset breaker back to Closed before Part 2.
+    hydrator.circuit_breaker().record_external_success();
+
+    // --- Part 2: Forward Assembly Area (FAA) Pack-ordered assembly in `hydrate_chunks` & `Pin` ---
+    let faa_dir = vfs.mkdir(ROOT_INODE, b"faa_dir", 0o755, owner).unwrap();
+    let mut pack_cids_by_pack: Vec<(bottomless_core::bpack::PackId, Vec<ChunkId>)> = Vec::new();
+    for p_idx in 0..3u64 {
+        let mut cids_this_pack = Vec::new();
+        for f_idx in 0..3u64 {
+            let data = deterministic_bytes(142_000 + p_idx * 10 + f_idx, 32 * 1024);
+            let name = format!("p{p_idx}_f{f_idx}.bin");
+            let (attr, open) = vfs
+                .create(
+                    faa_dir.inode,
+                    name.as_bytes(),
+                    0o644,
+                    OpenFlags::WRITE,
+                    owner,
+                )
+                .unwrap();
+            vfs.write(open.fh, 0, &data).unwrap();
+            vfs.release(open.fh).unwrap();
+            vfs.seal_all_now().unwrap();
+            let cid = vfs.meta_store().read_extents(attr.inode).unwrap()[0]
+                .chunk_id
+                .unwrap();
+            cids_this_pack.push(cid);
+        }
+        let s = env.packer.flush().await.unwrap();
+        assert_eq!(s.packs_uploaded, 1);
+        pack_cids_by_pack.push((s.pack_ids[0], cids_this_pack));
+    }
+
+    // Interleave Chunks in reverse Pack order `[P2, P0, P1, P2, P0, P1, ...]` and verify
+    // `plan_faa_coalesced_runs` reorders strictly into forward `(created_epoch, pack_id)` order.
+    let mut interleaved = Vec::new();
+    for f_idx in 0..3usize {
+        interleaved.push(pack_cids_by_pack[2].1[f_idx]);
+        interleaved.push(pack_cids_by_pack[0].1[f_idx]);
+        interleaved.push(pack_cids_by_pack[1].1[f_idx]);
+    }
+    let loc_map = vfs
+        .meta_store()
+        .get_chunk_locations_batch(&interleaved)
+        .unwrap();
+    let interleaved_locs: Vec<_> = interleaved.iter().map(|c| loc_map[c]).collect();
+    let faa_runs = plan_faa_coalesced_runs(
+        &interleaved_locs,
+        BackendProfile::S3.max_coalesce_gap_bytes,
+        max_coalesced_range_bytes(BackendProfile::S3),
+    );
+    assert_eq!(
+        faa_runs.len(),
+        3,
+        "expected exactly 1 coalesced run per Pack"
+    );
+    for pair in faa_runs.windows(2) {
+        assert!(
+            (pair[0].created_epoch, pair[0].pack_id) <= (pair[1].created_epoch, pair[1].pack_id),
+            "FAA runs must be strictly ordered by (created_epoch, pack_id)"
+        );
+    }
+
+    // Evict all chunks and Pin `faa_dir`: FAA Pack-ordered hydration must materialize all 9
+    // interleaved Chunks across 3 Packs in exactly 3 Range-GETs (1 per Pack).
+    let _ = evictor.evict_to_target(0).unwrap();
+    remote.reset_counts();
+    let pin_res = vfs
+        .pin_propagator()
+        .pin_inode(faa_dir.inode, "/faa_dir")
+        .unwrap();
+    assert_eq!(pin_res.chunks_queued_hydrate, 9);
+
+    let pin_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while interleaved.iter().any(|c| !lc.is_chunk_cached(c)) {
+        assert!(
+            tokio::time::Instant::now() < pin_deadline,
+            "timed out waiting for FAA Pin hydration"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        remote.counts().get_range,
+        3,
+        "FAA Pin hydration across 9 interleaved Chunks in 3 Packs must issue exactly 1 Range-GET per Pack"
+    );
+}

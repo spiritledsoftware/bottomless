@@ -52,6 +52,22 @@ pub const ACCESS_FLUSH_INTERVAL_NS: i64 = 5_000_000_000;
 /// Coalesced `last_access_ns` touch-count threshold (`4,096` touches, DESIGN.md §3.3).
 pub const ACCESS_FLUSH_TOUCH_THRESHOLD: usize = 4_096;
 
+/// Directory/file locality hint recorded in `local.db` on `Chunk` seal for clustered `Pack`
+/// assembly (`Packer` and `PackGc` repacking).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ChunkLocalityHint {
+    pub parent_inode: u64,
+    pub inode: u64,
+    pub logical_offset: u64,
+}
+
+/// Dirty timestamp and locality hint for a `Dirty Chunk` in `local.db`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct DirtyChunkMeta {
+    pub dirty_since_ns: i64,
+    pub locality: ChunkLocalityHint,
+}
+
 /// Row from `local.db`'s `local_chunks` table for a Dirty Chunk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LocalDirtyChunk {
@@ -1062,14 +1078,30 @@ impl LocalCache {
         sync_mode: ChunkSyncMode,
         now_ns: i64,
     ) -> Result<usize, VfsError> {
+        let with_hints: Vec<(ChunkId, &[u8], ChunkLocalityHint)> = chunks
+            .iter()
+            .map(|&(cid, data)| (cid, data, ChunkLocalityHint::default()))
+            .collect();
+        self.write_dirty_chunks_batch_with_hints(&with_hints, sync_mode, now_ns)
+    }
+
+    /// Like [`Self::write_dirty_chunks_batch`], also recording `(parent_inode, inode,
+    /// logical_offset)` locality hints in `local.db` on `Chunk` seal so `Packer` can cluster
+    /// directory siblings and file offsets contiguously.
+    pub fn write_dirty_chunks_batch_with_hints(
+        &self,
+        chunks: &[(ChunkId, &[u8], ChunkLocalityHint)],
+        sync_mode: ChunkSyncMode,
+        now_ns: i64,
+    ) -> Result<usize, VfsError> {
         if chunks.is_empty() {
             return Ok(0);
         }
-        let with_modes: Vec<(ChunkId, &[u8], ChunkSyncMode)> = chunks
+        let with_modes_and_hints: Vec<(ChunkId, &[u8], ChunkSyncMode, ChunkLocalityHint)> = chunks
             .iter()
-            .map(|&(cid, data)| (cid, data, sync_mode))
+            .map(|&(cid, data)| (cid, data, sync_mode, ChunkLocalityHint::default()))
             .collect();
-        self.write_dirty_chunks_batch_with_modes(&with_modes, now_ns)
+        self.write_dirty_chunks_batch_with_modes_and_hints(&with_modes_and_hints, now_ns)
     }
 
     /// Write a batch of `Dirty Chunks` with per-chunk [`ChunkSyncMode`] durability (upgrading any
@@ -1085,33 +1117,76 @@ impl LocalCache {
         if chunks.is_empty() {
             return Ok(0);
         }
+        let with_hints: Vec<(ChunkId, &[u8], ChunkSyncMode, ChunkLocalityHint)> = chunks
+            .iter()
+            .map(|&(cid, data, mode)| (cid, data, mode, ChunkLocalityHint::default()))
+            .collect();
+        self.write_dirty_chunks_batch_with_modes_and_hints(&with_hints, now_ns)
+    }
+
+    /// Like [`Self::write_dirty_chunks_batch`], also recording `(parent_inode, inode,
+    /// logical_offset)` locality hints in `local.db` on `Chunk` seal so `Packer` can cluster
+    /// directory siblings and file offsets contiguously.
+    pub fn write_dirty_chunks_batch_with_hints(
+        &self,
+        chunks: &[(ChunkId, &[u8], ChunkLocalityHint)],
+        sync_mode: ChunkSyncMode,
+        now_ns: i64,
+    ) -> Result<usize, VfsError> {
+        if chunks.is_empty() {
+            return Ok(0);
+        }
+        let with_modes: Vec<(ChunkId, &[u8], ChunkSyncMode, ChunkLocalityHint)> = chunks
+            .iter()
+            .map(|&(cid, data, hint)| (cid, data, sync_mode, hint))
+            .collect();
+        self.write_dirty_chunks_batch_with_modes_and_hints(&with_modes, now_ns)
+    }
+
+    /// Write a batch of `Dirty Chunks` with both per-chunk [`ChunkSyncMode`] durability and
+    /// `(parent_inode, inode, logical_offset)` locality hints in `local.db`.
+    pub fn write_dirty_chunks_batch_with_modes_and_hints(
+        &self,
+        chunks: &[(ChunkId, &[u8], ChunkSyncMode, ChunkLocalityHint)],
+        now_ns: i64,
+    ) -> Result<usize, VfsError> {
+        if chunks.is_empty() {
+            return Ok(0);
+        }
 
         let mut idx_by_cid: HashMap<ChunkId, usize> = HashMap::with_capacity(chunks.len());
-        let mut unique_chunks: Vec<(ChunkId, &[u8], ChunkSyncMode)> =
+        let mut unique_chunks: Vec<(ChunkId, &[u8], ChunkSyncMode, ChunkLocalityHint)> =
             Vec::with_capacity(chunks.len());
-        for &(chunk_id, data, mode) in chunks {
+        for &(chunk_id, data, mode, hint) in chunks {
             if let Some(&idx) = idx_by_cid.get(&chunk_id) {
                 if mode == ChunkSyncMode::Full {
                     unique_chunks[idx].2 = ChunkSyncMode::Full;
                 }
+                if unique_chunks[idx].3.inode == 0 && hint.inode != 0 {
+                    unique_chunks[idx].3 = hint;
+                }
             } else {
                 idx_by_cid.insert(chunk_id, unique_chunks.len());
-                unique_chunks.push((chunk_id, data, mode));
+                unique_chunks.push((chunk_id, data, mode, hint));
             }
         }
 
-        let unique_ids: Vec<ChunkId> = unique_chunks.iter().map(|(cid, _, _)| *cid).collect();
+        let unique_ids: Vec<ChunkId> = unique_chunks.iter().map(|(cid, _, _, _)| *cid).collect();
         let _in_flight_guard = self.acquire_in_flight_chunks(&unique_ids);
 
         let pid = std::process::id();
         let write_one = |chunk_id: ChunkId,
                          data: &[u8],
-                         chunk_sync_mode: ChunkSyncMode|
-         -> Result<(ChunkId, u64, bool, Option<PathBuf>), VfsError> {
+                         chunk_sync_mode: ChunkSyncMode,
+                         hint: ChunkLocalityHint|
+         -> Result<
+            (ChunkId, u64, ChunkLocalityHint, bool, Option<PathBuf>),
+            VfsError,
+        > {
             let dst_path = self.chunk_path(&chunk_id);
             if dst_path.exists() {
                 // Content-addressed local deduplication: immutable file already on disk.
-                return Ok((chunk_id, data.len() as u64, false, None));
+                return Ok((chunk_id, data.len() as u64, hint, false, None));
             }
 
             let bucket = chunk_id.as_bytes()[0];
@@ -1158,36 +1233,37 @@ impl LocalCache {
             } else {
                 None
             };
-            Ok((chunk_id, data.len() as u64, true, bucket_out))
+            Ok((chunk_id, data.len() as u64, hint, true, bucket_out))
         };
 
         let pool = crate::codec_pool::codec_pool();
         let worker_count = pool.worker_count().min(unique_chunks.len());
 
-        type DirtyWriteOutcome = (ChunkId, u64, bool, Option<PathBuf>);
+        type DirtyWriteOutcome = (ChunkId, u64, ChunkLocalityHint, bool, Option<PathBuf>);
         let outcomes: Vec<DirtyWriteOutcome> = if worker_count >= 2 && unique_chunks.len() >= 8 {
-            pool.par_try_map(&unique_chunks, |&(cid, data, mode)| {
-                write_one(cid, data, mode)
+            pool.par_try_map(&unique_chunks, |&(cid, data, mode, hint)| {
+                write_one(cid, data, mode, hint)
             })?
         } else {
             let mut flat = Vec::with_capacity(unique_chunks.len());
-            for &(cid, data, mode) in &unique_chunks {
-                flat.push(write_one(cid, data, mode)?);
+            for &(cid, data, mode, hint) in &unique_chunks {
+                flat.push(write_one(cid, data, mode, hint)?);
             }
             flat
         };
 
         let mut written = 0usize;
         let mut touched_buckets: HashSet<PathBuf> = HashSet::new();
-        let mut db_records: Vec<(ChunkId, u64)> = Vec::with_capacity(outcomes.len());
-        for (cid, len, did_write, bucket_opt) in outcomes {
+        let mut db_records: Vec<(ChunkId, u64, ChunkLocalityHint)> =
+            Vec::with_capacity(outcomes.len());
+        for (cid, len, hint, did_write, bucket_opt) in outcomes {
             if did_write {
                 written += 1;
             }
             if let Some(bucket) = bucket_opt {
                 touched_buckets.insert(bucket);
             }
-            db_records.push((cid, len));
+            db_records.push((cid, len, hint));
         }
 
         // Sync touched bucket directories for full-durability chunks (parallelized when many).
@@ -1220,18 +1296,34 @@ impl LocalCache {
                     let mut inserted_bytes: u64 = 0;
                     let mut stmt = tx.prepare_cached(
                         "INSERT OR IGNORE INTO local_chunks
-                         (chunk_id, disk_bytes, state, is_pinned, last_access_ns, dirty_since_ns)
-                         VALUES (?1, ?2, ?3, 0, ?4, ?4)",
+                         (chunk_id, disk_bytes, state, is_pinned, last_access_ns, dirty_since_ns,
+                          hint_parent_inode, hint_inode, hint_logical_offset)
+                         VALUES (?1, ?2, ?3, 0, ?4, ?4, ?5, ?6, ?7)",
                     )?;
-                    for (chunk_id, disk_bytes) in &db_records {
+                    let mut backfill_hint = tx.prepare_cached(
+                        "UPDATE local_chunks
+                         SET hint_parent_inode = ?1, hint_inode = ?2, hint_logical_offset = ?3
+                         WHERE chunk_id = ?4 AND hint_inode = 0",
+                    )?;
+                    for (chunk_id, disk_bytes, hint) in &db_records {
                         let changed = stmt.execute(params![
                             chunk_id.as_bytes().as_slice(),
                             *disk_bytes as i64,
                             LOCAL_CHUNK_STATE_DIRTY,
                             now_ns,
+                            hint.parent_inode as i64,
+                            hint.inode as i64,
+                            hint.logical_offset as i64,
                         ])?;
                         if changed > 0 {
                             inserted_bytes = inserted_bytes.saturating_add(*disk_bytes);
+                        } else if hint.inode != 0 {
+                            let _ = backfill_hint.execute(params![
+                                hint.parent_inode as i64,
+                                hint.inode as i64,
+                                hint.logical_offset as i64,
+                                chunk_id.as_bytes().as_slice(),
+                            ])?;
                         }
                     }
                     Ok(inserted_bytes)
@@ -1246,9 +1338,9 @@ impl LocalCache {
         // Populate the hot RAM cache strictly AFTER `local.db` commits while `_in_flight_guard`
         // prevents concurrent eviction/deletion. Bypass bulk streaming batches and never evict
         // existing hot read entries when admitting small dirty batches.
-        let total_batch_bytes: usize = unique_chunks.iter().map(|(_, data, _)| data.len()).sum();
+        let total_batch_bytes: usize = unique_chunks.iter().map(|(_, data, _, _)| data.len()).sum();
         if total_batch_bytes <= DIRTY_BATCH_RAM_CACHE_CAP_BYTES {
-            for &(cid, data, _) in &unique_chunks {
+            for &(cid, data, _, _) in &unique_chunks {
                 self.data_cache.put_without_eviction(cid, data);
             }
         }
@@ -2462,6 +2554,58 @@ impl LocalCache {
         }
         tx.commit()
             .map_err(|e| VfsError::Io(format!("commit dirty_since_for_chunks tx failed: {e}")))?;
+        Ok(out)
+    }
+
+    /// Look up `dirty_since_ns` and `(parent_inode, inode, logical_offset)` locality hints for
+    /// `chunk_ids` via primary-key lookups (`WHERE chunk_id = ?1 AND state = 1`) in a single
+    /// deferred read transaction.
+    ///
+    /// Returns a `Vec<DirtyChunkMeta>` aligned 1:1 with `chunk_ids`. Missing, non-dirty, or
+    /// unhinted rows default to `dirty_since_ns = 0` and `ChunkLocalityHint::default()`.
+    pub fn dirty_meta_for_chunks(
+        &self,
+        chunk_ids: &[ChunkId],
+    ) -> Result<Vec<DirtyChunkMeta>, VfsError> {
+        if chunk_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut conn = self.local_db.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .map_err(|e| VfsError::Io(format!("begin dirty_meta_for_chunks tx failed: {e}")))?;
+        let mut out = Vec::with_capacity(chunk_ids.len());
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "SELECT COALESCE(dirty_since_ns, 0),
+                            hint_parent_inode,
+                            hint_inode,
+                            hint_logical_offset
+                     FROM local_chunks
+                     WHERE chunk_id = ?1 AND state = 1",
+                )
+                .map_err(|e| VfsError::Io(format!("prepare dirty_meta_for_chunks failed: {e}")))?;
+            for cid in chunk_ids {
+                let meta = stmt
+                    .query_row([cid.as_bytes().as_slice()], |r| {
+                        Ok(DirtyChunkMeta {
+                            dirty_since_ns: r.get::<_, i64>(0)?,
+                            locality: ChunkLocalityHint {
+                                parent_inode: r.get::<_, i64>(1)?.max(0) as u64,
+                                inode: r.get::<_, i64>(2)?.max(0) as u64,
+                                logical_offset: r.get::<_, i64>(3)?.max(0) as u64,
+                            },
+                        })
+                    })
+                    .optional()
+                    .map_err(|e| VfsError::Io(format!("query dirty_meta_for_chunks failed: {e}")))?
+                    .unwrap_or_default();
+                out.push(meta);
+            }
+        }
+        tx.commit()
+            .map_err(|e| VfsError::Io(format!("commit dirty_meta_for_chunks tx failed: {e}")))?;
         Ok(out)
     }
 

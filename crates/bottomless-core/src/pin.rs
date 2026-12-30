@@ -479,7 +479,9 @@ pub(crate) fn spawn_background_pin_hydrate_uncached(
         .or_else(|| tokio::runtime::Handle::try_current().ok())
     {
         handle.spawn(async move {
-            let _ = hyd.hydrate_chunks(&evicted).await;
+            // Use Forward Assembly Area (FAA) Pack-ordered assembly so all evicted Chunks
+            // belonging to the same Pack across a pinned subtree hydrate in a single forward pass.
+            let _ = hyd.hydrate_chunks_faa(&evicted).await;
         });
         count
     } else {
