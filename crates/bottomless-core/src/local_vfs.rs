@@ -32,8 +32,9 @@ use crate::pin::{PinPropagator, spawn_background_pin_hydrate_uncached};
 use crate::remote::RemoteStore;
 use crate::space_manager::{DirtyReservation, SpaceManager, SpaceManagerConfig};
 use crate::staging::{
-    InodeStageGuard, InodeStageSlot, SealPlan, SealSnapshot, StagedFile, StagingTable,
-    compute_sealed_extents_from_snapshot, compute_sealed_extents_with_hydrate,
+    InodeStageGuard, InodeStageSlot, PendingInline, SealPlan, SealSnapshot, StagedFile,
+    StagingTable, compute_sealed_extents_from_snapshot, compute_sealed_extents_with_hydrate,
+    snapshot_needs_hydration,
 };
 use crate::vfs::{
     ByteRangeLock, CasePolicy, DEFAULT_VIRTUAL_CAPACITY_BYTES, DirEntry, DirEntryPlus, FileAttr,
@@ -511,8 +512,8 @@ impl LocalVfs {
                 now_ns,
                 seal_debounce_ns,
             )?;
-            let meta_states = meta.chunk_pack_states()?;
-            let _ = local_cache.reconcile_with_meta(&meta_states, now_ns)?;
+            let _ = local_cache
+                .reconcile_with_meta_streaming(now_ns, |sink| meta.visit_chunk_pack_states(sink))?;
         }
 
         let sealer_shared = Arc::new(SealerShared {
@@ -678,8 +679,11 @@ impl LocalVfs {
             now_ns,
             self.seal_debounce_ns,
         )?;
-        let meta_states = self.meta.chunk_pack_states()?;
-        let _ = self.local_cache.reconcile_with_meta(&meta_states, now_ns)?;
+        let _ = self
+            .local_cache
+            .reconcile_with_meta_streaming(now_ns, |sink| {
+                self.meta.visit_chunk_pack_states(sink)
+            })?;
         if let Some(sm) = self.space_manager() {
             sm.refresh_from_local_cache(&self.local_cache)?;
         }
@@ -847,6 +851,15 @@ impl LocalVfs {
     /// inodes (no open writable handles) immediately. Used under cache/host-disk backpressure
     /// per DESIGN.md §5.
     pub fn seal_closed_staged_now(&self) -> Result<usize, VfsError> {
+        let mut due_inline = Vec::new();
+        for inode in self.staging.active_inodes() {
+            if !self.handles.read().has_writable_handles(inode) {
+                due_inline.push(inode);
+            }
+        }
+        for inode in &due_inline {
+            self.flush_pending_inline_if_any(*inode, false)?;
+        }
         let inodes = self.staging.active_inodes();
         seal_inodes_batched(
             &self.sealer_shared,
@@ -862,6 +875,9 @@ impl LocalVfs {
     ///
     /// Explicitly skips open-unlinked (`nlink == 0`) staged files per DESIGN.md §5.
     pub fn seal_all_now(&self) -> Result<usize, VfsError> {
+        for inode in self.staging.active_inodes() {
+            self.flush_pending_inline_if_any(inode, false)?;
+        }
         let mut live_inodes = Vec::new();
         for inode in self.staging.active_inodes() {
             if self.handles.read().is_pending_unlink(inode) {
@@ -930,7 +946,9 @@ impl LocalVfs {
         let (inode, last_writer_closed) = self.handles.write().downgrade_readonly(fh)?;
         if last_writer_closed && let Some(slot) = self.staging.get_existing_slot(inode) {
             let mut guard = slot.lock();
-            if guard.set_seal_after_ns(Some(
+            if guard.has_inline_pending() {
+                self.flush_inline_pending(&mut guard, inode, false)?;
+            } else if guard.set_seal_after_ns(Some(
                 self.clock.now_ns().saturating_add(self.seal_debounce_ns),
             )) {
                 guard.persist_stage_meta_if_dirty(&self.local_cache)?;
@@ -955,6 +973,9 @@ impl LocalVfs {
         for inode in active {
             if let Some(slot) = self.staging.get_existing_slot(inode) {
                 let mut guard = slot.lock();
+                if guard.has_inline_pending() {
+                    self.flush_inline_pending(&mut guard, inode, false)?;
+                }
                 if let Some(stage) = guard.stage_mut() {
                     stage.sync_work_file()?;
                     stage.persist_stage_meta_if_dirty(&self.local_cache)?;
@@ -1052,7 +1073,7 @@ impl LocalVfs {
                 res.commit(after_dirty.saturating_sub(before_dirty));
             }
             let attr = if want_attr {
-                let mut attr = self.meta.get_inode(inode)?.attr;
+                let mut attr = self.meta.get_inode(inode)?.attr.clone();
                 attr.size = staged_size;
                 attr.mtime_ns = mtime_ns;
                 attr.ctime_ns = ctime_ns;
@@ -1063,7 +1084,7 @@ impl LocalVfs {
             return Ok((data.len() as u32, attr));
         }
 
-        let entry = self.meta.get_inode(inode)?;
+        let mut entry = self.meta.get_inode(inode)?;
         match entry.attr.kind {
             NodeKind::RegularFile => {}
             NodeKind::Directory => {
@@ -1080,34 +1101,60 @@ impl LocalVfs {
             }
         }
 
-        let effective_offset = if append { entry.attr.size } else { offset };
+        let base_size = guard
+            .inline_pending()
+            .map_or(entry.attr.size, PendingInline::len);
+        let effective_offset = if append { base_size } else { offset };
         let end = effective_offset
             .checked_add(data.len() as u64)
             .ok_or(VfsError::FileTooLarge)?;
 
         if !entry.is_chunked() && end <= INLINE_MAX_BYTES as u64 {
             let reservation = self.admit_write_bytes(data.len() as u64)?;
-            let res = match self.meta.submit(WriteOp::WriteInline {
-                inode,
-                offset,
-                append,
-                data: data.to_vec(),
-                now_ns,
-                preserve_mtime,
-            })? {
-                WriteOutcome::WrittenWithAttr { written, attr } => {
-                    self.handles.write().clear_freshly_created(inode);
-                    if let Some(sm) = self.space_manager() {
-                        sm.record_inline_write_bytes(u64::from(written));
-                    }
-                    Ok((written, want_attr.then_some(attr)))
-                }
-                _ => Err(VfsError::Io("unexpected writer outcome for write".into())),
+            let (mut payload, prev_mtime_ns) = if let Some(pending) = guard.take_inline_pending() {
+                (pending.data, pending.mtime_ns)
+            } else {
+                (self.meta.read_inline_payload(inode)?, entry.attr.mtime_ns)
             };
+            let start = effective_offset as usize;
+            let end_usize = end as usize;
+            if payload.len() < end_usize {
+                payload.resize(end_usize, 0);
+            }
+            payload[start..end_usize].copy_from_slice(data);
+            let mtime_ns = if preserve_mtime {
+                prev_mtime_ns
+            } else {
+                now_ns
+            };
+            let size = payload.len() as u64;
+            guard.set_inline_pending(PendingInline {
+                data: payload,
+                mtime_ns,
+                ctime_ns: now_ns,
+            });
+            self.handles.write().clear_freshly_created(inode);
+            if let Some(sm) = self.space_manager() {
+                sm.record_inline_write_bytes(data.len() as u64);
+            }
             drop(reservation);
+            let attr = want_attr.then(|| {
+                let mut attr = entry.attr.clone();
+                attr.size = size;
+                attr.mtime_ns = mtime_ns;
+                attr.ctime_ns = now_ns;
+                attr
+            });
             drop(guard);
             self.staging.prune_if_idle(inode);
-            return res;
+            return Ok((data.len() as u32, attr));
+        }
+
+        // Transitioning past `INLINE_MAX_BYTES`: flush any coalesced inline payload to `meta.db`
+        // before seeding `work/<inode>.dat` from `inline_payloads`.
+        if guard.has_inline_pending() {
+            self.flush_inline_pending(&mut guard, inode, false)?;
+            entry = self.meta.get_inode(inode)?;
         }
 
         // Transition to staged working file (`work/<inode>.dat`).
@@ -1141,13 +1188,60 @@ impl LocalVfs {
             res.commit(after_dirty);
         }
         let attr = want_attr.then(|| {
-            let mut attr = entry.attr;
+            let mut attr = entry.attr.clone();
             attr.size = staged_size;
             attr.mtime_ns = mtime_ns;
             attr.ctime_ns = ctime_ns;
             attr
         });
         Ok((data.len() as u32, attr))
+    }
+
+    /// Flush any coalesced inline write buffer under an already-held per-inode stage guard as one
+    /// `FlushInline` writer commit (optionally with `fdatasync(meta.db-wal)` for ADR-0007 `fsync`).
+    fn flush_inline_pending(
+        &self,
+        guard: &mut InodeStageGuard<'_>,
+        inode: InodeId,
+        fdatasync_wal: bool,
+    ) -> Result<Option<FileAttr>, VfsError> {
+        let Some((data, mtime_ns, ctime_ns)) = guard
+            .inline_pending()
+            .map(|pending| (pending.data.clone(), pending.mtime_ns, pending.ctime_ns))
+        else {
+            return Ok(None);
+        };
+        match self.meta.submit(WriteOp::FlushInline {
+            inode,
+            data,
+            mtime_ns,
+            ctime_ns,
+            fdatasync_wal,
+        })? {
+            WriteOutcome::WrittenWithAttr { attr, .. } => {
+                guard.take_inline_pending();
+                guard.sync_overlay();
+                Ok(Some(attr))
+            }
+            _ => Err(VfsError::Io(
+                "unexpected writer outcome for inline flush".into(),
+            )),
+        }
+    }
+
+    /// Flush a pending coalesced inline buffer for `inode` if its slot exists (no-op otherwise).
+    fn flush_pending_inline_if_any(
+        &self,
+        inode: InodeId,
+        fdatasync_wal: bool,
+    ) -> Result<Option<FileAttr>, VfsError> {
+        if let Some(slot) = self.staging.get_existing_slot(inode) {
+            let mut guard = slot.lock();
+            if guard.has_inline_pending() {
+                return self.flush_inline_pending(&mut guard, inode, fdatasync_wal);
+            }
+        }
+        Ok(None)
     }
 
     fn release_open_reservation(&self, inode: InodeId) {
@@ -1161,6 +1255,7 @@ impl LocalVfs {
     fn discard_stage_for_unlinked(&self, inode: InodeId) {
         if let Some(slot) = self.staging.get_existing_slot(inode) {
             let mut guard = slot.lock();
+            let _ = guard.take_inline_pending();
             if let Some(stage) = guard.take_stage() {
                 let freed = stage.dirty_bytes_total();
                 stage.remove_work_file();
@@ -1237,7 +1332,20 @@ impl LocalVfs {
 fn sealer_loop(shared: Arc<SealerShared>) {
     let mut shutdown = shared.shutdown.lock();
     while !*shutdown {
-        let _ = shared.cvar.wait_for(&mut shutdown, SEALER_POLL_INTERVAL);
+        let wait = match shared.staging.next_seal_deadline_ns() {
+            Some(deadline_ns) => {
+                let remaining_ns = deadline_ns.saturating_sub(shared.clock.now_ns());
+                if remaining_ns <= 0 {
+                    Duration::ZERO
+                } else {
+                    SEALER_POLL_INTERVAL.min(Duration::from_nanos(remaining_ns as u64))
+                }
+            }
+            None => SEALER_POLL_INTERVAL,
+        };
+        if !wait.is_zero() {
+            let _ = shared.cvar.wait_for(&mut shutdown, wait);
+        }
         if *shutdown {
             break;
         }
@@ -1248,7 +1356,11 @@ fn sealer_loop(shared: Arc<SealerShared>) {
 }
 
 fn seal_due_inodes_impl(shared: &SealerShared) -> Result<usize, VfsError> {
-    let inodes = shared.staging.active_inodes();
+    let now_ns = shared.clock.now_ns();
+    let inodes = shared.staging.pop_due_seal_inodes(now_ns);
+    if inodes.is_empty() {
+        return Ok(0);
+    }
     seal_inodes_batched(shared, inodes, false, true, ChunkSyncMode::Barrier)
 }
 
@@ -1424,46 +1536,59 @@ fn seal_inodes_batched(
 
             if batch_err.is_none() && !candidates.is_empty() {
                 // ── Phase 2: Completely unlocked base-Chunk Hydrate + StreamCDC + Dirty Chunk write ──
-                let worker_count = std::thread::available_parallelism()
-                    .map(|n| n.get())
-                    .unwrap_or(1)
-                    .min(candidates.len())
-                    .min(8);
-
-                let plan_results: Vec<Result<SealPlan, VfsError>> = if worker_count >= 2
-                    && candidates.len() >= 4
-                {
-                    let group_size = candidates.len().div_ceil(worker_count);
-                    let results: Vec<Vec<Result<SealPlan, VfsError>>> = std::thread::scope(|s| {
-                        let handles: Vec<_> = candidates
-                            .chunks(group_size)
-                            .map(|slice| {
-                                s.spawn(move || {
-                                    slice
-                                        .iter()
-                                        .map(|cand| {
-                                            compute_seal_plan_for_snapshot(shared, &cand.snapshot)
-                                        })
-                                        .collect()
-                                })
-                            })
-                            .collect();
-                        handles
-                            .into_iter()
-                            .map(|h| h.join().expect("seal worker panicked"))
-                            .collect()
-                    });
-                    let mut flat = Vec::with_capacity(candidates.len());
-                    for group in results {
-                        flat.extend(group);
+                // Reuse the shared persistent codec pool for leaf candidates whose base Chunks are
+                // already cached. Candidates that would need blocking Hydrator calls stay on the
+                // sealer thread (codec_pool tasks must remain leaf operations per its invariant).
+                let pool = crate::codec_pool::codec_pool();
+                let mut inline_indices = Vec::new();
+                let mut parallel_indices = Vec::new();
+                for (idx, cand) in candidates.iter().enumerate() {
+                    if snapshot_needs_hydration(&cand.snapshot, &shared.local_cache) {
+                        inline_indices.push(idx);
+                    } else {
+                        parallel_indices.push(idx);
                     }
-                    flat
+                }
+                let mut plan_slots: Vec<Option<Result<SealPlan, VfsError>>> =
+                    (0..candidates.len()).map(|_| None).collect();
+                if parallel_indices.len() >= 2 && pool.worker_count() >= 2 {
+                    let par_results: Vec<Result<SealPlan, VfsError>> = pool
+                        .par_try_map(&parallel_indices, |&idx| {
+                            let cand = &candidates[idx];
+                            Ok::<_, std::convert::Infallible>(compute_seal_plan_without_hydration(
+                                shared,
+                                &cand.snapshot,
+                            ))
+                        })
+                        .expect("infallible codec-pool map");
+                    for (idx, res) in parallel_indices.into_iter().zip(par_results) {
+                        let res = match res {
+                            Ok(plan) => Ok(plan),
+                            Err(_) => {
+                                compute_seal_plan_for_snapshot(shared, &candidates[idx].snapshot)
+                            }
+                        };
+                        plan_slots[idx] = Some(res);
+                    }
                 } else {
-                    candidates
-                        .iter()
-                        .map(|cand| compute_seal_plan_for_snapshot(shared, &cand.snapshot))
-                        .collect()
-                };
+                    for idx in parallel_indices {
+                        let cand = &candidates[idx];
+                        let res = match compute_seal_plan_without_hydration(shared, &cand.snapshot)
+                        {
+                            Ok(plan) => Ok(plan),
+                            Err(_) => compute_seal_plan_for_snapshot(shared, &cand.snapshot),
+                        };
+                        plan_slots[idx] = Some(res);
+                    }
+                }
+                for idx in inline_indices {
+                    let cand = &candidates[idx];
+                    plan_slots[idx] = Some(compute_seal_plan_for_snapshot(shared, &cand.snapshot));
+                }
+                let plan_results: Vec<Result<SealPlan, VfsError>> = plan_slots
+                    .into_iter()
+                    .map(|slot| slot.expect("every seal candidate planned"))
+                    .collect();
 
                 // Re-sample clock AFTER Phase-2 remote Hydrate + FastCDC so chunk timestamps,
                 // Packer quiet windows, and error retry backoff are never skewed by slow Hydrates.
@@ -1805,6 +1930,21 @@ fn compute_seal_plan_for_snapshot(
     })
 }
 
+/// Leaf codec-pool variant of [`compute_seal_plan_for_snapshot`]: if a base `Chunk` disappears
+/// between [`snapshot_needs_hydration`] and execution, return an error without blocking on
+/// `Hydrator` so the caller can safely retry inline with hydration.
+fn compute_seal_plan_without_hydration(
+    shared: &SealerShared,
+    snapshot: &SealSnapshot,
+) -> Result<SealPlan, VfsError> {
+    compute_sealed_extents_from_snapshot(snapshot, &shared.local_cache, &shared.keys, &|cids| {
+        Err(VfsError::Io(format!(
+            "{} base Chunk(s) evicted before parallel seal",
+            cids.len()
+        )))
+    })
+}
+
 /// Commit a computed [`SealPlan`] into `LocalCache` + `meta.db` while holding an
 /// [`InFlightChunkGuard`] across chunk write and refcount commit.
 ///
@@ -2060,7 +2200,7 @@ impl LocalVfs {
             return Err(VfsError::InvalidArgument("inode is not a symlink".into()));
         }
         let target = self.meta.read_symlink(inode)?;
-        Ok((target, entry.attr))
+        Ok((target, entry.attr.clone()))
     }
 }
 
@@ -2126,7 +2266,7 @@ impl Vfs for LocalVfs {
         // seal transition (which commits `meta.db` + `HotCache` before clearing the overlay with
         // Release ordering) can never observe a stale pre-seal size paired with a `None` overlay.
         let overlay = self.staging.staged_attr_overlay(inode);
-        let mut attr = self.meta.get_inode(inode)?.attr;
+        let mut attr = self.meta.get_inode(inode)?.attr.clone();
         if let Some((staged_size, mtime_ns, ctime_ns)) = overlay {
             attr.size = staged_size;
             attr.mtime_ns = mtime_ns;
@@ -2139,6 +2279,10 @@ impl Vfs for LocalVfs {
         let now_ns = self.clock.now_ns();
         let slot = self.staging.slot(inode);
         let mut guard = slot.lock();
+
+        if guard.has_inline_pending() {
+            self.flush_inline_pending(&mut guard, inode, false)?;
+        }
 
         if let Some(new_size) = attr.size {
             if let Some(h) = self.hydrator() {
@@ -2206,12 +2350,14 @@ impl Vfs for LocalVfs {
                     }
                 }
                 stage.persist_stage_meta_if_dirty(&self.local_cache)?;
-                if !self.handles.read().has_writable_handles(inode) {
-                    stage.seal_after_ns = Some(now_ns.saturating_add(self.seal_debounce_ns));
-                }
+                let seal_deadline = (!self.handles.read().has_writable_handles(inode))
+                    .then(|| now_ns.saturating_add(self.seal_debounce_ns));
                 let staged_size = stage.staged_size;
                 let staged_mtime = stage.mtime_ns;
                 let staged_ctime = stage.ctime_ns;
+                if let Some(deadline) = seal_deadline {
+                    guard.set_seal_after_ns(Some(deadline));
+                }
                 guard.sync_overlay();
 
                 // Apply any non-size attribute changes (mode/owner/flags/atime/crtime) in meta.db
@@ -2237,7 +2383,7 @@ impl Vfs for LocalVfs {
                         }
                     }
                 } else {
-                    entry.attr
+                    entry.attr.clone()
                 };
 
                 updated_attr.size = staged_size;
@@ -2350,6 +2496,7 @@ impl Vfs for LocalVfs {
         self.handles.write().reserve_for_open(inode)?;
 
         let result = (|| {
+            self.flush_pending_inline_if_any(inode, false)?;
             let entry = self.meta.get_inode(inode)?;
             if entry.attr.nlink == 0 {
                 return Err(VfsError::NotFound);
@@ -2393,7 +2540,7 @@ impl Vfs for LocalVfs {
                             }
                             stage.persist_stage_meta_if_dirty(&self.local_cache)?;
                             if is_writable {
-                                stage.seal_after_ns = None;
+                                guard.set_seal_after_ns(None);
                             }
                             guard.sync_overlay();
                             Ok(entry.write_generation)
@@ -2581,7 +2728,7 @@ impl Vfs for LocalVfs {
         let now_ns = self.clock.now_ns();
         // `op_create` reserves the open-ref on the writer thread before any subsequent
         // `unlink`/`rename` can observe `open_count == 0`.
-        let (created, is_new) = match self.meta.submit(WriteOp::Create {
+        let (mut created, is_new) = match self.meta.submit(WriteOp::Create {
             parent,
             name: name_str.to_owned(),
             mode,
@@ -2592,6 +2739,21 @@ impl Vfs for LocalVfs {
             WriteOutcome::Created { entry, is_new } => (entry, is_new),
             _ => return Err(VfsError::Io("unexpected writer outcome for create".into())),
         };
+        if !is_new && flags.contains(OpenFlags::TRUNCATE) {
+            if let Some(slot) = self.staging.get_existing_slot(created.attr.inode) {
+                let mut guard = slot.lock();
+                let _ = guard.take_inline_pending();
+            }
+        } else if !is_new
+            && let Some(refreshed_attr) =
+                self.flush_pending_inline_if_any(created.attr.inode, false)?
+        {
+            if let Ok(fresh) = self.meta.get_inode(created.attr.inode) {
+                created = (*fresh).clone();
+            } else {
+                created.attr = refreshed_attr;
+            }
+        }
         if is_new && (flags.contains(OpenFlags::WRITE) || flags.contains(OpenFlags::APPEND)) {
             self.handles
                 .write()
@@ -2615,7 +2777,7 @@ impl Vfs for LocalVfs {
                     sm.sub_dirty(before_dirty);
                 }
                 stage.persist_stage_meta_if_dirty(&self.local_cache)?;
-                stage.seal_after_ns = None;
+                guard.set_seal_after_ns(None);
                 guard.sync_overlay();
                 attr.size = 0;
                 attr.mtime_ns = now_ns;
@@ -2725,6 +2887,7 @@ impl Vfs for LocalVfs {
     ) -> Result<FileAttr, VfsError> {
         let new_name_str = validate_filename_bytes(new_name)?;
         let now_ns = self.clock.now_ns();
+        let _ = self.flush_pending_inline_if_any(inode, false)?;
         match self.meta.submit(WriteOp::Link {
             inode,
             new_parent,
@@ -2779,6 +2942,7 @@ impl Vfs for LocalVfs {
     ) -> Result<(), VfsError> {
         let name_str = validate_xattr_name(name)?;
         let now_ns = self.clock.now_ns();
+        let _ = self.flush_pending_inline_if_any(inode, false)?;
         self.meta.submit(WriteOp::SetXattr {
             inode,
             name: name_str.to_owned(),
@@ -2813,6 +2977,7 @@ impl Vfs for LocalVfs {
             return Err(VfsError::NoData);
         }
         let now_ns = self.clock.now_ns();
+        let _ = self.flush_pending_inline_if_any(inode, false)?;
         self.meta.submit(WriteOp::RemoveXattr {
             inode,
             name: name_str.to_owned(),
@@ -2876,7 +3041,12 @@ impl Vfs for LocalVfs {
         let mut wal_synced = false;
         if let Some(slot) = self.staging.get_existing_slot(inode) {
             let mut guard = slot.lock();
-            if let Some(stage) = guard.stage_mut() {
+            if guard.has_inline_pending() {
+                // Coalesced Inline Payload writes commit + fdatasync(meta.db-wal) in one
+                // writer-thread round-trip, preserving ADR-0007 local durability.
+                self.flush_inline_pending(&mut guard, inode, true)?;
+                wal_synced = true;
+            } else if let Some(stage) = guard.stage_mut() {
                 // DESIGN.md §5 / ADR-0007: fsync() syncs work/<inode>.dat, persists dirty
                 // active_write_files stage_meta, updates inodes (size, mtime_ns, ctime_ns —
                 // never mutating committed_*), and calls fdatasync(meta.db-wal) in a single
@@ -2946,6 +3116,11 @@ impl Vfs for LocalVfs {
                         ));
                         guard.persist_stage_meta_if_dirty(&self.local_cache)?;
                     }
+                } else if guard.has_inline_pending() {
+                    self.flush_inline_pending(&mut guard, inode, false)?;
+                    self.handles.write().clear_freshly_created(inode);
+                    drop(guard);
+                    self.staging.prune_if_idle(inode);
                 } else {
                     self.handles.write().clear_freshly_created(inode);
                 }
@@ -3392,10 +3567,29 @@ fn try_read_inline_detailed_parts(
         if let Some(stage) = guard.stage() {
             let res = try_read_staged_inline(stage, offset, size as usize, local_cache, now_ns)?;
             let attr = if want_attr && matches!(res, InlineReadResult::Ready(_)) {
-                let mut attr = meta.get_inode(inode)?.attr;
+                let mut attr = meta.get_inode(inode)?.attr.clone();
                 attr.size = stage.staged_size;
                 attr.mtime_ns = stage.mtime_ns;
                 attr.ctime_ns = stage.ctime_ns;
+                Some(attr)
+            } else {
+                None
+            };
+            return Ok((res, inode, None, attr));
+        }
+        if let Some(pending) = guard.inline_pending() {
+            let res = if offset >= pending.len() || size == 0 {
+                InlineReadResult::Ready(Vec::new())
+            } else {
+                let start = offset as usize;
+                let end = start.saturating_add(size as usize).min(pending.data.len());
+                InlineReadResult::Ready(pending.data[start..end].to_vec())
+            };
+            let attr = if want_attr && matches!(res, InlineReadResult::Ready(_)) {
+                let mut attr = meta.get_inode(inode)?.attr.clone();
+                attr.size = pending.len();
+                attr.mtime_ns = pending.mtime_ns;
+                attr.ctime_ns = pending.ctime_ns;
                 Some(attr)
             } else {
                 None
@@ -3416,9 +3610,9 @@ fn try_read_inline_detailed_parts(
     if entry.is_chunked() {
         // Fast path (DESIGN.md §3.3): serve 1–2 Chunk files directly from HotCache inline_extents
         // without querying SQLite!
-        if let Some(inline_extents) = entry.inline_extents {
+        if let Some(inline_extents) = entry.inline_extents.as_ref() {
             let res = try_read_from_extents_inline(
-                &inline_extents,
+                inline_extents,
                 entry.attr.size,
                 offset,
                 size as usize,
@@ -3427,11 +3621,11 @@ fn try_read_inline_detailed_parts(
             )?;
             let is_ready = matches!(res, InlineReadResult::Ready(_));
             let prefetch_exts = if is_ready && has_hydrator && inline_extents.len() > 1 {
-                Some(ReadExtents::Inline(inline_extents))
+                Some(ReadExtents::Inline(inline_extents.clone()))
             } else {
                 None
             };
-            let attr = (want_attr && is_ready).then_some(entry.attr);
+            let attr = (want_attr && is_ready).then_some(entry.attr.clone());
             return Ok((res, inode, prefetch_exts, attr));
         }
         let extents = meta.read_extents_arc(inode)?;
@@ -3449,7 +3643,7 @@ fn try_read_inline_detailed_parts(
         } else {
             None
         };
-        let attr = (want_attr && is_ready).then_some(entry.attr);
+        let attr = (want_attr && is_ready).then_some(entry.attr.clone());
         return Ok((res, inode, prefetch_exts, attr));
     }
 
@@ -3457,10 +3651,13 @@ fn try_read_inline_detailed_parts(
     // to support Linux FUSE_WRITEBACK_CACHE read-modify-write page fills.
     let payload = meta.read_inline_payload_arc(inode)?;
     let (readable_size, attr) = if payload.len() as u64 != entry.attr.size {
-        let refreshed = meta.get_inode(inode).map(|e| e.attr).unwrap_or(entry.attr);
+        let refreshed = meta
+            .get_inode(inode)
+            .map(|e| e.attr.clone())
+            .unwrap_or_else(|_| entry.attr.clone());
         (refreshed.size, want_attr.then_some(refreshed))
     } else {
-        (entry.attr.size, want_attr.then_some(entry.attr))
+        (entry.attr.size, want_attr.then_some(entry.attr.clone()))
     };
     let readable_len = payload
         .len()
@@ -3664,7 +3861,7 @@ fn try_read_inline_into_parts(
         if let Some(stage) = guard.stage() {
             let res = try_read_staged_inline_into(stage, offset, buf, local_cache, now_ns)?;
             let attr = if want_attr && matches!(res, ReadIntoOutcome::Ready(_)) {
-                let mut attr = meta.get_inode(inode)?.attr;
+                let mut attr = meta.get_inode(inode)?.attr.clone();
                 attr.size = stage.staged_size;
                 attr.mtime_ns = stage.mtime_ns;
                 attr.ctime_ns = stage.ctime_ns;
@@ -3673,6 +3870,28 @@ fn try_read_inline_into_parts(
                 None
             };
             return Ok((res, inode, None, attr));
+        }
+        if let Some(pending) = guard.inline_pending() {
+            let n = if offset >= pending.len() || buf.remaining() == 0 {
+                0
+            } else {
+                let start = offset as usize;
+                let end = start
+                    .saturating_add(buf.remaining())
+                    .min(pending.data.len());
+                buf.put_slice(&pending.data[start..end]);
+                end - start
+            };
+            let attr = if want_attr {
+                let mut attr = meta.get_inode(inode)?.attr.clone();
+                attr.size = pending.len();
+                attr.mtime_ns = pending.mtime_ns;
+                attr.ctime_ns = pending.ctime_ns;
+                Some(attr)
+            } else {
+                None
+            };
+            return Ok((ReadIntoOutcome::Ready(n), inode, None, attr));
         }
     }
 
@@ -3686,9 +3905,9 @@ fn try_read_inline_into_parts(
     }
 
     if entry.is_chunked() {
-        if let Some(inline_extents) = entry.inline_extents {
+        if let Some(inline_extents) = entry.inline_extents.as_ref() {
             let res = try_read_from_extents_inline_into(
-                &inline_extents,
+                inline_extents,
                 entry.attr.size,
                 offset,
                 buf,
@@ -3697,11 +3916,11 @@ fn try_read_inline_into_parts(
             )?;
             let is_ready = matches!(res, ReadIntoOutcome::Ready(_));
             let prefetch_exts = if is_ready && has_hydrator && inline_extents.len() > 1 {
-                Some(ReadExtents::Inline(inline_extents))
+                Some(ReadExtents::Inline(inline_extents.clone()))
             } else {
                 None
             };
-            let attr = (want_attr && is_ready).then_some(entry.attr);
+            let attr = (want_attr && is_ready).then_some(entry.attr.clone());
             return Ok((res, inode, prefetch_exts, attr));
         }
         let extents = meta.read_extents_arc(inode)?;
@@ -3719,16 +3938,19 @@ fn try_read_inline_into_parts(
         } else {
             None
         };
-        let attr = (want_attr && is_ready).then_some(entry.attr);
+        let attr = (want_attr && is_ready).then_some(entry.attr.clone());
         return Ok((res, inode, prefetch_exts, attr));
     }
 
     let payload = meta.read_inline_payload_arc(inode)?;
     let (readable_size, attr) = if payload.len() as u64 != entry.attr.size {
-        let refreshed = meta.get_inode(inode).map(|e| e.attr).unwrap_or(entry.attr);
+        let refreshed = meta
+            .get_inode(inode)
+            .map(|e| e.attr.clone())
+            .unwrap_or_else(|_| entry.attr.clone());
         (refreshed.size, want_attr.then_some(refreshed))
     } else {
-        (entry.attr.size, want_attr.then_some(entry.attr))
+        (entry.attr.size, want_attr.then_some(entry.attr.clone()))
     };
     let readable_len = payload
         .len()

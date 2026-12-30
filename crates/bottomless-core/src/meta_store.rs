@@ -34,7 +34,7 @@ use crate::vfs::{
 pub const MAX_GROUP_COMMIT_BATCH: usize = 64;
 
 /// Maximum number of read-only SQLite connections in the pool (DESIGN.md §3.3).
-pub const MAX_READ_POOL_SIZE: usize = 8;
+pub const MAX_READ_POOL_SIZE: usize = 16;
 
 /// SQLite prepared statement cache capacity for the dedicated `meta.db` writer connection.
 const WRITER_STMT_CACHE_CAPACITY: usize = 128;
@@ -410,6 +410,14 @@ pub enum WriteOp {
         now_ns: i64,
         preserve_mtime: bool,
     },
+    /// Commit a coalesced full inline payload buffer in one metadata transaction.
+    FlushInline {
+        inode: InodeId,
+        data: Vec<u8>,
+        mtime_ns: i64,
+        ctime_ns: i64,
+        fdatasync_wal: bool,
+    },
     Unlink {
         parent: InodeId,
         name: String,
@@ -588,6 +596,9 @@ impl WriteTask {
         matches!(
             self.op,
             WriteOp::SyncStagedAttr {
+                fdatasync_wal: true,
+                ..
+            } | WriteOp::FlushInline {
                 fdatasync_wal: true,
                 ..
             } | WriteOp::SealChunks {
@@ -874,7 +885,10 @@ impl MetaStore {
     }
 
     /// Read-through cached inode lookup using per-shard seqlock epoch validation.
-    pub fn get_inode(&self, inode: InodeId) -> Result<CachedInode, VfsError> {
+    ///
+    /// Returns the shared [`Arc<CachedInode>`] directly from [`HotCache`] so warm lookups avoid
+    /// cloning the inode entry.
+    pub fn get_inode(&self, inode: InodeId) -> Result<Arc<CachedInode>, VfsError> {
         if let Some(hit) = self.cache.get_inode(inode) {
             return Ok(hit);
         }
@@ -882,10 +896,12 @@ impl MetaStore {
         let conn = self.read_pool.checkout();
         let entry = with_read_tx(&conn, |c| query_inode(c, inode))?.ok_or(VfsError::NotFound)?;
         drop(conn);
-        let _ = self
+        let entry = Arc::new(entry);
+        let stored = self
             .cache
-            .insert_inode_if_epoch_matches(inode, entry.clone(), epoch);
-        Ok(entry)
+            .insert_inode_arc_if_epoch_matches(inode, Arc::clone(&entry), epoch)
+            .unwrap_or(entry);
+        Ok(stored)
     }
 
     fn lookup_dentry_miss(
@@ -1600,30 +1616,43 @@ impl MetaStore {
         Ok(out)
     }
 
-    /// Snapshot all `chunks` rows as `chunk_id -> MetaChunkState` (`is_packed`, `is_pinned`)
-    /// for mount-time `LocalCache` state reconciliation.
-    pub fn chunk_pack_states(&self) -> Result<HashMap<ChunkId, MetaChunkState>, VfsError> {
+    /// Stream all `chunks` rows as `(chunk_id, MetaChunkState)` (`is_packed`, `is_pinned`) through
+    /// `f` without materializing a full-table map for mount-time `LocalCache` reconciliation.
+    pub fn visit_chunk_pack_states<F>(&self, mut f: F) -> Result<(), VfsError>
+    where
+        F: FnMut(ChunkId, MetaChunkState) -> Result<(), VfsError>,
+    {
         let conn = self.read_pool.checkout();
         let mut stmt = conn
             .prepare_cached("SELECT chunk_id, pack_id IS NOT NULL, pinned_refcount > 0 FROM chunks")
             .map_err(sqlite_err)?;
         let mut rows = stmt.query([]).map_err(sqlite_err)?;
-        let mut out = HashMap::new();
         while let Some(r) = rows.next().map_err(sqlite_err)? {
             if let Some(cid) =
                 decode_chunk_id_blob(r.get::<_, Option<Vec<u8>>>(0).map_err(sqlite_err)?)?
             {
                 let is_packed: bool = r.get(1).map_err(sqlite_err)?;
                 let is_pinned: bool = r.get(2).map_err(sqlite_err)?;
-                out.insert(
+                f(
                     cid,
                     MetaChunkState {
                         is_packed,
                         is_pinned,
                     },
-                );
+                )?;
             }
         }
+        Ok(())
+    }
+
+    /// Snapshot all `chunks` rows as `chunk_id -> MetaChunkState` (`is_packed`, `is_pinned`)
+    /// for tests and callers that explicitly need a materialized map.
+    pub fn chunk_pack_states(&self) -> Result<HashMap<ChunkId, MetaChunkState>, VfsError> {
+        let mut out = HashMap::new();
+        self.visit_chunk_pack_states(|cid, state| {
+            out.insert(cid, state);
+            Ok(())
+        })?;
         Ok(out)
     }
 
@@ -2066,7 +2095,7 @@ impl MetaStore {
     ) -> Result<(Vec<InodeId>, Vec<SubtreeChunkInfo>), VfsError> {
         let conn = self.read_pool.checkout();
         with_read_tx(&conn, |c| {
-            let root_entry = query_inode(c, root)?.ok_or(VfsError::NotFound)?;
+            let root_entry = query_inode_row(c, root)?.ok_or(VfsError::NotFound)?;
             let mut file_inodes = Vec::new();
             let mut seen_inodes = HashSet::new();
             let mut dir_queue = VecDeque::new();
@@ -3166,6 +3195,13 @@ fn execute_write_op(
             now_ns,
             preserve_mtime,
         )),
+        WriteOp::FlushInline {
+            inode,
+            data,
+            mtime_ns,
+            ctime_ns,
+            fdatasync_wal: _,
+        } => no_dead(op_flush_inline(conn, inode, &data, mtime_ns, ctime_ns)),
         WriteOp::Unlink {
             parent,
             name,
@@ -3526,7 +3562,16 @@ fn inline_extents_option(extents: &[FileExtent]) -> Option<SmallVec<[FileExtent;
     }
 }
 
-fn query_inode(conn: &Connection, inode: InodeId) -> Result<Option<CachedInode>, VfsError> {
+struct InodeRow {
+    attr: FileAttr,
+    write_generation: u64,
+    has_pending: bool,
+    committed_storage_kind: i64,
+    pending_generation: i64,
+    has_xattrs: bool,
+}
+
+fn query_inode_row_parts(conn: &Connection, inode: InodeId) -> Result<Option<InodeRow>, VfsError> {
     let mut stmt = conn
         .prepare_cached(
             "SELECT kind, mode, uid, gid, nlink, size, write_generation,
@@ -3586,21 +3631,7 @@ fn query_inode(conn: &Connection, inode: InodeId) -> Result<Option<CachedInode>,
     };
 
     let kind = NodeKind::try_from_db_i64(kind_raw)?;
-    let has_pending = has_pending_raw != 0;
-    let inline_extents = if kind == NodeKind::RegularFile
-        && (has_pending || committed_storage_kind == STORAGE_KIND_CHUNKS)
-    {
-        let probed = if has_pending {
-            query_pending_extents(conn, inode, pending_gen, Some(3))?
-        } else {
-            query_committed_extents(conn, inode, Some(3))?
-        };
-        inline_extents_option(&probed)
-    } else {
-        Some(SmallVec::new())
-    };
-
-    Ok(Some(CachedInode {
+    Ok(Some(InodeRow {
         attr: FileAttr {
             inode,
             kind,
@@ -3619,15 +3650,64 @@ fn query_inode(conn: &Connection, inode: InodeId) -> Result<Option<CachedInode>,
             generation: generation as u64,
         },
         write_generation: write_gen as u64,
-        has_pending,
+        has_pending: has_pending_raw != 0,
         committed_storage_kind,
-        inline_extents,
+        pending_generation: pending_gen,
         has_xattrs,
     }))
 }
 
+/// Lightweight inode lookup that skips the follow-up `file_extents`/`pending_file_extents`
+/// probe for callers that only need inode attributes/state (no inline extent fast path).
+fn query_inode_row(conn: &Connection, inode: InodeId) -> Result<Option<CachedInode>, VfsError> {
+    let Some(row) = query_inode_row_parts(conn, inode)? else {
+        return Ok(None);
+    };
+    let is_chunked = row.attr.kind == NodeKind::RegularFile
+        && (row.has_pending || row.committed_storage_kind == STORAGE_KIND_CHUNKS);
+    Ok(Some(CachedInode {
+        attr: row.attr,
+        write_generation: row.write_generation,
+        has_pending: row.has_pending,
+        committed_storage_kind: row.committed_storage_kind,
+        inline_extents: if is_chunked {
+            None
+        } else {
+            Some(SmallVec::new())
+        },
+        has_xattrs: row.has_xattrs,
+    }))
+}
+
+fn query_inode(conn: &Connection, inode: InodeId) -> Result<Option<CachedInode>, VfsError> {
+    let Some(row) = query_inode_row_parts(conn, inode)? else {
+        return Ok(None);
+    };
+    let is_chunked = row.attr.kind == NodeKind::RegularFile
+        && (row.has_pending || row.committed_storage_kind == STORAGE_KIND_CHUNKS);
+    let inline_extents = if is_chunked {
+        let probed = if row.has_pending {
+            query_pending_extents(conn, inode, row.pending_generation, Some(3))?
+        } else {
+            query_committed_extents(conn, inode, Some(3))?
+        };
+        inline_extents_option(&probed)
+    } else {
+        Some(SmallVec::new())
+    };
+
+    Ok(Some(CachedInode {
+        attr: row.attr,
+        write_generation: row.write_generation,
+        has_pending: row.has_pending,
+        committed_storage_kind: row.committed_storage_kind,
+        inline_extents,
+        has_xattrs: row.has_xattrs,
+    }))
+}
+
 fn require_dir(conn: &Connection, inode: InodeId) -> Result<CachedInode, VfsError> {
-    let entry = query_inode(conn, inode)?.ok_or(VfsError::NotFound)?;
+    let entry = query_inode_row(conn, inode)?.ok_or(VfsError::NotFound)?;
     if entry.attr.kind != NodeKind::Directory {
         return Err(VfsError::NotDirectory);
     }
@@ -4091,7 +4171,7 @@ fn op_create(
         let kind = NodeKind::try_from_db_i64(child_kind)?;
         require_regular_file(kind, "open for file I/O")?;
         let child_inode = InodeId(child_id as u64);
-        let existing_entry = query_inode(conn, child_inode)?.ok_or(VfsError::NotFound)?;
+        let existing_entry = query_inode_row(conn, child_inode)?.ok_or(VfsError::NotFound)?;
         let (outcome, mutations) =
             if flags.contains(OpenFlags::TRUNCATE) && !existing_entry.is_chunked() {
                 let (trunc_out, muts) = op_truncate_on_open(conn, child_inode, now_ns)?;
@@ -4322,7 +4402,7 @@ fn op_setattr(
     set: SetAttr,
     now_ns: i64,
 ) -> Result<(WriteOutcome, Vec<CacheMutation>), VfsError> {
-    let mut entry = query_inode(conn, inode)?.ok_or(VfsError::NotFound)?;
+    let mut entry = query_inode_row(conn, inode)?.ok_or(VfsError::NotFound)?;
 
     let mut size_changed = false;
     if let Some(new_size) = set.size {
@@ -4433,12 +4513,66 @@ fn op_setattr(
     }
 }
 
+fn op_flush_inline(
+    conn: &Connection,
+    inode: InodeId,
+    data: &[u8],
+    mtime_ns: i64,
+    ctime_ns: i64,
+) -> Result<(WriteOutcome, Vec<CacheMutation>), VfsError> {
+    if data.len() > INLINE_MAX_BYTES {
+        return Err(VfsError::FileTooLarge);
+    }
+    let mut entry = query_inode_row(conn, inode)?.ok_or(VfsError::NotFound)?;
+    require_regular_file(entry.attr.kind, "write to")?;
+    let id = inode.0 as i64;
+    conn.prepare_cached("INSERT OR REPLACE INTO inline_payloads (inode, data) VALUES (?1, ?2)")
+        .map_err(sqlite_err)?
+        .execute(params![id, data])
+        .map_err(sqlite_err)?;
+    let new_size = data.len() as i64;
+    let new_write_gen = entry.write_generation + 1;
+    conn.prepare_cached(
+        "UPDATE inodes
+         SET size = ?1, committed_size = ?1, committed_mtime_ns = ?2,
+             committed_storage_kind = ?3, ever_committed = 1,
+             write_generation = ?4, mtime_ns = ?2, ctime_ns = ?5
+         WHERE inode = ?6",
+    )
+    .map_err(sqlite_err)?
+    .execute(params![
+        new_size,
+        mtime_ns,
+        STORAGE_KIND_INLINE,
+        new_write_gen as i64,
+        ctime_ns,
+        id,
+    ])
+    .map_err(sqlite_err)?;
+    entry.attr.size = data.len() as u64;
+    entry.attr.mtime_ns = mtime_ns;
+    entry.attr.ctime_ns = ctime_ns;
+    entry.write_generation = new_write_gen;
+    entry.committed_storage_kind = STORAGE_KIND_INLINE;
+    let attr = entry.attr.clone();
+    Ok((
+        WriteOutcome::WrittenWithAttr {
+            written: data.len() as u32,
+            attr,
+        },
+        vec![
+            CacheMutation::UpdateInode(entry),
+            CacheMutation::UpdateInlinePayload(inode, data.into()),
+        ],
+    ))
+}
+
 fn op_truncate_on_open(
     conn: &Connection,
     inode: InodeId,
     now_ns: i64,
 ) -> Result<(WriteOutcome, Vec<CacheMutation>), VfsError> {
-    let mut entry = query_inode(conn, inode)?.ok_or(VfsError::NotFound)?;
+    let mut entry = query_inode_row(conn, inode)?.ok_or(VfsError::NotFound)?;
     require_regular_file(entry.attr.kind, "truncate")?;
     conn.prepare_cached("INSERT OR REPLACE INTO inline_payloads (inode, data) VALUES (?1, ?2)")
         .map_err(sqlite_err)?
@@ -4479,7 +4613,7 @@ fn op_write_inline(
     now_ns: i64,
     preserve_mtime: bool,
 ) -> Result<(WriteOutcome, Vec<CacheMutation>), VfsError> {
-    let mut entry = query_inode(conn, inode)?.ok_or(VfsError::NotFound)?;
+    let mut entry = query_inode_row(conn, inode)?.ok_or(VfsError::NotFound)?;
     require_regular_file(entry.attr.kind, "write to")?;
     if data.is_empty() {
         return Ok((
@@ -4613,7 +4747,7 @@ fn op_unlink(
     let mut pending_pin_touched = false;
 
     let mut deleted_inode = None;
-    if let Some(mut child) = query_inode(conn, child_inode)? {
+    if let Some(mut child) = query_inode_row(conn, child_inode)? {
         let new_nlink = child.attr.nlink.saturating_sub(1);
         child.attr.nlink = new_nlink;
         child.attr.ctime_ns = now_ns;
@@ -4947,7 +5081,7 @@ fn op_rename(
                 .map_err(sqlite_err)?
                 .execute(params![new_parent.0 as i64, dst_folded.as_ref()])
                 .map_err(sqlite_err)?;
-                if let Some(mut dst_entry) = query_inode(conn, dst_inode)? {
+                if let Some(mut dst_entry) = query_inode_row(conn, dst_inode)? {
                     let new_nlink = dst_entry.attr.nlink.saturating_sub(1);
                     dst_entry.attr.nlink = new_nlink;
                     dst_entry.attr.ctime_ns = now_ns;
@@ -5098,7 +5232,7 @@ fn op_link(
     new_name: &str,
     now_ns: i64,
 ) -> ExecOpResult {
-    let mut target = query_inode(conn, inode)?.ok_or(VfsError::NotFound)?;
+    let mut target = query_inode_row(conn, inode)?.ok_or(VfsError::NotFound)?;
     if target.attr.kind == NodeKind::Directory {
         return Err(VfsError::PermissionDenied);
     }
@@ -5294,7 +5428,7 @@ fn op_setxattr(
     flags: XattrFlags,
     now_ns: i64,
 ) -> Result<(WriteOutcome, Vec<CacheMutation>), VfsError> {
-    let mut entry = query_inode(conn, inode)?.ok_or(VfsError::NotFound)?;
+    let mut entry = query_inode_row(conn, inode)?.ok_or(VfsError::NotFound)?;
     let exists: Option<i64> = conn
         .prepare_cached("SELECT 1 FROM xattrs WHERE inode = ?1 AND name = ?2")
         .map_err(sqlite_err)?
@@ -5332,7 +5466,7 @@ fn op_removexattr(
     name: &str,
     now_ns: i64,
 ) -> Result<(WriteOutcome, Vec<CacheMutation>), VfsError> {
-    let mut entry = query_inode(conn, inode)?.ok_or(VfsError::NotFound)?;
+    let mut entry = query_inode_row(conn, inode)?.ok_or(VfsError::NotFound)?;
     let changed = conn
         .prepare_cached("DELETE FROM xattrs WHERE inode = ?1 AND name = ?2")
         .map_err(sqlite_err)?
@@ -5375,7 +5509,7 @@ fn op_sweep_if_unlinked(
             pending_pin_touched: false,
         });
     }
-    let Some(entry) = query_inode(conn, inode)? else {
+    let Some(entry) = query_inode_row(conn, inode)? else {
         return Ok(OpSuccess {
             outcome: WriteOutcome::Unit,
             mutations: Vec::new(),
@@ -5416,7 +5550,7 @@ fn op_sync_staged_attr(
     ctime_ns: i64,
     mark_uncommitted: bool,
 ) -> Result<(WriteOutcome, Vec<CacheMutation>), VfsError> {
-    let mut entry = query_inode(conn, inode)?.ok_or(VfsError::NotFound)?;
+    let mut entry = query_inode_row(conn, inode)?.ok_or(VfsError::NotFound)?;
     // DESIGN.md §5: fsync() updates inodes (size, mtime_ns, ctime_ns) WITHOUT mutating committed_*.
     if mark_uncommitted {
         conn.prepare_cached(
@@ -5776,7 +5910,7 @@ fn op_seal_inline(
     ])
     .map_err(sqlite_err)?;
 
-    let updated = query_inode(conn, inode)?.ok_or(VfsError::NotFound)?;
+    let updated = query_inode_row(conn, inode)?.ok_or(VfsError::NotFound)?;
     Ok(OpSuccess {
         outcome: WriteOutcome::Attr(updated.clone()),
         mutations: vec![CacheMutation::UpdateInode(updated)],
@@ -6219,7 +6353,7 @@ fn op_pin_inode(
     original_path: &str,
     now_ns: i64,
 ) -> ExecOpResult {
-    let entry = query_inode(conn, inode)?.ok_or(VfsError::NotFound)?;
+    let entry = query_inode_row(conn, inode)?.ok_or(VfsError::NotFound)?;
     if entry.attr.nlink == 0 {
         return Err(VfsError::NotFound);
     }
@@ -6292,7 +6426,7 @@ fn op_pin_inode(
 }
 
 fn op_unpin_inode(conn: &Connection, inode: InodeId) -> ExecOpResult {
-    let entry = query_inode(conn, inode)?.ok_or(VfsError::NotFound)?;
+    let entry = query_inode_row(conn, inode)?.ok_or(VfsError::NotFound)?;
     let deleted = conn
         .execute("DELETE FROM pins WHERE inode = ?1", [inode.0 as i64])
         .map_err(sqlite_err)?;

@@ -1,7 +1,8 @@
 //! Per-inode write staging (`work/<inode>.dat`), sparse hole detection, and bounded
 //! resynchronizing FastCDC re-chunking (DESIGN.md §5).
 
-use std::collections::{HashMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
 use std::os::unix::fs::FileExt;
@@ -155,13 +156,68 @@ impl StageAttrSeqlock {
     }
 }
 
+/// Coalesced in-memory inline write buffer (`<= INLINE_MAX_BYTES`) for a single inode.
+///
+/// Repeated small `Inline Payload` writes accumulate here under the per-inode stage slot lock and
+/// flush to `meta.db` as one `FlushInline` commit on `fsync()`, `release()`, `setattr()`, `open()`,
+/// or `flush` without weakening `ADR-0007` local fsync durability.
+#[derive(Debug)]
+pub struct PendingInline {
+    pub data: Vec<u8>,
+    pub mtime_ns: i64,
+    pub ctime_ns: i64,
+}
+
+impl PendingInline {
+    #[inline]
+    pub fn len(&self) -> u64 {
+        self.data.len() as u64
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.data.is_empty()
+    }
+}
+
 #[derive(Debug, Default)]
 struct InodeStageState {
     stage: Option<StagedFile>,
+    inline_pending: Option<PendingInline>,
     /// Monotonic generation bumped on every staged-state mutation (automatically via
     /// `stage_mut()`, `set_stage()`, `take_stage()`, or `bump_seal_gen()` on writable open) so an
     /// unlocked Phase-2 seal detects concurrent races in Phase 3 and aborts/defers cleanly.
     seal_gen: u64,
+}
+
+/// Lock-free-ish min-heap of scheduled `seal_after_ns` deadlines (`O(log N)` push, `O(due)`
+/// tick drain) shared between [`StagingTable`] and every [`InodeStageSlot`].
+#[derive(Debug, Default)]
+struct SealDeadlineHeap {
+    entries: Mutex<BinaryHeap<Reverse<(i64, InodeId)>>>,
+}
+
+impl SealDeadlineHeap {
+    fn push(&self, deadline_ns: i64, inode: InodeId) {
+        self.entries.lock().push(Reverse((deadline_ns, inode)));
+    }
+
+    fn peek_deadline_ns(&self) -> Option<i64> {
+        self.entries.lock().peek().map(|entry| entry.0.0)
+    }
+
+    fn pop_due(&self, now_ns: i64) -> Vec<(i64, InodeId)> {
+        let mut entries = self.entries.lock();
+        let mut due = Vec::new();
+        while let Some(Reverse((deadline_ns, inode))) = entries.peek().copied() {
+            if deadline_ns > now_ns {
+                break;
+            }
+            entries.pop();
+            due.push((deadline_ns, inode));
+        }
+        due
+    }
 }
 
 /// Per-inode staging slot pairing a `Mutex`-protected stage state + monotonic `seal_gen` with an
@@ -174,6 +230,7 @@ pub struct InodeStageSlot {
     /// Shared monotonic counter owned by [`StagingTable`] incremented (`Release`) just before
     /// clearing an overlay in `take_stage()` so `readdirplus` can detect mid-scan seal clears.
     stage_clear_epoch: Arc<AtomicU64>,
+    deadline_heap: Arc<SealDeadlineHeap>,
 }
 
 /// RAII lock guard for [`InodeStageSlot`] that automatically advances `seal_gen` on `stage_mut()`
@@ -185,11 +242,12 @@ pub struct InodeStageGuard<'a> {
 }
 
 impl InodeStageSlot {
-    fn new(stage_clear_epoch: Arc<AtomicU64>) -> Self {
+    fn new(stage_clear_epoch: Arc<AtomicU64>, deadline_heap: Arc<SealDeadlineHeap>) -> Self {
         Self {
             state: Mutex::new(InodeStageState::default()),
             overlay: StageAttrSeqlock::default(),
             stage_clear_epoch,
+            deadline_heap,
         }
     }
 
@@ -238,15 +296,46 @@ impl InodeStageGuard<'_> {
     }
 
     /// Update only `seal_after_ns` on the active stage without touching `seal_gen` or the
-    /// attribute overlay.
+    /// attribute overlay, scheduling any `Some(deadline)` into the sealer deadline heap.
     #[inline]
     pub fn set_seal_after_ns(&mut self, deadline_ns: Option<i64>) -> bool {
         if let Some(stage) = self.guard.stage.as_mut() {
             stage.seal_after_ns = deadline_ns;
+            if let Some(deadline) = deadline_ns {
+                self.slot.deadline_heap.push(deadline, stage.inode);
+            }
             true
         } else {
             false
         }
+    }
+
+    /// Borrow the current coalesced inline write buffer, if any.
+    #[inline]
+    pub fn inline_pending(&self) -> Option<&PendingInline> {
+        self.guard.inline_pending.as_ref()
+    }
+
+    #[inline]
+    pub fn has_inline_pending(&self) -> bool {
+        self.guard.inline_pending.is_some()
+    }
+
+    /// Install/replace the coalesced inline write buffer and publish its attribute overlay.
+    pub fn set_inline_pending(&mut self, pending: PendingInline) {
+        let overlay = Some((pending.len(), pending.mtime_ns, pending.ctime_ns));
+        self.guard.inline_pending = Some(pending);
+        self.slot.overlay.write(overlay);
+        self.overlay_dirty = false;
+    }
+
+    /// Remove and return the coalesced inline write buffer, clearing its attribute overlay.
+    pub fn take_inline_pending(&mut self) -> Option<PendingInline> {
+        let taken = self.guard.inline_pending.take();
+        if taken.is_some() {
+            self.sync_overlay();
+        }
+        taken
     }
 
     /// Persist `StageMeta` to `local.db` if `stage_meta_dirty` is set, without bumping `seal_gen`
@@ -275,6 +364,10 @@ impl InodeStageGuard<'_> {
     /// Install a [`StagedFile`], advance `seal_gen`, and publish its attribute overlay.
     pub fn set_stage(&mut self, stage: StagedFile) {
         let overlay = Some((stage.staged_size, stage.mtime_ns, stage.ctime_ns));
+        if let Some(deadline) = stage.seal_after_ns {
+            self.slot.deadline_heap.push(deadline, stage.inode);
+        }
+        self.guard.inline_pending = None;
         self.guard.stage = Some(stage);
         self.guard.seal_gen = self.guard.seal_gen.wrapping_add(1);
         self.slot.overlay.write(overlay);
@@ -296,14 +389,18 @@ impl InodeStageGuard<'_> {
         taken
     }
 
-    /// Publish the current staged `(staged_size, mtime_ns, ctime_ns)` to the seqlock overlay.
+    /// Publish the current staged or pending-inline `(size, mtime_ns, ctime_ns)` to the seqlock
+    /// overlay.
     #[inline]
     pub fn sync_overlay(&mut self) {
-        let overlay = self
-            .guard
-            .stage
-            .as_ref()
-            .map(|s| (s.staged_size, s.mtime_ns, s.ctime_ns));
+        let overlay = if let Some(stage) = self.guard.stage.as_ref() {
+            Some((stage.staged_size, stage.mtime_ns, stage.ctime_ns))
+        } else {
+            self.guard
+                .inline_pending
+                .as_ref()
+                .map(|pending| (pending.len(), pending.mtime_ns, pending.ctime_ns))
+        };
         self.slot.overlay.write(overlay);
         self.overlay_dirty = false;
     }
@@ -329,6 +426,7 @@ pub struct StagingTable {
     shards: Box<[StageShard]>,
     active_count: AtomicUsize,
     stage_clear_epoch: Arc<AtomicU64>,
+    deadline_heap: Arc<SealDeadlineHeap>,
 }
 
 impl std::fmt::Debug for StagingTable {
@@ -355,7 +453,34 @@ impl StagingTable {
             shards,
             active_count: AtomicUsize::new(0),
             stage_clear_epoch: Arc::new(AtomicU64::new(0)),
+            deadline_heap: Arc::new(SealDeadlineHeap::default()),
         }
+    }
+
+    /// Earliest currently scheduled deadline (may be stale; validated when popped).
+    #[inline]
+    pub fn next_seal_deadline_ns(&self) -> Option<i64> {
+        self.deadline_heap.peek_deadline_ns()
+    }
+
+    /// Pop all deadlines `<= now_ns` and retain only entries whose slot still holds an active
+    /// stage with the exact same `seal_after_ns` (drops stale/cancelled/superseded heap entries).
+    pub fn pop_due_seal_inodes(&self, now_ns: i64) -> Vec<InodeId> {
+        let due = self.deadline_heap.pop_due(now_ns);
+        let mut out = Vec::new();
+        for (deadline_ns, inode) in due {
+            let Some(slot) = self.get_existing_slot(inode) else {
+                continue;
+            };
+            let guard = slot.lock();
+            if guard
+                .stage()
+                .is_some_and(|stage| stage.seal_after_ns == Some(deadline_ns))
+            {
+                out.push(inode);
+            }
+        }
+        out
     }
 
     #[inline]
@@ -380,7 +505,10 @@ impl StagingTable {
         if let Some(existing) = map.get(&inode) {
             return existing.clone();
         }
-        let created = Arc::new(InodeStageSlot::new(Arc::clone(&self.stage_clear_epoch)));
+        let created = Arc::new(InodeStageSlot::new(
+            Arc::clone(&self.stage_clear_epoch),
+            Arc::clone(&self.deadline_heap),
+        ));
         map.insert(inode, created.clone());
         self.active_count.fetch_add(1, Ordering::Release);
         created
@@ -403,7 +531,9 @@ impl StagingTable {
         let mut map = self.shards[Self::shard_index(inode)].write();
         let should_remove = map.get(&inode).is_some_and(|slot| {
             Arc::strong_count(slot) == 1
-                && slot.try_lock().is_some_and(|guard| guard.stage().is_none())
+                && slot
+                    .try_lock()
+                    .is_some_and(|guard| guard.stage().is_none() && !guard.has_inline_pending())
         });
         if should_remove {
             map.remove(&inode);
@@ -1096,6 +1226,84 @@ where
         dirty_ranges: &snapshot.dirty_ranges,
     };
     compute_sealed_extents_from_input(input, local_cache, keys, ensure_chunks)
+}
+
+/// Cheap pre-check used before dispatching Phase-2 seal planning onto the shared persistent
+/// [`crate::codec_pool::CodecPool`]: returns `true` if any base `Chunk` that `StreamCDC` would
+/// read is currently absent from the Local Cache and therefore requires `Hydrator` (blocking
+/// async) hydration rather than a leaf codec-pool task.
+pub(crate) fn snapshot_needs_hydration(snapshot: &SealSnapshot, local_cache: &LocalCache) -> bool {
+    let stage = SealInput {
+        file: &snapshot.file,
+        staged_size: snapshot.staged_size,
+        base_extents: &snapshot.base_extents,
+        valid_base_len: snapshot.valid_base_len,
+        dirty_ranges: &snapshot.dirty_ranges,
+    };
+    seal_input_needs_hydration(stage, local_cache)
+}
+
+fn seal_input_needs_hydration(stage: SealInput<'_>, local_cache: &LocalCache) -> bool {
+    if stage.staged_size <= INLINE_MAX_BYTES as u64 {
+        let clip_len = stage.valid_base_len.min(stage.staged_size);
+        for ext in stage.base_extents {
+            if ext.logical_offset >= clip_len {
+                break;
+            }
+            let overlap_end = ext.end().min(clip_len);
+            if uncovered_dirty_bytes(stage.dirty_ranges, ext.logical_offset, overlap_end) == 0 {
+                continue;
+            }
+            if let Some(cid) = ext.chunk_id
+                && !local_cache.is_chunk_cached(&cid)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    let staged_size = stage.staged_size;
+    let clip_len = stage.valid_base_len.min(staged_size);
+    let mut clipped_base: Vec<FileExtent> = Vec::new();
+    let mut truncated_tail_start: Option<u64> = None;
+    for ext in stage.base_extents {
+        if ext.logical_offset >= clip_len {
+            break;
+        }
+        if ext.end() <= clip_len {
+            clipped_base.push(*ext);
+        } else {
+            let new_len = clip_len - ext.logical_offset;
+            if ext.chunk_id.is_some() {
+                truncated_tail_start = Some(ext.logical_offset);
+            }
+            clipped_base.push(FileExtent {
+                logical_offset: ext.logical_offset,
+                length: new_len,
+                chunk_id: ext.chunk_id,
+                chunk_offset: ext.chunk_offset,
+            });
+            break;
+        }
+    }
+    let mut dirty_ranges = stage.dirty_ranges.to_vec();
+    clip_dirty_ranges(&mut dirty_ranges, staged_size);
+    let mut rechunk_ranges = dirty_ranges.clone();
+    if let Some(tail_start) = truncated_tail_start {
+        insert_dirty_range(&mut rechunk_ranges, tail_start, clip_len);
+    }
+    let mut pre_guards: Vec<ChunkReadGuard<'_>> = Vec::new();
+    let mut missing_base: Vec<ChunkId> = Vec::new();
+    collect_rechunk_base_chunks(
+        &clipped_base,
+        &dirty_ranges,
+        &rechunk_ranges,
+        local_cache,
+        &mut pre_guards,
+        &mut missing_base,
+    );
+    !missing_base.is_empty()
 }
 
 fn compute_sealed_extents_from_input<F>(
@@ -1990,6 +2198,47 @@ fn find_nonzero_runs(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn seal_deadline_heap_returns_due_in_order_and_skips_stale_entries() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let local_cache = LocalCache::open(dir.path(), 1_000).unwrap();
+        let table = StagingTable::new();
+
+        let install = |inode: InodeId, deadline: Option<i64>| {
+            let mut stage =
+                StagedFile::create(&local_cache, inode, 0, Vec::new(), None, 1_000).unwrap();
+            stage.seal_after_ns = deadline;
+            table.slot(inode).lock().set_stage(stage);
+        };
+
+        // Live deadlines: inode 2=100, 3=200, 7=220, 6=250, 1=300.
+        install(InodeId(2), Some(100));
+        install(InodeId(3), Some(200));
+        install(InodeId(7), Some(220));
+        install(InodeId(6), Some(250));
+        install(InodeId(1), Some(300));
+        // Stale entries: inode 4 superseded 150 -> 500; inode 5 stage removed (120).
+        install(InodeId(4), Some(150));
+        table.slot(InodeId(4)).lock().set_seal_after_ns(Some(500));
+        install(InodeId(5), Some(120));
+        table.slot(InodeId(5)).lock().take_stage();
+
+        assert_eq!(table.next_seal_deadline_ns(), Some(100));
+        assert_eq!(table.pop_due_seal_inodes(100), vec![InodeId(2)]);
+        assert!(
+            table.pop_due_seal_inodes(180).is_empty(),
+            "superseded/removed deadline entries must be skipped"
+        );
+        assert_eq!(
+            table.pop_due_seal_inodes(260),
+            vec![InodeId(3), InodeId(7), InodeId(6)]
+        );
+        assert_eq!(table.pop_due_seal_inodes(300), vec![InodeId(1)]);
+        assert_eq!(table.pop_due_seal_inodes(500), vec![InodeId(4)]);
+        assert!(table.pop_due_seal_inodes(i64::MAX).is_empty());
+        assert_eq!(table.next_seal_deadline_ns(), None);
+    }
 
     #[test]
     fn dirty_range_insert_clip_and_uncovered_match_reference_oracle() {

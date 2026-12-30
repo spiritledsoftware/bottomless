@@ -218,6 +218,106 @@ fn cross_file_deduplication_in_local_cache_and_refcount_cleanup() {
 }
 
 #[test]
+fn inline_payload_coalesces_repeated_writes_and_fsync_durability() {
+    let (dir, clock, keys, vfs) = setup_volume();
+    let owner = PrincipalId { uid: 501, gid: 20 };
+
+    let (attr, open) = vfs
+        .create(
+            ROOT_INODE,
+            b"coalesced.txt",
+            0o644,
+            OpenFlags::READ.union(OpenFlags::WRITE),
+            owner,
+        )
+        .unwrap();
+    let baseline = vfs.commit_batches();
+    let mut expected = Vec::new();
+    for part in [
+        b"hel".as_slice(),
+        b"lo ".as_slice(),
+        b"wor".as_slice(),
+        b"ld".as_slice(),
+    ] {
+        let off = expected.len() as u64;
+        assert_eq!(vfs.write(open.fh, off, part).unwrap(), part.len() as u32);
+        expected.extend_from_slice(part);
+    }
+    assert_eq!(vfs.read(open.fh, 0, 64).unwrap(), expected);
+    assert_eq!(vfs.getattr(attr.inode).unwrap().size, expected.len() as u64);
+    assert_eq!(
+        vfs.commit_batches(),
+        baseline,
+        "repeated small inline writes must coalesce without per-write meta.db commits"
+    );
+    let conn = open_meta_db(&dir.path().join("meta.db")).unwrap();
+    let payload_before: Vec<u8> = conn
+        .query_row(
+            "SELECT data FROM inline_payloads WHERE inode = ?1",
+            [attr.inode.0 as i64],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        payload_before.is_empty(),
+        "coalesced inline payload must stay buffered until flush"
+    );
+
+    // fsync flushes the coalesced payload + fdatasync(meta.db-wal) in one writer round-trip.
+    let batches_before_fsync = vfs.commit_batches();
+    vfs.fsync(open.fh, true).unwrap();
+    assert_eq!(vfs.commit_batches(), batches_before_fsync + 1);
+    let (flushed, size, committed_size): (Vec<u8>, i64, i64) = conn
+        .query_row(
+            "SELECT p.data, i.size, i.committed_size
+             FROM inline_payloads p JOIN inodes i ON i.inode = p.inode
+             WHERE i.inode = ?1",
+            [attr.inode.0 as i64],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(flushed, expected);
+    assert_eq!(size, expected.len() as i64);
+    assert_eq!(committed_size, size);
+    drop(conn);
+
+    // Subsequent overwrite is buffered again and flushed on release; reopen sees exact bytes.
+    vfs.write(open.fh, 3, b"XYZ").unwrap();
+    expected[3..6].copy_from_slice(b"XYZ");
+    assert_eq!(vfs.read(open.fh, 0, 64).unwrap(), expected);
+    vfs.release(open.fh).unwrap();
+    drop(vfs);
+
+    let reopened = LocalVfs::open_with_keys(dir.path(), keys, clock).unwrap();
+    let ro = reopened.open(attr.inode, OpenFlags::READ).unwrap();
+    assert_eq!(reopened.read(ro.fh, 0, 64).unwrap(), expected);
+    reopened.release(ro.fh).unwrap();
+
+    // A buffered inline prefix that grows past 4 KiB flushes and transitions to chunk staging.
+    let (grow_attr, grow_open) = reopened
+        .create(
+            ROOT_INODE,
+            b"grow_from_inline.bin",
+            0o644,
+            OpenFlags::READ.union(OpenFlags::WRITE),
+            owner,
+        )
+        .unwrap();
+    let prefix = vec![0x33u8; 64];
+    let tail = vec![0x77u8; INLINE_MAX_BYTES + 512];
+    reopened.write(grow_open.fh, 0, &prefix).unwrap();
+    reopened.write(grow_open.fh, 64, &tail).unwrap();
+    let mut grown = prefix.clone();
+    grown.extend_from_slice(&tail);
+    assert_eq!(reopened.read(grow_open.fh, 0, 8192).unwrap(), grown);
+    reopened.release(grow_open.fh).unwrap();
+    reopened.seal_all_now().unwrap();
+    let ro_grow = reopened.open(grow_attr.inode, OpenFlags::READ).unwrap();
+    assert_eq!(read_all(&reopened, ro_grow.fh, grown.len()), grown);
+    reopened.release(ro_grow.fh).unwrap();
+}
+
+#[test]
 fn inline_to_chunk_grow_and_shrink_transitions_and_o_trunc_staging() {
     let (dir, _clock, _keys, vfs) = setup_volume();
     let owner = PrincipalId { uid: 501, gid: 20 };

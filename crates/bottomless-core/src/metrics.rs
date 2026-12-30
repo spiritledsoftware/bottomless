@@ -4,10 +4,36 @@
 //! instrumentation is safe to leave enabled unconditionally on FUSE, `Local Cache`,
 //! `HotCache`, `Replicator`, and remote storage paths.
 
+use std::ops::Deref;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+
+/// Cache-line-aligned wrapper preventing false sharing between independently updated atomics.
+#[repr(align(64))]
+#[derive(Debug)]
+struct CachePadded<T>(T);
+
+impl<T: Default> Default for CachePadded<T> {
+    fn default() -> Self {
+        Self(T::default())
+    }
+}
+
+impl<T> CachePadded<T> {
+    fn new(value: T) -> Self {
+        Self(value)
+    }
+}
+
+impl<T> Deref for CachePadded<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
 
 /// Number of fixed latency buckets per [`LatencyHistogram`].
 ///
@@ -91,31 +117,53 @@ pub struct LatencyHistogramSnapshot {
 }
 
 /// Shared lock-free metrics registry for a single mounted `Volume`.
+///
+/// Every hot counter/histogram is padded to its own 64-byte cache line so concurrent updates from
+/// FUSE worker, sealer, hydrator, and replicator threads never bounce shared cache lines.
 #[derive(Debug, Default)]
 pub struct VolumeMetrics {
-    remote_put_count: AtomicU64,
-    remote_get_count: AtomicU64,
-    remote_range_get_count: AtomicU64,
-    remote_list_count: AtomicU64,
-    remote_delete_count: AtomicU64,
-    drive_quota_units: AtomicU64,
-    rate_limit_429_count: AtomicU64,
-    retry_5xx_count: AtomicU64,
-    path_cache_hits: AtomicU64,
-    path_cache_misses: AtomicU64,
-    ram_cache_hits: AtomicU64,
-    ram_cache_misses: AtomicU64,
-    hot_cache_hits: AtomicU64,
-    hot_cache_misses: AtomicU64,
-    wal_checkpoint_pause_ms: LatencyHistogram,
-    remote_put_ms: LatencyHistogram,
-    remote_get_ms: LatencyHistogram,
-    remote_range_get_ms: LatencyHistogram,
+    remote_put_count: CachePadded<AtomicU64>,
+    remote_get_count: CachePadded<AtomicU64>,
+    remote_range_get_count: CachePadded<AtomicU64>,
+    remote_list_count: CachePadded<AtomicU64>,
+    remote_delete_count: CachePadded<AtomicU64>,
+    drive_quota_units: CachePadded<AtomicU64>,
+    rate_limit_429_count: CachePadded<AtomicU64>,
+    retry_5xx_count: CachePadded<AtomicU64>,
+    path_cache_hits: CachePadded<AtomicU64>,
+    path_cache_misses: CachePadded<AtomicU64>,
+    ram_cache_hits: CachePadded<AtomicU64>,
+    ram_cache_misses: CachePadded<AtomicU64>,
+    hot_cache_hits: CachePadded<AtomicU64>,
+    hot_cache_misses: CachePadded<AtomicU64>,
+    wal_checkpoint_pause_ms: CachePadded<LatencyHistogram>,
+    remote_put_ms: CachePadded<LatencyHistogram>,
+    remote_get_ms: CachePadded<LatencyHistogram>,
+    remote_range_get_ms: CachePadded<LatencyHistogram>,
 }
 
 impl VolumeMetrics {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            remote_put_count: CachePadded::new(AtomicU64::new(0)),
+            remote_get_count: CachePadded::new(AtomicU64::new(0)),
+            remote_range_get_count: CachePadded::new(AtomicU64::new(0)),
+            remote_list_count: CachePadded::new(AtomicU64::new(0)),
+            remote_delete_count: CachePadded::new(AtomicU64::new(0)),
+            drive_quota_units: CachePadded::new(AtomicU64::new(0)),
+            rate_limit_429_count: CachePadded::new(AtomicU64::new(0)),
+            retry_5xx_count: CachePadded::new(AtomicU64::new(0)),
+            path_cache_hits: CachePadded::new(AtomicU64::new(0)),
+            path_cache_misses: CachePadded::new(AtomicU64::new(0)),
+            ram_cache_hits: CachePadded::new(AtomicU64::new(0)),
+            ram_cache_misses: CachePadded::new(AtomicU64::new(0)),
+            hot_cache_hits: CachePadded::new(AtomicU64::new(0)),
+            hot_cache_misses: CachePadded::new(AtomicU64::new(0)),
+            wal_checkpoint_pause_ms: CachePadded::new(LatencyHistogram::new()),
+            remote_put_ms: CachePadded::new(LatencyHistogram::new()),
+            remote_get_ms: CachePadded::new(LatencyHistogram::new()),
+            remote_range_get_ms: CachePadded::new(LatencyHistogram::new()),
+        }
     }
 
     #[inline]
