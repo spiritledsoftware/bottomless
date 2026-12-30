@@ -704,6 +704,7 @@ impl Packer {
                 };
 
                 tokio::select! {
+                    biased;
                     _ = shutdown_rx.changed() => {
                         if *shutdown_rx.borrow() {
                             break;

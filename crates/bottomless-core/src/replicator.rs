@@ -2301,23 +2301,20 @@ impl Replicator {
             let mut pack_debounce_first_at: Option<tokio::time::Instant> = None;
             let mut active_prune: Option<JoinHandle<()>> = None;
             let mut stop = false;
-            let initial_state = self.read_replication_state().await.ok();
+            let mut initialized = false;
             // Only an initial baseline snapshot / pending full-snapshot latch bypasses the timer
             // immediately; otherwise let the profile-aware WAL ship interval (or an explicit
             // commit/flush notification) drive the first periodic pass.
-            let mut pending_periodic = initial_state
-                .as_ref()
-                .is_none_or(|s| s.active_snap_gen == 0 || s.needs_full_snapshot);
+            let mut pending_periodic = false;
             let mut pending_forced = false;
-            let mut next_periodic_timer = if pending_periodic {
-                None
-            } else {
-                self.refresh_periodic_timer().await
-            };
+            let mut pending_pack_notify = false;
+            let mut pending_refresh_timer = false;
+            let mut next_periodic_timer: Option<tokio::time::Instant> = None;
 
             loop {
-                // Enable ALL waiters BEFORE computing deadlines or running a pass so notifications
-                // arriving during a pass are retained and observed by the `select!` below.
+                // Enable ALL waiters BEFORE any initial-state read, deadline computation, pass,
+                // or auxiliary `.await` so `notify_waiters()` signals can NEVER be missed and
+                // dropped when a `select!` arm finishes.
                 let meta_notified = meta_notify.notified();
                 tokio::pin!(meta_notified);
                 meta_notified.as_mut().enable();
@@ -2332,7 +2329,43 @@ impl Replicator {
                     fut.as_mut().enable();
                 }
 
+                if !initialized {
+                    initialized = true;
+                    let initial_state = self.read_replication_state().await.ok();
+                    pending_periodic = initial_state
+                        .as_ref()
+                        .is_none_or(|s| s.active_snap_gen == 0 || s.needs_full_snapshot);
+                    if !pending_periodic {
+                        next_periodic_timer = self.refresh_periodic_timer().await;
+                    }
+                }
+
                 loop {
+                    if pending_pack_notify {
+                        pending_pack_notify = false;
+                        let debounce = self.effective_pack_commit_debounce();
+                        let max_debounce = debounce.saturating_mul(4);
+                        let now = tokio::time::Instant::now();
+                        let cap_reached = pack_debounce_first_at.is_some_and(|first| {
+                            now.saturating_duration_since(first) >= max_debounce
+                        });
+                        let immediate = debounce.is_zero()
+                            || cap_reached
+                            || self.should_bypass_pack_debounce().await;
+                        if immediate {
+                            pack_debounce_deadline = None;
+                            pack_debounce_first_at = None;
+                            pending_forced = true;
+                        } else {
+                            let first = *pack_debounce_first_at.get_or_insert(now);
+                            let max_deadline = first + max_debounce;
+                            pack_debounce_deadline = Some((now + debounce).min(max_deadline));
+                        }
+                    }
+                    if pending_refresh_timer {
+                        pending_refresh_timer = false;
+                        next_periodic_timer = self.refresh_periodic_timer().await;
+                    }
                     let now_inst = tokio::time::Instant::now();
                     if retry_at.is_some_and(|t| now_inst < t) {
                         break;
@@ -2392,24 +2425,10 @@ impl Replicator {
                         }
                     }
                     _ = &mut pack_notified => {
-                        let debounce = self.effective_pack_commit_debounce();
-                        let max_debounce = debounce.saturating_mul(4);
-                        let now = tokio::time::Instant::now();
-                        let cap_reached = pack_debounce_first_at
-                            .is_some_and(|first| now.saturating_duration_since(first) >= max_debounce);
-                        let immediate = debounce.is_zero()
-                            || cap_reached
-                            || self.should_bypass_pack_debounce().await;
-
-                        if immediate {
-                            pack_debounce_deadline = None;
-                            pack_debounce_first_at = None;
-                            pending_forced = true;
-                        } else {
-                            let first = *pack_debounce_first_at.get_or_insert(now);
-                            let max_deadline = first + max_debounce;
-                            pack_debounce_deadline = Some((now + debounce).min(max_deadline));
-                        }
+                        // Defer the async debounce bypass check to the loop top after waiters
+                        // are re-enabled; select arms must remain synchronous so sibling
+                        // `notify_waiters()` futures are not dropped before being polled.
+                        pending_pack_notify = true;
                     }
                     _ = &mut meta_notified => {
                         // Coalesce metadata commits into an armed Pack-commit debounce window;
@@ -2419,9 +2438,9 @@ impl Replicator {
                         }
                     }
                     _ = &mut wake_notified => {
-                        // Explicit tick/flush/force_snapshot already updated runtime state; just
-                        // recompute the next deadline.
-                        next_periodic_timer = self.refresh_periodic_timer().await;
+                        // Explicit tick/flush/force_snapshot already updated runtime state;
+                        // refresh the next deadline at the loop top with waiters enabled.
+                        pending_refresh_timer = true;
                     }
                     _ = async {
                         match clock_notified.as_mut() {
