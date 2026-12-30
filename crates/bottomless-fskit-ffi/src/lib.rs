@@ -1467,6 +1467,185 @@ pub unsafe extern "C" fn bottomless_vfs_rename(
     })
 }
 
+#[inline]
+fn synthetic_removed_attr(inode: u64, kind: u8) -> BottomlessFileAttr {
+    BottomlessFileAttr {
+        inode,
+        nlink: 0,
+        kind,
+        ..BottomlessFileAttr::default()
+    }
+}
+
+/// Single-crossing `removeItem` variant returning post-operation item and parent directory
+/// attributes (with `nlink = 0` / synthetic fallback when the inode was hard-deleted).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bottomless_vfs_remove_with_attrs(
+    session: *const BottomlessSession,
+    parent_inode: u64,
+    name: *const u8,
+    name_len: usize,
+    item_inode: u64,
+    item_kind: u8,
+    out_item_attr: *mut BottomlessFileAttr,
+    out_dir_attr: *mut BottomlessFileAttr,
+) -> i32 {
+    ffi_guard(|| {
+        unsafe {
+            zero_optional_attr(out_item_attr);
+            zero_optional_attr(out_dir_attr);
+        }
+        let Some(s) = (unsafe { session.as_ref() }) else {
+            return libc::EINVAL;
+        };
+        if s.is_effective_readonly() {
+            return libc::EROFS;
+        }
+        let Ok(name_bytes) = (unsafe { slice_from_raw(name, name_len) }) else {
+            return libc::EINVAL;
+        };
+        let pre_attr = s.vfs.getattr(InodeId(item_inode)).ok();
+        let removed = if item_kind == BOTTOMLESS_NODE_DIRECTORY {
+            s.vfs.rmdir(InodeId(parent_inode), name_bytes)
+        } else {
+            s.vfs.unlink(InodeId(parent_inode), name_bytes)
+        };
+        if let Err(e) = removed {
+            return vfs_err_to_errno(&e);
+        }
+        if let Some(out) = unsafe { out_item_attr.as_mut() } {
+            *out = match s.vfs.getattr(InodeId(item_inode)) {
+                Ok(post) => BottomlessFileAttr::from_session_attr(s, &post),
+                Err(VfsError::NotFound) => match pre_attr {
+                    Some(mut pre) => {
+                        pre.nlink = 0;
+                        BottomlessFileAttr::from_session_attr(s, &pre)
+                    }
+                    None => synthetic_removed_attr(item_inode, item_kind),
+                },
+                Err(e) => return vfs_err_to_errno(&e),
+            };
+        }
+        if let Some(dir_out) = unsafe { out_dir_attr.as_mut() } {
+            match s.vfs.getattr(InodeId(parent_inode)) {
+                Ok(dir_attr) => *dir_out = BottomlessFileAttr::from_session_attr(s, &dir_attr),
+                Err(e) => return vfs_err_to_errno(&e),
+            }
+        }
+        0
+    })
+}
+
+/// Single-crossing `renameItem` variant returning renamed item, source/destination directory,
+/// and optionally overwritten-target attributes.
+#[allow(clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bottomless_vfs_rename_with_attrs(
+    session: *const BottomlessSession,
+    parent_inode: u64,
+    name: *const u8,
+    name_len: usize,
+    new_parent_inode: u64,
+    new_name: *const u8,
+    new_name_len: usize,
+    no_replace: bool,
+    renamed_inode: u64,
+    over_inode: u64,
+    over_kind: u8,
+    out_item_attr: *mut BottomlessFileAttr,
+    out_src_dir_attr: *mut BottomlessFileAttr,
+    out_dst_dir_attr: *mut BottomlessFileAttr,
+    out_over_attr: *mut BottomlessFileAttr,
+) -> i32 {
+    ffi_guard(|| {
+        unsafe {
+            zero_optional_attr(out_item_attr);
+            zero_optional_attr(out_src_dir_attr);
+            zero_optional_attr(out_dst_dir_attr);
+            zero_optional_attr(out_over_attr);
+        }
+        let Some(s) = (unsafe { session.as_ref() }) else {
+            return libc::EINVAL;
+        };
+        if s.is_effective_readonly() {
+            return libc::EROFS;
+        }
+        let Ok(name_bytes) = (unsafe { slice_from_raw(name, name_len) }) else {
+            return libc::EINVAL;
+        };
+        let Ok(new_name_bytes) = (unsafe { slice_from_raw(new_name, new_name_len) }) else {
+            return libc::EINVAL;
+        };
+        let over_pre = if over_inode != 0 {
+            s.vfs.getattr(InodeId(over_inode)).ok()
+        } else {
+            None
+        };
+        let renamed = if no_replace {
+            s.vfs.rename_noreplace(
+                InodeId(parent_inode),
+                name_bytes,
+                InodeId(new_parent_inode),
+                new_name_bytes,
+            )
+        } else {
+            s.vfs.rename(
+                InodeId(parent_inode),
+                name_bytes,
+                InodeId(new_parent_inode),
+                new_name_bytes,
+            )
+        };
+        if let Err(e) = renamed {
+            return vfs_err_to_errno(&e);
+        }
+        let item_attr = match s.vfs.getattr(InodeId(renamed_inode)) {
+            Ok(attr) => attr,
+            Err(e) => return vfs_err_to_errno(&e),
+        };
+        let src_dir_attr = match s.vfs.getattr(InodeId(parent_inode)) {
+            Ok(attr) => attr,
+            Err(e) => return vfs_err_to_errno(&e),
+        };
+        let dst_dir_attr = if new_parent_inode == parent_inode {
+            src_dir_attr.clone()
+        } else {
+            match s.vfs.getattr(InodeId(new_parent_inode)) {
+                Ok(attr) => attr,
+                Err(e) => return vfs_err_to_errno(&e),
+            }
+        };
+        let over_attr = if over_inode != 0 {
+            match s.vfs.getattr(InodeId(over_inode)) {
+                Ok(attr) => Some(BottomlessFileAttr::from_session_attr(s, &attr)),
+                Err(VfsError::NotFound) => Some(match over_pre {
+                    Some(mut pre) => {
+                        pre.nlink = 0;
+                        BottomlessFileAttr::from_session_attr(s, &pre)
+                    }
+                    None => synthetic_removed_attr(over_inode, over_kind),
+                }),
+                Err(e) => return vfs_err_to_errno(&e),
+            }
+        } else {
+            None
+        };
+        if let Some(out) = unsafe { out_item_attr.as_mut() } {
+            *out = BottomlessFileAttr::from_session_attr(s, &item_attr);
+        }
+        if let Some(out) = unsafe { out_src_dir_attr.as_mut() } {
+            *out = BottomlessFileAttr::from_session_attr(s, &src_dir_attr);
+        }
+        if let Some(out) = unsafe { out_dst_dir_attr.as_mut() } {
+            *out = BottomlessFileAttr::from_session_attr(s, &dst_dir_attr);
+        }
+        if let (Some(out), Some(over)) = (unsafe { out_over_attr.as_mut() }, over_attr) {
+            *out = over;
+        }
+        0
+    })
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bottomless_vfs_link(
     session: *const BottomlessSession,

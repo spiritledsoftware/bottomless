@@ -1321,86 +1321,140 @@ pub const fn attr_out_wire_size(dialect: Dialect) -> usize {
     16 + attr_wire_size(dialect)
 }
 
-pub fn push_attr(buf: &mut Vec<u8>, dialect: Dialect, attr: &FuseFileAttr) {
+/// Maximum stack buffer size for a FUSE metadata reply (Darwin `fuse_create_out` = 160 B).
+pub const FUSE_METADATA_REPLY_MAX_SIZE: usize = 160;
+
+trait WireSink {
+    fn push_bytes(&mut self, bytes: &[u8]);
+}
+
+impl WireSink for Vec<u8> {
+    #[inline]
+    fn push_bytes(&mut self, bytes: &[u8]) {
+        self.extend_from_slice(bytes);
+    }
+}
+
+struct StackSink<'a> {
+    buf: &'a mut [u8; FUSE_METADATA_REPLY_MAX_SIZE],
+    len: usize,
+}
+
+impl<'a> StackSink<'a> {
+    #[inline]
+    fn new(buf: &'a mut [u8; FUSE_METADATA_REPLY_MAX_SIZE]) -> Self {
+        Self { buf, len: 0 }
+    }
+}
+
+impl WireSink for StackSink<'_> {
+    #[inline]
+    fn push_bytes(&mut self, bytes: &[u8]) {
+        let end = self.len + bytes.len();
+        debug_assert!(end <= FUSE_METADATA_REPLY_MAX_SIZE);
+        self.buf[self.len..end].copy_from_slice(bytes);
+        self.len = end;
+    }
+}
+
+fn push_attr<S: WireSink>(buf: &mut S, dialect: Dialect, attr: &FuseFileAttr) {
     let (asec, ansec) = ns_to_sec_nsec(attr.atime_ns);
     let (msec, mnsec) = ns_to_sec_nsec(attr.mtime_ns);
     let (csec, cnsec) = ns_to_sec_nsec(attr.ctime_ns);
     let (bsec, bnsec) = ns_to_sec_nsec(attr.crtime_ns);
     let mode = attr.kind.mode_bits() | u32::from(attr.perm & 0o7777);
 
-    buf.extend_from_slice(&attr.ino.to_ne_bytes());
-    buf.extend_from_slice(&attr.size.to_ne_bytes());
-    buf.extend_from_slice(&attr.blocks.to_ne_bytes());
-    buf.extend_from_slice(&asec.to_ne_bytes());
-    buf.extend_from_slice(&msec.to_ne_bytes());
-    buf.extend_from_slice(&csec.to_ne_bytes());
+    buf.push_bytes(&attr.ino.to_ne_bytes());
+    buf.push_bytes(&attr.size.to_ne_bytes());
+    buf.push_bytes(&attr.blocks.to_ne_bytes());
+    buf.push_bytes(&asec.to_ne_bytes());
+    buf.push_bytes(&msec.to_ne_bytes());
+    buf.push_bytes(&csec.to_ne_bytes());
     if dialect == Dialect::Darwin {
-        buf.extend_from_slice(&bsec.to_ne_bytes());
+        buf.push_bytes(&bsec.to_ne_bytes());
     }
-    buf.extend_from_slice(&ansec.to_ne_bytes());
-    buf.extend_from_slice(&mnsec.to_ne_bytes());
-    buf.extend_from_slice(&cnsec.to_ne_bytes());
+    buf.push_bytes(&ansec.to_ne_bytes());
+    buf.push_bytes(&mnsec.to_ne_bytes());
+    buf.push_bytes(&cnsec.to_ne_bytes());
     if dialect == Dialect::Darwin {
-        buf.extend_from_slice(&bnsec.to_ne_bytes());
+        buf.push_bytes(&bnsec.to_ne_bytes());
     }
-    buf.extend_from_slice(&mode.to_ne_bytes());
-    buf.extend_from_slice(&attr.nlink.to_ne_bytes());
-    buf.extend_from_slice(&attr.uid.to_ne_bytes());
-    buf.extend_from_slice(&attr.gid.to_ne_bytes());
-    buf.extend_from_slice(&attr.rdev.to_ne_bytes());
+    buf.push_bytes(&mode.to_ne_bytes());
+    buf.push_bytes(&attr.nlink.to_ne_bytes());
+    buf.push_bytes(&attr.uid.to_ne_bytes());
+    buf.push_bytes(&attr.gid.to_ne_bytes());
+    buf.push_bytes(&attr.rdev.to_ne_bytes());
     if dialect == Dialect::Darwin {
         // Darwin `flags_darwin` sits at offset 92..96 (before `blksize`), with trailing `flags = 0`.
-        buf.extend_from_slice(&attr.flags.to_ne_bytes());
+        buf.push_bytes(&attr.flags.to_ne_bytes());
     }
-    buf.extend_from_slice(&attr.blksize.to_ne_bytes());
-    buf.extend_from_slice(&0u32.to_ne_bytes());
+    buf.push_bytes(&attr.blksize.to_ne_bytes());
+    buf.push_bytes(&0u32.to_ne_bytes());
 }
 
-pub fn push_entry_out(
-    buf: &mut Vec<u8>,
+fn push_entry_out<S: WireSink>(
+    buf: &mut S,
     dialect: Dialect,
     attr_ttl: Duration,
     entry_ttl: Duration,
     attr: &FuseFileAttr,
     generation: u64,
 ) {
-    buf.extend_from_slice(&attr.ino.to_ne_bytes());
-    buf.extend_from_slice(&generation.to_ne_bytes());
-    buf.extend_from_slice(&entry_ttl.as_secs().to_ne_bytes());
-    buf.extend_from_slice(&attr_ttl.as_secs().to_ne_bytes());
-    buf.extend_from_slice(&entry_ttl.subsec_nanos().to_ne_bytes());
-    buf.extend_from_slice(&attr_ttl.subsec_nanos().to_ne_bytes());
+    buf.push_bytes(&attr.ino.to_ne_bytes());
+    buf.push_bytes(&generation.to_ne_bytes());
+    buf.push_bytes(&entry_ttl.as_secs().to_ne_bytes());
+    buf.push_bytes(&attr_ttl.as_secs().to_ne_bytes());
+    buf.push_bytes(&entry_ttl.subsec_nanos().to_ne_bytes());
+    buf.push_bytes(&attr_ttl.subsec_nanos().to_ne_bytes());
     push_attr(buf, dialect, attr);
 }
 
-pub fn encode_entry_out(
+pub fn encode_entry_out<'a>(
+    out: &'a mut [u8; FUSE_METADATA_REPLY_MAX_SIZE],
     dialect: Dialect,
     attr_ttl: Duration,
     entry_ttl: Duration,
     attr: &FuseFileAttr,
     generation: u64,
-) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(entry_out_wire_size(dialect));
-    push_entry_out(&mut buf, dialect, attr_ttl, entry_ttl, attr, generation);
-    buf
+) -> &'a [u8] {
+    let len = {
+        let mut sink = StackSink::new(out);
+        push_entry_out(&mut sink, dialect, attr_ttl, entry_ttl, attr, generation);
+        sink.len
+    };
+    &out[..len]
 }
 
 /// Encode a negative `struct fuse_entry_out` (`nodeid = 0`, `generation = 0`, `attr_valid = 0`,
 /// zeroed `fuse_attr`) with a bounded `entry_ttl` for Linux kernel negative dentry caching.
-pub fn encode_negative_entry_out(dialect: Dialect, entry_ttl: Duration) -> Vec<u8> {
-    let mut buf = vec![0u8; entry_out_wire_size(dialect)];
-    buf[16..24].copy_from_slice(&entry_ttl.as_secs().to_ne_bytes());
-    buf[32..36].copy_from_slice(&entry_ttl.subsec_nanos().to_ne_bytes());
-    buf
+pub fn encode_negative_entry_out(
+    out: &mut [u8; FUSE_METADATA_REPLY_MAX_SIZE],
+    dialect: Dialect,
+    entry_ttl: Duration,
+) -> &[u8] {
+    let len = entry_out_wire_size(dialect);
+    out[..len].fill(0);
+    out[16..24].copy_from_slice(&entry_ttl.as_secs().to_ne_bytes());
+    out[32..36].copy_from_slice(&entry_ttl.subsec_nanos().to_ne_bytes());
+    &out[..len]
 }
 
-pub fn encode_attr_out(dialect: Dialect, attr_ttl: Duration, attr: &FuseFileAttr) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(attr_out_wire_size(dialect));
-    buf.extend_from_slice(&attr_ttl.as_secs().to_ne_bytes());
-    buf.extend_from_slice(&attr_ttl.subsec_nanos().to_ne_bytes());
-    buf.extend_from_slice(&0u32.to_ne_bytes());
-    push_attr(&mut buf, dialect, attr);
-    buf
+pub fn encode_attr_out<'a>(
+    out: &'a mut [u8; FUSE_METADATA_REPLY_MAX_SIZE],
+    dialect: Dialect,
+    attr_ttl: Duration,
+    attr: &FuseFileAttr,
+) -> &'a [u8] {
+    let len = {
+        let mut sink = StackSink::new(out);
+        sink.push_bytes(&attr_ttl.as_secs().to_ne_bytes());
+        sink.push_bytes(&attr_ttl.subsec_nanos().to_ne_bytes());
+        sink.push_bytes(&0u32.to_ne_bytes());
+        push_attr(&mut sink, dialect, attr);
+        sink.len
+    };
+    debug_assert_eq!(len, attr_out_wire_size(dialect));
+    &out[..len]
 }
 
 pub fn encode_open_out(fh: u64, open_flags: FopenFlags, backing_id: i32) -> [u8; 16] {
@@ -1411,7 +1465,9 @@ pub fn encode_open_out(fh: u64, open_flags: FopenFlags, backing_id: i32) -> [u8;
     out
 }
 
-pub fn encode_create_out(
+#[allow(clippy::too_many_arguments)]
+pub fn encode_create_out<'a>(
+    out: &'a mut [u8; FUSE_METADATA_REPLY_MAX_SIZE],
     dialect: Dialect,
     attr_ttl: Duration,
     entry_ttl: Duration,
@@ -1419,11 +1475,14 @@ pub fn encode_create_out(
     generation: u64,
     fh: u64,
     open_flags: FopenFlags,
-) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(entry_out_wire_size(dialect) + 16);
-    push_entry_out(&mut buf, dialect, attr_ttl, entry_ttl, attr, generation);
-    buf.extend_from_slice(&encode_open_out(fh, open_flags, 0));
-    buf
+) -> &'a [u8] {
+    let len = {
+        let mut sink = StackSink::new(out);
+        push_entry_out(&mut sink, dialect, attr_ttl, entry_ttl, attr, generation);
+        sink.push_bytes(&encode_open_out(fh, open_flags, 0));
+        sink.len
+    };
+    &out[..len]
 }
 
 pub fn encode_write_out(size: u32) -> [u8; 8] {
@@ -1675,8 +1734,10 @@ mod tests {
             0
         );
 
+        let mut stack = [0u8; FUSE_METADATA_REPLY_MAX_SIZE];
         assert_eq!(
             encode_create_out(
+                &mut stack,
                 Dialect::Linux,
                 Duration::from_secs(60),
                 Duration::from_secs(60),
@@ -1690,6 +1751,7 @@ mod tests {
         );
         assert_eq!(
             encode_create_out(
+                &mut stack,
                 Dialect::Darwin,
                 Duration::from_secs(60),
                 Duration::from_secs(60),
@@ -1701,6 +1763,98 @@ mod tests {
             .len(),
             160
         );
+    }
+
+    #[test]
+    fn stack_encoded_metadata_replies_are_byte_exact_for_both_dialects() {
+        let sample_attr = FuseFileAttr {
+            ino: 42,
+            size: 123,
+            blocks: 1,
+            atime_ns: 1_000_000_005,
+            mtime_ns: -500_000_000,
+            ctime_ns: 2_000_000_000,
+            crtime_ns: 3_000_000_009,
+            kind: FuseFileType::Directory,
+            perm: 0o755,
+            nlink: 2,
+            uid: 501,
+            gid: 20,
+            rdev: 0,
+            blksize: 4096,
+            flags: BsdFileFlags::UF_HIDDEN.bits(),
+        };
+        let attr_ttl = Duration::new(60, 123);
+        let entry_ttl = Duration::new(45, 456);
+        let generation = 77u64;
+        let fh = 9u64;
+        let open_flags = FopenFlags::FOPEN_KEEP_CACHE;
+
+        for dialect in [Dialect::Linux, Dialect::Darwin] {
+            let mut stack = [0xAAu8; FUSE_METADATA_REPLY_MAX_SIZE];
+
+            let entry = encode_entry_out(
+                &mut stack,
+                dialect,
+                attr_ttl,
+                entry_ttl,
+                &sample_attr,
+                generation,
+            );
+            let mut entry_ref = Vec::new();
+            push_entry_out(
+                &mut entry_ref,
+                dialect,
+                attr_ttl,
+                entry_ttl,
+                &sample_attr,
+                generation,
+            );
+            assert_eq!(entry, entry_ref.as_slice());
+            assert_eq!(entry.len(), entry_out_wire_size(dialect));
+
+            let negative = encode_negative_entry_out(&mut stack, dialect, entry_ttl);
+            let mut negative_ref = vec![0u8; entry_out_wire_size(dialect)];
+            negative_ref[16..24].copy_from_slice(&entry_ttl.as_secs().to_ne_bytes());
+            negative_ref[32..36].copy_from_slice(&entry_ttl.subsec_nanos().to_ne_bytes());
+            assert_eq!(negative, negative_ref.as_slice());
+
+            let attr_out = encode_attr_out(&mut stack, dialect, attr_ttl, &sample_attr);
+            let mut attr_ref = Vec::new();
+            attr_ref.extend_from_slice(&attr_ttl.as_secs().to_ne_bytes());
+            attr_ref.extend_from_slice(&attr_ttl.subsec_nanos().to_ne_bytes());
+            attr_ref.extend_from_slice(&0u32.to_ne_bytes());
+            push_attr(&mut attr_ref, dialect, &sample_attr);
+            assert_eq!(attr_out, attr_ref.as_slice());
+            assert_eq!(attr_out.len(), attr_out_wire_size(dialect));
+
+            let create = encode_create_out(
+                &mut stack,
+                dialect,
+                attr_ttl,
+                entry_ttl,
+                &sample_attr,
+                generation,
+                fh,
+                open_flags,
+            );
+            let mut create_ref = Vec::new();
+            push_entry_out(
+                &mut create_ref,
+                dialect,
+                attr_ttl,
+                entry_ttl,
+                &sample_attr,
+                generation,
+            );
+            create_ref.extend_from_slice(&encode_open_out(fh, open_flags, 0));
+            assert_eq!(create, create_ref.as_slice());
+            assert_eq!(create.len(), entry_out_wire_size(dialect) + 16);
+            assert_eq!(
+                create.len(),
+                if dialect == Dialect::Darwin { 160 } else { 144 }
+            );
+        }
     }
 
     #[test]

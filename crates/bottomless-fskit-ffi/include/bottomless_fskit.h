@@ -316,6 +316,33 @@ int32_t bottomless_vfs_rename(
     size_t new_name_len,
     bool no_replace
 );
+int32_t bottomless_vfs_remove_with_attrs(
+    const BottomlessSession *session,
+    uint64_t parent_inode,
+    const uint8_t *name,
+    size_t name_len,
+    uint64_t item_inode,
+    uint8_t item_kind,
+    BottomlessFileAttr *out_item_attr,
+    BottomlessFileAttr *out_dir_attr
+);
+int32_t bottomless_vfs_rename_with_attrs(
+    const BottomlessSession *session,
+    uint64_t parent_inode,
+    const uint8_t *name,
+    size_t name_len,
+    uint64_t new_parent_inode,
+    const uint8_t *new_name,
+    size_t new_name_len,
+    bool no_replace,
+    uint64_t renamed_inode,
+    uint64_t over_inode,
+    uint8_t over_kind,
+    BottomlessFileAttr *out_item_attr,
+    BottomlessFileAttr *out_src_dir_attr,
+    BottomlessFileAttr *out_dst_dir_attr,
+    BottomlessFileAttr *out_over_attr
+);
 int32_t bottomless_vfs_link(
     const BottomlessSession *session,
     uint64_t inode,

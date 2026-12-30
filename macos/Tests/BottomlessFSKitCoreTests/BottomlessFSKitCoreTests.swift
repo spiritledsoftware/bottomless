@@ -115,6 +115,56 @@ private final class MockKernelCacheController: KernelCacheController, @unchecked
     }
 }
 
+private final class ParallelFlushProbe: @unchecked Sendable {
+    private let condition = NSCondition()
+    private let targetConcurrency: Int
+    private var active = 0
+    private var peak = 0
+    private var released = false
+    private var timedOut = false
+    private var sawHeldLock = false
+    private var pushed: [UInt64] = []
+
+    init(targetConcurrency: Int) {
+        self.targetConcurrency = targetConcurrency
+    }
+
+    func record(inode: UInt64, coordinatorLockHeld: Bool) {
+        condition.lock()
+        if coordinatorLockHeld {
+            sawHeldLock = true
+        }
+        active += 1
+        peak = max(peak, active)
+        pushed.append(inode)
+        if active >= targetConcurrency && !released {
+            released = true
+            condition.broadcast()
+        }
+        let deadline = Date().addingTimeInterval(2.0)
+        while !released {
+            if !condition.wait(until: deadline) {
+                timedOut = true
+                released = true
+                condition.broadcast()
+                break
+            }
+        }
+        condition.unlock()
+        // Keep the overlap window open long enough to observe peak worker fan-out.
+        Thread.sleep(forTimeInterval: 0.01)
+        condition.lock()
+        active -= 1
+        condition.unlock()
+    }
+
+    func snapshot() -> (peak: Int, timedOut: Bool, sawHeldLock: Bool, pushed: [UInt64]) {
+        condition.lock()
+        defer { condition.unlock() }
+        return (peak, timedOut, sawHeldLock, pushed)
+    }
+}
+
 // MARK: - 1. 4-State Handle Machine Tests
 
 @Suite("WriteBackCoordinator 4-state handle machine")
@@ -205,6 +255,79 @@ struct CacheControlReentrancyTests {
         #expect(rc == 0)
         #expect(reentrantWriteSucceeded == true)
         #expect(coordinator.state(for: 20) == .openReadWrite(fh: 100))
+    }
+
+    @Test("pushAllDirtyCaches fans out unlocked workers bounded to 8 and pushes every writable inode once")
+    func pushAllDirtyCachesParallelUnlockedWorkers() {
+        let backend = MockVolumeBackend()
+        let controller = MockKernelCacheController()
+        let coordinator = WriteBackCoordinator<UInt64>(backend: backend, cacheController: controller)
+        let inodeCount: UInt64 = 24
+        for inode in UInt64(1)...inodeCount {
+            _ = coordinator.getOrInsertItem(inode: inode) { inode }
+            let opened = coordinator.openItem(
+                inode: inode,
+                wantWrite: true,
+                requestedCacheMode: .readWriteWithCache,
+                isFenced: false
+            )
+            #expect(opened == .success(.writeBack))
+        }
+        #expect(coordinator.hasWritableInodes == true)
+
+        let probe = ParallelFlushProbe(targetConcurrency: 2)
+        let checkLock = NSLock()
+        controller.onSetCacheState = { call in
+            #expect(call.cacheMode == .readWriteWithCache)
+            #expect(call.coherencyType == .writeBack)
+            #expect(call.action == .push)
+            checkLock.lock()
+            let held = coordinator.isTableLockHeld
+            checkLock.unlock()
+            probe.record(inode: call.inode, coordinatorLockHeld: held)
+            return 0
+        }
+
+        #expect(coordinator.pushAllDirtyCaches() == 0)
+        let snapshot = probe.snapshot()
+        #expect(snapshot.timedOut == false)
+        #expect(snapshot.sawHeldLock == false)
+        #expect(snapshot.peak >= 2)
+        #expect(snapshot.peak <= 8)
+        #expect(snapshot.pushed.count == Int(inodeCount))
+        #expect(Set(snapshot.pushed) == Set(UInt64(1)...inodeCount))
+    }
+
+    @Test("pushAllDirtyCaches skips empty writable sets without invoking cache controller")
+    func pushAllDirtyCachesSkipsIdleWritableSet() {
+        let backend = MockVolumeBackend()
+        let controller = MockKernelCacheController()
+        let coordinator = WriteBackCoordinator<UInt64>(backend: backend, cacheController: controller)
+        var controllerCalls = 0
+        controller.onSetCacheState = { _ in
+            controllerCalls += 1
+            return 0
+        }
+
+        #expect(coordinator.hasWritableInodes == false)
+        #expect(coordinator.pushAllDirtyCaches() == 0)
+        #expect(controllerCalls == 0)
+
+        // Closed and read-only items do not populate the writable set.
+        _ = coordinator.getOrInsertItem(inode: 1) { 1 }
+        _ = coordinator.getOrInsertItem(inode: 2) { 2 }
+        _ = coordinator.openItem(inode: 1, wantWrite: false, requestedCacheMode: .readWithCache, isFenced: false)
+        #expect(coordinator.hasWritableInodes == false)
+        #expect(coordinator.pushAllDirtyCaches() == 0)
+        #expect(controllerCalls == 0)
+
+        // Opening RW then closing empties the writable set again.
+        _ = coordinator.openItem(inode: 2, wantWrite: true, requestedCacheMode: .readWriteWithCache, isFenced: false)
+        #expect(coordinator.hasWritableInodes == true)
+        coordinator.closeItem(inode: 2)
+        #expect(coordinator.hasWritableInodes == false)
+        #expect(coordinator.pushAllDirtyCaches() == 0)
+        #expect(controllerCalls == 0)
     }
 
     @Test("handleLeaseFenced drains dirty pages re-entrantly, downgrades handle, then rejects post-fence writes with EROFS")

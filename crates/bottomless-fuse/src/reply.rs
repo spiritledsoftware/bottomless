@@ -8,10 +8,10 @@ use bottomless_core::vfs::{ByteRangeLockKind, ReadBuf, StatFs};
 
 use crate::types::{FopenFlags, FuseErrno, FuseFileAttr, FuseFileType};
 use crate::wire::{
-    Dialect, DirEntryList, DirEntryPlusList, FUSE_OUT_HEADER_SIZE, FUSE_REPLY_BUF_OUT_SIZE,
-    encode_attr_out, encode_create_out, encode_entry_out, encode_getxattr_out, encode_lk_out,
-    encode_negative_entry_out, encode_open_out, encode_out_header, encode_reply_buf_out,
-    encode_statfs_out, encode_write_out,
+    Dialect, DirEntryList, DirEntryPlusList, FUSE_METADATA_REPLY_MAX_SIZE, FUSE_OUT_HEADER_SIZE,
+    FUSE_REPLY_BUF_OUT_SIZE, encode_attr_out, encode_create_out, encode_entry_out,
+    encode_getxattr_out, encode_lk_out, encode_negative_entry_out, encode_open_out,
+    encode_out_header, encode_reply_buf_out, encode_statfs_out, encode_write_out,
 };
 
 /// Closed transport sink for sending serialized FUSE replies.
@@ -342,13 +342,22 @@ impl ReplyEntry {
         attr: &FuseFileAttr,
         generation: u64,
     ) {
-        let buf = encode_entry_out(self.0.dialect(), attr_ttl, entry_ttl, attr, generation);
-        self.0.send_ok_payload(&buf);
+        let mut buf = [0u8; FUSE_METADATA_REPLY_MAX_SIZE];
+        let payload = encode_entry_out(
+            &mut buf,
+            self.0.dialect(),
+            attr_ttl,
+            entry_ttl,
+            attr,
+            generation,
+        );
+        self.0.send_ok_payload(payload);
     }
 
     pub(crate) fn negative_entry(self, entry_ttl: Duration) {
-        let buf = encode_negative_entry_out(self.0.dialect(), entry_ttl);
-        self.0.send_ok_payload(&buf);
+        let mut buf = [0u8; FUSE_METADATA_REPLY_MAX_SIZE];
+        let payload = encode_negative_entry_out(&mut buf, self.0.dialect(), entry_ttl);
+        self.0.send_ok_payload(payload);
     }
 
     pub(crate) fn error(self, err: FuseErrno) {
@@ -365,8 +374,9 @@ impl ReplyAttr {
     }
 
     pub(crate) fn attr(self, attr_ttl: Duration, attr: &FuseFileAttr) {
-        let buf = encode_attr_out(self.0.dialect(), attr_ttl, attr);
-        self.0.send_ok_payload(&buf);
+        let mut buf = [0u8; FUSE_METADATA_REPLY_MAX_SIZE];
+        let payload = encode_attr_out(&mut buf, self.0.dialect(), attr_ttl, attr);
+        self.0.send_ok_payload(payload);
     }
 
     pub(crate) fn error(self, err: FuseErrno) {
@@ -409,7 +419,9 @@ impl ReplyCreate {
         fh: u64,
         flags: FopenFlags,
     ) {
-        let buf = encode_create_out(
+        let mut buf = [0u8; FUSE_METADATA_REPLY_MAX_SIZE];
+        let payload = encode_create_out(
+            &mut buf,
             self.0.dialect(),
             attr_ttl,
             entry_ttl,
@@ -418,7 +430,7 @@ impl ReplyCreate {
             fh,
             flags,
         );
-        self.0.send_ok_payload(&buf);
+        self.0.send_ok_payload(payload);
     }
 
     pub(crate) fn error(self, err: FuseErrno) {

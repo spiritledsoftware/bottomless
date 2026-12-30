@@ -266,6 +266,7 @@ final class BottomlessVolume: FSVolume,
     FSVolume.XattrHandler,
     FSVolume.ItemDeactivationHandler,
     FSVolume.AccessCheckHandler,
+    FSVolume.SeekRegionHandler,
     FSVolume.RenameHandler,
     KernelCacheController,
     @unchecked Sendable
@@ -447,6 +448,7 @@ final class BottomlessVolume: FSVolume,
     var restrictsOwnershipChanges: Bool { false }
     var truncatesLongNames: Bool { false }
     var maximumFileSizeInBits: Int { 64 }
+    var maximumXattrSize: Int { 64 * 1024 }
 
     // MARK: - FSVolume.Handler Lifecycle
 
@@ -868,7 +870,19 @@ final class BottomlessVolume: FSVolume,
         recordParent(child: rawAttr.inode, kind: rawAttr.kind, parent: dirItem.inode)
         let canonicalName: FSFileName
         if let ptr = canonicalBuf.ptr, canonicalBuf.len > 0 {
-            canonicalName = FSFileName(data: Data(bytes: ptr, count: canonicalBuf.len))
+            // Zero-allocation fast path: reuse the requested FSFileName when canonical bytes
+            // are byte-identical (the common ASCII lookup case).
+            let identical: Bool = canonicalBuf.len == nameData.count && nameData.withUnsafeBytes { raw in
+                guard let base = raw.bindMemory(to: UInt8.self).baseAddress else {
+                    return false
+                }
+                return memcmp(ptr, base, canonicalBuf.len) == 0
+            }
+            if identical {
+                canonicalName = name
+            } else {
+                canonicalName = FSFileName(data: Data(bytes: ptr, count: canonicalBuf.len))
+            }
         } else {
             canonicalName = name
         }
@@ -1199,18 +1213,19 @@ final class BottomlessVolume: FSVolume,
             return
         }
 
-        // Snapshot overItem attributes BEFORE rename so hard-deleted targets still yield complete attributes.
-        var overPreAttr = BottomlessFileAttr()
-        var hasOverPreAttr = false
-        if let overFS = overItem as? BottomlessFSItem {
-            hasOverPreAttr = (bottomless_vfs_getattr(active.session, overFS.inode, &overPreAttr) == 0)
-        }
+        let overFS = overItem as? BottomlessFSItem
+        let overInode: UInt64 = overFS?.inode ?? 0
+        let overKind: UInt8 = overFS?.kind ?? 0
 
+        var itemRaw = BottomlessFileAttr()
+        var srcDirRaw = BottomlessFileAttr()
+        var dstDirRaw = BottomlessFileAttr()
+        var overRaw = BottomlessFileAttr()
         let srcData = sourceName.data
         let dstData = destinationName.data
         let rc: Int32 = srcData.withUnsafeBytes { srcRaw in
             dstData.withUnsafeBytes { dstRaw in
-                bottomless_vfs_rename(
+                bottomless_vfs_rename_with_attrs(
                     active.session,
                     srcDir.inode,
                     srcRaw.bindMemory(to: UInt8.self).baseAddress,
@@ -1218,7 +1233,14 @@ final class BottomlessVolume: FSVolume,
                     dstDir.inode,
                     dstRaw.bindMemory(to: UInt8.self).baseAddress,
                     dstRaw.count,
-                    false
+                    false,
+                    fsItem.inode,
+                    overInode,
+                    overKind,
+                    &itemRaw,
+                    &srcDirRaw,
+                    &dstDirRaw,
+                    &overRaw
                 )
             }
         }
@@ -1229,51 +1251,9 @@ final class BottomlessVolume: FSVolume,
 
         recordParent(child: fsItem.inode, kind: fsItem.kind, parent: dstDir.inode)
 
-        var itemRaw = BottomlessFileAttr()
-        let itemRc = bottomless_vfs_getattr(active.session, fsItem.inode, &itemRaw)
-        if itemRc != 0 {
-            onceReply.fail(PosixErrno(itemRc).nsError)
-            return
-        }
-        var srcDirRaw = BottomlessFileAttr()
-        let srcDirRc = bottomless_vfs_getattr(active.session, srcDir.inode, &srcDirRaw)
-        if srcDirRc != 0 {
-            onceReply.fail(PosixErrno(srcDirRc).nsError)
-            return
-        }
-        let dstDirRaw: BottomlessFileAttr
-        if dstDir.inode == srcDir.inode {
-            dstDirRaw = srcDirRaw
-        } else {
-            var tmpDstDirRaw = BottomlessFileAttr()
-            let dstDirRc = bottomless_vfs_getattr(active.session, dstDir.inode, &tmpDstDirRaw)
-            if dstDirRc != 0 {
-                onceReply.fail(PosixErrno(dstDirRc).nsError)
-                return
-            }
-            dstDirRaw = tmpDstDirRaw
-        }
-
-        var overAttrs: FSItem.Attributes? = nil
-        if let overFS = overItem as? BottomlessFSItem {
-            var overRaw = BottomlessFileAttr()
-            let overRc = bottomless_vfs_getattr(active.session, overFS.inode, &overRaw)
-            if overRc == 0 {
-                overAttrs = makeFSAttributes(from: overRaw, mountUid: mountUid, mountGid: mountGid)
-            } else if overRc == ENOENT && hasOverPreAttr {
-                overPreAttr.nlink = 0
-                overAttrs = makeFSAttributes(from: overPreAttr, mountUid: mountUid, mountGid: mountGid)
-            } else if overRc == ENOENT {
-                let attrs = FSItem.Attributes()
-                attrs.fileID = fsItemIdentifier(forCoreInode: overFS.inode)
-                attrs.type = toFSItemType(overFS.kind)
-                attrs.linkCount = 0
-                overAttrs = attrs
-            } else {
-                onceReply.fail(PosixErrno(overRc).nsError)
-                return
-            }
-        }
+        let overAttrs: FSItem.Attributes? = overFS == nil
+            ? nil
+            : makeFSAttributes(from: overRaw, mountUid: mountUid, mountGid: mountGid)
 
         guard let result = FSRenameItemResult(
             newName: destinationName,
@@ -1312,53 +1292,28 @@ final class BottomlessVolume: FSVolume,
             return
         }
 
-        // Snapshot attributes BEFORE unlink/rmdir so hard-deleted items (nlink == 1 -> ENOENT)
-        // still return complete FSItem.Attributes with linkCount = 0.
-        var preAttr = BottomlessFileAttr()
-        let hasPreAttr = (bottomless_vfs_getattr(active.session, fsItem.inode, &preAttr) == 0)
-
+        var itemRaw = BottomlessFileAttr()
+        var dirRaw = BottomlessFileAttr()
         let nameData = name.data
         let rc: Int32 = nameData.withUnsafeBytes { raw in
-            let ptr = raw.bindMemory(to: UInt8.self).baseAddress
-            if fsItem.kind == UInt8(BOTTOMLESS_NODE_DIRECTORY) {
-                return bottomless_vfs_rmdir(active.session, dirItem.inode, ptr, raw.count)
-            } else {
-                return bottomless_vfs_unlink(active.session, dirItem.inode, ptr, raw.count)
-            }
+            bottomless_vfs_remove_with_attrs(
+                active.session,
+                dirItem.inode,
+                raw.bindMemory(to: UInt8.self).baseAddress,
+                raw.count,
+                fsItem.inode,
+                fsItem.kind,
+                &itemRaw,
+                &dirRaw
+            )
         }
         if rc != 0 {
             onceReply.fail(PosixErrno(rc).nsError)
             return
         }
 
-        var itemRaw = BottomlessFileAttr()
-        let itemAttrs: FSItem.Attributes
-        let postItemRc = bottomless_vfs_getattr(active.session, fsItem.inode, &itemRaw)
-        if postItemRc == 0 {
-            itemAttrs = makeFSAttributes(from: itemRaw, mountUid: mountUid, mountGid: mountGid)
-        } else if postItemRc == ENOENT && hasPreAttr {
-            preAttr.nlink = 0
-            itemAttrs = makeFSAttributes(from: preAttr, mountUid: mountUid, mountGid: mountGid)
-        } else if postItemRc == ENOENT {
-            let synthetic = FSItem.Attributes()
-            synthetic.fileID = fsItemIdentifier(forCoreInode: fsItem.inode)
-            synthetic.type = toFSItemType(fsItem.kind)
-            synthetic.linkCount = 0
-            itemAttrs = synthetic
-        } else {
-            onceReply.fail(PosixErrno(postItemRc).nsError)
-            return
-        }
-
-        var dirRaw = BottomlessFileAttr()
-        let dirAttrRc = bottomless_vfs_getattr(active.session, dirItem.inode, &dirRaw)
-        if dirAttrRc != 0 {
-            onceReply.fail(PosixErrno(dirAttrRc).nsError)
-            return
-        }
-
         guard let result = FSRemoveItemResult(
-            itemAttributes: itemAttrs,
+            itemAttributes: makeFSAttributes(from: itemRaw, mountUid: mountUid, mountGid: mountGid),
             directoryAttributes: makeFSAttributes(from: dirRaw, mountUid: mountUid, mountGid: mountGid),
             freeSpace: .noUpdate
         ) else {
@@ -2000,18 +1955,24 @@ final class BottomlessVolume: FSVolume,
                 &valueBuf
             )
         }
-        defer {
-            bottomless_byte_buf_free(valueBuf)
-        }
         if rc != 0 {
+            bottomless_byte_buf_free(valueBuf)
             onceReply.fail(PosixErrno(rc).nsError)
             return
         }
 
         let data: Data
         if let ptr = valueBuf.ptr, valueBuf.len > 0 {
-            data = Data(bytes: ptr, count: valueBuf.len)
+            let ownedBuf = valueBuf
+            data = Data(
+                bytesNoCopy: UnsafeMutableRawPointer(ptr),
+                count: ownedBuf.len,
+                deallocator: .custom { _, _ in
+                    bottomless_byte_buf_free(ownedBuf)
+                }
+            )
         } else {
+            bottomless_byte_buf_free(valueBuf)
             data = Data()
         }
         guard let result = FSGetXattrResult(xattrValue: data) else {
@@ -2121,21 +2082,34 @@ final class BottomlessVolume: FSVolume,
         let attrEpoch = xattrEpoch.current()
         var listBuf = BottomlessByteBuf(ptr: nil, len: 0, cap: 0)
         let rc = bottomless_vfs_listxattr(active.session, fsItem.inode, &listBuf)
-        defer {
-            bottomless_byte_buf_free(listBuf)
-        }
         if rc != 0 {
+            bottomless_byte_buf_free(listBuf)
             onceReply.fail(PosixErrno(rc).nsError)
             return
         }
 
         var names: [FSFileName] = []
-        if let ptr = listBuf.ptr, listBuf.len > 0 {
-            let bytes = Data(bytes: ptr, count: listBuf.len)
-            for slice in bytes.split(separator: 0, omittingEmptySubsequences: true) {
-                names.append(FSFileName(data: Data(slice)))
+        if let base = listBuf.ptr, listBuf.len > 0 {
+            // Zero-copy views over the FFI NUL-delimited buffer; FSFileName(data:) copies once.
+            var nameStart = 0
+            var index = 0
+            while index <= listBuf.len {
+                if index == listBuf.len || base[index] == 0 {
+                    let nameLen = index - nameStart
+                    if nameLen > 0 {
+                        let nameData = Data(
+                            bytesNoCopy: UnsafeMutableRawPointer(base + nameStart),
+                            count: nameLen,
+                            deallocator: .none
+                        )
+                        names.append(FSFileName(data: nameData))
+                    }
+                    nameStart = index + 1
+                }
+                index += 1
             }
         }
+        bottomless_byte_buf_free(listBuf)
         if names.isEmpty {
             fsItem.xattrHint.refresh(hasXattrs: false, observedAtEpoch: attrEpoch)
         }
@@ -2237,6 +2211,57 @@ final class BottomlessVolume: FSVolume,
             return
         }
         onceReply.succeed(result)
+    }
+
+    // MARK: - FSVolume.SeekRegionHandler
+
+    var isSeekRegionInhibited: Bool { false }
+
+    func seek(
+        within item: FSItem,
+        from offset: off_t,
+        region: FSVolume.SeekRegion,
+        context: FSContext,
+        replyHandler reply: @escaping (FSSeekRegionResult?, (any Error)?) -> Void
+    ) {
+        let onceReply = OnceResultReply(reply)
+        guard let active = activeSession() else {
+            onceReply.fail(PosixErrno(ENXIO).nsError)
+            return
+        }
+        guard let fsItem = item as? BottomlessFSItem, offset >= 0 else {
+            onceReply.fail(PosixErrno(EINVAL).nsError)
+            return
+        }
+        guard fsItem.kind == UInt8(BOTTOMLESS_NODE_REGULAR) else {
+            onceReply.fail(PosixErrno(ENXIO).nsError)
+            return
+        }
+
+        var rawAttr = BottomlessFileAttr()
+        let rc = bottomless_vfs_getattr(active.session, fsItem.inode, &rawAttr)
+        if rc != 0 {
+            onceReply.fail(PosixErrno(rc).nsError)
+            return
+        }
+
+        let requested = UInt64(offset)
+        let returned: UInt64?
+        switch region {
+        case .data:
+            returned = requested < rawAttr.size ? requested : nil
+        case .hole:
+            // Conservative all-data view of a regular file: EOF is the next hole boundary.
+            returned = requested <= rawAttr.size ? rawAttr.size : nil
+        @unknown default:
+            onceReply.fail(PosixErrno(EINVAL).nsError)
+            return
+        }
+        guard let returned else {
+            onceReply.fail(PosixErrno(ENXIO).nsError)
+            return
+        }
+        onceReply.succeed(FSSeekRegionResult(returnedOffset: off_t(clamping: returned)))
     }
 
     // MARK: - FSVolume.RenameHandler
