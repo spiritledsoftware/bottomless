@@ -284,12 +284,14 @@ fn default_offers_x25519mlkem768_first_and_platform_verifier_configs_build() {
 #[test]
 fn hardened_http_transporters_build_with_pq_tls_and_keepalive_config() {
     for policy in [TlsPolicy::PreferPq, TlsPolicy::StrictPq] {
+        // Control-plane/OAuth/upgrade clients get PQ TLS + keepalive + bounded read timeout;
+        // bulk Pack/snapshot transporters keep keepalive only so slow uploads are not aborted.
         build_http_transporter(policy).expect("control-plane transporter must build");
-        build_fast_http_transporter(policy).expect("fast transporter must build");
+        build_fast_http_transporter(policy).expect("bulk transporter must build");
         reqwest_client_builder(policy)
-            .expect("reqwest builder must configure PQ TLS 1.3")
+            .expect("control-plane reqwest builder must configure PQ TLS 1.3")
             .build()
-            .expect("reqwest client with keepalive + bounded read timeout must build");
+            .expect("control-plane reqwest client must build");
     }
 }
 

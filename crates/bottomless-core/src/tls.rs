@@ -31,9 +31,11 @@ use thiserror::Error;
 /// silently downgrading security policy.
 pub const TLS_POLICY_ENV_VAR: &str = "BOTTOMLESS_TLS_POLICY";
 
-/// Bounded per-read inactivity timeout applied to every shared outbound HTTP client so a stalled
-/// remote connection cannot hang a request forever.
-const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(45);
+/// Bounded request/response timeout applied only to control-plane, OAuth2, and upgrade HTTP
+/// clients. Bulk Pack/snapshot transfer clients omit `read_timeout` because `reqwest` starts that
+/// deadline at request dispatch (including while streaming a slow upload body) rather than per
+/// socket read.
+const CONTROL_PLANE_READ_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// HTTP/2 PING keepalive interval for shared outbound clients (keeps long-lived idle Pack/Drive
 /// connections healthy across NATs and load balancers, and detects dead peers promptly).
@@ -222,18 +224,19 @@ pub fn build_rustls_client_config_with_roots(
 }
 
 /// Create a [`reqwest::ClientBuilder`] preconfigured with Bottomless's hardened TLS 1.3 +
-/// `aws-lc-rs` client configuration for `policy`.
+/// `aws-lc-rs` client configuration for `policy`, bounded control-plane read timeout, and HTTP/2
+/// PING keepalive.
 pub fn reqwest_client_builder(policy: TlsPolicy) -> Result<reqwest::ClientBuilder, TlsError> {
     let tls_config = build_rustls_client_config(policy)?;
-    Ok(reqwest_client_builder_with_tls_config(tls_config))
+    Ok(reqwest_client_builder_with_tls_config(tls_config).read_timeout(CONTROL_PLANE_READ_TIMEOUT))
 }
 
-/// Create a [`reqwest::ClientBuilder`] preconfigured with an explicit [`ClientConfig`], bounded
-/// read timeouts, and HTTP/2 PING keepalive (including while idle).
+/// Create a [`reqwest::ClientBuilder`] preconfigured with an explicit [`ClientConfig`] and HTTP/2
+/// PING keepalive (including while idle), without a request-wide `read_timeout` so callers can
+/// choose whether bulk streaming transfers need one.
 pub fn reqwest_client_builder_with_tls_config(tls_config: ClientConfig) -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .tls_backend_preconfigured(tls_config)
-        .read_timeout(HTTP_READ_TIMEOUT)
         .http2_keep_alive_interval(Some(HTTP2_KEEP_ALIVE_INTERVAL))
         .http2_keep_alive_timeout(HTTP2_KEEP_ALIVE_TIMEOUT)
         .http2_keep_alive_while_idle(true)
@@ -253,10 +256,12 @@ pub fn build_http_transporter(policy: TlsPolicy) -> Result<HttpTransporter, TlsE
 
 /// Build a tuned high-throughput hardened [`HttpTransporter`] for remote Pack/metadata transfers
 /// (`TCP_NODELAY`, 64 idle connections/host, 4 MiB stream / 32 MiB connection HTTP/2 flow-control
-/// windows, HTTP/2 PING keepalive, bounded read timeout, TLS 1.3 minimum, `aws-lc-rs`, and
-/// `policy`).
+/// windows, HTTP/2 PING keepalive, TLS 1.3 minimum, `aws-lc-rs`, and `policy`). Intentionally
+/// omits `read_timeout`: reqwest starts that deadline at request dispatch, so it would abort slow
+/// large uploads (Pack/snapshot) even while bytes are actively streaming.
 pub fn build_fast_http_transporter(policy: TlsPolicy) -> Result<HttpTransporter, TlsError> {
-    let client = reqwest_client_builder(policy)?
+    let tls_config = build_rustls_client_config(policy)?;
+    let client = reqwest_client_builder_with_tls_config(tls_config)
         .tcp_nodelay(true)
         .pool_max_idle_per_host(64)
         .pool_idle_timeout(Duration::from_secs(90))
