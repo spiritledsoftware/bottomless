@@ -1610,7 +1610,7 @@ impl Hydrator {
         read_offset: u64,
         read_len: u64,
     ) -> usize {
-        if !self.settings.adaptive_read_around || !self.settings.sibling_prefetch {
+        if !self.settings.sibling_prefetch {
             return 0;
         }
         let plan = self
@@ -1906,7 +1906,8 @@ impl Hydrator {
         }
 
         let profile = self.remote.profile();
-        let max_pack_span = max_coalesced_range_bytes(profile);
+        let max_pack_span =
+            max_coalesced_range_bytes(profile).min(self.settings.read_around_max_span_bytes.max(1));
         let meta = self.meta.clone();
         let local_cache = self.local_cache.clone();
         let cands_for_db = candidates.clone();
@@ -2640,13 +2641,10 @@ impl SiblingPrefetchContext {
             return None;
         }
         let profile = self.remote.profile();
-        let max_span = max_coalesced_range_bytes(profile)
-            .min(self.settings.read_around_max_span_bytes.max(1));
-        let runs = plan_faa_coalesced_runs(
-            &uncached_siblings,
-            profile.max_coalesce_gap_bytes,
-            max_span,
-        );
+        let max_span =
+            max_coalesced_range_bytes(profile).min(self.settings.read_around_max_span_bytes.max(1));
+        let runs =
+            plan_faa_coalesced_runs(&uncached_siblings, profile.max_coalesce_gap_bytes, max_span);
         (!runs.is_empty()).then_some(runs)
     }
 

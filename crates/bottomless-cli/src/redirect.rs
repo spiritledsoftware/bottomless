@@ -18,6 +18,44 @@ pub enum RedirectApplyOutcome {
     AlreadyRedirected,
 }
 
+/// Reject any existing symlink ancestor between `mountpoint` and the leaf component of
+/// `normalized_subdir` so directory creation/removal and symlink creation cannot escape the
+/// mounted Volume.
+fn ensure_no_symlink_ancestors(mountpoint: &Path, normalized_subdir: &str) -> Result<(), String> {
+    let segments: Vec<&str> = normalized_subdir.split('/').collect();
+    let Some((_leaf, ancestors)) = segments.split_last() else {
+        return Ok(());
+    };
+    let mut current = mountpoint.to_path_buf();
+    for segment in ancestors {
+        current.push(segment);
+        match fs::symlink_metadata(&current) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "ancestor '{}' is a symlink; refusing redirect path that could escape the Volume mountpoint",
+                        current.display()
+                    ));
+                }
+                if !meta.is_dir() {
+                    return Err(format!(
+                        "ancestor '{}' exists and is not a directory; refusing redirect path",
+                        current.display()
+                    ));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+            Err(e) => {
+                return Err(format!(
+                    "failed to inspect ancestor '{}': {e}",
+                    current.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Ensure `path` exists as a directory with owner-only `0700` permissions.
 pub fn ensure_private_dir(path: &Path) -> io::Result<()> {
     let mut builder = fs::DirBuilder::new();
@@ -65,6 +103,8 @@ pub fn apply_redirect(
             target.display()
         ));
     }
+    let source = join_volume_subdir(mountpoint, &subdir);
+    ensure_no_symlink_ancestors(mountpoint, &subdir)?;
     ensure_private_dir(target).map_err(|e| {
         format!(
             "failed to create host-local redirect directory '{}': {e}",
@@ -84,7 +124,6 @@ pub fn apply_redirect(
         ));
     }
 
-    let source = join_volume_subdir(mountpoint, &subdir);
     match fs::symlink_metadata(&source) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
@@ -158,6 +197,7 @@ pub fn remove_redirect(
     expected_target: &Path,
 ) -> Result<(String, bool), String> {
     let subdir = validate_redirect_subdir(raw_subdir).map_err(|e| e.to_string())?;
+    ensure_no_symlink_ancestors(mountpoint, &subdir)?;
     let source = join_volume_subdir(mountpoint, &subdir);
     match fs::symlink_metadata(&source) {
         Ok(meta) => {

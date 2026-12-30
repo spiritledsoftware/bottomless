@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -464,25 +464,6 @@ pub fn is_redirect_active(mountpoint: &Path, subdir: &str, target: &Path) -> boo
     };
     meta.file_type().is_symlink()
         && fs::read_link(&source).is_ok_and(|link_target| link_target == target)
-}
-
-/// Lexically check that `subdir` stays within the Volume (no `..`, no absolute path).
-pub fn subdir_is_lexically_contained(subdir: &str) -> bool {
-    let mut depth = 0usize;
-    for segment in Path::new(subdir).components() {
-        match segment {
-            Component::Normal(_) => depth += 1,
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if depth == 0 {
-                    return false;
-                }
-                depth -= 1;
-            }
-            Component::RootDir | Component::Prefix(_) => return false,
-        }
-    }
-    depth > 0
 }
 
 /// Hydration tuning knobs persisted in `config.toml` (safe defaults match built-in behavior).

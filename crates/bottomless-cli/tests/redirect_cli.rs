@@ -278,3 +278,84 @@ fn redirect_cli_rejects_traversal_and_non_empty_clobber() {
             .is_symlink()
     );
 }
+
+#[test]
+fn redirect_cli_rejects_symlink_ancestor_escape() {
+    let tmp = tempdir().unwrap();
+    let config_dir = tmp.path().join("config");
+    let data_dir = tmp.path().join("data");
+    let mountpoint = tmp.path().join("mnt");
+    let cache_dir = tmp.path().join("cache");
+    let outside = tmp.path().join("outside");
+    let target = tmp.path().join("host-target");
+    fs::create_dir_all(&mountpoint).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    fs::create_dir_all(&target).unwrap();
+    std::os::unix::fs::symlink(&outside, mountpoint.join("link")).unwrap();
+    std::os::unix::fs::symlink(&target, outside.join("target")).unwrap();
+
+    let mut cfg = write_test_config(&data_dir, VolumeId::new_v4());
+    cfg.volumes
+        .get_mut("dev")
+        .unwrap()
+        .redirects
+        .push(RedirectConfig {
+            subdir: "link/target".to_owned(),
+            target: target.clone(),
+        });
+    cfg.save(&config_dir.join("config.toml")).unwrap();
+
+    let add = Command::new(bottomless_bin())
+        .args([
+            "redirect",
+            "add",
+            "link/target",
+            "--volume",
+            "dev",
+            "--config-dir",
+            config_dir.to_str().unwrap(),
+            "--mountpoint",
+            mountpoint.to_str().unwrap(),
+            "--cache-dir",
+            cache_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !add.status.success(),
+        "add must reject symlink ancestor escape"
+    );
+    assert!(
+        !cache_dir.exists(),
+        "rejected add must not create host cache"
+    );
+    assert_eq!(
+        fs::read_link(outside.join("target")).unwrap(),
+        target,
+        "outside symlink must remain untouched"
+    );
+
+    let remove = Command::new(bottomless_bin())
+        .args([
+            "redirect",
+            "remove",
+            "link/target",
+            "--volume",
+            "dev",
+            "--config-dir",
+            config_dir.to_str().unwrap(),
+            "--mountpoint",
+            mountpoint.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !remove.status.success(),
+        "remove must reject symlink ancestor escape"
+    );
+    assert_eq!(
+        fs::read_link(outside.join("target")).unwrap(),
+        target,
+        "remove must not unlink outside the mountpoint"
+    );
+}

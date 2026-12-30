@@ -1575,9 +1575,11 @@ async fn run_mount(args: MountArgs) -> Result<(), String> {
         }
 
         if selection.backend == SelectedBackend::Fskit {
+            let effective_hydration = app_cfg.effective_hydration(&args.volume);
+            effective_hydration.validate().map_err(|e| e.to_string())?;
             let mut effective_vol_cfg = vol_cfg.clone();
             effective_vol_cfg.tls_policy = Some(tls_policy);
-            effective_vol_cfg.hydration = Some(app_cfg.effective_hydration(&args.volume));
+            effective_vol_cfg.hydration = Some(effective_hydration);
             return run_mount_fskit(
                 &args.volume,
                 &effective_vol_cfg,
