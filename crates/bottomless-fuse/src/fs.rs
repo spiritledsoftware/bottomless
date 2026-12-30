@@ -1498,7 +1498,15 @@ impl FuseHandler for BottomlessFs {
         }
     }
 
-    fn fsync(&self, _req: &RequestCtx, _ino: u64, fh: u64, datasync: bool, reply: ReplyEmpty) {
+    fn fsync(&self, req: &RequestCtx, ino: u64, fh: u64, datasync: bool, reply: ReplyEmpty) {
+        if req.dialect == Dialect::Linux && fh == 0 && self.no_open_support.load(Ordering::Acquire)
+        {
+            match self.vfs.getattr(InodeId(ino)) {
+                Ok(_) => reply.ok(),
+                Err(err) => reply.error(vfs_error_to_errno(&err)),
+            }
+            return;
+        }
         match self.vfs.fsync(VfsFileHandle(fh), datasync) {
             Ok(()) => reply.ok(),
             Err(err) => reply.error(vfs_error_to_errno(&err)),
@@ -4001,7 +4009,12 @@ mod tests {
             &linux_ro_state,
             &ro_fs,
             ReplySink::Mock(sink.clone()),
-            &make_init_msg(1, 36, 1024 * 1024, init_flags::FUSE_NO_OPEN_SUPPORT),
+            &make_init_msg(
+                1,
+                36,
+                1024 * 1024,
+                init_flags::FUSE_NO_OPEN_SUPPORT | init_flags::FUSE_FLOCK_LOCKS,
+            ),
             None,
             None,
             &mut scratch,
@@ -4010,6 +4023,10 @@ mod tests {
         assert!(ro_fs.is_no_open_support());
         assert_ne!(
             linux_ro_state.negotiated_flags() & init_flags::FUSE_NO_OPEN_SUPPORT,
+            0
+        );
+        assert_eq!(
+            linux_ro_state.negotiated_flags() & init_flags::FUSE_FLOCK_LOCKS,
             0
         );
 
@@ -4053,6 +4070,22 @@ mod tests {
         let read_rep = sink.take_all().pop().unwrap();
         assert_eq!(read_rep.error, 0);
         assert_eq!(read_rep.payload, b"handleless-data");
+
+        // Handle-less fsync(fh=0) on an existing inode succeeds (not -EBADF).
+        let mut fsync_body = Vec::with_capacity(16);
+        fsync_body.extend_from_slice(&0u64.to_ne_bytes()); // fh = 0
+        fsync_body.extend_from_slice(&0u32.to_ne_bytes()); // fsync_flags
+        fsync_body.extend_from_slice(&0u32.to_ne_bytes()); // padding
+        dispatch_message(
+            &linux_ro_state,
+            &ro_fs,
+            ReplySink::Mock(sink.clone()),
+            &build_msg(Opcode::Fsync, 7, attr.inode.0, &fsync_body),
+            None,
+            None,
+            &mut scratch,
+        );
+        assert_eq!(sink.take_all().pop().unwrap().error, 0);
 
         // Darwin RO mount must NEVER negotiate FUSE_NO_OPEN_SUPPORT.
         let mut darwin_ro_cfg = MountConfig::new("dro");

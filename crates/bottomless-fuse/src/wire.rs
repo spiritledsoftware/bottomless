@@ -152,13 +152,15 @@ pub mod init_flags {
     /// Intersect kernel-offered `offered` flags with the dialect's desired mask for a mount.
     ///
     /// `FUSE_NO_OPEN_SUPPORT` is enabled ONLY on Linux read-only mounts (never read-write,
-    /// never Darwin). Enforces all-bits-present semantics for multi-bit `DARWIN_FUSE_RENAME_EXT`.
+    /// never Darwin). When negotiated on Linux RO, `FUSE_FLOCK_LOCKS` is cleared so the kernel
+    /// VFS handles `flock` locally instead of sending `fh = 0` locks without `FUSE_RELEASE`.
+    /// Enforces all-bits-present semantics for multi-bit `DARWIN_FUSE_RENAME_EXT`.
     pub const fn negotiate_for_mount(dialect: Dialect, offered: u32, read_only: bool) -> u32 {
         match dialect {
             Dialect::Linux => {
                 let mut desired = LINUX_DESIRED;
-                if read_only {
-                    desired |= FUSE_NO_OPEN_SUPPORT;
+                if read_only && (offered & FUSE_NO_OPEN_SUPPORT) != 0 {
+                    desired = (desired | FUSE_NO_OPEN_SUPPORT) & !FUSE_FLOCK_LOCKS;
                 }
                 offered & desired
             }
@@ -1713,6 +1715,15 @@ mod tests {
 
         let linux_ro = init_flags::negotiate_for_mount(Dialect::Linux, u32::MAX, true);
         assert_ne!(linux_ro & init_flags::FUSE_NO_OPEN_SUPPORT, 0);
+        assert_eq!(linux_ro & init_flags::FUSE_FLOCK_LOCKS, 0);
+
+        let linux_ro_with_open = init_flags::negotiate_for_mount(
+            Dialect::Linux,
+            u32::MAX & !init_flags::FUSE_NO_OPEN_SUPPORT,
+            true,
+        );
+        assert_eq!(linux_ro_with_open & init_flags::FUSE_NO_OPEN_SUPPORT, 0);
+        assert_ne!(linux_ro_with_open & init_flags::FUSE_FLOCK_LOCKS, 0);
 
         let darwin = init_flags::negotiate(Dialect::Darwin, u32::MAX);
         let darwin_ro = init_flags::negotiate_for_mount(Dialect::Darwin, u32::MAX, true);
