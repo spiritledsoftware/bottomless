@@ -3027,6 +3027,27 @@ impl LocalCache {
         meta_chunks: &HashMap<ChunkId, MetaChunkState>,
         now_ns: i64,
     ) -> Result<ReconcileStats, VfsError> {
+        self.reconcile_with_meta_streaming(now_ns, |sink| {
+            for (&cid, &state) in meta_chunks {
+                sink(cid, state)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Streaming variant of [`Self::reconcile_with_meta`] that feeds `meta.db`'s chunk states
+    /// through a callback without materializing a full-volume `HashMap<ChunkId, MetaChunkState>`
+    /// in RAM. Only host-local `local_chunks` rows and on-disk Local Cache entries are held.
+    pub fn reconcile_with_meta_streaming<F>(
+        &self,
+        now_ns: i64,
+        stream_meta: F,
+    ) -> Result<ReconcileStats, VfsError>
+    where
+        F: FnOnce(
+            &mut dyn FnMut(ChunkId, MetaChunkState) -> Result<(), VfsError>,
+        ) -> Result<(), VfsError>,
+    {
         let mut stats = ReconcileStats::default();
         let mut to_mark_clean: Vec<ChunkId> = Vec::new();
         let mut to_mark_dirty: Vec<ChunkId> = Vec::new();
@@ -3068,11 +3089,10 @@ impl LocalCache {
         }
 
         // Single-pass `d_type` walk of `chunks/<ab>/<hex>` (via `DirEntry::file_type()`, falling
-        // back to `stat(2)` only on `DT_UNKNOWN` or symlinks) to remove unindexed orphan files,
-        // record `seen_on_disk`, and backfill live chunk files missing from `local_chunks`.
+        // back to `stat(2)` only on `DT_UNKNOWN` or symlinks) to remove structurally invalid files
+        // and record valid on-disk Local Cache entries with their byte lengths.
         let is_lower_hex = |s: &str| s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
-        let mut seen_on_disk: HashSet<ChunkId> = HashSet::with_capacity(seen_in_db.len());
-        let mut disk_backfill: Vec<(ChunkId, u64, MetaChunkState)> = Vec::new();
+        let mut disk_files: HashMap<ChunkId, u64> = HashMap::with_capacity(seen_in_db.len());
         if let Ok(buckets) = fs::read_dir(&self.chunks_dir) {
             for bucket in buckets.flatten() {
                 let Ok(bucket_ft) = bucket.file_type() else {
@@ -3142,51 +3162,57 @@ impl LocalCache {
                         continue;
                     };
                     let cid = ChunkId::from_bytes(arr);
-                    match meta_chunks.get(&cid) {
-                        Some(&meta_state) => {
-                            seen_on_disk.insert(cid);
-                            if !seen_in_db.contains_key(&cid) {
-                                let disk_bytes = match symlink_meta {
-                                    Some(meta) => meta.len(),
-                                    None => entry.metadata().map(|m| m.len()).unwrap_or(0),
-                                };
-                                disk_backfill.push((cid, disk_bytes, meta_state));
-                            }
+                    // Preserve the `d_type` fast path: already-indexed chunks never need a
+                    // `stat(2)` because `disk_bytes` is only consumed for unindexed backfills.
+                    let disk_bytes = if seen_in_db.contains_key(&cid) {
+                        0
+                    } else {
+                        match symlink_meta {
+                            Some(meta) => meta.len(),
+                            None => entry.metadata().map(|m| m.len()).unwrap_or(0),
                         }
-                        None => {
-                            self.data_cache.evict(&cid);
-                            self.fd_cache.evict(&cid);
-                            let _ = fs::remove_file(entry.path());
-                            stats.orphans_removed += 1;
-                        }
-                    }
+                    };
+                    disk_files.insert(cid, disk_bytes);
                 }
             }
         }
 
-        // Diff `seen_in_db` vs `seen_on_disk` and `meta_chunks` with zero additional syscalls.
-        for (&cid, &(state, local_pinned)) in &seen_in_db {
-            match meta_chunks.get(&cid) {
-                Some(meta_state) => {
-                    if !seen_on_disk.contains(&cid) {
-                        missing_files_in_db.push(cid);
-                        continue;
-                    }
-                    if meta_state.is_packed {
-                        if state != LOCAL_CHUNK_STATE_CLEAN {
-                            to_mark_clean.push(cid);
+        // Stream `meta.db` chunk states against host-local rows and disk files: only chunks
+        // actually present in the Local Cache touch `seen_in_db` or are retained in memory.
+        let mut disk_backfill: Vec<(ChunkId, u64, MetaChunkState)> = Vec::new();
+        {
+            let mut on_meta = |cid: ChunkId, meta_state: MetaChunkState| -> Result<(), VfsError> {
+                if let Some(disk_bytes) = disk_files.remove(&cid) {
+                    if let Some((state, local_pinned)) = seen_in_db.remove(&cid) {
+                        if meta_state.is_packed {
+                            if state != LOCAL_CHUNK_STATE_CLEAN {
+                                to_mark_clean.push(cid);
+                            }
+                        } else if state != LOCAL_CHUNK_STATE_DIRTY {
+                            to_mark_dirty.push(cid);
                         }
-                    } else if state != LOCAL_CHUNK_STATE_DIRTY {
-                        to_mark_dirty.push(cid);
+                        if local_pinned != meta_state.is_pinned {
+                            to_update_pin.push((cid, meta_state.is_pinned));
+                        }
+                    } else {
+                        disk_backfill.push((cid, disk_bytes, meta_state));
                     }
-                    if local_pinned != meta_state.is_pinned {
-                        to_update_pin.push((cid, meta_state.is_pinned));
-                    }
+                } else if seen_in_db.remove(&cid).is_some() {
+                    missing_files_in_db.push(cid);
                 }
-                None => {
-                    orphans_in_db.push(cid);
-                }
-            }
+                Ok(())
+            };
+            stream_meta(&mut on_meta)?;
+        }
+
+        // Any local row left in `seen_in_db` has no `meta.db` chunk row.
+        orphans_in_db.extend(seen_in_db.into_keys());
+        // Any disk file left in `disk_files` has no `meta.db` chunk row and is an orphan.
+        for (cid, _) in disk_files {
+            self.data_cache.evict(&cid);
+            self.fd_cache.evict(&cid);
+            let _ = fs::remove_file(self.chunk_path(&cid));
+            stats.orphans_removed += 1;
         }
 
         if !orphans_in_db.is_empty() {
@@ -4047,6 +4073,92 @@ mod striped_cache_reconcile_tests {
         for (cid, _) in &race_chunks {
             assert!(!cache.is_chunk_open_for_read(cid));
         }
+    }
+
+    #[test]
+    fn reconcile_with_meta_streaming_matches_map_reconciliation() {
+        let dir_a = tempfile::TempDir::new().unwrap();
+        let dir_b = tempfile::TempDir::new().unwrap();
+        let clean_to_dirty_pin = chunk_id_in_data_shard(0x11, 1);
+        let dirty_to_clean = chunk_id_in_data_shard(0x21, 2);
+        let orphan_in_db = chunk_id_in_data_shard(0x31, 3);
+        let orphan_on_disk = chunk_id_in_data_shard(0x41, 4);
+        let backfill = chunk_id_in_data_shard(0x51, 5);
+
+        let seed = |dir: &Path| -> LocalCache {
+            let cache = LocalCache::open(dir, 1_000).unwrap();
+            cache
+                .write_clean_chunk(clean_to_dirty_pin, &[1u8; 2048], false, 1_000)
+                .unwrap();
+            cache
+                .write_dirty_chunks_batch(
+                    &[(dirty_to_clean, &[2u8; 1024][..])],
+                    ChunkSyncMode::Barrier,
+                    1_000,
+                )
+                .unwrap();
+            cache
+                .write_clean_chunk(orphan_in_db, &[3u8; 512], false, 1_000)
+                .unwrap();
+            for (cid, bytes) in [(orphan_on_disk, vec![4u8; 300]), (backfill, vec![5u8; 700])] {
+                let path = cache.chunk_path(&cid);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, bytes).unwrap();
+            }
+            cache
+        };
+
+        let cache_a = seed(dir_a.path());
+        let cache_b = seed(dir_b.path());
+        let mut meta = HashMap::new();
+        meta.insert(
+            clean_to_dirty_pin,
+            MetaChunkState {
+                is_packed: false,
+                is_pinned: true,
+            },
+        );
+        meta.insert(
+            dirty_to_clean,
+            MetaChunkState {
+                is_packed: true,
+                is_pinned: false,
+            },
+        );
+        meta.insert(
+            backfill,
+            MetaChunkState {
+                is_packed: true,
+                is_pinned: true,
+            },
+        );
+
+        let map_stats = cache_a.reconcile_with_meta(&meta, 5_000).unwrap();
+        let stream_stats = cache_b
+            .reconcile_with_meta_streaming(5_000, |sink| {
+                for (&cid, &state) in &meta {
+                    sink(cid, state)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(map_stats, stream_stats);
+        assert_eq!(stream_stats.marked_clean, 1);
+        assert_eq!(stream_stats.marked_dirty, 1);
+        assert_eq!(stream_stats.pin_states_updated, 1);
+        assert_eq!(stream_stats.orphans_removed, 2);
+        assert_eq!(map_stats.orphans_removed, 2);
+        assert!(!cache_b.chunk_path(&orphan_in_db).exists());
+        assert!(!cache_b.chunk_path(&orphan_on_disk).exists());
+        assert!(cache_b.chunk_path(&backfill).exists());
+        assert_eq!(
+            cache_a.local_chunk_byte_totals().unwrap(),
+            cache_b.local_chunk_byte_totals().unwrap()
+        );
+        assert_eq!(
+            cache_a.list_dirty_chunks().unwrap(),
+            cache_b.list_dirty_chunks().unwrap()
+        );
     }
 
     #[test]

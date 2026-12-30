@@ -70,7 +70,7 @@ Deterministically self-heals/reconciles `is_pinned` and local cache files from `
   - `dentry_cache` (512K entries, caching negative `ENOENT` hits).
   - *(No separate `inline_cache`: `inline_payloads` are already cached by the OS kernel page cache and SQLite's `mmap_size`, keeping per-Volume RSS lean.)*
 - **64 per-shard `AtomicU64` seqlock epochs** (matching the 64 cache shards): write commits bump only the touched shard epoch(s), preventing write bursts in one directory from aborting concurrent read cache fills in unrelated directories.
-- `meta.db`: 1 dedicated writer thread (group-committing up to 64 queued non-fsync writes into one `BEGIN IMMEDIATE ... COMMIT` transaction) + `min(cpus, 8)` `SQLITE_OPEN_READ_ONLY` connections.
+- `meta.db`: 1 dedicated writer thread (group-committing up to 64 queued non-fsync writes into one `BEGIN IMMEDIATE ... COMMIT` transaction) + `min(cpus, 16)` `SQLITE_OPEN_READ_ONLY` connections.
 - `meta.db` pragmas & flags: `journal_mode = WAL`, `wal_autocheckpoint = 0`, **`SQLITE_FCNTL_PERSIST_WAL = 1`** (prevents `sqlite3PagerClose()` from silently checkpointing and unlinking `meta.db-wal` on offline `unmount`!), `synchronous = NORMAL` (+ explicit `fdatasync(meta.db-wal)` on FUSE `fsync()`/`fsyncdir()` AND before every `.bwal` upload), `page_size = 4096`, `cache_size = -65536` (writer) / `-4096` (per reader, relying on `mmap_size`), `mmap_size = 268435456`, `temp_store = MEMORY`, `busy_timeout = 5000`, `foreign_keys = OFF`.
 - `local.db`: 1 writer + 2 readers; read-path `last_access_ns` coalesced in an in-memory `DashMap<ChunkId, u64>` flushed every 5s or 4,096 touches.
 

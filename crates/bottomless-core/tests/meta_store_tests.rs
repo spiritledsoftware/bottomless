@@ -14,8 +14,8 @@ use bottomless_core::meta_store::{
     CommitPackRequest, HandleHooks, MAX_GROUP_COMMIT_BATCH, MetaStore, WriteOp, WriteOutcome,
 };
 use bottomless_core::vfs::{
-    CasePolicy, FileExtent, InodeId, NodeKind, OpenFlags, PrincipalId, ROOT_INODE, SetAttr, Vfs,
-    VfsError, XattrFlags, fold_filename_cow,
+    CasePolicy, FileAttr, FileExtent, InodeFlags, InodeId, NodeKind, OpenFlags, PrincipalId,
+    ROOT_INODE, SetAttr, Vfs, VfsError, XattrFlags, fold_filename_cow,
 };
 use icu_casemap::CaseMapper;
 use parking_lot::Mutex;
@@ -571,6 +571,52 @@ fn readdir_limited_multi_page_continuity_cache_miss_cache_hit_and_invalidation()
     let after_unlink = vfs.readdir_limited(small_dir.inode, 0, Some(64)).unwrap();
     assert_eq!(after_unlink.len(), 7);
     assert!(!after_unlink.iter().any(|e| e.name == "s3"));
+}
+
+#[test]
+fn hot_cache_shares_arc_inode_entries_and_handles_stack_and_heap_dentry_keys() {
+    let cache = HotCache::new();
+    let inode = InodeId(42);
+    let attr = FileAttr {
+        inode,
+        kind: NodeKind::RegularFile,
+        size: 0,
+        mode: 0o644,
+        nlink: 1,
+        owner: PrincipalId { uid: 501, gid: 20 },
+        atime_ns: 1,
+        mtime_ns: 1,
+        ctime_ns: 1,
+        crtime_ns: 1,
+        flags: InodeFlags::NONE,
+        generation: 1,
+    };
+    let expected_epoch = cache.inode_epoch(inode);
+    assert!(cache.insert_inode_if_epoch_matches(
+        inode,
+        CachedInode::inline(attr, 7),
+        expected_epoch
+    ));
+    let first = cache.get_inode(inode).expect("inode hit");
+    let second = cache.get_inode(inode).expect("inode hit");
+    assert!(
+        Arc::ptr_eq(&first, &second),
+        "warm inode lookups must share the cached Arc<CachedInode>"
+    );
+
+    // 255 B filename exercises the stack `[u8; 264]` key path; 300 B exercises the heap fallback.
+    for len in [1usize, 255, 300] {
+        let name = "n".repeat(len);
+        let epoch = cache.dentry_epoch(ROOT_INODE, &name);
+        let dentry = CachedDentryEntry::new(inode, NodeKind::RegularFile, &name, &name);
+        assert!(cache.insert_dentry_if_epoch_matches(ROOT_INODE, &name, Some(dentry), epoch));
+        let hit = cache
+            .get_dentry(ROOT_INODE, &name)
+            .expect("dentry hit")
+            .expect("positive dentry");
+        assert_eq!(hit.inode, inode);
+        assert_eq!(hit.canonical_name_or(&name), name);
+    }
 }
 
 #[test]
