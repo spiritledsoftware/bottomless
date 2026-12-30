@@ -394,9 +394,9 @@ final class BottomlessVolume: FSVolume,
         let result = FSStatFSResult(fileSystemTypeName: "bottomless")
         var st = BottomlessStatFs()
         if let active = activeSession(), bottomless_vfs_statfs(active.session, &st) == 0 {
-            let blockSize = max(Int(st.bsize), 4096)
+            let blockSize = st.frsize > 0 ? Int(st.frsize) : 4096
             result.blockSize = blockSize
-            result.ioSize = max(Int(st.frsize), blockSize)
+            result.ioSize = max(Int(st.bsize), 1_048_576)
             result.totalBlocks = st.blocks
             result.freeBlocks = st.bfree
             result.availableBlocks = st.bavail
@@ -405,7 +405,7 @@ final class BottomlessVolume: FSVolume,
             result.freeFiles = st.ffree
         } else {
             result.blockSize = 4096
-            result.ioSize = 65536
+            result.ioSize = 1_048_576
         }
         return result
     }
