@@ -5,6 +5,7 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
 
+use bytes::Bytes;
 use futures::stream::{FuturesUnordered, StreamExt};
 use parking_lot::{Mutex, RwLock};
 use thiserror::Error;
@@ -2115,7 +2116,8 @@ fn write_hydrated_chunk_pin_safe(
     budget_mode: HydrateBudgetMode,
 ) -> Result<(), VfsError> {
     admit_hydrated_bytes(space_manager, evictor, plaintext.len() as u64, budget_mode)?;
-    let mut staged = local_cache.stage_clean_chunks_batch(&[(chunk_id, Arc::from(plaintext))])?;
+    let mut staged = local_cache
+        .stage_clean_chunks_batch_bytes(&[(chunk_id, Bytes::copy_from_slice(plaintext))])?;
     // Attempt 0 uses `(is_pinned, pin_sync_gen)` from the initial location query (OPT-45).
     // Subsequent attempts re-capture `pin_sync_gen` before querying `meta.db` and reuse the
     // already-staged temp file without rewriting disk bytes.
@@ -2210,14 +2212,14 @@ fn write_hydrated_chunks_batch_pin_safe(
     }
 
     let mut initial_pinned_map: HashMap<ChunkId, bool> = HashMap::with_capacity(chunks.len());
-    let mut arc_chunks: Vec<(ChunkId, Arc<[u8]>)> = Vec::with_capacity(chunks.len());
+    let mut byte_chunks: Vec<(ChunkId, Bytes)> = Vec::with_capacity(chunks.len());
     for (cid, is_pinned, plain) in chunks {
         initial_pinned_map.insert(cid, is_pinned);
-        arc_chunks.push((cid, Arc::<[u8]>::from(plain)));
+        byte_chunks.push((cid, Bytes::from(plain)));
     }
-    let all_ids: Vec<ChunkId> = arc_chunks.iter().map(|(cid, _)| *cid).collect();
+    let all_ids: Vec<ChunkId> = byte_chunks.iter().map(|(cid, _)| *cid).collect();
 
-    let mut staged = match local_cache.stage_clean_chunks_batch(&arc_chunks) {
+    let mut staged = match local_cache.stage_clean_chunks_batch_bytes(&byte_chunks) {
         Ok(s) => s,
         Err(e) => {
             return all_ids

@@ -127,6 +127,8 @@ pub struct PackerConfig {
     pub host_free_backpressure_margin_bytes: Option<u64>,
     pub max_upload_retries: usize,
     pub retry_base_backoff: Duration,
+    /// Legacy poll interval kept for configuration compatibility; the background loop now wakes
+    /// via metadata/explicit notifications and computed deadlines (no fixed polling).
     pub poll_interval: Duration,
     pub max_concurrent_encodes: usize,
     pub host_free_bytes_override: Option<HostFreeSpaceFn>,
@@ -271,6 +273,9 @@ pub struct Packer {
     circuit_breaker: Option<Arc<CircuitBreaker>>,
     auth_error: Option<Arc<RwLock<Option<String>>>>,
     pack_commit_notify: Option<Arc<Notify>>,
+    /// Wakes the background loop immediately to re-evaluate deadlines/state (explicit flush,
+    /// tests, or external callers). Idle loops never wake without a notification or timer.
+    wake_notify: Arc<Notify>,
     /// Bounds simultaneous `.bpack` Pack encode passes independently of remote upload concurrency.
     encode_semaphore: Arc<Semaphore>,
     /// Serializes `tick()` / `flush()` passes so concurrent callers do not duplicate-pack
@@ -298,6 +303,7 @@ impl Packer {
             circuit_breaker: None,
             auth_error: None,
             pack_commit_notify: None,
+            wake_notify: Arc::new(Notify::new()),
             encode_semaphore: Arc::new(Semaphore::new(encode_permits)),
             run_lock: AsyncMutex::new(()),
         }
@@ -330,6 +336,16 @@ impl Packer {
     pub fn with_pack_commit_notify(mut self, notify: Arc<Notify>) -> Self {
         self.pack_commit_notify = Some(notify);
         self
+    }
+
+    /// Return the notifier that wakes the background packer immediately to re-evaluate state.
+    pub fn wake_notifier(&self) -> Arc<Notify> {
+        Arc::clone(&self.wake_notify)
+    }
+
+    /// Wake the background packer immediately (used by explicit flushes and deterministic tests).
+    pub fn notify_wake(&self) {
+        self.wake_notify.notify_waiters();
     }
 
     pub fn config(&self) -> &PackerConfig {
@@ -538,72 +554,180 @@ impl Packer {
         let vfs = self.vfs.clone();
         spawn_blocking_vfs(move || vfs.meta_store().fsync_wal()).await?;
 
+        // Re-arm the background loop against the post-flush empty state so it does not retain a
+        // stale quiet-window/max-age deadline for Chunks just flushed by this call.
+        self.notify_wake();
         Ok((summary, lease_token))
     }
 
-    /// Spawn a background Tokio task that periodically runs [`Packer::tick`] until shutdown,
-    /// applying exponential backoff (`500ms..30s`) on consecutive failures.
+    /// Spawn a background Tokio task running [`Packer::tick`] on demand until shutdown.
     ///
-    /// Executes one mandatory mount-recovery [`Packer::tick`] on startup, then skips idle
-    /// iterations while `SpaceManager::dirty_bytes() == 0` and `MetaStore::commit_batches()`
-    /// matches the pre-tick baseline of the last completed pass.
+    /// Wakes immediately on metadata commits (new `Dirty Chunks`, pending inodes), explicit
+    /// [`Self::notify_wake`] / `flush`, `ManualClock` jumps, or the next computed deadline
+    /// (`quiet_window_ns` / `max_dirty_age_ns`). An idle `Volume` (`dirty_bytes == 0`, no dirty
+    /// chunks and no pending deadline) sleeps indefinitely with zero periodic polling wakeups.
+    /// Applies exponential backoff (`500ms..30s`) on consecutive failures, and executes one
+    /// mandatory mount-recovery [`Packer::tick`] immediately on startup.
     pub fn spawn_background(self: Arc<Self>) -> PackerHandle {
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
-        let poll_interval = self.config.poll_interval;
+        let meta_notify = self.vfs.meta_store().commit_notifier();
+        let wake_notify = self.wake_notifier();
+        let clock_notify = self.vfs.clock().change_notifier();
         let join_handle = tokio::spawn(async move {
-            let mut next_delay = poll_interval;
+            let mut pending_pass = true;
+            let mut stop = false;
             let mut consecutive_errors: u32 = 0;
             let mut last_observed_commits: Option<u64> = None;
+            let mut retry_at: Option<tokio::time::Instant> = None;
+            let mut next_timer: Option<tokio::time::Instant> = None;
 
             loop {
-                tokio::select! {
-                    _ = shutdown_rx.changed() => {
-                        if *shutdown_rx.borrow() {
-                            break;
-                        }
+                // Enable all notification waiters BEFORE inspecting state or running a pass so
+                // any notification arriving during `tick()` or immediately after the check is
+                // observed by the `select!` below with zero missed wakeups.
+                let meta_notified = meta_notify.notified();
+                tokio::pin!(meta_notified);
+                meta_notified.as_mut().enable();
+                let wake_notified = wake_notify.notified();
+                tokio::pin!(wake_notified);
+                wake_notified.as_mut().enable();
+                let mut clock_notified = clock_notify.as_ref().map(|n| Box::pin(n.notified()));
+                if let Some(fut) = clock_notified.as_mut() {
+                    fut.as_mut().enable();
+                }
+
+                if self.lease_manager.as_ref().is_some_and(|lm| lm.is_fenced()) {
+                    break;
+                }
+
+                loop {
+                    let now_inst = tokio::time::Instant::now();
+                    let retry_waiting = retry_at.is_some_and(|t| now_inst < t);
+                    if retry_waiting {
+                        break;
                     }
-                    _ = tokio::time::sleep(next_delay) => {
-                        if self.lease_manager.as_ref().is_some_and(|lm| lm.is_fenced()) {
-                            break;
-                        }
+                    let commits_now = self.vfs.meta_store().commit_batches();
+                    let commit_changed =
+                        last_observed_commits.is_some_and(|baseline| commits_now != baseline);
+                    let timer_due = next_timer.is_some_and(|t| now_inst >= t);
+                    if !(pending_pass || timer_due || commit_changed) {
+                        break;
+                    }
 
-                        // Capture `dirty_bytes` then `pre_tick_commits` BEFORE calling `tick()`
-                        // and persist `pre_tick_commits` as the baseline only after `tick()`
-                        // succeeds, so any commit arriving during `tick()` mismatches on the
-                        // next iteration and triggers an immediate follow-up pass.
-                        let dirty_bytes = self.vfs.space_manager().map(|sm| sm.dirty_bytes());
-                        let pre_tick_commits = self.vfs.meta_store().commit_batches();
-
-                        if let Some(baseline) = last_observed_commits
-                            && consecutive_errors == 0
-                            && dirty_bytes == Some(0)
-                            && pre_tick_commits == baseline
-                        {
-                            continue;
-                        }
-
-                        match self.tick().await {
-                            Ok(_) => {
-                                consecutive_errors = 0;
-                                next_delay = poll_interval;
-                                last_observed_commits = Some(pre_tick_commits);
+                    // Capture `dirty_bytes` then `pre_tick_commits` BEFORE calling `tick()`
+                    // and persist `pre_tick_commits` as the baseline only after `tick()`
+                    // succeeds, so any commit arriving during `tick()` mismatches on the
+                    // next iteration and triggers an immediate follow-up pass.
+                    let dirty_bytes = self.vfs.space_manager().map(|sm| sm.dirty_bytes());
+                    let skip_idle = last_observed_commits == Some(commits_now)
+                        && dirty_bytes == Some(0)
+                        && !timer_due
+                        && retry_at.is_none()
+                        && last_observed_commits.is_some();
+                    pending_pass = false;
+                    if skip_idle {
+                        match self.next_scheduled_wake_ns().await {
+                            Ok(Some(deadline_ns)) => {
+                                let now_ns = self.vfs.clock().now_ns();
+                                next_timer = Some(volume_deadline_to_instant(now_ns, deadline_ns));
                             }
-                            Err(PackerError::LeaseFenced) => {
-                                // Lease is durably fenced; halt background uploads permanently.
-                                break;
-                            }
+                            Ok(None) => next_timer = None,
                             Err(_) => {
-                                if let Some(lm) = &self.lease_manager {
-                                    lm.invalidate_verify_cache();
-                                }
                                 let shift = consecutive_errors.min(10);
                                 let backoff = BG_ERROR_BACKOFF_MIN
                                     .saturating_mul(1u32 << shift)
                                     .min(BG_ERROR_BACKOFF_MAX);
                                 consecutive_errors = consecutive_errors.saturating_add(1);
-                                next_delay = backoff;
+                                retry_at = Some(tokio::time::Instant::now() + backoff);
                             }
                         }
+                        if retry_at.is_some() {
+                            break;
+                        }
+                        continue;
+                    }
+
+                    match self.tick().await {
+                        Ok(_) => {
+                            consecutive_errors = 0;
+                            retry_at = None;
+                            last_observed_commits = Some(commits_now);
+                            match self.next_scheduled_wake_ns().await {
+                                Ok(Some(deadline_ns)) => {
+                                    let now_ns = self.vfs.clock().now_ns();
+                                    next_timer =
+                                        Some(volume_deadline_to_instant(now_ns, deadline_ns));
+                                }
+                                Ok(None) => next_timer = None,
+                                Err(_) => {
+                                    let shift = consecutive_errors.min(10);
+                                    let backoff = BG_ERROR_BACKOFF_MIN
+                                        .saturating_mul(1u32 << shift)
+                                        .min(BG_ERROR_BACKOFF_MAX);
+                                    consecutive_errors = consecutive_errors.saturating_add(1);
+                                    retry_at = Some(tokio::time::Instant::now() + backoff);
+                                    next_timer = None;
+                                    pending_pass = true;
+                                    break;
+                                }
+                            }
+                        }
+                        Err(PackerError::LeaseFenced) => {
+                            // Lease is durably fenced; halt background uploads permanently.
+                            stop = true;
+                            break;
+                        }
+                        Err(_) => {
+                            if let Some(lm) = &self.lease_manager {
+                                lm.invalidate_verify_cache();
+                            }
+                            let shift = consecutive_errors.min(10);
+                            let backoff = BG_ERROR_BACKOFF_MIN
+                                .saturating_mul(1u32 << shift)
+                                .min(BG_ERROR_BACKOFF_MAX);
+                            consecutive_errors = consecutive_errors.saturating_add(1);
+                            retry_at = Some(tokio::time::Instant::now() + backoff);
+                            next_timer = None;
+                            pending_pass = true;
+                            break;
+                        }
+                    }
+                }
+
+                if stop {
+                    break;
+                }
+
+                let wait_deadline = match (retry_at, next_timer) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                };
+
+                tokio::select! {
+                    biased;
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = &mut meta_notified => {
+                        pending_pass = true;
+                    }
+                    _ = &mut wake_notified => {
+                        pending_pass = true;
+                    }
+                    _ = async {
+                        match clock_notified.as_mut() {
+                            Some(f) => f.as_mut().await,
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => {
+                        pending_pass = true;
+                    }
+                    _ = tokio::time::sleep_until(wait_deadline.unwrap_or_else(tokio::time::Instant::now)),
+                        if wait_deadline.is_some() =>
+                    {
+                        pending_pass = true;
                     }
                 }
             }
@@ -612,6 +736,65 @@ impl Packer {
             shutdown_tx,
             join_handle,
         }
+    }
+
+    /// Compute the next Volume-clock deadline (ns) at which a coalescing threshold
+    /// (`quiet_window_ns` cumulative `pack_target` or oldest `max_dirty_age_ns`) becomes due,
+    /// or `None` when there are no `Dirty Chunks` to wait on.
+    async fn next_scheduled_wake_ns(&self) -> Result<Option<i64>, PackerError> {
+        let vfs = self.vfs.clone();
+        let quiet_window_ns = self.config.quiet_window_ns;
+        let max_dirty_age_ns = self.config.max_dirty_age_ns;
+        let pack_target = self.remote.profile().pack_target_bytes.max(1);
+        spawn_blocking_packer(move || {
+            let meta_dirty = vfs.meta_store().list_dirty_chunks()?;
+            if meta_dirty.is_empty() {
+                return Ok(None);
+            }
+            let chunk_ids: Vec<ChunkId> = meta_dirty.iter().map(|(cid, _)| *cid).collect();
+            let dirty_meta = vfs.local_cache().dirty_meta_for_chunks(&chunk_ids)?;
+
+            let mut max_age_deadline: Option<i64> = None;
+            let mut quiet_ready: Vec<(i64, u64)> = Vec::with_capacity(meta_dirty.len());
+            for ((_, raw_len), dm) in meta_dirty.into_iter().zip(dirty_meta) {
+                let age_deadline = dm.dirty_since_ns.saturating_add(max_dirty_age_ns);
+                max_age_deadline = Some(match max_age_deadline {
+                    Some(cur) => cur.min(age_deadline),
+                    None => age_deadline,
+                });
+                let ready_at = dm.dirty_since_ns.saturating_add(quiet_window_ns);
+                quiet_ready.push((ready_at, raw_len));
+            }
+
+            // Earliest instant cumulative quiet `raw_len` reaches `pack_target`.
+            quiet_ready.sort_by_key(|(ready_at, _)| *ready_at);
+            let mut quiet_bytes: u64 = 0;
+            let mut quiet_deadline: Option<i64> = None;
+            for (ready_at, raw_len) in quiet_ready {
+                quiet_bytes = quiet_bytes.saturating_add(raw_len);
+                if quiet_bytes >= pack_target {
+                    quiet_deadline = Some(ready_at);
+                    break;
+                }
+            }
+
+            let deadline = match (max_age_deadline, quiet_deadline) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            let Some(deadline) = deadline else {
+                return Ok(None);
+            };
+            let now_ns = vfs.clock().now_ns();
+            // Defensive guard against a zero-delay hot loop if a threshold was just missed.
+            let deadline = if deadline <= now_ns {
+                now_ns.saturating_add(1_000_000)
+            } else {
+                deadline
+            };
+            Ok(Some(deadline))
+        })
+        .await
     }
 
     async fn ensure_not_fenced(&self) -> Result<(), PackerError> {
@@ -1032,14 +1215,14 @@ fn prepare_encoded_pack(
         while idx < batch.len() {
             let c = batch[idx];
             idx += 1;
-            let payload = if let Some(cached) = vfs.local_cache().get_cached_chunk_arc(&c.chunk_id)
-            {
-                ChunkPayload::Shared(cached)
-            } else if let Some(bytes) = vfs.local_cache().read_chunk_all(&c.chunk_id)? {
-                ChunkPayload::Owned(bytes)
-            } else {
-                continue;
-            };
+            let payload =
+                if let Some(cached) = vfs.local_cache().get_cached_chunk_bytes(&c.chunk_id) {
+                    ChunkPayload::Shared(cached)
+                } else if let Some(bytes) = vfs.local_cache().read_chunk_all(&c.chunk_id)? {
+                    ChunkPayload::Owned(bytes)
+                } else {
+                    continue;
+                };
             wave_bytes = wave_bytes.saturating_add(payload.len());
             wave.push((c.chunk_id, payload));
             if wave.len() >= wave_max_chunks || wave_bytes >= PACK_ENCODE_WAVE_MAX_BYTES {
@@ -1220,6 +1403,11 @@ where
     tokio::task::spawn_blocking(f)
         .await
         .map_err(|e| PackerError::Vfs(VfsError::Io(format!("blocking task failed: {e}"))))?
+}
+
+fn volume_deadline_to_instant(now_ns: i64, deadline_ns: i64) -> tokio::time::Instant {
+    let remaining_ns = deadline_ns.saturating_sub(now_ns).max(1) as u64;
+    tokio::time::Instant::now() + Duration::from_nanos(remaining_ns)
 }
 
 /// Query `(total_bytes, available_bytes)` for the filesystem containing `path`.

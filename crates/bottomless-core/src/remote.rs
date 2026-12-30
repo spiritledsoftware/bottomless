@@ -3016,11 +3016,15 @@ impl RemoteStore for FaultInjectingRemoteStore {
     }
 
     async fn put(&self, path: &str, data: Vec<u8>) -> Result<(), RemoteError> {
+        self.put_bytes(path, Bytes::from(data)).await
+    }
+
+    async fn put_bytes(&self, path: &str, data: Bytes) -> Result<(), RemoteError> {
         self.put_calls.fetch_add(1, Ordering::SeqCst);
         self.maybe_record_op("put", path, &Method::PUT);
         self.recorded_puts
             .lock()
-            .push((path.to_string(), data.clone()));
+            .push((path.to_string(), data.to_vec()));
 
         if let Some(err) = self.put_fault_queue.lock().pop_front() {
             return Err(err);
@@ -3032,7 +3036,7 @@ impl RemoteStore for FaultInjectingRemoteStore {
             )));
         }
 
-        self.inner.put(path, data).await?;
+        self.inner.put_bytes(path, data).await?;
 
         if Self::take_fault(&self.fail_after_puts_remaining) {
             return Err(RemoteError::Backend(format!(

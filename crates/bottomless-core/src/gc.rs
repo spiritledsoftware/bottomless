@@ -18,6 +18,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use bytes::Bytes;
 use futures::StreamExt;
 use parking_lot::{Mutex, RwLock};
 use rusqlite::Connection;
@@ -1129,7 +1130,7 @@ impl PackGc {
 
         let remote_path = pack_remote_path(local_epoch, encoded.pack_id);
         let total_bytes = encoded.bytes.len() as u64;
-        self.upload_background_immutable(&remote_path, encoded.bytes, cancel_flag)
+        self.upload_background_immutable(&remote_path, Bytes::from(encoded.bytes), cancel_flag)
             .await?;
 
         Ok(Some(GcNewPackMeta {
@@ -1144,7 +1145,7 @@ impl PackGc {
     async fn upload_background_immutable(
         &self,
         remote_path: &str,
-        immutable_bytes: Vec<u8>,
+        immutable_bytes: Bytes,
         cancel_flag: &AtomicBool,
     ) -> Result<(), GcError> {
         let mut attempt = 0usize;
@@ -1152,9 +1153,10 @@ impl PackGc {
             if cancel_flag.load(Ordering::Acquire) {
                 return Err(GcError::Cancelled);
             }
+            // `Bytes::clone()` is an O(1) refcount bump: retries reuse exact immutable bytes.
             let res = with_remote_lane(
                 RemoteLane::Background,
-                self.remote.put(remote_path, immutable_bytes.clone()),
+                self.remote.put_bytes(remote_path, immutable_bytes.clone()),
             )
             .await;
             match res {

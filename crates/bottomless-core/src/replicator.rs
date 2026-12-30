@@ -1,6 +1,7 @@
 //! Encrypted SQLite WAL (`.bwal`) shipper, crash-safe online/offline checkpointing,
 //! and 1 MiB AEAD-framed `.bsnap` snapshot replication (DESIGN.md §4, §8).
 
+use bytes::Bytes;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
@@ -1396,6 +1397,8 @@ pub struct ReplicatorConfig {
     pub retain_snapshots: usize,
     pub max_upload_retries: usize,
     pub retry_base_backoff: Duration,
+    /// Legacy poll interval kept for configuration compatibility; the background loop now wakes
+    /// via metadata/pack-commit/flush notifications and computed deadlines (no fixed polling).
     pub poll_interval: Duration,
 }
 
@@ -1931,6 +1934,9 @@ pub struct Replicator {
     prune_pending: AtomicBool,
     runtime: Mutex<ReplicatorRuntimeState>,
     pack_commit_notify: Arc<Notify>,
+    /// Wakes the background loop immediately to recompute its next deadline after an explicit
+    /// `tick`/`flush`/`force_snapshot` or external state change.
+    wake_notify: Arc<Notify>,
 }
 
 impl std::fmt::Debug for Replicator {
@@ -2077,12 +2083,23 @@ impl Replicator {
                 stats: ReplicatorStats::default(),
             }),
             pack_commit_notify: Arc::new(Notify::new()),
+            wake_notify: Arc::new(Notify::new()),
         }
     }
 
     /// Return the notifier handle that wakes the background replicator after a Pack commit.
     pub fn pack_commit_notifier(&self) -> Arc<Notify> {
         Arc::clone(&self.pack_commit_notify)
+    }
+
+    /// Return the notifier handle that wakes the background replicator to recompute deadlines.
+    pub fn wake_notifier(&self) -> Arc<Notify> {
+        Arc::clone(&self.wake_notify)
+    }
+
+    /// Notify the background replicator to recompute its deadline after external state changes.
+    pub fn notify_wake(&self) {
+        self.wake_notify.notify_waiters();
     }
 
     pub fn config(&self) -> &ReplicatorConfig {
@@ -2130,6 +2147,7 @@ impl Replicator {
             self.run_prune_unlocked(epoch, holder_id, &mut summary)
                 .await?;
         }
+        self.notify_wake();
         Ok(summary)
     }
 
@@ -2147,6 +2165,7 @@ impl Replicator {
             self.run_prune_unlocked(epoch, holder_id, &mut summary)
                 .await?;
         }
+        self.notify_wake();
         Ok(summary)
     }
 
@@ -2174,6 +2193,7 @@ impl Replicator {
         let (summary, _prune_target) = self
             .run_pass_locked(true, LeaseCheckMode::UncachedOrToken(lease_token), false)
             .await?;
+        self.notify_wake();
         Ok(summary)
     }
 
@@ -2197,6 +2217,7 @@ impl Replicator {
         };
         self.run_prune_unlocked(epoch, holder_id, &mut summary)
             .await?;
+        self.notify_wake();
         Ok(summary)
     }
 
@@ -2254,178 +2275,197 @@ impl Replicator {
         Ok(())
     }
 
-    /// Spawn a background Tokio task periodically invoking [`Self::tick`] until shutdown,
+    /// Spawn a background Tokio task running [`Self::tick`] logic on deadline-driven timers,
     /// halting permanently if fenced and applying exponential backoff (`500ms..30s`) on errors.
     ///
-    /// Rapid bursts on [`Self::pack_commit_notifier`] are coalesced using a bounded trailing
-    /// debounce ([`Self::effective_pack_commit_debounce`]), bypassing debounce immediately when
-    /// WAL growth reaches `wal_ship_growth_bytes` (`2 MiB`) or `online_checkpoint_wal_bytes`.
+    /// Wakes immediately on non-Pack metadata commits, [`Self::pack_commit_notifier`], explicit
+    /// `flush`/`tick`/`force_snapshot` ([`Self::wake_notifier`]), `ManualClock` jumps, shutdown, or
+    /// the next computed deadline (WAL ship interval / idle 32-byte header check / 6h snapshot).
+    /// Rapid bursts on `pack_commit_notifier` are coalesced using a bounded trailing debounce
+    /// ([`Self::effective_pack_commit_debounce`]), bypassing debounce immediately when WAL growth
+    /// reaches `wal_ship_growth_bytes` or `online_checkpoint_wal_bytes`. Idle Volumes perform
+    /// zero 500ms polling wakeups.
     ///
     /// Obsolete snapshot/WAL pruning runs asynchronously under `prune_lock` AFTER `run_lock` is
     /// released, so ongoing pruning never blocks WAL shipping, `flush()`, or clean shutdown.
     pub fn spawn_background(self: Arc<Self>) -> ReplicatorHandle {
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
-        let poll_interval = self.config.poll_interval;
+        let meta_notify = self.vfs.meta_store().commit_notifier();
+        let pack_notify = Arc::clone(&self.pack_commit_notify);
+        let wake_notify = self.wake_notifier();
+        let clock_notify = self.vfs.clock().change_notifier();
         let join_handle = tokio::spawn(async move {
-            let mut next_delay = poll_interval;
             let mut consecutive_errors: u32 = 0;
+            let mut retry_at: Option<tokio::time::Instant> = None;
             let mut pack_debounce_deadline: Option<tokio::time::Instant> = None;
             let mut pack_debounce_first_at: Option<tokio::time::Instant> = None;
             let mut active_prune: Option<JoinHandle<()>> = None;
-
-            let maybe_spawn_prune = |rep: &Arc<Self>,
-                                     active_prune: &mut Option<JoinHandle<()>>,
-                                     target: (u64, Uuid)| {
-                if active_prune.as_ref().is_some_and(|h| !h.is_finished()) {
-                    return;
-                }
-                let rep_bg = Arc::clone(rep);
-                let (epoch, holder_id) = target;
-                *active_prune = Some(tokio::spawn(async move {
-                    let mut dummy = ReplicatorRunSummary::default();
-                    let _ = rep_bg
-                        .run_prune_unlocked(epoch, holder_id, &mut dummy)
-                        .await;
-                }));
-            };
+            let mut stop = false;
+            let mut initialized = false;
+            // Only an initial baseline snapshot / pending full-snapshot latch bypasses the timer
+            // immediately; otherwise let the profile-aware WAL ship interval (or an explicit
+            // commit/flush notification) drive the first periodic pass.
+            let mut pending_periodic = false;
+            let mut pending_forced = false;
+            let mut pending_pack_notify = false;
+            let mut pending_refresh_timer = false;
+            let mut next_periodic_timer: Option<tokio::time::Instant> = None;
 
             loop {
-                let debounce_sleep = async {
-                    if let Some(deadline) = pack_debounce_deadline {
-                        tokio::time::sleep_until(deadline).await;
-                    } else {
-                        std::future::pending::<()>().await;
-                    }
-                };
+                // Enable ALL waiters BEFORE any initial-state read, deadline computation, pass,
+                // or auxiliary `.await` so `notify_waiters()` signals can NEVER be missed and
+                // dropped when a `select!` arm finishes.
+                let meta_notified = meta_notify.notified();
+                tokio::pin!(meta_notified);
+                meta_notified.as_mut().enable();
+                let wake_notified = wake_notify.notified();
+                tokio::pin!(wake_notified);
+                wake_notified.as_mut().enable();
+                let pack_notified = pack_notify.notified();
+                tokio::pin!(pack_notified);
+                pack_notified.as_mut().enable();
+                let mut clock_notified = clock_notify.as_ref().map(|n| Box::pin(n.notified()));
+                if let Some(fut) = clock_notified.as_mut() {
+                    fut.as_mut().enable();
+                }
 
-                tokio::select! {
-                    _ = shutdown_rx.changed() => {
-                        if *shutdown_rx.borrow() {
-                            break;
-                        }
+                if !initialized {
+                    initialized = true;
+                    let initial_state = self.read_replication_state().await.ok();
+                    pending_periodic = initial_state
+                        .as_ref()
+                        .is_none_or(|s| s.active_snap_gen == 0 || s.needs_full_snapshot);
+                    if !pending_periodic {
+                        next_periodic_timer = self.refresh_periodic_timer().await;
                     }
-                    _ = self.pack_commit_notify.notified() => {
+                }
+
+                loop {
+                    if pending_pack_notify {
+                        pending_pack_notify = false;
                         let debounce = self.effective_pack_commit_debounce();
                         let max_debounce = debounce.saturating_mul(4);
                         let now = tokio::time::Instant::now();
-                        let cap_reached = pack_debounce_first_at
-                            .is_some_and(|first| now.saturating_duration_since(first) >= max_debounce);
+                        let cap_reached = pack_debounce_first_at.is_some_and(|first| {
+                            now.saturating_duration_since(first) >= max_debounce
+                        });
                         let immediate = debounce.is_zero()
                             || cap_reached
                             || self.should_bypass_pack_debounce().await;
-
                         if immediate {
                             pack_debounce_deadline = None;
                             pack_debounce_first_at = None;
-                            match self
-                                .run_pass_locked(true, LeaseCheckMode::BurstCached, false)
-                                .await
-                            {
-                                Ok((_, prune_target)) => {
-                                    if let Some(target) = prune_target {
-                                        maybe_spawn_prune(&self, &mut active_prune, target);
-                                    } else if self.prune_pending.load(Ordering::Acquire) {
-                                        maybe_spawn_prune(
-                                            &self,
-                                            &mut active_prune,
-                                            (
-                                                self.lease_manager.local_epoch(),
-                                                self.lease_manager.local_holder_id(),
-                                            ),
-                                        );
-                                    }
-                                    consecutive_errors = 0;
-                                    next_delay = poll_interval;
-                                }
-                                Err(ReplicatorError::LeaseFenced) => {
-                                    break;
-                                }
-                                Err(_) => {
-                                    self.lease_manager.invalidate_verify_cache();
-                                    let shift = consecutive_errors.min(10);
-                                    let backoff = BG_ERROR_BACKOFF_MIN
-                                        .saturating_mul(1u32 << shift)
-                                        .min(BG_ERROR_BACKOFF_MAX);
-                                    consecutive_errors = consecutive_errors.saturating_add(1);
-                                    next_delay = backoff;
-                                }
-                            }
+                            pending_forced = true;
                         } else {
                             let first = *pack_debounce_first_at.get_or_insert(now);
                             let max_deadline = first + max_debounce;
                             pack_debounce_deadline = Some((now + debounce).min(max_deadline));
                         }
                     }
-                    _ = debounce_sleep, if pack_debounce_deadline.is_some() => {
-                        pack_debounce_deadline = None;
-                        pack_debounce_first_at = None;
-                        match self
-                                .run_pass_locked(true, LeaseCheckMode::BurstCached, false)
-                                .await
-                            {
-                            Ok((_, prune_target)) => {
-                                if let Some(target) = prune_target {
-                                    maybe_spawn_prune(&self, &mut active_prune, target);
-                                } else if self.prune_pending.load(Ordering::Acquire) {
-                                    maybe_spawn_prune(
-                                        &self,
-                                        &mut active_prune,
-                                        (
-                                            self.lease_manager.local_epoch(),
-                                            self.lease_manager.local_holder_id(),
-                                        ),
-                                    );
-                                }
-                                consecutive_errors = 0;
-                                next_delay = poll_interval;
-                            }
-                            Err(ReplicatorError::LeaseFenced) => {
-                                break;
-                            }
-                            Err(_) => {
-                                self.lease_manager.invalidate_verify_cache();
-                                let shift = consecutive_errors.min(10);
-                                let backoff = BG_ERROR_BACKOFF_MIN
-                                    .saturating_mul(1u32 << shift)
-                                    .min(BG_ERROR_BACKOFF_MAX);
-                                consecutive_errors = consecutive_errors.saturating_add(1);
-                                next_delay = backoff;
-                            }
+                    if pending_refresh_timer {
+                        pending_refresh_timer = false;
+                        next_periodic_timer = self.refresh_periodic_timer().await;
+                    }
+                    let now_inst = tokio::time::Instant::now();
+                    if retry_at.is_some_and(|t| now_inst < t) {
+                        break;
+                    }
+                    if pending_forced {
+                        pending_forced = false;
+                        pending_periodic = false;
+                        stop = self
+                            .run_background_pass(
+                                true,
+                                &mut consecutive_errors,
+                                &mut retry_at,
+                                &mut active_prune,
+                            )
+                            .await;
+                        if stop {
+                            break;
+                        }
+                        next_periodic_timer = self.refresh_periodic_timer().await;
+                        continue;
+                    }
+                    if pending_periodic {
+                        pending_periodic = false;
+                        stop = self
+                            .run_background_pass(
+                                false,
+                                &mut consecutive_errors,
+                                &mut retry_at,
+                                &mut active_prune,
+                            )
+                            .await;
+                        if stop {
+                            break;
+                        }
+                        next_periodic_timer = self.refresh_periodic_timer().await;
+                        continue;
+                    }
+                    break;
+                }
+
+                if stop {
+                    break;
+                }
+
+                let timer_deadline = match (retry_at, pack_debounce_deadline) {
+                    (Some(r), Some(d)) => Some(r.min(d)),
+                    (Some(r), None) => Some(r),
+                    (None, Some(d)) => Some(d),
+                    (None, None) => next_periodic_timer,
+                };
+
+                tokio::select! {
+                    biased;
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            break;
                         }
                     }
-                    _ = tokio::time::sleep(next_delay), if pack_debounce_deadline.is_none() => {
-                        match self
-                            .run_pass_locked(false, LeaseCheckMode::BurstCached, true)
-                            .await
+                    _ = &mut pack_notified => {
+                        // Defer the async debounce bypass check to the loop top after waiters
+                        // are re-enabled; select arms must remain synchronous so sibling
+                        // `notify_waiters()` futures are not dropped before being polled.
+                        pending_pack_notify = true;
+                    }
+                    _ = &mut meta_notified => {
+                        // Coalesce metadata commits into an armed Pack-commit debounce window;
+                        // otherwise run a periodic evaluation immediately.
+                        if pack_debounce_deadline.is_none() {
+                            pending_periodic = true;
+                        }
+                    }
+                    _ = &mut wake_notified => {
+                        // Explicit tick/flush/force_snapshot already updated runtime state;
+                        // refresh the next deadline at the loop top with waiters enabled.
+                        pending_refresh_timer = true;
+                    }
+                    _ = async {
+                        match clock_notified.as_mut() {
+                            Some(f) => f.as_mut().await,
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => {
+                        pending_periodic = true;
+                    }
+                    _ = tokio::time::sleep_until(
+                        timer_deadline.unwrap_or_else(tokio::time::Instant::now)
+                    ), if timer_deadline.is_some() => {
+                        let now = tokio::time::Instant::now();
+                        if let Some(deadline) = pack_debounce_deadline
+                            && now >= deadline
                         {
-                            Ok((_, prune_target)) => {
-                                if let Some(target) = prune_target {
-                                    maybe_spawn_prune(&self, &mut active_prune, target);
-                                } else if self.prune_pending.load(Ordering::Acquire) {
-                                    maybe_spawn_prune(
-                                        &self,
-                                        &mut active_prune,
-                                        (
-                                            self.lease_manager.local_epoch(),
-                                            self.lease_manager.local_holder_id(),
-                                        ),
-                                    );
-                                }
-                                consecutive_errors = 0;
-                                next_delay = poll_interval;
-                            }
-                            Err(ReplicatorError::LeaseFenced) => {
-                                break;
-                            }
-                            Err(_) => {
-                                self.lease_manager.invalidate_verify_cache();
-                                let shift = consecutive_errors.min(10);
-                                let backoff = BG_ERROR_BACKOFF_MIN
-                                    .saturating_mul(1u32 << shift)
-                                    .min(BG_ERROR_BACKOFF_MAX);
-                                consecutive_errors = consecutive_errors.saturating_add(1);
-                                next_delay = backoff;
-                            }
+                            pack_debounce_deadline = None;
+                            pack_debounce_first_at = None;
+                            pending_forced = true;
+                        }
+                        if retry_at.is_some_and(|t| now >= t)
+                            || (pack_debounce_deadline.is_none()
+                                && next_periodic_timer.is_some_and(|t| now >= t))
+                        {
+                            pending_periodic = true;
                         }
                     }
                 }
@@ -2440,6 +2480,112 @@ impl Replicator {
             shutdown_tx,
             join_handle,
         }
+    }
+
+    fn maybe_spawn_prune_bg(
+        self: &Arc<Self>,
+        active_prune: &mut Option<JoinHandle<()>>,
+        prune_target: Option<(u64, Uuid)>,
+    ) {
+        if active_prune.as_ref().is_some_and(|h| !h.is_finished()) {
+            return;
+        }
+        let target = match prune_target {
+            Some(target) => Some(target),
+            None if self.prune_pending.load(Ordering::Acquire) => Some((
+                self.lease_manager.local_epoch(),
+                self.lease_manager.local_holder_id(),
+            )),
+            None => None,
+        };
+        let Some((epoch, holder_id)) = target else {
+            return;
+        };
+        let rep_bg = Arc::clone(self);
+        *active_prune = Some(tokio::spawn(async move {
+            let mut dummy = ReplicatorRunSummary::default();
+            let _ = rep_bg
+                .run_prune_unlocked(epoch, holder_id, &mut dummy)
+                .await;
+        }));
+    }
+
+    /// Execute one background pass and update error backoff state. Returns `true` if fenced.
+    async fn run_background_pass(
+        self: &Arc<Self>,
+        force_ship: bool,
+        consecutive_errors: &mut u32,
+        retry_at: &mut Option<tokio::time::Instant>,
+        active_prune: &mut Option<JoinHandle<()>>,
+    ) -> bool {
+        match self
+            .run_pass_locked(force_ship, LeaseCheckMode::BurstCached, !force_ship)
+            .await
+        {
+            Ok((_, prune_target)) => {
+                self.maybe_spawn_prune_bg(active_prune, prune_target);
+                *consecutive_errors = 0;
+                *retry_at = None;
+                false
+            }
+            Err(ReplicatorError::LeaseFenced) => true,
+            Err(_) => {
+                self.lease_manager.invalidate_verify_cache();
+                let shift = (*consecutive_errors).min(10);
+                let backoff = BG_ERROR_BACKOFF_MIN
+                    .saturating_mul(1u32 << shift)
+                    .min(BG_ERROR_BACKOFF_MAX);
+                *consecutive_errors = (*consecutive_errors).saturating_add(1);
+                *retry_at = Some(tokio::time::Instant::now() + backoff);
+                false
+            }
+        }
+    }
+
+    /// Compute the next Volume-clock deadline (ns) for the periodic background pass.
+    async fn next_background_wake_ns(&self) -> Result<Option<i64>, ReplicatorError> {
+        let (last_ship_ns, last_snapshot_ns, idle_baseline, last_idle_header_check_ns) = {
+            let rt = self.runtime.lock();
+            (
+                rt.last_ship_ns,
+                rt.last_snapshot_ns,
+                rt.idle_baseline.is_some(),
+                rt.last_idle_header_check_ns,
+            )
+        };
+        let state = self.read_replication_state().await?;
+        let now_ns = self.vfs.clock().now_ns();
+        let wal_interval_ns = self.effective_wal_ship_interval_ns();
+        let wal_deadline = if idle_baseline {
+            last_idle_header_check_ns
+                .or(last_ship_ns)
+                .unwrap_or(now_ns)
+                .saturating_add(wal_interval_ns)
+        } else {
+            last_ship_ns
+                .map(|ts| ts.saturating_add(wal_interval_ns))
+                .unwrap_or_else(|| now_ns.saturating_add(wal_interval_ns))
+        };
+        let snapshot_deadline = if state.active_snap_gen == 0 || state.needs_full_snapshot {
+            now_ns
+        } else {
+            last_snapshot_ns
+                .map(|ts| ts.saturating_add(self.config.online_checkpoint_interval_ns))
+                .unwrap_or(now_ns)
+        };
+        let deadline = wal_deadline.min(snapshot_deadline);
+        let deadline = if deadline <= now_ns {
+            now_ns.saturating_add(1_000_000)
+        } else {
+            deadline
+        };
+        Ok(Some(deadline))
+    }
+
+    async fn refresh_periodic_timer(&self) -> Option<tokio::time::Instant> {
+        let deadline_ns = self.next_background_wake_ns().await.ok().flatten()?;
+        let now_ns = self.vfs.clock().now_ns();
+        Some(volume_deadline_to_instant(now_ns, deadline_ns))
     }
 
     async fn should_bypass_pack_debounce(&self) -> bool {
@@ -2912,7 +3058,7 @@ impl Replicator {
             .await?;
 
             let remote_path = bwal_remote_path(epoch, holder_id, snap_gen, bwal_seq);
-            self.upload_with_retries(&remote_path, encrypted_bwal)
+            self.upload_with_retries(&remote_path, Bytes::from(encrypted_bwal))
                 .await?;
 
             // Durably advance `local.db` (`PRAGMA synchronous = FULL`) AFTER remote PUT succeeds,
@@ -3040,11 +3186,11 @@ impl Replicator {
         .await?;
 
         // Step 5: Upload `.db.zst.enc` first, reusing exact encrypted buffer on retries.
-        self.upload_with_retries(&encoded.data_path, encoded.bsnap_bytes)
+        self.upload_with_retries(&encoded.data_path, Bytes::from(encoded.bsnap_bytes))
             .await?;
 
         // Step 6: Upload `.manifest.json.enc` ONLY AFTER `.db.zst.enc` is durable remotely.
-        self.upload_with_retries(&encoded.manifest_path, encoded.manifest_bytes)
+        self.upload_with_retries(&encoded.manifest_path, Bytes::from(encoded.manifest_bytes))
             .await?;
 
         // Step 7: Clear `needs_full_snapshot = 0` and advance `active_snap_gen` ONLY AFTER manifest lands.
@@ -3373,25 +3519,21 @@ impl Replicator {
     async fn upload_with_retries(
         &self,
         remote_path: &str,
-        immutable_bytes: Vec<u8>,
+        immutable_bytes: Bytes,
     ) -> Result<(), ReplicatorError> {
         let mut attempt = 0usize;
         let max_retries = self.config.max_upload_retries;
-        let mut buf = Some(immutable_bytes);
 
         loop {
             if attempt > 0 {
                 self.verify_lease(LeaseCheckMode::Uncached).await?;
             }
-            let payload = if attempt < max_retries {
-                buf.as_ref().expect("buffer present").clone()
-            } else {
-                buf.take().expect("buffer present on final attempt")
-            };
+            // `Bytes::clone()` is an O(1) refcount bump: retries reuse exact immutable bytes.
+            let payload = immutable_bytes.clone();
 
             match with_remote_lane(
                 RemoteLane::Background,
-                self.remote.put(remote_path, payload),
+                self.remote.put_bytes(remote_path, payload),
             )
             .await
             {
@@ -3414,6 +3556,11 @@ impl Replicator {
             }
         }
     }
+}
+
+fn volume_deadline_to_instant(now_ns: i64, deadline_ns: i64) -> tokio::time::Instant {
+    let remaining_ns = deadline_ns.saturating_sub(now_ns).max(1) as u64;
+    tokio::time::Instant::now() + Duration::from_nanos(remaining_ns)
 }
 
 fn map_lease_error(err: LeaseError) -> ReplicatorError {
