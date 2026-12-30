@@ -242,22 +242,36 @@ impl PinPropagator {
         inode: InodeId,
         original_path: impl Into<String>,
     ) -> Result<PinResult, VfsError> {
-        let _admission_guard = self.pin_admission_lock.lock();
+        let original_path = original_path.into();
 
-        let already_pinned = self.meta.is_directly_pinned(inode)?;
-        if !already_pinned && let Some(ref sm) = self.space_manager {
-            // Drain any in-flight pending propagations first so `SpaceManager` reflects accurate
-            // `clean_pinned_bytes` before evaluating this request's budget.
-            if self.meta.count_pending_pin_propagations()? > 0 {
+        // Drain any in-flight pending propagations OUTSIDE `pin_admission_lock` so large tree
+        // propagations do not stall concurrent `pin_inode` callers waiting on admission.
+        let outcome = loop {
+            if self.space_manager.is_some()
+                && !self.meta.is_directly_pinned(inode)?
+                && self.meta.count_pending_pin_propagations()? > 0
+            {
                 let _ = self.drain_all()?;
             }
-            let estimate = estimate_pin_budget(&self.meta, &self.local_cache, inode)?;
-            check_pin_budget_admission(sm, &estimate)?;
-        }
 
-        let outcome = self
-            .meta
-            .pin_inode(inode, original_path.into(), self.clock.now_ns())?;
+            let _admission_guard = self.pin_admission_lock.lock();
+            let already_pinned = self.meta.is_directly_pinned(inode)?;
+            if !already_pinned && let Some(ref sm) = self.space_manager {
+                if self.meta.count_pending_pin_propagations()? > 0 {
+                    // Another caller enqueued a propagation while we waited for the lock:
+                    // drop `pin_admission_lock` before draining so we never hold it across drain.
+                    drop(_admission_guard);
+                    let _ = self.drain_all()?;
+                    continue;
+                }
+                let estimate = estimate_pin_budget(&self.meta, &self.local_cache, inode)?;
+                check_pin_budget_admission(sm, &estimate)?;
+            }
+
+            break self
+                .meta
+                .pin_inode(inode, original_path, self.clock.now_ns())?;
+        };
 
         let chunks_queued_hydrate = self
             .local_cache

@@ -462,6 +462,7 @@ pub enum WriteOp {
         mtime_ns: i64,
         ctime_ns: i64,
         mark_uncommitted: bool,
+        fdatasync_wal: bool,
     },
     SealChunks {
         inode: InodeId,
@@ -586,7 +587,10 @@ impl WriteTask {
     fn needs_post_commit_wal_sync(&self) -> bool {
         matches!(
             self.op,
-            WriteOp::SealChunks {
+            WriteOp::SyncStagedAttr {
+                fdatasync_wal: true,
+                ..
+            } | WriteOp::SealChunks {
                 fdatasync_wal: true,
                 ..
             } | WriteOp::SealInline {
@@ -3246,6 +3250,7 @@ fn execute_write_op(
             mtime_ns,
             ctime_ns,
             mark_uncommitted,
+            fdatasync_wal: _,
         } => no_dead(op_sync_staged_attr(
             conn,
             inode,

@@ -968,3 +968,103 @@ fn compute_sealed_extents_batch_hydrates_and_falls_back_to_single_chunk_on_nospa
     assert_eq!(reconstructed, data);
     stage.remove_work_file();
 }
+
+#[test]
+fn staged_fsync_single_tx_durability_stage_meta_dirty_and_chunk_mode_0400() {
+    use bottomless_core::staging::StagedFile;
+    use bottomless_core::vfs::InodeId;
+    use std::os::unix::fs::PermissionsExt;
+
+    let (dir, clock, keys, vfs) = setup_volume();
+    let local_cache = vfs.local_cache();
+
+    // 1. Empty StagedFile::create skips initial local.db upsert and marks stage_meta_dirty.
+    let mut empty_stage = StagedFile::create(
+        local_cache,
+        InodeId(99_999),
+        0,
+        Vec::new(),
+        None,
+        clock.now_ns(),
+    )
+    .unwrap();
+    assert!(empty_stage.is_stage_meta_dirty());
+    assert!(
+        local_cache
+            .list_active_write_files()
+            .unwrap()
+            .iter()
+            .all(|w| w.inode != InodeId(99_999)),
+        "empty create must skip initial active_write_files upsert"
+    );
+    empty_stage
+        .write_at(0, b"hello-dirty-stage", clock.now_ns())
+        .unwrap();
+    assert!(empty_stage.is_stage_meta_dirty());
+    assert!(
+        empty_stage
+            .persist_stage_meta_if_dirty(local_cache)
+            .unwrap()
+    );
+    assert!(!empty_stage.is_stage_meta_dirty());
+    assert!(
+        !empty_stage
+            .persist_stage_meta_if_dirty(local_cache)
+            .unwrap(),
+        "second persist without mutation must be a no-op"
+    );
+    empty_stage
+        .truncate(5, clock.now_ns(), clock.now_ns())
+        .unwrap();
+    assert!(empty_stage.is_stage_meta_dirty());
+    assert!(
+        empty_stage
+            .persist_stage_meta_if_dirty(local_cache)
+            .unwrap()
+    );
+    empty_stage.remove_work_file();
+    local_cache
+        .remove_active_write_file(InodeId(99_999))
+        .unwrap();
+
+    // 2. Staged fsync commits SyncStagedAttr + fdatasync_wal in a single writer-thread batch
+    //    and preserves ADR-0007 crash durability.
+    let payload = deterministic_bytes(0x5A1E, 128 * 1024);
+    let (attr, open) = vfs
+        .create(
+            ROOT_INODE,
+            b"single_tx_fsync.bin",
+            0o644,
+            OpenFlags::WRITE,
+            PrincipalId { uid: 501, gid: 20 },
+        )
+        .unwrap();
+    vfs.write(open.fh, 0, &payload).unwrap();
+    let batches_before = vfs.commit_batches();
+    vfs.fsync(open.fh, true).unwrap();
+    assert_eq!(
+        vfs.commit_batches(),
+        batches_before + 1,
+        "staged fsync must commit SyncStagedAttr + WAL fdatasync in a single writer batch"
+    );
+    // Repeated fsync + unchanged release must keep stage_meta intact for crash recovery.
+    vfs.fsync(open.fh, true).unwrap();
+    vfs.release(open.fh).unwrap();
+    drop(vfs);
+
+    // 3. Unclean crash recovery restores exact bytes and creates 0400 chunk files on seal.
+    let recovered = LocalVfs::open_with_keys(dir.path(), keys, clock).unwrap();
+    assert_recovered_file(&recovered, attr.inode, &payload);
+    let extents = recovered.meta_store().read_extents(attr.inode).unwrap();
+    assert!(!extents.is_empty());
+    for ext in extents {
+        if let Some(cid) = ext.chunk_id {
+            let mode = fs::metadata(recovered.local_cache().chunk_path(&cid))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o400, "sealed chunk file must have 0400 permissions");
+        }
+    }
+}
