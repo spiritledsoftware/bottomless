@@ -2163,7 +2163,8 @@ async fn gdrive_list_caches_duplicate_ids_delete_consumes_without_list_and_bypas
         );
     }
 
-    // 6. ADR-0001/0007 guardrail: `meta/leases/` MUST NEVER use `path_cache`.
+    // 6. ADR-0001/0007 + #138 guardrail: `meta/leases/*` files MUST NEVER use `path_cache`,
+    //    while immutable ancestor folder `meta/leases` IS cached to avoid redundant folder walks.
     let leases = store.list("meta/leases/").await.unwrap();
     assert_eq!(leases, vec!["meta/leases/000001_test.json.enc".to_string()]);
     state.lock().list_queries.clear();
@@ -2178,14 +2179,14 @@ async fn gdrive_list_caches_duplicate_ids_delete_consumes_without_list_and_bypas
             st.list_queries
                 .iter()
                 .any(|q| q.contains("name = '000001_test.json.enc'")),
-            "meta/leases/ delete must bypass path_cache and query Drive live; queries={:?}",
+            "meta/leases/* delete must bypass file cache and query Drive live; queries={:?}",
             st.list_queries
         );
         assert!(
-            st.list_queries
+            !st.list_queries
                 .iter()
                 .any(|q| q.contains("name = 'leases'")),
-            "meta/leases folder must also bypass path_cache; queries={:?}",
+            "meta/leases ancestor folder ID should be reused from path_cache; queries={:?}",
             st.list_queries
         );
         assert_eq!(st.deleted_ids, vec!["lease-id-1".to_string()]);
@@ -3272,9 +3273,13 @@ async fn gdrive_verify_lease_uncached_bypasses_persistent_cache_and_changes_list
         list_queries: Vec<String>,
         changes_called: usize,
         media_ids: Vec<String>,
+        poisoned_returns_404: bool,
     }
 
-    let t_state = Arc::new(Mutex::new(LeaseTransportState::default()));
+    let t_state = Arc::new(Mutex::new(LeaseTransportState {
+        poisoned_returns_404: true,
+        ..LeaseTransportState::default()
+    }));
     let t_cb = Arc::clone(&t_state);
     let lease_a_name_cb = lease_a_name.clone();
     let lease_b_name_cb = lease_b_name.clone();
@@ -3305,7 +3310,7 @@ async fn gdrive_verify_lease_uncached_bypasses_persistent_cache_and_changes_list
                 .to_string();
             assert!(
                 !id.starts_with("poisoned-"),
-                "verify_lease_uncached used poisoned cached file_id '{id}'"
+                "verify_lease_uncached must never read poisoned cached Lease file_id '{id}'"
             );
             t_cb.lock().media_ids.push(id.clone());
             if id == "live-lease-b-id" {
@@ -3324,12 +3329,24 @@ async fn gdrive_verify_lease_uncached_bypasses_persistent_cache_and_changes_list
                     q_param = v.into_owned();
                 }
             }
-            assert!(
-                !q_param.contains("poisoned-"),
-                "verify_lease_uncached used poisoned cached folder ID in query: {q_param}"
-            );
-            t_cb.lock().list_queries.push(q_param.clone());
+            let return_404 = {
+                let mut st = t_cb.lock();
+                st.list_queries.push(q_param.clone());
+                st.poisoned_returns_404
+            };
 
+            if q_param.contains("'poisoned-leases-folder' in parents")
+                || q_param.contains("'poisoned-meta-folder' in parents")
+            {
+                if return_404 {
+                    return Ok(json_response(
+                        StatusCode::NOT_FOUND,
+                        r#"{"error":{"code":404,"message":"File not found"}}"#,
+                        None,
+                    ));
+                }
+                return Ok(json_response(StatusCode::OK, r#"{"files":[]}"#, None));
+            }
             if q_param.contains("name = 'meta'")
                 && q_param.contains("mimeType = 'application/vnd.google-apps.folder'")
             {
@@ -3360,17 +3377,6 @@ async fn gdrive_verify_lease_uncached_bypasses_persistent_cache_and_changes_list
                     None,
                 ));
             }
-            if q_param.contains(&format!("name = '{lease_b_name_cb}'"))
-                && q_param.contains("'live-leases-folder' in parents")
-            {
-                return Ok(json_response(
-                    StatusCode::OK,
-                    &format!(
-                        r#"{{"files":[{{"id":"live-lease-b-id","name":"{lease_b_name_cb}","mimeType":"application/octet-stream"}}]}}"#
-                    ),
-                    None,
-                ));
-            }
             return Ok(json_response(StatusCode::OK, r#"{"files":[]}"#, None));
         }
 
@@ -3390,7 +3396,11 @@ async fn gdrive_verify_lease_uncached_bypasses_persistent_cache_and_changes_list
         .unwrap(),
     );
 
-    let lease_mgr = LeaseManager::open(tmp.path(), remote, volume_id, keys, clock).unwrap();
+    // 1. Stale/poisoned cached `meta/leases` folder returning 404 self-heals from `"root"`,
+    //    lists live `meta/leases/`, downloads `live-lease-b-id` directly by listed ID (0 filename
+    //    lookup RTTs), never touches `changes.list`, and fences holder A.
+    let lease_mgr =
+        LeaseManager::open(tmp.path(), remote.clone(), volume_id, keys.clone(), clock).unwrap();
     let err = lease_mgr
         .verify_lease_uncached()
         .await
@@ -3408,16 +3418,436 @@ async fn gdrive_verify_lease_uncached_bypasses_persistent_cache_and_changes_list
         other => panic!("expected LeaseError::Fenced, got {other:?}"),
     }
 
-    let st = t_state.lock();
-    assert_eq!(st.changes_called, 0);
-    assert!(
-        st.list_queries
-            .iter()
-            .any(|q| q == "'live-leases-folder' in parents and trashed = false"),
-        "verify_lease_uncached must list live meta/leases/; queries={:?}",
-        st.list_queries
+    {
+        let st = t_state.lock();
+        assert_eq!(st.changes_called, 0);
+        assert!(
+            st.list_queries
+                .iter()
+                .any(|q| q == "'live-leases-folder' in parents and trashed = false"),
+            "verify_lease_uncached must self-heal and list live meta/leases/; queries={:?}",
+            st.list_queries
+        );
+        assert!(
+            !st.list_queries
+                .iter()
+                .any(|q| q.contains(&format!("name = '{lease_b_name}'"))),
+            "winning Lease object must download directly by listed fileId with 0 name lookup RTTs; queries={:?}",
+            st.list_queries
+        );
+        assert_eq!(st.media_ids, vec!["live-lease-b-id".to_string()]);
+    }
+
+    // 2. Subsequent live verification reuses healed cached `meta/leases` folder ID and executes
+    //    in <= 2 RTTs total: 1 live `files.list` + 1 direct `GET /files/{id}?alt=media`.
+    {
+        let mut st = t_state.lock();
+        st.list_queries.clear();
+        st.media_ids.clear();
+    }
+    let winner = bottomless_core::lease::fetch_winning_lease(remote.as_ref(), volume_id, &keys)
+        .await
+        .unwrap();
+    assert_eq!(winner.epoch, 2);
+    assert_eq!(winner.holder_id, holder_b);
+    {
+        let st = t_state.lock();
+        assert_eq!(
+            st.list_queries,
+            vec!["'live-leases-folder' in parents and trashed = false".to_string()],
+            "warm cached meta/leases folder must run exactly 1 live files.list (0 ancestor walks)"
+        );
+        assert_eq!(
+            st.media_ids,
+            vec!["live-lease-b-id".to_string()],
+            "warm verify must run exactly 1 direct media GET by listed fileId"
+        );
+        assert_eq!(st.changes_called, 0);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 12b. Cold mount manifest fast path, empty-changes preload skip, and
+//      AEAD-encrypted OAuth2 access token persistence + 401/expiry handling
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn gdrive_cold_mount_manifest_fast_path_empty_changes_and_encrypted_token_cache() {
+    let tmp = tempdir().unwrap();
+    let volume_id = VolumeId::new_v4();
+    let master_key = MasterKey::generate();
+    let keys = VolumeKeys::derive(&master_key, &volume_id);
+    let holder_id = Uuid::new_v4();
+    let local_db_path = tmp.path().join("local.db");
+    let _init = init_local_db(&local_db_path, holder_id, 10_000).unwrap();
+    drop(_init);
+
+    let manifest = bottomless_core::manifest::VolumeManifest::new(
+        volume_id,
+        bottomless_core::vfs::CasePolicy::Sensitive,
+        10_000,
+        &keys,
     );
-    assert_eq!(st.media_ids, vec!["live-lease-b-id".to_string()]);
+    let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
+    let lease = LeaseRecord {
+        volume_id,
+        epoch: 1,
+        holder_id,
+        acquired_at_ns: 10_000,
+    };
+    let (lease_path_str, lease_ct) = lease.encrypt(&keys).unwrap();
+    let lease_name = lease_path_str.rsplit('/').next().unwrap().to_string();
+
+    #[derive(Default)]
+    struct State {
+        token_requests: usize,
+        changes_requests: usize,
+        list_queries: Vec<String>,
+        media_ids: Vec<String>,
+        manifest_id: String,
+        reject_token: Option<String>,
+        next_token: String,
+        next_expires_in: u64,
+        lease_folder_empty_once: bool,
+    }
+
+    let state = Arc::new(Mutex::new(State {
+        manifest_id: "id-vol-v1".to_string(),
+        next_token: "ya29.secret-persistent-token-alpha".to_string(),
+        next_expires_in: 3600,
+        ..State::default()
+    }));
+    let st_cb = Arc::clone(&state);
+    let manifest_bytes_cb = manifest_bytes.clone();
+    let lease_name_cb = lease_name.clone();
+    let lease_ct_cb = lease_ct.clone();
+
+    let transport = ScriptedHttpTransport::new(move |req| {
+        let method = req.method().clone();
+        let uri = req.uri().to_string();
+        if uri.contains("oauth2.googleapis.com/token") {
+            let mut st = st_cb.lock();
+            st.token_requests += 1;
+            let body = format!(
+                r#"{{"access_token":"{}","expires_in":{}}}"#,
+                st.next_token, st.next_expires_in
+            );
+            return Ok(json_response(StatusCode::OK, &body, None));
+        }
+        // Optional 401 simulation for revoked persisted token.
+        if let Some(auth) = req
+            .headers()
+            .get(http::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+        {
+            let rejected = st_cb.lock().reject_token.clone();
+            if let Some(bad) = rejected
+                && auth == format!("Bearer {bad}")
+            {
+                return Ok(json_response(
+                    StatusCode::UNAUTHORIZED,
+                    r#"{"error":{"code":401,"message":"Invalid Credentials"}}"#,
+                    None,
+                ));
+            }
+        }
+        if method == Method::GET && uri.contains("/drive/v3/files/root?") {
+            return Ok(json_response(
+                StatusCode::OK,
+                r#"{"id":"0AF-cold-root"}"#,
+                None,
+            ));
+        }
+        if method == Method::GET && uri.contains("/drive/v3/changes/startPageToken") {
+            return Ok(json_response(
+                StatusCode::OK,
+                r#"{"startPageToken":"tok-cold-1"}"#,
+                None,
+            ));
+        }
+        if method == Method::GET && uri.contains("/drive/v3/changes?") {
+            st_cb.lock().changes_requests += 1;
+            return Ok(json_response(
+                StatusCode::OK,
+                r#"{"newStartPageToken":"tok-cold-2","changes":[]}"#,
+                None,
+            ));
+        }
+        if method == Method::GET && uri.contains("alt=media") {
+            let id = req
+                .uri()
+                .path()
+                .rsplit('/')
+                .next()
+                .unwrap_or("")
+                .to_string();
+            let mut st = st_cb.lock();
+            st.media_ids.push(id.clone());
+            if id == st.manifest_id {
+                return Ok(bytes_response(StatusCode::OK, manifest_bytes_cb.clone()));
+            }
+            if id == "id-lease-1" {
+                return Ok(bytes_response(StatusCode::OK, lease_ct_cb.clone()));
+            }
+            if id == "id-pack-1" {
+                return Ok(bytes_response(
+                    StatusCode::PARTIAL_CONTENT,
+                    b"pack-bytes".to_vec(),
+                ));
+            }
+            return Ok(bytes_response(StatusCode::NOT_FOUND, Vec::new()));
+        }
+        if method == Method::GET && uri.contains("/drive/v3/files?") {
+            let query = req.uri().query().unwrap_or("");
+            let mut q_param = String::new();
+            for (k, v) in url::form_urlencoded::parse(query.as_bytes()) {
+                if k == "q" {
+                    q_param = v.into_owned();
+                }
+            }
+            let mut st = st_cb.lock();
+            st.list_queries.push(q_param.clone());
+            if q_param.contains("name = 'bottomless'") && q_param.contains("'root' in parents") {
+                return Ok(json_response(
+                    StatusCode::OK,
+                    r#"{"files":[{"id":"folder-bottomless","name":"bottomless","mimeType":"application/vnd.google-apps.folder"}]}"#,
+                    None,
+                ));
+            }
+            if q_param.contains("name = 'vol1'")
+                && q_param.contains("'folder-bottomless' in parents")
+            {
+                return Ok(json_response(
+                    StatusCode::OK,
+                    r#"{"files":[{"id":"folder-vol1","name":"vol1","mimeType":"application/vnd.google-apps.folder"}]}"#,
+                    None,
+                ));
+            }
+            if q_param.contains("name = 'meta'") && q_param.contains("'folder-vol1' in parents") {
+                return Ok(json_response(
+                    StatusCode::OK,
+                    r#"{"files":[{"id":"folder-meta","name":"meta","mimeType":"application/vnd.google-apps.folder"}]}"#,
+                    None,
+                ));
+            }
+            if q_param.contains("name = 'leases'") && q_param.contains("'folder-meta' in parents") {
+                return Ok(json_response(
+                    StatusCode::OK,
+                    r#"{"files":[{"id":"folder-leases","name":"leases","mimeType":"application/vnd.google-apps.folder"}]}"#,
+                    None,
+                ));
+            }
+            if q_param.contains("name = 'packs'") && q_param.contains("'folder-vol1' in parents") {
+                return Ok(json_response(
+                    StatusCode::OK,
+                    r#"{"files":[{"id":"folder-packs","name":"packs","mimeType":"application/vnd.google-apps.folder"}]}"#,
+                    None,
+                ));
+            }
+            if q_param == "'folder-leases' in parents and trashed = false" {
+                if st.lease_folder_empty_once {
+                    st.lease_folder_empty_once = false;
+                    return Ok(json_response(StatusCode::OK, r#"{"files":[]}"#, None));
+                }
+                return Ok(json_response(
+                    StatusCode::OK,
+                    &format!(
+                        r#"{{"files":[{{"id":"id-lease-1","name":"{lease_name_cb}","mimeType":"application/octet-stream"}}]}}"#
+                    ),
+                    None,
+                ));
+            }
+            if q_param.contains("name = 'volume.json'")
+                && q_param.contains("'folder-meta' in parents")
+            {
+                let mid = st.manifest_id.clone();
+                return Ok(json_response(
+                    StatusCode::OK,
+                    &format!(
+                        r#"{{"files":[{{"id":"{mid}","name":"volume.json","mimeType":"application/octet-stream"}}]}}"#
+                    ),
+                    None,
+                ));
+            }
+            if q_param == "'folder-packs' in parents and trashed = false" {
+                return Ok(json_response(
+                    StatusCode::OK,
+                    r#"{"files":[{"id":"id-pack-1","name":"p1.bpack","mimeType":"application/octet-stream"}]}"#,
+                    None,
+                ));
+            }
+            return Ok(json_response(StatusCode::OK, r#"{"files":[]}"#, None));
+        }
+        panic!("unexpected Drive request: {method} {uri}");
+    });
+
+    // Session 1: warm `local.db` path cache (`meta`, `meta/leases`, `meta/volume.json`,
+    // `packs/p1.bpack`) and persist AEAD-encrypted OAuth2 access token.
+    {
+        let s1 = OpenDalRemoteStore::from_gdrive_config(GdriveStoreConfig {
+            root: "/bottomless/vol1".to_string(),
+            credentials: test_gdrive_credentials(),
+            limiter: PriorityLimiterConfig::GDRIVE_DEFAULT,
+            tls_policy: TlsPolicy::PreferPq,
+            custom_transport: Some(HttpTransporter::new(transport.clone())),
+            local_db_path: Some(local_db_path.clone()),
+            path_cache_capacity: Some(16),
+        })
+        .unwrap();
+        s1.prime_auth().await.unwrap();
+        assert_eq!(s1.get("meta/volume.json").await.unwrap(), manifest_bytes);
+        let w = bottomless_core::lease::fetch_winning_lease(&s1, volume_id, &keys)
+            .await
+            .unwrap();
+        assert_eq!(w.epoch, 1);
+        assert_eq!(s1.list("packs/").await.unwrap(), vec!["packs/p1.bpack"]);
+        assert_eq!(state.lock().token_requests, 1);
+    }
+
+    // Security invariant: raw `local.db` (+ WAL) on disk MUST NOT contain plaintext access token.
+    for suffix in ["local.db", "local.db-wal"] {
+        let p = tmp.path().join(suffix);
+        if let Ok(raw) = std::fs::read(&p) {
+            assert!(
+                !raw.windows(b"ya29.secret-persistent-token-alpha".len())
+                    .any(|w| w == b"ya29.secret-persistent-token-alpha"),
+                "{suffix} must never contain plaintext OAuth2 access token"
+            );
+        }
+    }
+
+    // Session 2 (warm cold-mount):
+    // - `prime_auth()` reuses persisted encrypted token -> 0 OAuth RTTs
+    // - `get("meta/volume.json")` uses cached fileId directly -> 1 RTT, 0 `changes.list` RTTs
+    // - `fetch_winning_lease()` uses cached `meta/leases` folder -> 2 RTTs total
+    // - Subsequent `get_range("packs/p1.bpack")` runs empty `changes.list` (skipping preload)
+    //   and hits L2 `local.db` with 0 `files.list` RTTs!
+    {
+        let mut st = state.lock();
+        st.token_requests = 0;
+        st.changes_requests = 0;
+        st.list_queries.clear();
+        st.media_ids.clear();
+    }
+    {
+        let s2 = OpenDalRemoteStore::from_gdrive_config(GdriveStoreConfig {
+            root: "/bottomless/vol1".to_string(),
+            credentials: test_gdrive_credentials(),
+            limiter: PriorityLimiterConfig::GDRIVE_DEFAULT,
+            tls_policy: TlsPolicy::PreferPq,
+            custom_transport: Some(HttpTransporter::new(transport.clone())),
+            local_db_path: Some(local_db_path.clone()),
+            path_cache_capacity: Some(16),
+        })
+        .unwrap();
+
+        s2.prime_auth().await.unwrap();
+        let (manifest_res, lease_res) = tokio::join!(
+            s2.get("meta/volume.json"),
+            bottomless_core::lease::fetch_winning_lease(&s2, volume_id, &keys),
+        );
+        assert_eq!(manifest_res.unwrap(), manifest_bytes);
+        assert_eq!(lease_res.unwrap().epoch, 1);
+
+        {
+            let st = state.lock();
+            assert_eq!(
+                st.token_requests, 0,
+                "warm mount must reuse unexpired persisted access token with 0 OAuth RTTs"
+            );
+            assert_eq!(
+                st.changes_requests, 0,
+                "cold mount manifest + Lease verification must not block on changes.list"
+            );
+            assert_eq!(
+                st.list_queries,
+                vec!["'folder-leases' in parents and trashed = false".to_string()],
+                "cold mount must execute exactly 1 live files.list (for meta/leases/); got {:?}",
+                st.list_queries
+            );
+            assert_eq!(
+                st.media_ids.len(),
+                2,
+                "cold mount must execute exactly 2 media GETs (volume.json + Lease); got {:?}",
+                st.media_ids
+            );
+        }
+
+        // Now trigger delta sync with empty changes; L2 lookup still serves `packs/p1.bpack`
+        // with 0 `files.list` RTTs even though full preload was skipped!
+        state.lock().list_queries.clear();
+        let pack = s2.get_range("packs/p1.bpack", 0..10).await.unwrap();
+        assert_eq!(pack, b"pack-bytes");
+        assert_eq!(state.lock().changes_requests, 1);
+        assert!(
+            state.lock().list_queries.is_empty(),
+            "empty changes.list must skip full preload while L2 serves cached packs with 0 files.list; got {:?}",
+            state.lock().list_queries
+        );
+    }
+
+    // Session 3: stale `meta/volume.json` 404 + revoked persisted token (401) both self-heal!
+    {
+        let mut st = state.lock();
+        st.manifest_id = "id-vol-v2".to_string();
+        st.reject_token = Some("ya29.secret-persistent-token-alpha".to_string());
+        st.next_token = "ya29.refreshed-token-beta".to_string();
+        st.next_expires_in = 60; // < 120s safety margin: must NOT be reused on Session 4!
+        st.token_requests = 0;
+        st.media_ids.clear();
+        st.list_queries.clear();
+    }
+    {
+        let s3 = OpenDalRemoteStore::from_gdrive_config(GdriveStoreConfig {
+            root: "/bottomless/vol1".to_string(),
+            credentials: test_gdrive_credentials(),
+            limiter: PriorityLimiterConfig::GDRIVE_DEFAULT,
+            tls_policy: TlsPolicy::PreferPq,
+            custom_transport: Some(HttpTransporter::new(transport.clone())),
+            local_db_path: Some(local_db_path.clone()),
+            path_cache_capacity: Some(16),
+        })
+        .unwrap();
+        let got = s3.get("meta/volume.json").await.unwrap();
+        assert_eq!(got, manifest_bytes);
+        let st = state.lock();
+        assert_eq!(
+            st.token_requests, 1,
+            "401 on revoked persisted token must trigger 1 refresh"
+        );
+        assert!(
+            st.media_ids.iter().any(|id| id == "id-vol-v2"),
+            "404 on stale cached volume.json fileId must self-heal to id-vol-v2"
+        );
+    }
+
+    // Session 4: short-lived (< 120s margin) token from Session 3 was not persisted for reuse,
+    // so Session 4 must refresh once rather than reusing it.
+    {
+        let mut st = state.lock();
+        st.reject_token = None;
+        st.next_token = "ya29.refreshed-token-gamma".to_string();
+        st.next_expires_in = 3600;
+        st.token_requests = 0;
+    }
+    {
+        let s4 = OpenDalRemoteStore::from_gdrive_config(GdriveStoreConfig {
+            root: "/bottomless/vol1".to_string(),
+            credentials: test_gdrive_credentials(),
+            limiter: PriorityLimiterConfig::GDRIVE_DEFAULT,
+            tls_policy: TlsPolicy::PreferPq,
+            custom_transport: Some(HttpTransporter::new(transport)),
+            local_db_path: Some(local_db_path),
+            path_cache_capacity: Some(16),
+        })
+        .unwrap();
+        s4.prime_auth().await.unwrap();
+        assert_eq!(
+            state.lock().token_requests,
+            1,
+            "token with < 120s remaining must not be reused across restarts"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------

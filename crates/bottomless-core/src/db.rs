@@ -245,6 +245,12 @@ CREATE TABLE IF NOT EXISTS gdrive_change_state (
     root_ancestors_json TEXT NOT NULL DEFAULT '[]',
     updated_at_ns INTEGER NOT NULL
 ) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS gdrive_token_cache (
+    scope TEXT NOT NULL PRIMARY KEY,
+    ciphertext BLOB NOT NULL,
+    updated_at_ns INTEGER NOT NULL
+) WITHOUT ROWID;
 "#;
 
 /// Enable `SQLITE_FCNTL_PERSIST_WAL = 1` on `main` so closing SQLite never

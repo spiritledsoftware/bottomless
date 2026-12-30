@@ -21,7 +21,7 @@ use tokio::net::TcpListener;
 use url::Url;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-use crate::crypto::fill_os_random;
+use crate::crypto::{decrypt_aead, encrypt_aead, fill_os_random};
 use crate::keystore::{KeyStore, KeyStoreError};
 use crate::tls::{TlsPolicy, build_http_transporter};
 
@@ -190,8 +190,108 @@ pub enum GdriveAuthError {
     Json(#[from] serde_json::Error),
     #[error("keystore error: {0}")]
     KeyStore(#[from] KeyStoreError),
+    #[error("token cache crypto error: {0}")]
+    Crypto(String),
     #[error("i/o error: {0}")]
     Io(#[from] std::io::Error),
+}
+
+/// Minimum remaining lifetime (`120s`) required to reuse a persisted OAuth2 access token
+/// across Volume restarts without forcing a refresh.
+pub const GDRIVE_ACCESS_TOKEN_SAFETY_MARGIN_SECS: u64 = 120;
+
+/// Maximum plausible remaining TTL (`24h`) for a persisted OAuth2 access token so a large
+/// backward wall-clock jump forces a fresh token refresh rather than reusing a stale token.
+const MAX_CACHED_ACCESS_TOKEN_TTL_SECS: u64 = 24 * 3600;
+
+const GDRIVE_TOKEN_CACHE_KDF_CTX: &str = "bottomless v1 gdrive-access-token-cache";
+const GDRIVE_TOKEN_CACHE_AAD_PREFIX: &[u8] = b"bottomless-gdrive-access-token-v1\0";
+
+/// Short-lived Google Drive OAuth2 access token paired with its UNIX expiry timestamp (seconds).
+///
+/// Zeroized on drop and ALWAYS AEAD-encrypted before persistence (never written in plaintext).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+pub struct CachedGdriveAccessToken {
+    pub access_token: String,
+    pub expires_at_unix_secs: u64,
+}
+
+impl fmt::Debug for CachedGdriveAccessToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CachedGdriveAccessToken")
+            .field("access_token", &"<redacted>")
+            .field("expires_at_unix_secs", &self.expires_at_unix_secs)
+            .finish()
+    }
+}
+
+impl CachedGdriveAccessToken {
+    /// Return the usable in-memory TTL remaining after subtracting the mandatory `120s` safety
+    /// margin, or `None` if empty, expired, within `< 120s` of expiry, or beyond sanity bounds.
+    pub fn remaining_ttl_at(&self, now_unix_secs: u64) -> Option<Duration> {
+        if self.access_token.is_empty() {
+            return None;
+        }
+        let remaining = self.expires_at_unix_secs.checked_sub(now_unix_secs)?;
+        if !(GDRIVE_ACCESS_TOKEN_SAFETY_MARGIN_SECS..=MAX_CACHED_ACCESS_TOKEN_TTL_SECS)
+            .contains(&remaining)
+        {
+            return None;
+        }
+        Some(Duration::from_secs(
+            remaining
+                .saturating_sub(GDRIVE_ACCESS_TOKEN_SAFETY_MARGIN_SECS)
+                .max(1),
+        ))
+    }
+}
+
+fn derive_access_token_cache_key(creds: &GdriveCredentials) -> Zeroizing<[u8; 32]> {
+    let cap = creds.client_id.len() + creds.client_secret.len() + creds.refresh_token.len() + 24;
+    let mut ikm = Zeroizing::new(Vec::with_capacity(cap));
+    for field in [&creds.client_id, &creds.client_secret, &creds.refresh_token] {
+        ikm.extend_from_slice(&(field.len() as u64).to_le_bytes());
+        ikm.extend_from_slice(field.as_bytes());
+    }
+    Zeroizing::new(blake3::derive_key(GDRIVE_TOKEN_CACHE_KDF_CTX, &ikm))
+}
+
+fn build_access_token_aad(scope: &str) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(GDRIVE_TOKEN_CACHE_AAD_PREFIX.len() + scope.len());
+    aad.extend_from_slice(GDRIVE_TOKEN_CACHE_AAD_PREFIX);
+    aad.extend_from_slice(scope.as_bytes());
+    aad
+}
+
+/// Encrypt a short-lived Google Drive OAuth2 access token with XChaCha20-Poly1305 using a key
+/// derived from the `KeyStore`-backed [`GdriveCredentials`] and bound to `scope` via AAD.
+pub fn encrypt_cached_access_token(
+    creds: &GdriveCredentials,
+    scope: &str,
+    token: &CachedGdriveAccessToken,
+) -> Result<Vec<u8>, GdriveAuthError> {
+    let key = derive_access_token_cache_key(creds);
+    let aad = build_access_token_aad(scope);
+    let plaintext = Zeroizing::new(serde_json::to_vec(token)?);
+    encrypt_aead(&key, &aad, &plaintext).map_err(|e| GdriveAuthError::Crypto(e.to_string()))
+}
+
+/// Decrypt and authenticate a persisted Google Drive OAuth2 access token ciphertext.
+///
+/// Fails closed on any bit flip, scope mismatch, or credential (`refresh_token`) rotation.
+pub fn decrypt_cached_access_token(
+    creds: &GdriveCredentials,
+    scope: &str,
+    ciphertext: &[u8],
+) -> Result<CachedGdriveAccessToken, GdriveAuthError> {
+    let key = derive_access_token_cache_key(creds);
+    let aad = build_access_token_aad(scope);
+    let plaintext = Zeroizing::new(
+        decrypt_aead(&key, &aad, ciphertext).map_err(|e| GdriveAuthError::Crypto(e.to_string()))?,
+    );
+    Ok(serde_json::from_slice::<CachedGdriveAccessToken>(
+        &plaintext,
+    )?)
 }
 
 /// Returns `true` if an error message from Google OAuth2 / OpenDAL indicates `invalid_grant`.
