@@ -2665,21 +2665,23 @@ async fn har_gc_fragmentation_scoring_prioritizes_fragmented_packs_preserving_sn
         (frag_row.live_raw_bytes as f64) / (frag_row.payload_raw_bytes as f64) >= 0.50,
         "test precondition: P_fragmented must have >= 50% live bytes to prove HAR triggers beyond live-ratio alone"
     );
-    let healthy_score = har_fragmentation_score(
-        healthy_row,
-        har.metrics.get(&p_healthy).unwrap(),
-        pack_target,
+    let healthy_metrics = har.metrics.get(&p_healthy).unwrap();
+    let frag_metrics = har.metrics.get(&p_fragmented).unwrap();
+    assert_eq!(
+        healthy_metrics.file_scatter_ratio, 0.0,
+        "healthy single-Pack file must have 0.0 file_scatter_ratio"
     );
-    let frag_score = har_fragmentation_score(
-        frag_row,
-        har.metrics.get(&p_fragmented).unwrap(),
-        pack_target,
+    assert!(
+        (frag_metrics.file_scatter_ratio - (2.0 / 3.0)).abs() < 1e-6,
+        "3 files each scattered across K=3 Packs must report file_scatter_ratio ~= 2/3 (got {})",
+        frag_metrics.file_scatter_ratio
     );
+    let healthy_score = har_fragmentation_score(healthy_row, healthy_metrics, pack_target);
+    let frag_score = har_fragmentation_score(frag_row, frag_metrics, pack_target);
     assert_eq!(healthy_score, 0.0, "healthy contiguous Pack must score 0.0");
     assert!(
         frag_score >= 0.50,
-        "Swiss-cheesed scattered Pack must meet HAR threshold >= 0.50 (got {frag_score}, metrics={:?})",
-        har.metrics.get(&p_fragmented)
+        "Swiss-cheesed scattered Pack must meet HAR threshold >= 0.50 (got {frag_score}, metrics={frag_metrics:?})"
     );
 
     // Run `PackGc` with `min_small_packs: 100` (disabling small-Pack coalescing so selection is

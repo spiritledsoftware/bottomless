@@ -2068,12 +2068,15 @@ fn commit_seal_plan(
             let chunk_ids: Vec<_> = new_chunks.iter().map(|(cid, _)| *cid).collect();
             let in_flight_guard = local_cache.acquire_in_flight_chunks(&chunk_ids);
 
-            let parent_inode = meta
-                .get_parent_inodes_batch(&[inode])
-                .ok()
-                .and_then(|m| m.get(&inode).copied())
-                .map(|p| p.0)
-                .unwrap_or(0);
+            let parent_inode = if new_chunks.is_empty() {
+                0
+            } else {
+                meta.get_parent_inodes_batch(&[inode])
+                    .ok()
+                    .and_then(|m| m.get(&inode).copied())
+                    .map(|p| p.0)
+                    .unwrap_or(0)
+            };
             let mut first_offset_by_cid: HashMap<ChunkId, u64> =
                 HashMap::with_capacity(extents.len());
             for ext in &extents {

@@ -1945,7 +1945,8 @@ impl MetaStore {
                         "SELECT fe.inode, fe.logical_offset, fe.chunk_id, c.pack_id, c.raw_len
                          FROM file_extents fe
                          INNER JOIN chunks c ON c.chunk_id = fe.chunk_id
-                         WHERE fe.chunk_id IS NOT NULL AND c.pack_id IS NOT NULL",
+                         WHERE fe.chunk_id IS NOT NULL AND c.pack_id IS NOT NULL
+                         ORDER BY fe.inode, fe.logical_offset",
                     )
                     .map_err(sqlite_err)?;
                 let mut rows = stmt.query([]).map_err(sqlite_err)?;

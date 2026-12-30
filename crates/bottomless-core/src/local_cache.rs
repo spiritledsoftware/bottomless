@@ -1078,22 +1078,6 @@ impl LocalCache {
         sync_mode: ChunkSyncMode,
         now_ns: i64,
     ) -> Result<usize, VfsError> {
-        let with_hints: Vec<(ChunkId, &[u8], ChunkLocalityHint)> = chunks
-            .iter()
-            .map(|&(cid, data)| (cid, data, ChunkLocalityHint::default()))
-            .collect();
-        self.write_dirty_chunks_batch_with_hints(&with_hints, sync_mode, now_ns)
-    }
-
-    /// Like [`Self::write_dirty_chunks_batch`], also recording `(parent_inode, inode,
-    /// logical_offset)` locality hints in `local.db` on `Chunk` seal so `Packer` can cluster
-    /// directory siblings and file offsets contiguously.
-    pub fn write_dirty_chunks_batch_with_hints(
-        &self,
-        chunks: &[(ChunkId, &[u8], ChunkLocalityHint)],
-        sync_mode: ChunkSyncMode,
-        now_ns: i64,
-    ) -> Result<usize, VfsError> {
         if chunks.is_empty() {
             return Ok(0);
         }

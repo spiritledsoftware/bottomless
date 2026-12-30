@@ -1093,9 +1093,9 @@ impl PackGc {
             }
         }
 
-        // Preserve `live_locs`'s deterministic `(batch_pack_ids, pack_offset ASC)` order so
-        // `P_new` maintains forward Pack locality regardless of local/remote split or async
-        // completion order.
+        // Preserve `live_locs`'s deterministic `(parent_inode, inode, logical_offset)` locality
+        // order so `P_new` restores contiguous directory/file locality regardless of local/remote
+        // split or async completion order.
         let chunk_payloads: Vec<(ChunkId, Vec<u8>)> = ordered_payloads
             .into_iter()
             .map(|slot| {
