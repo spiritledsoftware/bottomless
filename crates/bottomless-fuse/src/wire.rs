@@ -1996,4 +1996,33 @@ mod tests {
         assert_eq!(u32::from_ne_bytes(bytes[20..24].try_into().unwrap()), 4); // DT_DIR
         assert_eq!(u32::from_ne_bytes(bytes[52..56].try_into().unwrap()), 8); // DT_REG
     }
+
+    #[test]
+    fn statfs_wire_preserves_frsize_unit_and_preferred_io_size() {
+        let cap: u64 = 1024 * 1024 * 1024 * 1024 * 1024;
+        let frsize: u32 = 4096;
+        let bsize: u32 = 1_048_576;
+        let blocks = cap / u64::from(frsize);
+        let stat = StatFs {
+            blocks,
+            bfree: blocks,
+            bavail: blocks,
+            files: 1000,
+            ffree: 999,
+            bsize,
+            namelen: 255,
+            frsize,
+        };
+        let out = encode_statfs_out(&stat);
+        let out_blocks = u64::from_ne_bytes(out[0..8].try_into().unwrap());
+        let out_bfree = u64::from_ne_bytes(out[8..16].try_into().unwrap());
+        let out_bavail = u64::from_ne_bytes(out[16..24].try_into().unwrap());
+        let out_bsize = u32::from_ne_bytes(out[40..44].try_into().unwrap());
+        let out_frsize = u32::from_ne_bytes(out[48..52].try_into().unwrap());
+        assert_eq!(out_bsize, 1_048_576);
+        assert_eq!(out_frsize, 4096);
+        assert_eq!(out_blocks * u64::from(out_frsize), cap);
+        assert_eq!(out_bfree * u64::from(out_frsize), cap);
+        assert_eq!(out_bavail * u64::from(out_frsize), cap);
+    }
 }

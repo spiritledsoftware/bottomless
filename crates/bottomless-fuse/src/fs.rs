@@ -12,7 +12,7 @@ use bottomless_core::vfs::{
     ByteRangeLock, ByteRangeLockKind, CasePolicy, DEFAULT_VIRTUAL_CAPACITY_BYTES,
     FileAttr as VfsFileAttr, FileHandle as VfsFileHandle, FlockOp, InodeFlags, InodeId,
     LockOwner as VfsLockOwner, NodeKind, OpenFlags as VfsOpenFlags, OwnerUpdate, PrincipalId,
-    ROOT_INODE, ReadIntoOutcome, SetAttr, StatFs, VFS_BLOCK_SIZE, Vfs, VfsError,
+    ROOT_INODE, ReadIntoOutcome, SetAttr, StatFs, VFS_BLOCK_SIZE, VFS_IO_BLOCK_SIZE, Vfs, VfsError,
 };
 use parking_lot::{Mutex, RwLock};
 
@@ -234,12 +234,14 @@ impl SpaceBudget {
     /// dropping `bavail` to `0` when the local cache hits its `ENOSPC` safety floor
     /// (including Linux writeback headroom).
     pub fn adjust_statfs(&self, mut stat: StatFs) -> StatFs {
-        let bsize = u64::from(if stat.bsize == 0 {
-            VFS_BLOCK_SIZE
-        } else {
+        let unit = u64::from(if stat.frsize != 0 {
+            stat.frsize
+        } else if stat.bsize != 0 {
             stat.bsize
+        } else {
+            VFS_BLOCK_SIZE
         });
-        let virtual_blocks = self.virtual_capacity_bytes / bsize;
+        let virtual_blocks = self.virtual_capacity_bytes / unit;
         stat.blocks = virtual_blocks;
         stat.bfree = virtual_blocks;
         stat.bavail = if self.is_at_enospc_floor() {
@@ -1455,7 +1457,7 @@ pub fn vfs_attr_to_fuse_for_mount(
         uid,
         gid,
         rdev: 0,
-        blksize: VFS_BLOCK_SIZE,
+        blksize: VFS_IO_BLOCK_SIZE,
         flags: inode_flags_to_bsd_bits(attr.flags),
     }
 }
@@ -3469,5 +3471,52 @@ mod tests {
             "expected '..' to point to new parent dir_b ({}), got {entries:?}",
             dir_b.inode.0
         );
+    }
+
+    #[test]
+    fn statfs_capacity_uses_frsize_and_attr_blksize_is_256kib() {
+        let budget = SpaceBudget::new(DEFAULT_VIRTUAL_CAPACITY_BYTES, 0, 0, Arc::new(|| u64::MAX));
+        let raw = StatFs {
+            blocks: 0,
+            bfree: 0,
+            bavail: 0,
+            files: 100,
+            ffree: 99,
+            bsize: bottomless_core::vfs::VFS_PREFERRED_IO_SIZE,
+            namelen: 255,
+            frsize: VFS_BLOCK_SIZE,
+        };
+        let adjusted = budget.adjust_statfs(raw);
+        assert_eq!(adjusted.frsize, 4096);
+        assert_eq!(adjusted.bsize, 1_048_576);
+        assert_eq!(
+            adjusted.blocks * u64::from(adjusted.frsize),
+            DEFAULT_VIRTUAL_CAPACITY_BYTES
+        );
+        assert_eq!(
+            adjusted.bfree * u64::from(adjusted.frsize),
+            DEFAULT_VIRTUAL_CAPACITY_BYTES
+        );
+        assert_eq!(
+            adjusted.bavail * u64::from(adjusted.frsize),
+            DEFAULT_VIRTUAL_CAPACITY_BYTES
+        );
+
+        let vfs_attr = VfsFileAttr {
+            inode: InodeId(42),
+            kind: NodeKind::RegularFile,
+            size: 123,
+            mode: 0o644,
+            nlink: 1,
+            owner: PrincipalId { uid: 501, gid: 20 },
+            atime_ns: 0,
+            mtime_ns: 0,
+            ctime_ns: 0,
+            crtime_ns: 0,
+            flags: InodeFlags::NONE,
+            generation: 1,
+        };
+        let fuse_attr = vfs_attr_to_fuse_for_mount(&vfs_attr, 501, 20);
+        assert_eq!(fuse_attr.blksize, 262_144);
     }
 }

@@ -38,8 +38,8 @@ use crate::vfs::{
     ByteRangeLock, CasePolicy, DEFAULT_VIRTUAL_CAPACITY_BYTES, DirEntry, DirEntryPlus, FileAttr,
     FileExtent, FileHandle, FlockKind, FlockOp, INLINE_MAX_BYTES, InodeId, LockOwner, NodeKind,
     OpenFlags, OpenResult, PrincipalId, ReadBuf, ReadIntoOutcome, ReadOutcome, SetAttr, StatFs,
-    VFS_BLOCK_SIZE, VFS_MAX_NAME_LEN, Vfs, VfsError, XattrFlags, fold_filename_cow,
-    validate_filename_bytes, validate_xattr_name,
+    VFS_BLOCK_SIZE, VFS_MAX_NAME_LEN, VFS_PREFERRED_IO_SIZE, Vfs, VfsError, XattrFlags,
+    fold_filename_cow, validate_filename_bytes, validate_xattr_name,
 };
 
 /// Default sealing debounce after the last writable handle closes (`3s`, within DESIGN.md §5 `2–5s`).
@@ -2018,8 +2018,8 @@ impl Vfs for LocalVfs {
     }
 
     fn statfs(&self) -> Result<StatFs, VfsError> {
-        let bsize = u64::from(VFS_BLOCK_SIZE);
-        let blocks = self.virtual_capacity_bytes / bsize;
+        let frsize = u64::from(VFS_BLOCK_SIZE);
+        let blocks = self.virtual_capacity_bytes / frsize;
         let used_files = self.meta.count_inodes()?;
         let max_files = u64::MAX / 2;
         Ok(StatFs {
@@ -2028,7 +2028,7 @@ impl Vfs for LocalVfs {
             bavail: blocks,
             files: max_files,
             ffree: max_files.saturating_sub(used_files),
-            bsize: VFS_BLOCK_SIZE,
+            bsize: VFS_PREFERRED_IO_SIZE,
             namelen: VFS_MAX_NAME_LEN,
             frsize: VFS_BLOCK_SIZE,
         })

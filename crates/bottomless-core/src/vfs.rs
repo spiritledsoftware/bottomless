@@ -39,8 +39,14 @@ pub const INLINE_MAX_BYTES: usize = 4096;
 /// Default virtual capacity reported by `statfs` (`1 PiB`).
 pub const DEFAULT_VIRTUAL_CAPACITY_BYTES: u64 = 1024 * 1024 * 1024 * 1024 * 1024;
 
-/// Default block/fragment size reported by `statfs` (`4 KiB`).
+/// Default allocation block/fragment size reported by `statfs` (`4 KiB`).
 pub const VFS_BLOCK_SIZE: u32 = 4096;
+
+/// Preferred file-attribute I/O block size reported in `st_blksize` (`256 KiB`).
+pub const VFS_IO_BLOCK_SIZE: u32 = 256 * 1024;
+
+/// Preferred filesystem transfer size reported in `statfs` / FSKit `ioSize` (`1 MiB`).
+pub const VFS_PREFERRED_IO_SIZE: u32 = 1024 * 1024;
 
 /// Maximum filename length in bytes reported by `statfs` and enforced on entries.
 pub const VFS_MAX_NAME_LEN: u32 = 255;
