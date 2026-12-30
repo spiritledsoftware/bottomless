@@ -774,6 +774,11 @@ impl BottomlessSession {
                                 if fenced_idle.load(Ordering::Acquire) {
                                     break;
                                 }
+                                // Skip idle blocking-pool wakeups when no writable handles
+                                // (and therefore no FSKit `writableInodes`) exist.
+                                if !vfs_idle.has_open_writable_handles() {
+                                    continue;
+                                }
                                 let _ = tokio::task::spawn_blocking(move || hooks.call_push_all_dirty()).await;
                                 let vfs_seal = vfs_idle.clone();
                                 let _ = tokio::task::spawn_blocking(move || {

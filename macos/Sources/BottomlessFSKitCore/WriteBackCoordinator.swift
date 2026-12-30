@@ -1,5 +1,6 @@
 import CBottomlessFSKit
 import Darwin
+import Dispatch
 import Foundation
 import os
 
@@ -106,7 +107,7 @@ public protocol VolumeBackend: AnyObject {
 
 /// Seam over `FSVolume.setCacheState(for:cacheMode:coherencyType:action:)`.
 /// Implementations MUST be called strictly outside all module-internal locks.
-public protocol KernelCacheController: AnyObject {
+public protocol KernelCacheController: AnyObject, Sendable {
     func setCacheState(
         inode: UInt64,
         cacheMode: DataCacheMode,
@@ -535,29 +536,68 @@ public final class WriteBackCoordinator<ItemRef: Sendable>: @unchecked Sendable 
         }
     }
 
+    /// Whether any inode currently holds an open read-write handle.
+    public var hasWritableInodes: Bool {
+        writableInodesLock.withLock { !$0.isEmpty }
+    }
+
     /// Snapshots the active writable-inode set (O(active writable items), zero 64-shard scan),
-    /// releases the lock, and pushes dirty pages to storage via
-    /// `setCacheState(..., .readWriteWithCache, .writeBack, .push)` outside all locks.
+    /// releases the lock, and fans dirty-page pushes out across up to 8 concurrent workers via
+    /// `setCacheState(..., .readWriteWithCache, .writeBack, .push)` strictly outside all locks.
     @discardableResult
     public func pushAllDirtyCaches() -> Int32 {
         let writableInodes: [UInt64] = writableInodesLock.withLock { Array($0) }
-        guard let controller = cacheController else {
+        guard !writableInodes.isEmpty, let controller = cacheController else {
             return 0
         }
-        var firstError: Int32 = 0
-        for inode in writableInodes {
-            let rc = controller.setCacheState(
-                inode: inode,
+        if writableInodes.count == 1 {
+            return controller.setCacheState(
+                inode: writableInodes[0],
                 cacheMode: .readWriteWithCache,
                 coherencyType: .writeBack,
                 action: .push
             )
-            if rc != 0 && firstError == 0 {
-                firstError = rc
+        }
+        let workerCount = min(Self.maxFlushWorkers, writableInodes.count)
+        let group = DispatchGroup()
+        let results = (0..<workerCount).map { _ in
+            OSAllocatedUnfairLock<Int32>(initialState: 0)
+        }
+        let queue = DispatchQueue.global(qos: .userInitiated)
+        for worker in 0..<workerCount {
+            let slot = results[worker]
+            group.enter()
+            queue.async {
+                var firstError: Int32 = 0
+                var index = worker
+                while index < writableInodes.count {
+                    let rc = controller.setCacheState(
+                        inode: writableInodes[index],
+                        cacheMode: .readWriteWithCache,
+                        coherencyType: .writeBack,
+                        action: .push
+                    )
+                    if rc != 0 && firstError == 0 {
+                        firstError = rc
+                    }
+                    index += workerCount
+                }
+                let workerError = firstError
+                slot.withLock { $0 = workerError }
+                group.leave()
             }
         }
-        return firstError
+        group.wait()
+        for slot in results {
+            let rc = slot.withLock { $0 }
+            if rc != 0 {
+                return rc
+            }
+        }
+        return 0
     }
+
+    private static var maxFlushWorkers: Int { 8 }
 
     /// Invalidates kernel page caches for explicitly evicted inodes using `.pushInvalidate`
     /// strictly outside all locks (never `.invalidate` on writable items).

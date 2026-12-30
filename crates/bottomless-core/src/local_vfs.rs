@@ -977,6 +977,12 @@ impl LocalVfs {
         self.handles.read().get(fh).map(|s| s.inode)
     }
 
+    /// Whether any inode currently has an open writable handle (`WRITE` or `APPEND`).
+    #[inline]
+    pub fn has_open_writable_handles(&self) -> bool {
+        !self.handles.read().write_counts.is_empty()
+    }
+
     /// Downgrade an open file handle to read-only (used on `Lease` fencing so open files,
     /// including open-unlinked `nlink == 0` files, remain readable while further writes fail).
     pub fn downgrade_handle_readonly(&self, fh: FileHandle) -> Result<(), VfsError> {

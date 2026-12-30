@@ -332,6 +332,7 @@ pub struct BottomlessFs {
     /// 64-shard per-inode lock serializing `FUSE_WRITE_CACHE` mtime preservation against
     /// concurrent `FUSE_SETATTR(mtime)` under Linux `FUSE_WRITEBACK_CACHE`.
     mtime_locks: [Mutex<()>; WRITE_GEN_SHARDS],
+    /// Directory-only child -> parent map used to synthesize `".."` entries.
     parent_map: [RwLock<HashMap<InodeId, InodeId>>; WRITE_GEN_SHARDS],
     space_budget: SpaceBudget,
     mount_uid: u32,
@@ -546,7 +547,10 @@ impl BottomlessFs {
     }
 
     #[inline]
-    fn record_parent(&self, child: InodeId, parent: InodeId) {
+    fn record_parent(&self, child: InodeId, kind: NodeKind, parent: InodeId) {
+        if kind != NodeKind::Directory {
+            return;
+        }
         let shard = &self.parent_map[WriteGenTracker::shard_index(child)];
         if shard.read().get(&child).copied() == Some(parent) {
             return;
@@ -670,7 +674,7 @@ impl FuseHandler for BottomlessFs {
         let parent_id = InodeId(parent);
         match self.vfs.lookup(parent_id, name) {
             Ok(attr) => {
-                self.record_parent(attr.inode, parent_id);
+                self.record_parent(attr.inode, attr.kind, parent_id);
                 self.reply_entry(req.dialect, &attr, reply);
             }
             Err(VfsError::NotFound)
@@ -829,7 +833,7 @@ impl FuseHandler for BottomlessFs {
         {
             Ok(entries) => {
                 for entry in entries {
-                    self.record_parent(entry.inode, dir_inode);
+                    self.record_parent(entry.inode, entry.kind, dir_inode);
                     let next_offset = entry.cookie.saturating_add(2);
                     if reply.add(
                         entry.inode.0,
@@ -913,7 +917,7 @@ impl FuseHandler for BottomlessFs {
         {
             Ok(entries) => {
                 for item in entries {
-                    self.record_parent(item.entry.inode, dir_inode);
+                    self.record_parent(item.entry.inode, item.attr.kind, dir_inode);
                     let next_offset = item.entry.cookie.saturating_add(2);
                     let fuse_attr = self.fuse_attr(&item.attr);
                     if reply.add_with_ttls(
@@ -1134,7 +1138,7 @@ impl FuseHandler for BottomlessFs {
                         attr = refreshed;
                     }
                 }
-                self.record_parent(attr.inode, parent_id);
+                self.record_parent(attr.inode, attr.kind, parent_id);
                 let mut open_flags = FopenFlags::empty();
                 if req.dialect == Dialect::Linux {
                     let keep_cache = self
@@ -1179,7 +1183,7 @@ impl FuseHandler for BottomlessFs {
         let parent_id = InodeId(parent);
         match self.vfs.mkdir(parent_id, name, perm, principal) {
             Ok(attr) => {
-                self.record_parent(attr.inode, parent_id);
+                self.record_parent(attr.inode, attr.kind, parent_id);
                 self.reply_entry(req.dialect, &attr, reply);
             }
             Err(err) => reply.error(vfs_error_to_errno(&err)),
@@ -1233,9 +1237,13 @@ impl FuseHandler for BottomlessFs {
         let old_parent_id = InodeId(parent);
         let new_parent_id = InodeId(new_parent);
         // Same-directory rename does not change the child's parent inode, so skip the redundant
-        // pre-lookup that only exists to update `parent_map` on cross-directory moves.
-        let moved_inode = if old_parent_id != new_parent_id {
-            self.vfs.lookup(old_parent_id, name).ok().map(|a| a.inode)
+        // pre-lookup that only exists to update `parent_map` on cross-directory directory moves.
+        let moved_dir = if old_parent_id != new_parent_id {
+            self.vfs
+                .lookup(old_parent_id, name)
+                .ok()
+                .filter(|a| a.kind == NodeKind::Directory)
+                .map(|a| a.inode)
         } else {
             None
         };
@@ -1249,8 +1257,8 @@ impl FuseHandler for BottomlessFs {
         };
         match rename_res {
             Ok(()) => {
-                if let Some(child) = moved_inode {
-                    self.record_parent(child, new_parent_id);
+                if let Some(child) = moved_dir {
+                    self.record_parent(child, NodeKind::Directory, new_parent_id);
                 }
                 reply.ok();
             }
@@ -1273,7 +1281,7 @@ impl FuseHandler for BottomlessFs {
         let new_parent_id = InodeId(new_parent);
         match self.vfs.link(InodeId(ino), new_parent_id, new_name) {
             Ok(attr) => {
-                self.record_parent(attr.inode, new_parent_id);
+                self.record_parent(attr.inode, attr.kind, new_parent_id);
                 self.reply_entry(req.dialect, &attr, reply);
             }
             Err(err) => reply.error(vfs_error_to_errno(&err)),
@@ -1299,7 +1307,7 @@ impl FuseHandler for BottomlessFs {
         let parent_id = InodeId(parent);
         match self.vfs.symlink(parent_id, link_name, target, principal) {
             Ok(attr) => {
-                self.record_parent(attr.inode, parent_id);
+                self.record_parent(attr.inode, attr.kind, parent_id);
                 self.reply_entry(req.dialect, &attr, reply);
             }
             Err(err) => reply.error(vfs_error_to_errno(&err)),
@@ -1366,12 +1374,24 @@ impl FuseHandler for BottomlessFs {
     fn listxattr(&self, _req: &RequestCtx, ino: u64, size: u32, _position: u32, reply: ReplyXattr) {
         match self.vfs.listxattr(InodeId(ino)) {
             Ok(names) => {
-                let mut buf = Vec::new();
+                let total: usize = names.iter().map(|name| name.len() + 1).sum();
+                if size == 0 {
+                    match u32::try_from(total) {
+                        Ok(len) => reply.size(len),
+                        Err(_) => reply.error(FuseErrno::EOVERFLOW),
+                    }
+                    return;
+                }
+                if total > size as usize {
+                    reply.error(FuseErrno::ERANGE);
+                    return;
+                }
+                let mut buf = Vec::with_capacity(total);
                 for name in names {
                     buf.extend_from_slice(name.as_bytes());
                     buf.push(0);
                 }
-                reply_xattr_bytes(&buf, size, reply);
+                reply.data(&buf);
             }
             Err(err) => reply.error(vfs_error_to_errno(&err)),
         }
