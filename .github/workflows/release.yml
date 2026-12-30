@@ -280,8 +280,8 @@ jobs:
   build-and-package-macos:
     name: Build, package & smoke-test macOS (aarch64 + x86_64)
     needs: prepare
-    runs-on: blacksmith-6vcpu-macos-26
-    timeout-minutes: 20
+    runs-on: ${{ (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'blacksmith')) && 'blacksmith-6vcpu-macos-26' || 'macos-15' }}
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
         with:
@@ -292,7 +292,7 @@ jobs:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
       - uses: Swatinem/rust-cache@v2
         with:
-          key: release-cli-macos
+          key: ${{ (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'blacksmith')) && 'release-cli-macos-blacksmith' || 'release-cli-macos-gha' }}
       - name: Build, package, and smoke-test macOS tarballs (aarch64 + x86_64)
         run: |
           set -euo pipefail
