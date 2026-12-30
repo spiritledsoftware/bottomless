@@ -192,11 +192,11 @@ jobs:
         run: cargo test --doc --locked --workspace
 
   check-macos:
-    name: Check (blacksmith-6vcpu-macos-latest)
+    name: Check (macOS)
     needs: [changes, check-linux]
     if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.run_macos == 'true' && (needs.check-linux.result == 'success' || needs.check-linux.result == 'skipped') }}
-    runs-on: blacksmith-6vcpu-macos-latest
-    timeout-minutes: 15
+    runs-on: ${{ (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'blacksmith')) && 'blacksmith-6vcpu-macos-latest' || 'macos-15' }}
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
         with:
@@ -210,6 +210,8 @@ jobs:
           tool: nextest
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'blacksmith')) && 'blacksmith-macos-ci' || 'gha-macos-ci' }}
 
       # Formatting, clippy, and doctests already run on Linux (check-linux); keep macOS focused on native test execution.
       - name: Test (nextest)
