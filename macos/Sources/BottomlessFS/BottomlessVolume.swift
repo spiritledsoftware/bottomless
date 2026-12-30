@@ -2252,7 +2252,7 @@ final class BottomlessVolume: FSVolume,
             returned = requested < rawAttr.size ? requested : nil
         case .hole:
             // Conservative all-data view of a regular file: EOF is the next hole boundary.
-            returned = requested <= rawAttr.size ? rawAttr.size : nil
+            returned = requested < rawAttr.size ? rawAttr.size : nil
         @unknown default:
             onceReply.fail(PosixErrno(EINVAL).nsError)
             return

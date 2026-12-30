@@ -550,6 +550,14 @@ public final class WriteBackCoordinator<ItemRef: Sendable>: @unchecked Sendable 
         guard !writableInodes.isEmpty, let controller = cacheController else {
             return 0
         }
+        if writableInodes.count == 1 {
+            return controller.setCacheState(
+                inode: writableInodes[0],
+                cacheMode: .readWriteWithCache,
+                coherencyType: .writeBack,
+                action: .push
+            )
+        }
         let workerCount = min(Self.maxFlushWorkers, writableInodes.count)
         let group = DispatchGroup()
         let results = (0..<workerCount).map { _ in
