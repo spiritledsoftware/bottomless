@@ -7,7 +7,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::num::NonZeroUsize;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{FileExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -1065,21 +1065,48 @@ impl LocalCache {
         if chunks.is_empty() {
             return Ok(0);
         }
+        let with_modes: Vec<(ChunkId, &[u8], ChunkSyncMode)> = chunks
+            .iter()
+            .map(|&(cid, data)| (cid, data, sync_mode))
+            .collect();
+        self.write_dirty_chunks_batch_with_modes(&with_modes, now_ns)
+    }
 
-        let mut seen = HashSet::with_capacity(chunks.len());
-        let mut unique_chunks: Vec<(ChunkId, &[u8])> = Vec::with_capacity(chunks.len());
-        for &(chunk_id, data) in chunks {
-            if seen.insert(chunk_id) {
-                unique_chunks.push((chunk_id, data));
+    /// Write a batch of `Dirty Chunks` with per-chunk [`ChunkSyncMode`] durability (upgrading any
+    /// deduplicated `ChunkId` to [`ChunkSyncMode::Full`] if any caller in the batch requested it).
+    ///
+    /// Opens temp files directly with mode `0400` to avoid a separate `fchmod(2)` syscall and only
+    /// syncs bucket directories touched by [`ChunkSyncMode::Full`] chunks.
+    pub fn write_dirty_chunks_batch_with_modes(
+        &self,
+        chunks: &[(ChunkId, &[u8], ChunkSyncMode)],
+        now_ns: i64,
+    ) -> Result<usize, VfsError> {
+        if chunks.is_empty() {
+            return Ok(0);
+        }
+
+        let mut idx_by_cid: HashMap<ChunkId, usize> = HashMap::with_capacity(chunks.len());
+        let mut unique_chunks: Vec<(ChunkId, &[u8], ChunkSyncMode)> =
+            Vec::with_capacity(chunks.len());
+        for &(chunk_id, data, mode) in chunks {
+            if let Some(&idx) = idx_by_cid.get(&chunk_id) {
+                if mode == ChunkSyncMode::Full {
+                    unique_chunks[idx].2 = ChunkSyncMode::Full;
+                }
+            } else {
+                idx_by_cid.insert(chunk_id, unique_chunks.len());
+                unique_chunks.push((chunk_id, data, mode));
             }
         }
 
-        let unique_ids: Vec<ChunkId> = unique_chunks.iter().map(|(cid, _)| *cid).collect();
+        let unique_ids: Vec<ChunkId> = unique_chunks.iter().map(|(cid, _, _)| *cid).collect();
         let _in_flight_guard = self.acquire_in_flight_chunks(&unique_ids);
 
         let pid = std::process::id();
         let write_one = |chunk_id: ChunkId,
-                         data: &[u8]|
+                         data: &[u8],
+                         chunk_sync_mode: ChunkSyncMode|
          -> Result<(ChunkId, u64, bool, Option<PathBuf>), VfsError> {
             let dst_path = self.chunk_path(&chunk_id);
             if dst_path.exists() {
@@ -1099,7 +1126,7 @@ impl LocalCache {
             let mut file = OpenOptions::new()
                 .write(true)
                 .create_new(true)
-                .mode(0o600)
+                .mode(0o400)
                 .open(&tmp_path)
                 .map_err(|e| VfsError::Io(format!("create temp chunk file failed: {e}")))?;
 
@@ -1109,13 +1136,7 @@ impl LocalCache {
                 return Err(VfsError::Io(format!("write temp chunk file failed: {e}")));
             }
 
-            if let Err(e) = file.set_permissions(fs::Permissions::from_mode(0o400)) {
-                drop(file);
-                let _ = fs::remove_file(&tmp_path);
-                return Err(VfsError::Io(format!("chmod 0400 chunk file failed: {e}")));
-            }
-
-            if let Err(e) = sync_chunk_file(&file, sync_mode) {
+            if let Err(e) = sync_chunk_file(&file, chunk_sync_mode) {
                 drop(file);
                 let _ = fs::remove_file(&tmp_path);
                 return Err(VfsError::Io(format!("sync chunk file failed: {e}")));
@@ -1132,7 +1153,7 @@ impl LocalCache {
                 }
             }
 
-            let bucket_out = if sync_mode == ChunkSyncMode::Full {
+            let bucket_out = if chunk_sync_mode == ChunkSyncMode::Full {
                 Some(bucket_dir.to_path_buf())
             } else {
                 None
@@ -1145,11 +1166,13 @@ impl LocalCache {
 
         type DirtyWriteOutcome = (ChunkId, u64, bool, Option<PathBuf>);
         let outcomes: Vec<DirtyWriteOutcome> = if worker_count >= 2 && unique_chunks.len() >= 8 {
-            pool.par_try_map(&unique_chunks, |&(cid, data)| write_one(cid, data))?
+            pool.par_try_map(&unique_chunks, |&(cid, data, mode)| {
+                write_one(cid, data, mode)
+            })?
         } else {
             let mut flat = Vec::with_capacity(unique_chunks.len());
-            for &(cid, data) in &unique_chunks {
-                flat.push(write_one(cid, data)?);
+            for &(cid, data, mode) in &unique_chunks {
+                flat.push(write_one(cid, data, mode)?);
             }
             flat
         };
@@ -1167,8 +1190,8 @@ impl LocalCache {
             db_records.push((cid, len));
         }
 
-        // Sync touched bucket directories on full durability seals (parallelized when many buckets).
-        if sync_mode == ChunkSyncMode::Full && !touched_buckets.is_empty() {
+        // Sync touched bucket directories for full-durability chunks (parallelized when many).
+        if !touched_buckets.is_empty() {
             let sync_bucket_dir = |bucket: &Path| {
                 if let Ok(dir_file) = File::open(bucket) {
                     #[cfg(target_os = "macos")]
@@ -1223,9 +1246,9 @@ impl LocalCache {
         // Populate the hot RAM cache strictly AFTER `local.db` commits while `_in_flight_guard`
         // prevents concurrent eviction/deletion. Bypass bulk streaming batches and never evict
         // existing hot read entries when admitting small dirty batches.
-        let total_batch_bytes: usize = unique_chunks.iter().map(|(_, data)| data.len()).sum();
+        let total_batch_bytes: usize = unique_chunks.iter().map(|(_, data, _)| data.len()).sum();
         if total_batch_bytes <= DIRTY_BATCH_RAM_CACHE_CAP_BYTES {
-            for &(cid, data) in &unique_chunks {
+            for &(cid, data, _) in &unique_chunks {
                 self.data_cache.put_without_eviction(cid, data);
             }
         }
@@ -1333,15 +1356,13 @@ impl LocalCache {
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
-            .mode(0o600)
+            .mode(0o400)
             .open(&tmp_path)
             .map_err(|e| VfsError::Io(format!("create temp clean chunk failed: {e}")))?;
         let tmp_guard = TempFileGuard::new(tmp_path);
 
         file.write_all(data)
             .map_err(|e| VfsError::Io(format!("write temp clean chunk failed: {e}")))?;
-        file.set_permissions(fs::Permissions::from_mode(0o400))
-            .map_err(|e| VfsError::Io(format!("chmod 0400 clean chunk failed: {e}")))?;
         drop(file);
 
         Ok(tmp_guard)
@@ -2309,55 +2330,47 @@ impl LocalCache {
                 run_immediate_tx_with_retry(&mut conn, "sync_states", |tx| {
                     let mut to_dirty_deltas: Vec<(u64, bool)> = Vec::new();
                     let mut to_clean_deltas: Vec<(u64, bool)> = Vec::new();
-                    let mut select_stmt = tx.prepare_cached(
-                        "SELECT disk_bytes, state, is_pinned FROM local_chunks WHERE chunk_id = ?1",
-                    )?;
 
                     if !dirty.is_empty() {
                         let mut stmt = tx.prepare_cached(
                             "UPDATE local_chunks
                              SET state = ?1, dirty_since_ns = COALESCE(dirty_since_ns, ?2)
-                             WHERE chunk_id = ?3",
+                             WHERE chunk_id = ?3 AND state != ?1
+                             RETURNING disk_bytes, is_pinned",
                         )?;
                         for cid in dirty {
-                            let existing: Option<(i64, i64, i64)> = select_stmt
-                                .query_row([cid.as_bytes().as_slice()], |r| {
-                                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-                                })
-                                .optional()?;
-                            if let Some((disk_bytes, prev_state, is_pinned)) = existing
-                                && prev_state != LOCAL_CHUNK_STATE_DIRTY
+                            if let Some((disk_bytes, is_pinned)) = stmt
+                                .query_row(
+                                    params![
+                                        LOCAL_CHUNK_STATE_DIRTY,
+                                        now_ns,
+                                        cid.as_bytes().as_slice()
+                                    ],
+                                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+                                )
+                                .optional()?
                             {
                                 to_dirty_deltas.push((disk_bytes.max(0) as u64, is_pinned != 0));
                             }
-                            stmt.execute(params![
-                                LOCAL_CHUNK_STATE_DIRTY,
-                                now_ns,
-                                cid.as_bytes().as_slice()
-                            ])?;
                         }
                     }
                     if !clean.is_empty() {
                         let mut stmt = tx.prepare_cached(
                             "UPDATE local_chunks
                              SET state = ?1, dirty_since_ns = NULL
-                             WHERE chunk_id = ?2",
+                             WHERE chunk_id = ?2 AND state != ?1
+                             RETURNING disk_bytes, is_pinned",
                         )?;
                         for cid in clean {
-                            let existing: Option<(i64, i64, i64)> = select_stmt
-                                .query_row([cid.as_bytes().as_slice()], |r| {
-                                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-                                })
-                                .optional()?;
-                            if let Some((disk_bytes, prev_state, is_pinned)) = existing
-                                && prev_state != LOCAL_CHUNK_STATE_CLEAN
+                            if let Some((disk_bytes, is_pinned)) = stmt
+                                .query_row(
+                                    params![LOCAL_CHUNK_STATE_CLEAN, cid.as_bytes().as_slice()],
+                                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+                                )
+                                .optional()?
                             {
                                 to_clean_deltas.push((disk_bytes.max(0) as u64, is_pinned != 0));
                             }
-                            stmt.execute(params![
-                                LOCAL_CHUNK_STATE_CLEAN,
-                                cid.as_bytes().as_slice()
-                            ])?;
                         }
                     }
                     Ok((to_dirty_deltas, to_clean_deltas))
@@ -2639,59 +2652,73 @@ impl LocalCache {
         let sm = self.space_manager();
         let outcome = {
             let mut conn = self.local_db.lock();
-            let (transitions, new_gen, newly_pinned_uncached) = run_immediate_tx_with_retry(
-                &mut conn,
-                "sync_pins",
-                |tx| {
+            let (transitions, new_gen, newly_pinned_uncached) =
+                run_immediate_tx_with_retry(&mut conn, "sync_pins", |tx| {
                     let mut transitions: Vec<(u64, bool)> = Vec::new();
                     let mut newly_pinned_uncached: Vec<ChunkId> = Vec::new();
                     let mut uncached_seen: HashSet<ChunkId> = HashSet::new();
                     {
-                        let mut select_stmt = tx.prepare_cached(
-                            "SELECT disk_bytes, state, is_pinned FROM local_chunks WHERE chunk_id = ?1",
-                        )?;
-                        let mut update_stmt = tx.prepare_cached(
-                            "UPDATE local_chunks SET is_pinned = ?1 WHERE chunk_id = ?2",
-                        )?;
-
-                        for (cids, target_pinned) in [(newly_pinned, true), (newly_unpinned, false)]
-                        {
-                            for cid in cids {
-                                let existing: Option<(i64, i64, i64)> = select_stmt
-                                    .query_row([cid.as_bytes().as_slice()], |r| {
-                                        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                        if !newly_pinned.is_empty() {
+                            let mut pin_stmt = tx.prepare_cached(
+                                "UPDATE local_chunks
+                                 SET is_pinned = 1
+                                 WHERE chunk_id = ?1 AND is_pinned = 0
+                                 RETURNING disk_bytes, state",
+                            )?;
+                            let mut exists_stmt = tx
+                                .prepare_cached("SELECT 1 FROM local_chunks WHERE chunk_id = ?1")?;
+                            for cid in newly_pinned {
+                                let cid_bytes = cid.as_bytes().as_slice();
+                                if let Some((disk_bytes, state)) = pin_stmt
+                                    .query_row([cid_bytes], |r| {
+                                        Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
                                     })
-                                    .optional()?;
-                                if let Some((disk_bytes, state, prev_pinned)) = existing {
-                                    let was_pinned = prev_pinned != 0;
-                                    if was_pinned != target_pinned {
-                                        update_stmt.execute(params![
-                                            i64::from(target_pinned),
-                                            cid.as_bytes().as_slice()
-                                        ])?;
-                                        if state == LOCAL_CHUNK_STATE_CLEAN {
-                                            transitions
-                                                .push((disk_bytes.max(0) as u64, target_pinned));
-                                        }
+                                    .optional()?
+                                {
+                                    if state == LOCAL_CHUNK_STATE_CLEAN {
+                                        transitions.push((disk_bytes.max(0) as u64, true));
                                     }
-                                } else if target_pinned && uncached_seen.insert(*cid) {
+                                } else if exists_stmt
+                                    .query_row([cid_bytes], |r| r.get::<_, i64>(0))
+                                    .optional()?
+                                    .is_none()
+                                    && uncached_seen.insert(*cid)
+                                {
                                     newly_pinned_uncached.push(*cid);
                                 }
                             }
                         }
+
+                        if !newly_unpinned.is_empty() {
+                            let mut unpin_stmt = tx.prepare_cached(
+                                "UPDATE local_chunks
+                                 SET is_pinned = 0
+                                 WHERE chunk_id = ?1 AND is_pinned != 0
+                                 RETURNING disk_bytes, state",
+                            )?;
+                            for cid in newly_unpinned {
+                                if let Some((disk_bytes, state)) = unpin_stmt
+                                    .query_row([cid.as_bytes().as_slice()], |r| {
+                                        Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+                                    })
+                                    .optional()?
+                                    && state == LOCAL_CHUNK_STATE_CLEAN
+                                {
+                                    transitions.push((disk_bytes.max(0) as u64, false));
+                                }
+                            }
+                        }
                     }
-                    tx.execute(
-                        "UPDATE local_state SET pin_sync_gen = pin_sync_gen + 1 WHERE id = 1",
-                        [],
-                    )?;
                     let gen_i64: i64 = tx.query_row(
-                        "SELECT pin_sync_gen FROM local_state WHERE id = 1",
+                        "UPDATE local_state
+                         SET pin_sync_gen = pin_sync_gen + 1
+                         WHERE id = 1
+                         RETURNING pin_sync_gen",
                         [],
                         |r| r.get(0),
                     )?;
                     Ok((transitions, gen_i64.max(0) as u64, newly_pinned_uncached))
-                },
-            )?;
+                })?;
 
             if let Some(sm) = sm {
                 for (bytes, now_pinned) in transitions {
@@ -2773,31 +2800,34 @@ impl LocalCache {
         let mut conn = self.local_db.lock();
         let (found, transition) =
             run_immediate_tx_with_retry(&mut conn, "set_chunk_pinned", |tx| {
-                let existing: Option<(i64, i64, i64)> = tx
+                let target = i64::from(is_pinned);
+                let cid_bytes = chunk_id.as_bytes().as_slice();
+                if let Some((disk_bytes, state)) = tx
                     .query_row(
-                        "SELECT disk_bytes, state, is_pinned FROM local_chunks WHERE chunk_id = ?1",
-                        [chunk_id.as_bytes().as_slice()],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                        "UPDATE local_chunks
+                         SET is_pinned = ?1
+                         WHERE chunk_id = ?2 AND is_pinned != ?1
+                         RETURNING disk_bytes, state",
+                        params![target, cid_bytes],
+                        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
                     )
-                    .optional()?;
-                let Some((disk_bytes, state, prev_pinned)) = existing else {
-                    return Ok((false, None));
-                };
-                let was_pinned = prev_pinned != 0;
-                let transition = if was_pinned != is_pinned {
-                    tx.execute(
-                        "UPDATE local_chunks SET is_pinned = ?1 WHERE chunk_id = ?2",
-                        params![i64::from(is_pinned), chunk_id.as_bytes().as_slice()],
-                    )?;
-                    if state == LOCAL_CHUNK_STATE_CLEAN {
+                    .optional()?
+                {
+                    let transition = if state == LOCAL_CHUNK_STATE_CLEAN {
                         Some((disk_bytes.max(0) as u64, is_pinned))
                     } else {
                         None
-                    }
-                } else {
-                    None
-                };
-                Ok((true, transition))
+                    };
+                    return Ok((true, transition));
+                }
+                let present: Option<i64> = tx
+                    .query_row(
+                        "SELECT 1 FROM local_chunks WHERE chunk_id = ?1",
+                        [cid_bytes],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                Ok((present.is_some(), None))
             })?;
         if let Some((bytes, now_pinned)) = transition
             && let Some(sm) = sm

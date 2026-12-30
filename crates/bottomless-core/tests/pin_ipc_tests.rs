@@ -1119,3 +1119,84 @@ async fn ipc_flush_coalesces_lease_check_and_preserves_fencing_safety() {
 
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn pin_admission_drains_outside_lock_without_budget_overcommit() {
+    let tmp = tempdir().unwrap();
+    let (vfs_init, remote, clock) = setup_volume(tmp.path(), SpaceManagerConfig::default());
+
+    // Create a >1,024-child directory so pinning it enqueues a pending propagation.
+    let big_dir = vfs_init
+        .mkdir(ROOT_INODE, b"big_dir", 0o755, OWNER)
+        .unwrap()
+        .inode;
+    for i in 0..1_050 {
+        let name = format!("f_{i:04}");
+        let (_, open) = vfs_init
+            .create(big_dir, name.as_bytes(), 0o644, OpenFlags::WRITE, OWNER)
+            .unwrap();
+        vfs_init.release(open.fh).unwrap();
+    }
+
+    // Create two 128 KiB files; tight budget (180 KiB) fits at most one of them.
+    let _ino_a = write_chunked_file(&vfs_init, ROOT_INODE, "file_a.bin", 0xA1, 128 * 1024);
+    let _ino_b = write_chunked_file(&vfs_init, ROOT_INODE, "file_b.bin", 0xB2, 128 * 1024);
+    let packer = Packer::new(vfs_init.clone(), remote.clone(), PackerConfig::default());
+    packer.flush().await.unwrap();
+    let keys: VolumeKeys = (**vfs_init.keys()).clone();
+    drop(packer);
+    drop(vfs_init);
+
+    let tight_cfg = SpaceManagerConfig {
+        cache_max_bytes: 180 * 1024,
+        host_free_floor_bytes: 0,
+        host_free_bytes_override: Some(Arc::new(|| 100 * 1024 * 1024 * 1024)),
+    };
+    let vfs = Arc::new(
+        LocalVfs::open_with_runtime(tmp.path(), keys, clock, 0, remote, tight_cfg).unwrap(),
+    );
+    let prop = vfs.pin_propagator();
+
+    // Enqueue pending propagation without draining yet.
+    let dir_res = prop.pin_path("/big_dir").unwrap();
+    assert!(dir_res.pending_propagation);
+    assert!(vfs.meta_store().count_pending_pin_propagations().unwrap() > 0);
+
+    // Concurrently pin file_a and file_b while pending_pin_propagations > 0:
+    // both drain outside `pin_admission_lock`, then serialize budget admission so at most one fits.
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let prop_a = prop.clone();
+    let b_a = barrier.clone();
+    let t_a = std::thread::spawn(move || {
+        b_a.wait();
+        prop_a.pin_path("/file_a.bin")
+    });
+    let prop_b = prop.clone();
+    let b_b = barrier.clone();
+    let t_b = std::thread::spawn(move || {
+        b_b.wait();
+        prop_b.pin_path("/file_b.bin")
+    });
+
+    let res_a = t_a.join().unwrap();
+    let res_b = t_b.join().unwrap();
+    let ok_count = usize::from(res_a.is_ok()) + usize::from(res_b.is_ok());
+    let nospace_count = usize::from(matches!(res_a, Err(VfsError::NoSpace)))
+        + usize::from(matches!(res_b, Err(VfsError::NoSpace)));
+    assert_eq!(
+        ok_count, 1,
+        "exactly one concurrent pin must fit budget (a={res_a:?}, b={res_b:?})"
+    );
+    assert_eq!(
+        nospace_count, 1,
+        "second concurrent pin must fail with NoSpace (a={res_a:?}, b={res_b:?})"
+    );
+    assert_eq!(
+        vfs.meta_store().count_pending_pin_propagations().unwrap(),
+        0
+    );
+
+    drop(prop);
+    drop(vfs);
+    assert_exact_pin_invariant(tmp.path());
+}

@@ -58,6 +58,9 @@ pub struct StagedFile {
     pub ctime_ns: i64,
     /// Deadline (`now_ns + debounce`) after last writable handle closes; `None` while open for write.
     pub seal_after_ns: Option<i64>,
+    /// Whether `StageMeta` (`valid_base_len`, `staged_size`, `dirty_ranges`, `mtime_ns`,
+    /// `ctime_ns`) has unpersisted changes relative to `local.db`'s `active_write_files`.
+    stage_meta_dirty: bool,
     /// Owned `Chunk` read guards held while this file is actively staged in `StagingTable` so
     /// routine eviction cannot evict its cached base `Chunk`s before sealing.
     base_read_guards: Vec<OwnedChunkReadGuard>,
@@ -243,6 +246,19 @@ impl InodeStageGuard<'_> {
             true
         } else {
             false
+        }
+    }
+
+    /// Persist `StageMeta` to `local.db` if `stage_meta_dirty` is set, without bumping `seal_gen`
+    /// or rewriting the seqlock overlay.
+    pub fn persist_stage_meta_if_dirty(
+        &mut self,
+        local_cache: &LocalCache,
+    ) -> Result<bool, VfsError> {
+        if let Some(stage) = self.guard.stage.as_mut() {
+            stage.persist_stage_meta_if_dirty(local_cache)
+        } else {
+            Ok(false)
         }
     }
 
@@ -531,7 +547,8 @@ impl StagedFile {
                 .map_err(|e| VfsError::Io(format!("set_len work file failed: {e}")))?;
         }
 
-        let stage = Self {
+        let is_empty_create = initial_size == 0 && dirty_bytes_total == 0;
+        let mut stage = Self {
             inode,
             work_path,
             work_rel_path,
@@ -547,14 +564,30 @@ impl StagedFile {
             mtime_ns: initial_mtime_ns,
             ctime_ns: initial_ctime_ns,
             seal_after_ns: None,
+            stage_meta_dirty: is_empty_create,
             base_read_guards: Vec::new(),
         };
-        stage.persist_stage_meta(local_cache)?;
+        if !is_empty_create {
+            stage.persist_stage_meta(local_cache)?;
+        }
         Ok(stage)
     }
 
+    /// Returns `true` if `StageMeta` has unpersisted mutations relative to `local.db`.
+    #[inline]
+    pub fn is_stage_meta_dirty(&self) -> bool {
+        self.stage_meta_dirty
+    }
+
+    /// Mark `StageMeta` as needing persistence to `local.db` (e.g. after updating `mtime_ns` /
+    /// `ctime_ns` directly from `setattr`).
+    #[inline]
+    pub fn mark_stage_meta_dirty(&mut self) {
+        self.stage_meta_dirty = true;
+    }
+
     /// Persist exact staging metadata to `local.db`'s `active_write_files.stage_meta`.
-    pub fn persist_stage_meta(&self, local_cache: &LocalCache) -> Result<(), VfsError> {
+    pub fn persist_stage_meta(&mut self, local_cache: &LocalCache) -> Result<(), VfsError> {
         let meta = StageMeta {
             valid_base_len: self.valid_base_len,
             staged_size: self.staged_size,
@@ -569,7 +602,22 @@ impl StagedFile {
             &self.work_rel_path,
             self.dirty_since_ns,
             Some(&json),
-        )
+        )?;
+        self.stage_meta_dirty = false;
+        Ok(())
+    }
+
+    /// Persist `StageMeta` to `local.db` only when `stage_meta_dirty` is `true`, skipping
+    /// redundant `local.db` upserts on repeated `fsync()` or unchanged `release()`.
+    pub fn persist_stage_meta_if_dirty(
+        &mut self,
+        local_cache: &LocalCache,
+    ) -> Result<bool, VfsError> {
+        if !self.stage_meta_dirty {
+            return Ok(false);
+        }
+        self.persist_stage_meta(local_cache)?;
+        Ok(true)
     }
 
     /// Open a surviving `work/<inode>.dat` during mount-time crash recovery.
@@ -709,6 +757,7 @@ impl StagedFile {
             mtime_ns,
             ctime_ns,
             seal_after_ns: Some(0),
+            stage_meta_dirty: true,
             base_read_guards: Vec::new(),
         })
     }
@@ -750,6 +799,7 @@ impl StagedFile {
         }
         self.ctime_ns = now_ns;
         self.seal_after_ns = None;
+        self.stage_meta_dirty = true;
         Ok(())
     }
 
@@ -786,6 +836,7 @@ impl StagedFile {
         self.staged_size = new_size;
         self.mtime_ns = mtime_ns;
         self.ctime_ns = ctime_ns;
+        self.stage_meta_dirty = true;
         Ok(())
     }
 
