@@ -150,6 +150,7 @@ void bottomless_byte_buf_free(BottomlessByteBuf buf);
 
 /* Probe & Session lifecycle */
 int32_t bottomless_probe_data_dir(const char *data_dir);
+int32_t bottomless_probe_volume_id(const char *data_dir, char *out_buf, size_t out_buf_len);
 void bottomless_session_open_async(
     const BottomlessOpenConfig *cfg,
     const BottomlessCacheHooks *hooks,

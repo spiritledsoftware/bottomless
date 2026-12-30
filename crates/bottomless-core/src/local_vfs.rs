@@ -1203,6 +1203,7 @@ impl LocalVfs {
             });
             drop(guard);
             self.staging.prune_if_idle(inode);
+            self.meta.record_fs_mutation_inode(inode);
             return Ok((data.len() as u32, attr));
         }
 
@@ -1250,6 +1251,8 @@ impl LocalVfs {
             attr.ctime_ns = ctime_ns;
             attr
         });
+        drop(guard);
+        self.meta.record_fs_mutation_inode(inode);
         Ok((data.len() as u32, attr))
     }
 
@@ -2629,7 +2632,13 @@ impl Vfs for LocalVfs {
                         }
                     }
                 } else {
-                    entry.attr.clone()
+                    drop(guard);
+                    self.meta.record_fs_mutation_inode(inode);
+                    let mut attr = entry.attr.clone();
+                    attr.size = staged_size;
+                    attr.mtime_ns = staged_mtime;
+                    attr.ctime_ns = staged_ctime;
+                    return Ok(attr);
                 };
 
                 updated_attr.size = staged_size;
@@ -2758,6 +2767,8 @@ impl Vfs for LocalVfs {
                                 guard.set_seal_after_ns(None);
                             }
                             guard.sync_overlay();
+                            drop(guard);
+                            self.meta.record_fs_mutation_inode(inode);
                             Ok(entry.write_generation)
                         } else {
                             let res = match self

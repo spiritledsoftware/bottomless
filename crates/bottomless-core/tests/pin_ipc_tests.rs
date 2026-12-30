@@ -1200,3 +1200,89 @@ async fn pin_admission_drains_outside_lock_without_budget_overcommit() {
     drop(vfs);
     assert_exact_pin_invariant(tmp.path());
 }
+
+#[tokio::test]
+async fn ipc_fsmonitor_roundtrip_prefix_overflow_and_restart() {
+    let tmp = tempdir().unwrap();
+    let (vfs, _remote, _clock) = setup_volume(tmp.path(), SpaceManagerConfig::default());
+    let prop = vfs.pin_propagator();
+    let sock_dir = tempdir().unwrap();
+    let sock_path = sock_dir.path().join("fsm.sock");
+
+    let handler = Arc::new(VolumeIpcHandler::new(
+        "fsm-vol",
+        None,
+        true, // read-only Volumes must still serve read-only fsmonitor queries
+        vfs.clone(),
+        prop,
+        None,
+        None,
+        None,
+    ));
+    let server = IpcServer::bind(&sock_path, handler).unwrap();
+    let client = IpcClient::new(&sock_path);
+
+    // Initial empty token -> trivial_rescan = true with live token.
+    let first = client.fsmonitor(None, None).await.unwrap();
+    assert!(first.trivial_rescan);
+    assert!(first.paths.is_empty());
+
+    // Mutate inside nested `proj/` and outside `proj/`.
+    let proj = vfs.mkdir(ROOT_INODE, b"proj", 0o755, OWNER).unwrap().inode;
+    write_chunked_file(&vfs, proj, "data.bin", 7, 16 * 1024);
+    let (_a, h) = vfs
+        .create(ROOT_INODE, b"other.txt", 0o644, OpenFlags::WRITE, OWNER)
+        .unwrap();
+    vfs.release(h.fh).unwrap();
+
+    let inc = client
+        .fsmonitor(Some(first.token.clone()), Some("proj".into()))
+        .await
+        .unwrap();
+    assert!(!inc.trivial_rescan);
+    assert!(inc.paths.contains(&"data.bin".to_owned()));
+    assert!(!inc.paths.iter().any(|p| p.contains("other.txt")));
+
+    // Ring overflow -> trivial_rescan = true.
+    vfs.meta_store().set_fsmonitor_ring_capacity(2);
+    for i in 0..5 {
+        let name = format!("k{i}.txt");
+        let (_a, fh) = vfs
+            .create(proj, name.as_bytes(), 0o644, OpenFlags::WRITE, OWNER)
+            .unwrap();
+        vfs.release(fh.fh).unwrap();
+    }
+    let overflow = client
+        .fsmonitor(Some(inc.token.clone()), Some("proj".into()))
+        .await
+        .unwrap();
+    assert!(overflow.trivial_rescan);
+    assert!(overflow.paths.is_empty());
+
+    // Simulated daemon restart: new Volume instance with fresh session_id on same socket path.
+    server.shutdown().await;
+    drop(vfs);
+
+    let tmp2 = tempdir().unwrap();
+    let (vfs2, _remote2, _clock2) = setup_volume(tmp2.path(), SpaceManagerConfig::default());
+    let handler2 = Arc::new(VolumeIpcHandler::new(
+        "fsm-vol",
+        None,
+        false,
+        vfs2.clone(),
+        vfs2.pin_propagator(),
+        None,
+        None,
+        None,
+    ));
+    let server2 = IpcServer::bind(&sock_path, handler2).unwrap();
+    let restarted = client
+        .fsmonitor(Some(overflow.token.clone()), None)
+        .await
+        .unwrap();
+    assert!(restarted.trivial_rescan);
+    assert!(restarted.paths.is_empty());
+    assert_ne!(restarted.token, overflow.token);
+
+    server2.shutdown().await;
+}

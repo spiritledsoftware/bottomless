@@ -103,10 +103,29 @@ final class BottomlessFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations
         }
         if rc == 0 {
             let name = url.lastPathComponent.isEmpty ? "bottomless" : url.lastPathComponent
-            onceReply.succeed(.usable(name: name, containerID: FSContainerIdentifier()))
+            let volumeIDSeed = resolveVolumeIDSeed(for: url)
+            let containerUUID = DeterministicVolumeUUID.containerUUID(volumeID: volumeIDSeed)
+            onceReply.succeed(.usable(name: name, containerID: FSContainerIdentifier(uuid: containerUUID)))
         } else {
             onceReply.succeed(.notRecognized)
         }
+    }
+
+    private func resolveVolumeIDSeed(for url: URL) -> String {
+        var buf = [CChar](repeating: 0, count: 64)
+        let rc = url.path.withCString { cPath in
+            buf.withUnsafeMutableBufferPointer { ptr in
+                bottomless_probe_volume_id(cPath, ptr.baseAddress, ptr.count)
+            }
+        }
+        if rc == 0 {
+            let nulIdx = buf.firstIndex(of: 0) ?? buf.count
+            let bytes = buf[..<nulIdx].map { UInt8(bitPattern: $0) }
+            if let probed = String(bytes: bytes, encoding: .utf8), !probed.isEmpty {
+                return probed
+            }
+        }
+        return url.standardizedFileURL.path
     }
 
     func loadResource(
@@ -134,13 +153,16 @@ final class BottomlessFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations
         let defaultName = loadOptions.volumeName
             ?? (pathResource.url.lastPathComponent.isEmpty ? "bottomless" : pathResource.url.lastPathComponent)
 
+        let volumeIDSeed = resolveVolumeIDSeed(for: pathResource.url)
+        let volumeUUID = DeterministicVolumeUUID.volumeUUID(volumeID: volumeIDSeed)
+
         let volume = BottomlessVolume(
             fileSystem: self,
             pathResource: pathResource,
             resourceSecurityScopedAccessed: resourceAccessed,
             loadReadOnly: loadReadOnly,
             loadNoXattr: loadOptions.noXattr,
-            volumeID: FSVolume.Identifier(),
+            volumeID: FSVolume.Identifier(uuid: volumeUUID),
             volumeName: FSFileName(string: defaultName)
         )
         volumeLock.withLockUnchecked { $0.volume = volume }

@@ -1,6 +1,6 @@
 use std::fmt;
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, ExitCode, Stdio};
 use std::sync::Arc;
@@ -9,8 +9,9 @@ use std::time::{Duration, Instant};
 use bottomless_cli::fskit::{
     ExtensionStatus, FSKIT_EXTENSION_BUNDLE_ID_SUFFIX, HostPlatform, IpcSocketKind, LiveIpcSocket,
     SelectedBackend, detect_host_platform, maybe_handle_macos_app_launch, probe_live_ipc_socket,
-    probe_live_ipc_socket_with_status, query_fskit_extension_status, resolve_requested_backend,
-    run_doctor, run_mount_fskit, select_mount_backend, unmount_fskit_volume,
+    probe_live_ipc_socket_with_fsmonitor, probe_live_ipc_socket_with_status,
+    query_fskit_extension_status, resolve_requested_backend, run_doctor, run_mount_fskit,
+    select_mount_backend, unmount_fskit_volume,
 };
 use bottomless_cli::paths::{absolutize_with_cwd, prepare_mountpoint, resolve_cli_volume_and_path};
 use bottomless_cli::service::{
@@ -26,7 +27,8 @@ use bottomless_cli::upgrade::{
     DEFAULT_DOWNLOAD_BASE, DEFAULT_LATEST_URL, UpgradeOptions, format_upgrade_report, run_upgrade,
 };
 use bottomless_cli::{
-    READINESS_POLL_INITIAL, READINESS_POLL_MAX, ReadinessBackoff, resolve_cli_tls_policy,
+    READINESS_POLL_INITIAL, READINESS_POLL_MAX, ReadinessBackoff, compute_fsmonitor_prefix,
+    format_fsmonitor_v2_output, resolve_cli_tls_policy,
 };
 use bottomless_core::clock::SystemClock;
 use bottomless_core::config::{
@@ -121,6 +123,44 @@ enum Commands {
     Doctor(DoctorArgs),
     /// Upgrade bottomless to the latest release (or a specific version)
     Upgrade(UpgradeArgs),
+    /// Git core.fsmonitor Hook v2 backed by MetaStore's in-memory mutation ring
+    #[command(
+        long_about = "Git core.fsmonitor Hook v2 querying the mounted Bottomless daemon over Unix IPC.\n\n\
+            Outputs `<new_token>\\0<path1>\\0<path2>\\0...` to stdout, or `<new_token>\\0/\\0` on ring \
+            overflow, daemon restart, or IPC error so `git status` always falls back cleanly to a full scan.",
+        after_long_help = "Recommended Git configuration for repositories on a Bottomless Volume:\n\
+            \n  git config core.fsmonitor \"bottomless fsmonitor <volume>\"\
+            \n  git config feature.manyFiles true\
+            \n  git config core.untrackedCache true\
+            \n  git config fsmonitor.allowRemote true\
+            \n  git config fsmonitor.socketDir \"$HOME/.cache/git-fsmonitor\""
+    )]
+    Fsmonitor(FsmonitorArgs),
+}
+
+#[derive(Debug, Parser)]
+struct FsmonitorArgs {
+    /// Volume name in config.toml
+    volume: String,
+
+    /// Git core.fsmonitor hook protocol version (must be 2)
+    version: u32,
+
+    /// Opaque token supplied by Git from the previous fsmonitor query
+    #[arg(allow_hyphen_values = true)]
+    token: Option<String>,
+
+    /// Optional Volume-relative repository subdirectory prefix (auto-detected from cwd when omitted)
+    #[arg(long)]
+    prefix: Option<String>,
+
+    /// Override configuration directory (defaults to platform config dir)
+    #[arg(long, env = "BOTTOMLESS_CONFIG_DIR")]
+    config_dir: Option<PathBuf>,
+
+    /// Direct Unix IPC socket path override (skips config.toml lookup)
+    #[arg(long, hide = true)]
+    socket: Option<PathBuf>,
 }
 
 #[derive(Debug, Parser)]
@@ -874,7 +914,65 @@ async fn run(cli: Cli) -> Result<(), String> {
         },
         Commands::Doctor(args) => run_doctor(args.open_settings, args.config_dir, args.json),
         Commands::Upgrade(args) => run_upgrade_cmd(args).await,
+        Commands::Fsmonitor(args) => run_fsmonitor(args).await,
     }
+}
+
+async fn run_fsmonitor(args: FsmonitorArgs) -> Result<(), String> {
+    if args.version != 2 {
+        return Err(format!(
+            "unsupported Git core.fsmonitor hook version {} (expected 2)",
+            args.version
+        ));
+    }
+
+    let since_token = args.token.filter(|t| !t.is_empty());
+    let explicit_prefix = args.prefix.and_then(|raw| {
+        let trimmed = raw.trim_matches('/');
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    });
+
+    let report = if let Some(socket_path) = args.socket {
+        IpcClient::new(&socket_path)
+            .fsmonitor(since_token, explicit_prefix)
+            .await
+            .ok()
+    } else if explicit_prefix.is_some() {
+        probe_live_ipc_socket_with_fsmonitor(
+            args.config_dir,
+            &args.volume,
+            since_token,
+            explicit_prefix,
+        )
+        .await
+        .ok()
+        .flatten()
+        .map(|(_, report)| report)
+    } else if let Ok(Some((live, status))) =
+        probe_live_ipc_socket_with_status(args.config_dir, &args.volume).await
+    {
+        let prefix = status.mountpoint.as_deref().and_then(|mp| {
+            let cwd = std::env::current_dir().ok()?;
+            compute_fsmonitor_prefix(&cwd, Path::new(mp))
+        });
+        IpcClient::new(&live.path)
+            .fsmonitor(since_token, prefix)
+            .await
+            .ok()
+    } else {
+        None
+    };
+
+    let payload = match report {
+        Some(r) => format_fsmonitor_v2_output(&r.token, r.trivial_rescan, &r.paths),
+        None => format_fsmonitor_v2_output("0", true, &[]),
+    };
+
+    let mut stdout = std::io::stdout().lock();
+    stdout
+        .write_all(&payload)
+        .and_then(|()| stdout.flush())
+        .map_err(|e| format!("failed to write fsmonitor response: {e}"))
 }
 
 async fn run_upgrade_cmd(args: UpgradeArgs) -> Result<(), String> {

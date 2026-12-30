@@ -803,4 +803,34 @@ struct ConcurrencyAndFenceHardeningTests {
             }
         }
     }
+
+    @Test("DeterministicVolumeUUID derives stable RFC 9562 v8 container and Volume UUIDs")
+    func deterministicVolumeUUIDStableAndDomainSeparated() {
+        let volA = "550e8400-e29b-41d4-a716-446655440000"
+        let volAUpper = "  550E8400-E29B-41D4-A716-446655440000 \n"
+        let volB = "6ba7b810-9dad-11d1-80b4-00c04fd430c8"
+
+        let c1 = DeterministicVolumeUUID.containerUUID(volumeID: volA)
+        let c2 = DeterministicVolumeUUID.containerUUID(volumeID: volAUpper)
+        let v1 = DeterministicVolumeUUID.volumeUUID(volumeID: volA)
+        let v2 = DeterministicVolumeUUID.volumeUUID(volumeID: volAUpper)
+        let cB = DeterministicVolumeUUID.containerUUID(volumeID: volB)
+        let vB = DeterministicVolumeUUID.volumeUUID(volumeID: volB)
+
+        // Stable across remounts & case/whitespace normalization.
+        #expect(c1 == c2)
+        #expect(v1 == v2)
+        // Domain-separated between container and Volume identifiers.
+        #expect(c1 != v1)
+        // Distinct across different Volume IDs.
+        #expect(c1 != cB)
+        #expect(v1 != vB)
+
+        // RFC 9562 version 8 (0x80) and variant 1 (0x80) bits set.
+        for derived in [c1, v1, cB, vB] {
+            let b = derived.uuid
+            #expect((b.6 & 0xF0) == 0x80)
+            #expect((b.8 & 0xC0) == 0x80)
+        }
+    }
 }

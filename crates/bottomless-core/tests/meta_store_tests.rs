@@ -2164,3 +2164,198 @@ fn warm_lookup_dentry_skips_parent_inode_while_preserving_non_dir_checks() {
         Err(VfsError::NotFound)
     ));
 }
+
+#[test]
+fn fsmonitor_ring_tracks_mutations_renames_prefixes_overflow_and_restart() {
+    let (dir, clock, vfs) = setup_vfs(CasePolicy::Sensitive);
+    let meta = vfs.meta_store();
+    let owner = PrincipalId {
+        uid: 1000,
+        gid: 1000,
+    };
+
+    // Unknown/initial token requests a trivial full rescan and returns the current session token.
+    let init = meta.fsmonitor_since(None, None);
+    assert!(init.trivial_rescan);
+    assert!(init.paths.is_empty());
+    let mut tok = init.token;
+
+    // Querying again with no changes returns trivial_rescan = false and empty paths.
+    let idle = meta.fsmonitor_since(Some(&tok), None);
+    assert!(!idle.trivial_rescan);
+    assert!(idle.paths.is_empty());
+    assert_eq!(idle.token, tok);
+
+    // Create nested repo + outside file, edit, setattr, rename file, rename dir with child, delete.
+    let repo_dir = vfs.mkdir(ROOT_INODE, b"repo", 0o755, owner).unwrap().inode;
+    let src_dir = vfs.mkdir(repo_dir, b"src", 0o755, owner).unwrap().inode;
+    let (a_attr, a_open) = vfs
+        .create(src_dir, b"a.rs", 0o644, OpenFlags::WRITE, owner)
+        .unwrap();
+    vfs.write(a_open.fh, 0, b"fn main() {}").unwrap();
+    vfs.release(a_open.fh).unwrap();
+    vfs.setattr(
+        a_attr.inode,
+        SetAttr {
+            mode: Some(0o600),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let (_out_attr, out_open) = vfs
+        .create(ROOT_INODE, b"outside.txt", 0o644, OpenFlags::WRITE, owner)
+        .unwrap();
+    vfs.release(out_open.fh).unwrap();
+
+    // Failed unlink must not pollute the ring.
+    assert!(matches!(
+        vfs.unlink(repo_dir, b"does-not-exist"),
+        Err(VfsError::NotFound)
+    ));
+
+    // Prefix-scoped query for nested `repo` strips `repo/` and excludes `outside.txt`.
+    let snap_repo = meta.fsmonitor_since(Some(&tok), Some("repo"));
+    assert!(!snap_repo.trivial_rescan);
+    assert!(snap_repo.paths.contains(&"src".to_owned()));
+    assert!(snap_repo.paths.contains(&"src/a.rs".to_owned()));
+    assert!(!snap_repo.paths.iter().any(|p| p.contains("outside.txt")));
+    assert!(!snap_repo.paths.iter().any(|p| p.contains("does-not-exist")));
+
+    // Volume-root query includes `outside.txt` and `repo/src/a.rs`.
+    let snap_root = meta.fsmonitor_since(Some(&tok), None);
+    assert!(!snap_root.trivial_rescan);
+    assert!(snap_root.paths.contains(&"outside.txt".to_owned()));
+    assert!(snap_root.paths.contains(&"repo/src/a.rs".to_owned()));
+    tok = snap_root.token;
+
+    // File rename records both old and new paths; directory rename records old/new dir + descendants.
+    vfs.rename(src_dir, b"a.rs", src_dir, b"b.rs").unwrap();
+    vfs.rename(repo_dir, b"src", repo_dir, b"lib").unwrap();
+    vfs.unlink(ROOT_INODE, b"outside.txt").unwrap();
+
+    let snap_rename = meta.fsmonitor_since(Some(&tok), Some("repo"));
+    assert!(!snap_rename.trivial_rescan);
+    assert!(snap_rename.paths.contains(&"src/a.rs".to_owned()));
+    assert!(snap_rename.paths.contains(&"src/b.rs".to_owned()));
+    assert!(snap_rename.paths.contains(&"src".to_owned()));
+    assert!(snap_rename.paths.contains(&"lib".to_owned()));
+    assert!(snap_rename.paths.contains(&"lib/b.rs".to_owned()));
+
+    let snap_del = meta.fsmonitor_since(Some(&tok), None);
+    assert!(snap_del.paths.contains(&"outside.txt".to_owned()));
+    tok = snap_del.token;
+
+    // Ring overflow forces trivial_rescan = true.
+    meta.set_fsmonitor_ring_capacity(4);
+    for i in 0..8 {
+        let name = format!("f{i}.txt");
+        let (_attr, fh) = vfs
+            .create(repo_dir, name.as_bytes(), 0o644, OpenFlags::WRITE, owner)
+            .unwrap();
+        vfs.release(fh.fh).unwrap();
+    }
+    let overflow = meta.fsmonitor_since(Some(&tok), Some("repo"));
+    assert!(overflow.trivial_rescan);
+    assert!(overflow.paths.is_empty());
+    let fresh_tok = overflow.token;
+
+    // Reopening MetaStore (daemon restart) mints a new session_id -> prior token triggers rescan.
+    drop(vfs);
+    let reopened = LocalVfs::open(dir.path(), clock).unwrap();
+    let after_restart = reopened
+        .meta_store()
+        .fsmonitor_since(Some(&fresh_tok), None);
+    assert!(after_restart.trivial_rescan);
+    assert!(after_restart.paths.is_empty());
+    assert_ne!(after_restart.token, fresh_tok);
+}
+
+#[test]
+fn fsmonitor_reports_staged_chunked_and_pending_inline_edits_before_seal() {
+    let dir = TempDir::new().unwrap();
+    let clock = Arc::new(ManualClock::new(1_700_000_000_000_000_000));
+    let volume_id = VolumeId::new_v4();
+    let conn = init_meta_db(
+        &dir.path().join("meta.db"),
+        volume_id,
+        CasePolicy::Sensitive,
+        clock.now_ns(),
+        true,
+    )
+    .unwrap();
+    drop(conn);
+
+    // Default `LocalVfs::open` uses the 3s `DEFAULT_SEAL_DEBOUNCE_NS` delay so staged writes
+    // and staged truncates stay unsealed until debounce expires.
+    let vfs = LocalVfs::open(dir.path(), clock).unwrap();
+    let meta = vfs.meta_store();
+    let owner = PrincipalId {
+        uid: 1000,
+        gid: 1000,
+    };
+
+    let repo_dir = vfs.mkdir(ROOT_INODE, b"repo", 0o755, owner).unwrap().inode;
+
+    // Seed and seal a chunked (> 4 KiB) file and a small inline file.
+    let (big_attr, big_open) = vfs
+        .create(repo_dir, b"big.bin", 0o644, OpenFlags::WRITE, owner)
+        .unwrap();
+    vfs.write(big_open.fh, 0, &vec![0xAA; 16 * 1024]).unwrap();
+    vfs.release(big_open.fh).unwrap();
+    vfs.seal_all_now().unwrap();
+
+    let (small_attr, small_open) = vfs
+        .create(repo_dir, b"small.txt", 0o644, OpenFlags::WRITE, owner)
+        .unwrap();
+    vfs.write(small_open.fh, 0, b"hello").unwrap();
+    vfs.release(small_open.fh).unwrap();
+
+    // Capture a clean token after initial setup.
+    let mut tok = meta.fsmonitor_current_token();
+    let idle = meta.fsmonitor_since(Some(&tok), Some("repo"));
+    assert!(!idle.trivial_rescan);
+    assert!(idle.paths.is_empty());
+
+    // 1. Edit existing chunked (> 4 KiB) file without fsync/release/seal -> must appear immediately.
+    let edit_open = vfs.open(big_attr.inode, OpenFlags::WRITE).unwrap();
+    vfs.write(edit_open.fh, 0, b"patch").unwrap();
+    let after_chunked_write = meta.fsmonitor_since(Some(&tok), Some("repo"));
+    assert!(!after_chunked_write.trivial_rescan);
+    assert!(
+        after_chunked_write.paths.contains(&"big.bin".to_owned()),
+        "staged chunked edit must appear before seal: {:?}",
+        after_chunked_write.paths
+    );
+    vfs.release(edit_open.fh).unwrap();
+    tok = meta.fsmonitor_current_token();
+
+    // 2. Staged truncate (setattr size) on existing chunked file -> must appear immediately before seal.
+    vfs.setattr(
+        big_attr.inode,
+        SetAttr {
+            size: Some(8 * 1024),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let after_truncate = meta.fsmonitor_since(Some(&tok), Some("repo"));
+    assert!(!after_truncate.trivial_rescan);
+    assert!(
+        after_truncate.paths.contains(&"big.bin".to_owned()),
+        "staged truncate must appear before seal: {:?}",
+        after_truncate.paths
+    );
+    tok = after_truncate.token;
+
+    // 3. PendingInline write on existing inline file before release/fsync -> must appear immediately.
+    let inline_open = vfs.open(small_attr.inode, OpenFlags::WRITE).unwrap();
+    vfs.write(inline_open.fh, 0, b"world").unwrap();
+    let after_inline_write = meta.fsmonitor_since(Some(&tok), Some("repo"));
+    assert!(!after_inline_write.trivial_rescan);
+    assert!(
+        after_inline_write.paths.contains(&"small.txt".to_owned()),
+        "PendingInline edit must appear before flush/release: {:?}",
+        after_inline_write.paths
+    );
+    vfs.release(inline_open.fh).unwrap();
+}

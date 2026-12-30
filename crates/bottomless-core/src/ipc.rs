@@ -108,6 +108,12 @@ pub enum IpcRequest {
         #[serde(default)]
         sweep_orphans: bool,
     },
+    FsMonitor {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        since_token: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prefix: Option<String>,
+    },
     Unmount,
 }
 
@@ -254,6 +260,14 @@ pub struct FlushReport {
     pub chunks_packed: usize,
     pub bytes_uploaded: u64,
     pub promoted_inodes: usize,
+}
+
+/// Structured report returned by `IpcRequest::FsMonitor`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsMonitorReport {
+    pub token: String,
+    pub trivial_rescan: bool,
+    pub paths: Vec<String>,
 }
 
 /// Structured report returned by `IpcRequest::Unmount`.
@@ -521,6 +535,10 @@ impl IpcHandler for VolumeIpcHandler {
             IpcRequest::Gc { sweep_orphans } => {
                 self.handle_gc(sweep_orphans, progress, cancel).await
             }
+            IpcRequest::FsMonitor {
+                since_token,
+                prefix,
+            } => self.handle_fsmonitor(since_token, prefix).await,
             IpcRequest::Unmount => self.handle_unmount(progress).await,
         }
     }
@@ -652,6 +670,24 @@ impl VolumeIpcHandler {
 
         serde_json::to_value(report)
             .map_err(|e| IpcHandlerError::new("EIO", format!("serialize status failed: {e}")))
+    }
+
+    async fn handle_fsmonitor(
+        &self,
+        since_token: Option<String>,
+        prefix: Option<String>,
+    ) -> Result<serde_json::Value, IpcHandlerError> {
+        let snap = self
+            .vfs
+            .meta_store()
+            .fsmonitor_since(since_token.as_deref(), prefix.as_deref());
+        let report = FsMonitorReport {
+            token: snap.token,
+            trivial_rescan: snap.trivial_rescan,
+            paths: snap.paths,
+        };
+        serde_json::to_value(report)
+            .map_err(|e| IpcHandlerError::new("EIO", format!("serialize fsmonitor failed: {e}")))
     }
 
     async fn handle_pin(
@@ -1829,6 +1865,25 @@ impl IpcClient {
     /// [`StatusReport`].
     pub async fn status(&self) -> Result<StatusReport, IpcError> {
         let data = self.request(&IpcRequest::Status, |_| {}).await?;
+        Ok(serde_json::from_value(data)?)
+    }
+
+    /// Query `IpcRequest::FsMonitor` over a single connection and deserialize the typed
+    /// [`FsMonitorReport`].
+    pub async fn fsmonitor(
+        &self,
+        since_token: Option<String>,
+        prefix: Option<String>,
+    ) -> Result<FsMonitorReport, IpcError> {
+        let data = self
+            .request(
+                &IpcRequest::FsMonitor {
+                    since_token,
+                    prefix,
+                },
+                |_| {},
+            )
+            .await?;
         Ok(serde_json::from_value(data)?)
     }
 

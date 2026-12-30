@@ -437,6 +437,40 @@ pub unsafe extern "C" fn bottomless_probe_data_dir(data_dir: *const c_char) -> i
     })
 }
 
+/// Strictly read-only lookup of the Volume's `volume_id` UUID string from `<data_dir>/meta.db`.
+/// Writes a NUL-terminated UTF-8 UUID into `out_buf` (`out_buf_len` must be >= 37).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bottomless_probe_volume_id(
+    data_dir: *const c_char,
+    out_buf: *mut c_char,
+    out_buf_len: usize,
+) -> i32 {
+    ffi_guard(|| {
+        if out_buf.is_null() || out_buf_len == 0 {
+            return libc::EINVAL;
+        }
+        let Ok(Some(dir_str)) = (unsafe { optional_cstr_to_string(data_dir) }) else {
+            return libc::EINVAL;
+        };
+        match bottomless_core::db::read_volume_id_readonly(Path::new(&dir_str)) {
+            Ok(vol_id) => {
+                let s = vol_id.to_string();
+                let bytes = s.as_bytes();
+                if bytes.len() + 1 > out_buf_len {
+                    return libc::ERANGE;
+                }
+                // SAFETY: caller supplied a valid writable buffer of at least `bytes.len() + 1` bytes.
+                unsafe {
+                    ptr::copy_nonoverlapping(bytes.as_ptr(), out_buf.cast::<u8>(), bytes.len());
+                    *out_buf.add(bytes.len()) = 0;
+                }
+                0
+            }
+            Err(_) => libc::ENOENT,
+        }
+    })
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bottomless_session_open_async(
     cfg: *const BottomlessOpenConfig,

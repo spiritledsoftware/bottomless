@@ -58,3 +58,51 @@ pub fn resolve_cli_tls_policy(
         };
     TlsPolicy::resolve(explicit, vol_policy, app_policy).map_err(|e| e.to_string())
 }
+
+/// Format a Git `core.fsmonitor` Hook v2 NUL-delimited response payload:
+/// `<new_token>\0<path1>\0<path2>\0...`, or `<new_token>\0/\0` on `trivial_rescan`.
+pub fn format_fsmonitor_v2_output(token: &str, trivial_rescan: bool, paths: &[String]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(token.len() + 4 + paths.len() * 24);
+    out.extend_from_slice(token.as_bytes());
+    out.push(0);
+    if trivial_rescan {
+        out.extend_from_slice(b"/\0");
+    } else {
+        for path in paths {
+            if !path.is_empty() {
+                out.extend_from_slice(path.as_bytes());
+                out.push(0);
+            }
+        }
+    }
+    out
+}
+
+/// Compute the Volume-relative subdirectory prefix for a Git working tree at `cwd`
+/// inside a Volume mounted at `mountpoint`. Returns `None` when `cwd == mountpoint`
+/// or `cwd` is outside `mountpoint`.
+pub fn compute_fsmonitor_prefix(cwd: &Path, mountpoint: &Path) -> Option<String> {
+    let rel = paths::lexical_normalize(cwd)
+        .strip_prefix(paths::lexical_normalize(mountpoint))
+        .ok()
+        .map(Path::to_path_buf)
+        .or_else(|| {
+            let canon_cwd = std::fs::canonicalize(cwd).ok()?;
+            let canon_mp = std::fs::canonicalize(mountpoint).ok()?;
+            canon_cwd
+                .strip_prefix(&canon_mp)
+                .ok()
+                .map(Path::to_path_buf)
+        })?;
+    let mut parts = Vec::new();
+    for comp in rel.components() {
+        if let std::path::Component::Normal(seg) = comp {
+            parts.push(seg.to_str()?);
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("/"))
+    }
+}
