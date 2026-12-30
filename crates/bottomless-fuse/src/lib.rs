@@ -26,7 +26,10 @@ pub use types::{
 };
 
 use crate::error::MountError;
-use crate::fs::{BottomlessFs, DEFAULT_TTL, SpaceBudget};
+use crate::fs::{
+    BottomlessFs, DEFAULT_COLD_READ_TIMEOUT, DEFAULT_NEGATIVE_ENTRY_TTL, DEFAULT_TTL,
+    SINGLE_WRITER_DEFAULT_NEGATIVE_ENTRY_TTL, SINGLE_WRITER_DEFAULT_TTL, SpaceBudget,
+};
 #[cfg(not(target_os = "macos"))]
 use crate::platform::build_linux_mount_options;
 use crate::platform::{
@@ -58,10 +61,15 @@ pub struct MountConfig {
     /// Worker thread count for the fallback dedicated Tokio `remote_rt` (clamped to `2..=8`),
     /// used only when no caller or ambient multi-thread runtime handle is available.
     pub remote_worker_threads: usize,
-    /// Entry cache TTL (defaults to `60s`).
+    /// Entry cache TTL (defaults to `60s`; capped at `DARWIN_MAX_TTL` on macOS).
     pub entry_ttl: Duration,
-    /// Attribute cache TTL (defaults to `60s`).
+    /// Attribute cache TTL (defaults to `60s`; capped at `DARWIN_MAX_TTL` on macOS).
     pub attr_ttl: Duration,
+    /// Linux negative dentry cache TTL (defaults to `5s`; clamped to `<= entry_ttl`).
+    pub negative_entry_ttl: Duration,
+    /// Maximum wall time a foreground cold `Hydrate` read waits before replying `EIO`
+    /// (defaults to `30s`) so slow retries cannot stall Finder/kernel locks indefinitely.
+    pub cold_read_timeout: Duration,
     /// Optional custom `SpaceBudget` override (defaults to `1 PiB` virtual capacity + `statvfs` probe).
     pub space_budget: Option<SpaceBudget>,
 }
@@ -82,8 +90,19 @@ impl MountConfig {
             remote_worker_threads: default_remote_threads,
             entry_ttl: DEFAULT_TTL,
             attr_ttl: DEFAULT_TTL,
+            negative_entry_ttl: DEFAULT_NEGATIVE_ENTRY_TTL,
+            cold_read_timeout: DEFAULT_COLD_READ_TIMEOUT,
             space_budget: None,
         }
+    }
+
+    /// Enable single-writer positive/negative cache TTLs (`300s` positive, `30s` Linux negative).
+    /// Darwin positive TTLs remain capped at `DARWIN_MAX_TTL` (`60s`) inside `BottomlessFs`.
+    pub fn with_single_writer_ttls(mut self) -> Self {
+        self.entry_ttl = SINGLE_WRITER_DEFAULT_TTL;
+        self.attr_ttl = SINGLE_WRITER_DEFAULT_TTL;
+        self.negative_entry_ttl = SINGLE_WRITER_DEFAULT_NEGATIVE_ENTRY_TTL;
+        self
     }
 }
 

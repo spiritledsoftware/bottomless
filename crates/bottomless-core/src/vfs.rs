@@ -642,6 +642,24 @@ pub trait Vfs: Send + Sync {
         Box::pin(async move { res })
     }
 
+    /// Asynchronously `Hydrate` any missing `Chunks` for `(inode, offset, size)` without a file
+    /// handle (used by handle-less Linux read-only `FUSE_NO_OPEN_SUPPORT` mounts).
+    fn read_cold_inode_async(
+        &self,
+        inode: InodeId,
+        offset: u64,
+        size: u32,
+        missing_chunks: Vec<ChunkId>,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, VfsError>> + Send + '_>> {
+        let _ = missing_chunks;
+        let res = self.open(inode, OpenFlags::READ).and_then(|opened| {
+            let out = self.read(opened.fh, offset, size);
+            let _ = self.release(opened.fh);
+            out
+        });
+        Box::pin(async move { res })
+    }
+
     /// Attach the mount adapter's persistent `remote_rt` Tokio handle so inline reads on OS
     /// worker threads can dispatch background sequential prefetch onto `remote_rt`.
     fn attach_remote_runtime(&self, _handle: tokio::runtime::Handle) {}
