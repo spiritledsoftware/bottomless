@@ -7,15 +7,18 @@ import FSKit
 import Foundation
 import os
 
-/// FSKit `FSItem` subclass carrying the `bottomless-core` inode number and kind.
+/// FSKit `FSItem` subclass carrying the `bottomless-core` inode number, kind, and conservative
+/// extended-attribute presence hint.
 @available(macOS 27.0, *)
 final class BottomlessFSItem: FSItem, @unchecked Sendable {
     let inode: UInt64
     let kind: UInt8
+    let xattrHint: XattrHintTracker
 
-    init(inode: UInt64, kind: UInt8) {
+    init(inode: UInt64, kind: UInt8, initialXattrEpoch: UInt64 = 0) {
         self.inode = inode
         self.kind = kind
+        self.xattrHint = XattrHintTracker(mayHaveXattrs: true, initialEpoch: initialXattrEpoch)
         super.init()
     }
 }
@@ -171,6 +174,8 @@ private func bottomlessSyncCallback(_ ctxPtr: UnsafeMutableRawPointer?, _ errnoC
 
 @available(macOS 27.0, *)
 private final class ColdReadCallbackContext: @unchecked Sendable {
+    let fsItem: BottomlessFSItem
+    let xattrObservedEpoch: UInt64
     let mountUid: UInt32
     let mountGid: UInt32
     let pinnedHandle: UInt64?
@@ -179,6 +184,8 @@ private final class ColdReadCallbackContext: @unchecked Sendable {
     let reply: OnceResultReply<FSReadFileResult>
 
     init(
+        fsItem: BottomlessFSItem,
+        xattrObservedEpoch: UInt64,
         mountUid: UInt32,
         mountGid: UInt32,
         pinnedHandle: UInt64?,
@@ -186,6 +193,8 @@ private final class ColdReadCallbackContext: @unchecked Sendable {
         buffer: FSMutableFileDataBuffer,
         reply: OnceResultReply<FSReadFileResult>
     ) {
+        self.fsItem = fsItem
+        self.xattrObservedEpoch = xattrObservedEpoch
         self.mountUid = mountUid
         self.mountGid = mountGid
         self.pinnedHandle = pinnedHandle
@@ -220,6 +229,12 @@ private func bottomlessColdReadCallback(
         return
     }
 
+    let rawAttr = attrPtr.pointee
+    box.fsItem.xattrHint.refresh(
+        hasXattrs: rawAttr.hasXattrs,
+        observedAtEpoch: box.xattrObservedEpoch
+    )
+
     let copiedBytes: Int = box.buffer.withUnsafeMutableBytes { dst in
         let count = min(len, dst.count)
         if count > 0, let src = dataPtr, let dstBase = dst.baseAddress {
@@ -229,7 +244,7 @@ private func bottomlessColdReadCallback(
     }
 
     let attrs = makeFSAttributes(
-        from: attrPtr.pointee,
+        from: rawAttr,
         mountUid: box.mountUid,
         mountGid: box.mountGid
     )
@@ -279,22 +294,26 @@ final class BottomlessVolume: FSVolume,
     private weak var fileSystem: BottomlessFileSystem?
     private let pathResource: FSPathURLResource
     private let loadReadOnly: Bool
+    private let loadNoXattr: Bool
     private let mountUid: UInt32
     private let mountGid: UInt32
     private let sessionLock: OSAllocatedUnfairLock<LifecycleState>
     private let parentMap = DirectoryParentMap()
+    private let xattrEpoch = XattrWriteEpoch()
 
     init(
         fileSystem: BottomlessFileSystem,
         pathResource: FSPathURLResource,
         resourceSecurityScopedAccessed: Bool,
         loadReadOnly: Bool,
+        loadNoXattr: Bool = false,
         volumeID: FSVolume.Identifier,
         volumeName: FSFileName
     ) {
         self.fileSystem = fileSystem
         self.pathResource = pathResource
         self.loadReadOnly = loadReadOnly
+        self.loadNoXattr = loadNoXattr
         self.mountUid = geteuid()
         self.mountGid = getegid()
         self.sessionLock = OSAllocatedUnfairLock(
@@ -439,7 +458,11 @@ final class BottomlessVolume: FSVolume,
 
         if let active = activeSession() {
             let rootItem = active.coordinator.getOrInsertItem(inode: Self.rootCoreInode) {
-                BottomlessFSItem(inode: Self.rootCoreInode, kind: UInt8(BOTTOMLESS_NODE_DIRECTORY))
+                BottomlessFSItem(
+                    inode: Self.rootCoreInode,
+                    kind: UInt8(BOTTOMLESS_NODE_DIRECTORY),
+                    initialXattrEpoch: self.xattrEpoch.current()
+                )
             }
             guard let result = FSActivateResult(rootItem: rootItem) else {
                 onceReply.fail(PosixErrno(EIO).nsError)
@@ -623,7 +646,11 @@ final class BottomlessVolume: FSVolume,
         }
 
         let rootItem = coordinator.getOrInsertItem(inode: Self.rootCoreInode) {
-            BottomlessFSItem(inode: Self.rootCoreInode, kind: UInt8(BOTTOMLESS_NODE_DIRECTORY))
+            BottomlessFSItem(
+                inode: Self.rootCoreInode,
+                kind: UInt8(BOTTOMLESS_NODE_DIRECTORY),
+                initialXattrEpoch: self.xattrEpoch.current()
+            )
         }
         guard let result = FSActivateResult(rootItem: rootItem) else {
             reply.fail(PosixErrno(EIO).nsError)
@@ -807,6 +834,7 @@ final class BottomlessVolume: FSVolume,
             return
         }
 
+        let attrEpoch = xattrEpoch.current()
         var rawAttr = BottomlessFileAttr()
         var canonicalBuf = BottomlessByteBuf(ptr: nil, len: 0, cap: 0)
         let nameData = name.data
@@ -830,8 +858,13 @@ final class BottomlessVolume: FSVolume,
         }
 
         let foundItem = active.coordinator.getOrInsertItem(inode: rawAttr.inode) {
-            BottomlessFSItem(inode: rawAttr.inode, kind: rawAttr.kind)
+            BottomlessFSItem(
+                inode: rawAttr.inode,
+                kind: rawAttr.kind,
+                initialXattrEpoch: self.xattrEpoch.current()
+            )
         }
+        foundItem.xattrHint.refresh(hasXattrs: rawAttr.hasXattrs, observedAtEpoch: attrEpoch)
         recordParent(child: rawAttr.inode, kind: rawAttr.kind, parent: dirItem.inode)
         let canonicalName: FSFileName
         if let ptr = canonicalBuf.ptr, canonicalBuf.len > 0 {
@@ -905,6 +938,7 @@ final class BottomlessVolume: FSVolume,
             ? newAttributes.gid
             : UInt32(clamping: context.effectiveGroupID)
 
+        let attrEpoch = xattrEpoch.current()
         var rawAttr = BottomlessFileAttr()
         var dirRawAttr = BottomlessFileAttr()
         let nameData = name.data
@@ -968,8 +1002,14 @@ final class BottomlessVolume: FSVolume,
         newAttributes.consumedAttributes = consumed
 
         let newItem = active.coordinator.getOrInsertItem(inode: rawAttr.inode) {
-            BottomlessFSItem(inode: rawAttr.inode, kind: rawAttr.kind)
+            BottomlessFSItem(
+                inode: rawAttr.inode,
+                kind: rawAttr.kind,
+                initialXattrEpoch: self.xattrEpoch.current()
+            )
         }
+        newItem.xattrHint.refresh(hasXattrs: rawAttr.hasXattrs, observedAtEpoch: attrEpoch)
+        dirItem.xattrHint.refresh(hasXattrs: dirRawAttr.hasXattrs, observedAtEpoch: attrEpoch)
         recordParent(child: rawAttr.inode, kind: rawAttr.kind, parent: dirItem.inode)
         let itemAttrs = makeFSAttributes(
             from: rawAttr,
@@ -1017,6 +1057,7 @@ final class BottomlessVolume: FSVolume,
             ? newAttributes.gid
             : UInt32(clamping: context.effectiveGroupID)
 
+        let attrEpoch = xattrEpoch.current()
         var rawAttr = BottomlessFileAttr()
         var dirRawAttr = BottomlessFileAttr()
         let nameData = name.data
@@ -1049,8 +1090,14 @@ final class BottomlessVolume: FSVolume,
         newAttributes.consumedAttributes = consumed
 
         let newItem = active.coordinator.getOrInsertItem(inode: rawAttr.inode) {
-            BottomlessFSItem(inode: rawAttr.inode, kind: rawAttr.kind)
+            BottomlessFSItem(
+                inode: rawAttr.inode,
+                kind: rawAttr.kind,
+                initialXattrEpoch: self.xattrEpoch.current()
+            )
         }
+        newItem.xattrHint.refresh(hasXattrs: rawAttr.hasXattrs, observedAtEpoch: attrEpoch)
+        dirItem.xattrHint.refresh(hasXattrs: dirRawAttr.hasXattrs, observedAtEpoch: attrEpoch)
         let itemAttrs = makeFSAttributes(
             from: rawAttr,
             mountUid: mountUid,
@@ -1090,6 +1137,7 @@ final class BottomlessVolume: FSVolume,
             return
         }
 
+        let attrEpoch = xattrEpoch.current()
         var rawAttr = BottomlessFileAttr()
         var dirRawAttr = BottomlessFileAttr()
         let nameData = name.data
@@ -1108,6 +1156,9 @@ final class BottomlessVolume: FSVolume,
             onceReply.fail(PosixErrno(rc).nsError)
             return
         }
+
+        targetItem.xattrHint.refresh(hasXattrs: rawAttr.hasXattrs, observedAtEpoch: attrEpoch)
+        dirItem.xattrHint.refresh(hasXattrs: dirRawAttr.hasXattrs, observedAtEpoch: attrEpoch)
 
         guard let result = FSCreateLinkResult(
             linkName: name,
@@ -1333,6 +1384,7 @@ final class BottomlessVolume: FSVolume,
             return
         }
 
+        let attrEpoch = xattrEpoch.current()
         var rawAttr = BottomlessFileAttr()
         let rc = bottomless_vfs_getattr(active.session, fsItem.inode, &rawAttr)
         if rc != 0 {
@@ -1340,6 +1392,7 @@ final class BottomlessVolume: FSVolume,
             return
         }
 
+        fsItem.xattrHint.refresh(hasXattrs: rawAttr.hasXattrs, observedAtEpoch: attrEpoch)
         let attrs = makeFSAttributes(from: rawAttr, mountUid: mountUid, mountGid: mountGid)
         guard let result = FSGetAttributesResult(attributes: attrs) else {
             onceReply.fail(PosixErrno(EIO).nsError)
@@ -1368,6 +1421,7 @@ final class BottomlessVolume: FSVolume,
         let ignoreSize = (fsItem.kind == UInt8(BOTTOMLESS_NODE_DIRECTORY)
             || fsItem.kind == UInt8(BOTTOMLESS_NODE_SYMLINK))
 
+        let attrEpoch = xattrEpoch.current()
         var consumed: FSItem.Attribute = []
         var outAttr = BottomlessFileAttr()
         if var req = buildExtraSetAttr(
@@ -1389,6 +1443,7 @@ final class BottomlessVolume: FSVolume,
             }
         }
 
+        fsItem.xattrHint.refresh(hasXattrs: outAttr.hasXattrs, observedAtEpoch: attrEpoch)
         newAttributes.consumedAttributes = consumed
         guard let result = FSSetAttributesResult(
             attributes: makeFSAttributes(from: outAttr, mountUid: mountUid, mountGid: mountGid),
@@ -1398,6 +1453,28 @@ final class BottomlessVolume: FSVolume,
             return
         }
         onceReply.succeed(result)
+    }
+
+    private func replyDirectoryVerifierFromGetAttr(
+        session: OpaquePointer,
+        dirItem: BottomlessFSItem,
+        reply: OnceResultReply<FSEnumerateDirectoryResult>
+    ) {
+        let attrEpoch = xattrEpoch.current()
+        var dirAttr = BottomlessFileAttr()
+        let dirAttrRc = bottomless_vfs_getattr(session, dirItem.inode, &dirAttr)
+        if dirAttrRc != 0 {
+            reply.fail(PosixErrno(dirAttrRc).nsError)
+            return
+        }
+        dirItem.xattrHint.refresh(hasXattrs: dirAttr.hasXattrs, observedAtEpoch: attrEpoch)
+        let rawVerifier = UInt64(bitPattern: dirAttr.mtime_ns) ^ dirAttr.generation
+        let dirVerifier: UInt64 = rawVerifier == 0 ? 1 : rawVerifier
+        guard let result = FSEnumerateDirectoryResult(verifier: dirVerifier) else {
+            reply.fail(PosixErrno(EIO).nsError)
+            return
+        }
+        reply.succeed(result)
     }
 
     func enumerateDirectory(
@@ -1419,15 +1496,6 @@ final class BottomlessVolume: FSVolume,
             return
         }
 
-        var dirAttr = BottomlessFileAttr()
-        let dirAttrRc = bottomless_vfs_getattr(active.session, dirItem.inode, &dirAttr)
-        if dirAttrRc != 0 {
-            onceReply.fail(PosixErrno(dirAttrRc).nsError)
-            return
-        }
-        let rawVerifier = UInt64(bitPattern: dirAttr.mtime_ns) ^ dirAttr.generation
-        let dirVerifier: UInt64 = rawVerifier == 0 ? 1 : rawVerifier
-
         let includeDots = (attributes == nil)
         let startCookie = cookie.rawValue
 
@@ -1441,11 +1509,11 @@ final class BottomlessVolume: FSVolume,
                     attributes: nil
                 )
                 if !packedDot {
-                    guard let result = FSEnumerateDirectoryResult(verifier: dirVerifier) else {
-                        onceReply.fail(PosixErrno(EIO).nsError)
-                        return
-                    }
-                    onceReply.succeed(result)
+                    replyDirectoryVerifierFromGetAttr(
+                        session: active.session,
+                        dirItem: dirItem,
+                        reply: onceReply
+                    )
                     return
                 }
             }
@@ -1459,11 +1527,11 @@ final class BottomlessVolume: FSVolume,
                     attributes: nil
                 )
                 if !packedDotDot {
-                    guard let result = FSEnumerateDirectoryResult(verifier: dirVerifier) else {
-                        onceReply.fail(PosixErrno(EIO).nsError)
-                        return
-                    }
-                    onceReply.succeed(result)
+                    replyDirectoryVerifierFromGetAttr(
+                        session: active.session,
+                        dirItem: dirItem,
+                        reply: onceReply
+                    )
                     return
                 }
             }
@@ -1473,64 +1541,128 @@ final class BottomlessVolume: FSVolume,
             startCookie: startCookie,
             includeDots: includeDots
         )
+        var dirVerifier: UInt64 = 0
 
-        let rc = DirectoryEnumerator.streamPages(
-            startOffset: vfsOffset,
-            pageSize: DirectoryEnumerator.defaultPageSize,
-            fetchPage: { offset, maxEntries, consume in
-                var packedBuf = BottomlessByteBuf(ptr: nil, len: 0, cap: 0)
-                let pageRc = bottomless_vfs_readdirplus_limited(
-                    active.session,
-                    dirItem.inode,
-                    offset,
-                    maxEntries,
-                    &packedBuf,
-                    nil
-                )
-                defer {
-                    bottomless_byte_buf_free(packedBuf)
-                }
-                if pageRc != 0 {
-                    return pageRc
-                }
-                if let ptr = packedBuf.ptr, packedBuf.len > 0 {
-                    let raw = UnsafeRawBufferPointer(start: ptr, count: packedBuf.len)
-                    try consume(raw)
-                }
-                return 0
-            },
-            onEntry: { entryCookie, entryAttr, nameBytes in
-                let fsName = FSFileName(data: Data(nameBytes))
-                let itemType = toFSItemType(entryAttr.kind)
-                let itemID = fsItemIdentifier(forCoreInode: entryAttr.inode)
-                let nextCookieRaw = DirectoryEnumerator.nextFSCookie(
-                    entryCookie: entryCookie,
-                    includeDots: includeDots
-                )
-                let nextCookie = FSDirectoryCookie(rawValue: nextCookieRaw)
-                let entryAttrs: FSItem.Attributes? = attributes != nil
-                    ? makeFSAttributes(
+        let rc: Int32
+        if attributes != nil {
+            rc = DirectoryEnumerator.streamPages(
+                startOffset: vfsOffset,
+                pageSize: DirectoryEnumerator.defaultPageSize,
+                fetchPage: { offset, maxEntries, eof, consume in
+                    var packedBuf = BottomlessByteBuf(ptr: nil, len: 0, cap: 0)
+                    var pageVerifier: UInt64 = 0
+                    var pageEof = false
+                    let pageRc = bottomless_vfs_readdirplus_limited(
+                        active.session,
+                        dirItem.inode,
+                        offset,
+                        maxEntries,
+                        &packedBuf,
+                        nil,
+                        &pageVerifier,
+                        &pageEof
+                    )
+                    defer {
+                        bottomless_byte_buf_free(packedBuf)
+                    }
+                    if pageRc != 0 {
+                        return pageRc
+                    }
+                    if dirVerifier == 0 && pageVerifier != 0 {
+                        dirVerifier = pageVerifier
+                    }
+                    eof = pageEof
+                    if let ptr = packedBuf.ptr, packedBuf.len > 0 {
+                        let raw = UnsafeRawBufferPointer(start: ptr, count: packedBuf.len)
+                        try consume(raw)
+                    }
+                    return 0
+                },
+                onEntry: { entryCookie, entryAttr, nameBytes in
+                    let fsName = FSFileName(data: Data(nameBytes))
+                    let itemType = toFSItemType(entryAttr.kind)
+                    let itemID = fsItemIdentifier(forCoreInode: entryAttr.inode)
+                    let nextCookieRaw = DirectoryEnumerator.nextFSCookie(
+                        entryCookie: entryCookie,
+                        includeDots: false
+                    )
+                    let nextCookie = FSDirectoryCookie(rawValue: nextCookieRaw)
+                    let entryAttrs = makeFSAttributes(
                         from: entryAttr,
                         mountUid: mountUid,
                         mountGid: mountGid,
                         parentCoreInode: dirItem.inode
                     )
-                    : nil
-                return packer.packEntry(
-                    name: fsName,
-                    itemType: itemType,
-                    itemID: itemID,
-                    nextCookie: nextCookie,
-                    attributes: entryAttrs
-                )
-            }
-        )
+                    return packer.packEntry(
+                        name: fsName,
+                        itemType: itemType,
+                        itemID: itemID,
+                        nextCookie: nextCookie,
+                        attributes: entryAttrs
+                    )
+                }
+            )
+        } else {
+            rc = DirectoryEnumerator.streamLitePages(
+                startOffset: vfsOffset,
+                pageSize: DirectoryEnumerator.defaultPageSize,
+                fetchPage: { offset, maxEntries, eof, consume in
+                    var packedBuf = BottomlessByteBuf(ptr: nil, len: 0, cap: 0)
+                    var pageVerifier: UInt64 = 0
+                    var pageEof = false
+                    let pageRc = bottomless_vfs_readdir_limited(
+                        active.session,
+                        dirItem.inode,
+                        offset,
+                        maxEntries,
+                        &packedBuf,
+                        nil,
+                        &pageVerifier,
+                        &pageEof
+                    )
+                    defer {
+                        bottomless_byte_buf_free(packedBuf)
+                    }
+                    if pageRc != 0 {
+                        return pageRc
+                    }
+                    if dirVerifier == 0 && pageVerifier != 0 {
+                        dirVerifier = pageVerifier
+                    }
+                    eof = pageEof
+                    if let ptr = packedBuf.ptr, packedBuf.len > 0 {
+                        let raw = UnsafeRawBufferPointer(start: ptr, count: packedBuf.len)
+                        try consume(raw)
+                    }
+                    return 0
+                },
+                onEntry: { entryCookie, entryInode, entryKind, nameBytes in
+                    let fsName = FSFileName(data: Data(nameBytes))
+                    let itemType = toFSItemType(entryKind)
+                    let itemID = fsItemIdentifier(forCoreInode: entryInode)
+                    let nextCookieRaw = DirectoryEnumerator.nextFSCookie(
+                        entryCookie: entryCookie,
+                        includeDots: true
+                    )
+                    let nextCookie = FSDirectoryCookie(rawValue: nextCookieRaw)
+                    return packer.packEntry(
+                        name: fsName,
+                        itemType: itemType,
+                        itemID: itemID,
+                        nextCookie: nextCookie,
+                        attributes: nil
+                    )
+                }
+            )
+        }
+
         if rc != 0 {
             onceReply.fail(PosixErrno(rc).nsError)
             return
         }
 
-        guard let result = FSEnumerateDirectoryResult(verifier: dirVerifier) else {
+        let finalVerifier: UInt64 = dirVerifier != 0 ? dirVerifier : 1
+        guard let result = FSEnumerateDirectoryResult(verifier: finalVerifier) else {
             onceReply.fail(PosixErrno(EIO).nsError)
             return
         }
@@ -1552,6 +1684,7 @@ final class BottomlessVolume: FSVolume,
             return
         }
 
+        let attrEpoch = xattrEpoch.current()
         var targetBuf = BottomlessByteBuf(ptr: nil, len: 0, cap: 0)
         var rawAttr = BottomlessFileAttr()
         let rc = bottomless_vfs_readlink(active.session, fsItem.inode, &targetBuf, &rawAttr)
@@ -1562,6 +1695,8 @@ final class BottomlessVolume: FSVolume,
             onceReply.fail(PosixErrno(rc).nsError)
             return
         }
+
+        fsItem.xattrHint.refresh(hasXattrs: rawAttr.hasXattrs, observedAtEpoch: attrEpoch)
 
         let targetData: Data
         if let ptr = targetBuf.ptr, targetBuf.len > 0 {
@@ -1599,6 +1734,7 @@ final class BottomlessVolume: FSVolume,
             return
         }
 
+        let attrEpoch = xattrEpoch.current()
         let requestedLen = min(length, buffer.length)
         var bytesRead: Int = 0
         var rawAttr = BottomlessFileAttr()
@@ -1622,6 +1758,8 @@ final class BottomlessVolume: FSVolume,
                 // Buffer pointer did NOT escape withUnsafeMutableBytes; Hydrate asynchronously.
                 // Ownership of pinned handle transfers to ColdReadCallbackContext.
                 let coldCtx = ColdReadCallbackContext(
+                    fsItem: fsItem,
+                    xattrObservedEpoch: attrEpoch,
                     mountUid: mountUid,
                     mountGid: mountGid,
                     pinnedHandle: pinned,
@@ -1666,6 +1804,8 @@ final class BottomlessVolume: FSVolume,
 
             if inlineRc == BOTTOMLESS_READ_NEEDS_HYDRATE {
                 let coldCtx = ColdReadCallbackContext(
+                    fsItem: fsItem,
+                    xattrObservedEpoch: attrEpoch,
                     mountUid: mountUid,
                     mountGid: mountGid,
                     pinnedHandle: nil,
@@ -1692,6 +1832,7 @@ final class BottomlessVolume: FSVolume,
             }
         }
 
+        fsItem.xattrHint.refresh(hasXattrs: rawAttr.hasXattrs, observedAtEpoch: attrEpoch)
         guard let result = FSReadFileResult(
             bytesRead: bytesRead,
             itemAttributes: makeFSAttributes(from: rawAttr, mountUid: mountUid, mountGid: mountGid)
@@ -1718,6 +1859,7 @@ final class BottomlessVolume: FSVolume,
             return
         }
 
+        let attrEpoch = xattrEpoch.current()
         switch active.coordinator.write(
             inode: fsItem.inode,
             offset: UInt64(offset),
@@ -1726,6 +1868,7 @@ final class BottomlessVolume: FSVolume,
         case .failure(let errno):
             onceReply.fail(errno.nsError)
         case .success(let writeRes):
+            fsItem.xattrHint.refresh(hasXattrs: writeRes.attr.hasXattrs, observedAtEpoch: attrEpoch)
             guard let result = FSWriteFileResult(
                 bytesWritten: Int(writeRes.bytesWritten),
                 itemAttributes: makeFSAttributes(from: writeRes.attr, mountUid: mountUid, mountGid: mountGid),
@@ -1819,6 +1962,10 @@ final class BottomlessVolume: FSVolume,
 
     // MARK: - FSVolume.XattrHandler
 
+    var xattrOperationsInhibited: Bool {
+        loadNoXattr
+    }
+
     func getXattr(
         named name: FSFileName,
         of item: FSItem,
@@ -1832,6 +1979,13 @@ final class BottomlessVolume: FSVolume,
         }
         guard let fsItem = item as? BottomlessFSItem else {
             onceReply.fail(PosixErrno(EINVAL).nsError)
+            return
+        }
+
+        // Fast path: items known to have zero extended attributes short-circuit `com.apple.*`
+        // and any other xattr lookups directly in Swift without an FFI crossing.
+        if !fsItem.xattrHint.mayHaveXattrs {
+            onceReply.fail(PosixErrno(ENOATTR).nsError)
             return
         }
 
@@ -1897,6 +2051,10 @@ final class BottomlessVolume: FSVolume,
                 )
             }
         } else {
+            fsItem.xattrHint.beginSetXattr()
+            defer {
+                fsItem.xattrHint.endSetXattr(completedAtEpoch: xattrEpoch.advance())
+            }
             let flags: UInt32
             switch policy {
             case .alwaysSet:
@@ -1951,6 +2109,16 @@ final class BottomlessVolume: FSVolume,
             return
         }
 
+        if !fsItem.xattrHint.mayHaveXattrs {
+            guard let result = FSListXattrsResult(xattrNames: []) else {
+                onceReply.fail(PosixErrno(EIO).nsError)
+                return
+            }
+            onceReply.succeed(result)
+            return
+        }
+
+        let attrEpoch = xattrEpoch.current()
         var listBuf = BottomlessByteBuf(ptr: nil, len: 0, cap: 0)
         let rc = bottomless_vfs_listxattr(active.session, fsItem.inode, &listBuf)
         defer {
@@ -1967,6 +2135,9 @@ final class BottomlessVolume: FSVolume,
             for slice in bytes.split(separator: 0, omittingEmptySubsequences: true) {
                 names.append(FSFileName(data: Data(slice)))
             }
+        }
+        if names.isEmpty {
+            fsItem.xattrHint.refresh(hasXattrs: false, observedAtEpoch: attrEpoch)
         }
 
         guard let result = FSListXattrsResult(xattrNames: names) else {
@@ -2011,6 +2182,10 @@ final class BottomlessVolume: FSVolume,
     }
 
     // MARK: - FSVolume.AccessCheckHandler
+
+    var isAccessCheckInhibited: Bool {
+        !loadReadOnly
+    }
 
     func checkAccess(
         to theItem: FSItem,

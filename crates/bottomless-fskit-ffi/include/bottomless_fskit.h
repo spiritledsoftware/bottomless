@@ -41,6 +41,9 @@ extern "C" {
 #define BOTTOMLESS_CASE_SENSITIVE   0u
 #define BOTTOMLESS_CASE_INSENSITIVE 1u
 
+/* BottomlessFileAttr._pad[0] extra attribute flags */
+#define BOTTOMLESS_ATTR_FLAG_HAS_XATTRS (1u << 0)
+
 /* Special return code from bottomless_vfs_try_read_inline_into / try_read_inode_into */
 #define BOTTOMLESS_READ_NEEDS_HYDRATE (-1)
 
@@ -95,6 +98,15 @@ typedef struct BottomlessDirEntryHeader {
     uint32_t name_len;
     uint32_t entry_stride;
 } BottomlessDirEntryHeader;
+
+typedef struct BottomlessDirEntryLiteHeader {
+    uint64_t cookie;
+    uint64_t inode;
+    uint32_t name_len;
+    uint32_t entry_stride;
+    uint8_t kind;
+    uint8_t _pad[7];
+} BottomlessDirEntryLiteHeader;
 
 typedef struct BottomlessByteBuf {
     uint8_t *ptr;
@@ -180,6 +192,16 @@ int32_t bottomless_vfs_setattr(
     const BottomlessSetAttr *attr,
     BottomlessFileAttr *out_attr
 );
+int32_t bottomless_vfs_readdir_limited(
+    const BottomlessSession *session,
+    uint64_t dir_inode,
+    uint64_t offset,
+    size_t max_entries,
+    BottomlessByteBuf *out_packed,
+    size_t *out_entry_count,
+    uint64_t *out_verifier,
+    bool *out_eof
+);
 int32_t bottomless_vfs_readdirplus(
     const BottomlessSession *session,
     uint64_t dir_inode,
@@ -193,7 +215,9 @@ int32_t bottomless_vfs_readdirplus_limited(
     uint64_t offset,
     size_t max_entries,
     BottomlessByteBuf *out_packed,
-    size_t *out_entry_count
+    size_t *out_entry_count,
+    uint64_t *out_verifier,
+    bool *out_eof
 );
 int32_t bottomless_vfs_open(
     const BottomlessSession *session,

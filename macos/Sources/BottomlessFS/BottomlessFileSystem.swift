@@ -139,6 +139,7 @@ final class BottomlessFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations
             pathResource: pathResource,
             resourceSecurityScopedAccessed: resourceAccessed,
             loadReadOnly: loadReadOnly,
+            loadNoXattr: loadOptions.noXattr,
             volumeID: FSVolume.Identifier(),
             volumeName: FSFileName(string: defaultName)
         )

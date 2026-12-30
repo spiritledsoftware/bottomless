@@ -398,6 +398,18 @@ impl HotCache {
         self.record_lookup(res)
     }
 
+    /// Non-metric read-lock peek of `has_xattrs` for `inode` if currently resident in
+    /// `inode_cache`. Used by the FSKit FFI bridge to populate `HAS_XATTRS` without bumping
+    /// cache hit/miss counters.
+    #[inline]
+    pub fn peek_has_xattrs(&self, inode: InodeId) -> Option<bool> {
+        self.inode_shards[inode_shard(inode)]
+            .entries
+            .read()
+            .peek(&inode)
+            .map(|e| e.has_xattrs)
+    }
+
     /// Insert `entry` (shared as an [`Arc`]) into `inode_cache` only if `inode`'s shard epoch
     /// still equals `expected_epoch`. Returns the stored entry when inserted, or `None` if
     /// aborted due to a concurrent write in that shard.
