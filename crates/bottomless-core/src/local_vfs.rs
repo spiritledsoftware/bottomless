@@ -2459,6 +2459,26 @@ impl Vfs for LocalVfs {
         })
     }
 
+    fn read_cold_inode_async(
+        &self,
+        inode: InodeId,
+        offset: u64,
+        size: u32,
+        missing_chunks: Vec<ChunkId>,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, VfsError>> + Send + '_>> {
+        Box::pin(async move {
+            self.read_async_with_missing(
+                ReadTarget::Inode(inode),
+                offset,
+                size,
+                missing_chunks,
+                true,
+            )
+            .await
+            .map(|(data, _)| data)
+        })
+    }
+
     fn attach_remote_runtime(&self, handle: tokio::runtime::Handle) {
         *self.remote_runtime_handle.lock() = Some(handle.clone());
         if let Some(h) = self.hydrator() {

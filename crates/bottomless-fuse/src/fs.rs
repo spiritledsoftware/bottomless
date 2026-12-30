@@ -42,6 +42,22 @@ pub const DEFAULT_TTL: Duration = Duration::from_secs(60);
 /// Upper bound on Linux negative dentry cache TTL (`nodeid = 0` on `FUSE_LOOKUP` `NotFound`).
 pub const DEFAULT_NEGATIVE_ENTRY_TTL: Duration = Duration::from_secs(5);
 
+/// Recommended single-writer positive entry/attribute cache TTL (`300s`).
+pub const SINGLE_WRITER_DEFAULT_TTL: Duration = Duration::from_secs(300);
+
+/// Recommended single-writer Linux negative dentry cache TTL (`30s`).
+pub const SINGLE_WRITER_DEFAULT_NEGATIVE_ENTRY_TTL: Duration = Duration::from_secs(30);
+
+/// Maximum positive entry/attribute cache TTL emitted on Darwin (`60s`).
+///
+/// macFUSE `5.5+` FSKit lacks `FUSE_NOTIFY_INVAL_INODE`, so capping Darwin TTLs limits hardlink
+/// attribute and `lease_fenced` staleness.
+pub const DARWIN_MAX_TTL: Duration = Duration::from_secs(60);
+
+/// Default wall-time bound for foreground cold `Hydrate` reads (`30s`) so retries or
+/// `macfuse#1223` `AsyncReadWriteLock` contention cannot stall Finder metadata probes indefinitely.
+pub const DEFAULT_COLD_READ_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Default Linux dirty-page writeback headroom reserved before hard `ENOSPC` (`1 GiB`).
 pub const DEFAULT_LINUX_WRITEBACK_HEADROOM_BYTES: u64 = 1024 * 1024 * 1024;
 
@@ -101,13 +117,17 @@ impl WriteGenTracker {
         ((inode.0.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 58) as usize
     }
 
-    /// Record `write_gen` and return `true` if the inode was previously observed at the
-    /// exact same `write_gen` (meaning kernel page cache contents are still valid).
+    /// Record `write_gen` and return `true` if the Linux kernel page cache can safely be kept:
+    /// - `Some(prev)`: `true` iff `prev == write_gen` (no intervening write/truncate/seal bumped
+    ///   `inodes.write_generation`).
+    /// - `None` (first sight after mount or `FUSE_FORGET`): `true` because the Linux kernel has
+    ///   no prior stale pages for an unseen/evicted inode, avoiding a redundant cache flush on
+    ///   first open.
     pub fn should_keep_cache(&self, inode: InodeId, write_gen: u64) -> bool {
         let mut shard = self.shards[Self::shard_index(inode)].lock();
         match shard.insert(inode, write_gen) {
             Some(prev) => prev == write_gen,
-            None => false,
+            None => true,
         }
     }
 
@@ -317,10 +337,14 @@ pub struct BottomlessFs {
     mount_uid: u32,
     mount_gid: u32,
     writeback_cache_enabled: AtomicBool,
+    no_opendir_support: AtomicBool,
+    no_open_support: AtomicBool,
     read_only: bool,
     fenced_flag: Option<Arc<AtomicBool>>,
     entry_ttl: Duration,
     attr_ttl: Duration,
+    negative_entry_ttl: Duration,
+    cold_read_timeout: Duration,
 }
 
 impl std::fmt::Debug for BottomlessFs {
@@ -333,8 +357,18 @@ impl std::fmt::Debug for BottomlessFs {
                 "writeback_cache_enabled",
                 &self.writeback_cache_enabled.load(Ordering::Relaxed),
             )
+            .field(
+                "no_opendir_support",
+                &self.no_opendir_support.load(Ordering::Relaxed),
+            )
+            .field(
+                "no_open_support",
+                &self.no_open_support.load(Ordering::Relaxed),
+            )
             .field("entry_ttl", &self.entry_ttl)
             .field("attr_ttl", &self.attr_ttl)
+            .field("negative_entry_ttl", &self.negative_entry_ttl)
+            .field("cold_read_timeout", &self.cold_read_timeout)
             .field("space_budget", &self.space_budget)
             .finish_non_exhaustive()
     }
@@ -404,10 +438,14 @@ impl BottomlessFs {
             mount_uid,
             mount_gid,
             writeback_cache_enabled: AtomicBool::new(false),
+            no_opendir_support: AtomicBool::new(false),
+            no_open_support: AtomicBool::new(false),
             read_only: config.read_only,
             fenced_flag: config.fenced_flag.clone(),
             entry_ttl: config.entry_ttl,
             attr_ttl: config.attr_ttl,
+            negative_entry_ttl: config.negative_entry_ttl,
+            cold_read_timeout: config.cold_read_timeout,
         })
     }
 
@@ -435,6 +473,16 @@ impl BottomlessFs {
     /// Whether `FUSE_WRITEBACK_CACHE` is active on this mount.
     pub fn is_writeback_cache_enabled(&self) -> bool {
         self.writeback_cache_enabled.load(Ordering::Acquire)
+    }
+
+    /// Whether Linux `FUSE_NO_OPENDIR_SUPPORT` was negotiated (always `false` on Darwin).
+    pub fn is_no_opendir_support(&self) -> bool {
+        self.no_opendir_support.load(Ordering::Acquire)
+    }
+
+    /// Whether Linux read-only `FUSE_NO_OPEN_SUPPORT` was negotiated (always `false` on RW/Darwin).
+    pub fn is_no_open_support(&self) -> bool {
+        self.no_open_support.load(Ordering::Acquire)
     }
 
     /// Execute a `Vfs::write_with_options`, preserving kernel-driven `mtime_ns` atomically when
@@ -519,14 +567,35 @@ impl BottomlessFs {
         vfs_attr_to_fuse_for_mount(attr, self.mount_uid, self.mount_gid)
     }
 
-    fn reply_entry(&self, attr: &VfsFileAttr, reply: ReplyEntry) {
+    #[inline]
+    fn effective_entry_ttl(&self, dialect: Dialect) -> Duration {
+        match dialect {
+            Dialect::Darwin => self.entry_ttl.min(DARWIN_MAX_TTL),
+            Dialect::Linux => self.entry_ttl,
+        }
+    }
+
+    #[inline]
+    fn effective_attr_ttl(&self, dialect: Dialect) -> Duration {
+        match dialect {
+            Dialect::Darwin => self.attr_ttl.min(DARWIN_MAX_TTL),
+            Dialect::Linux => self.attr_ttl,
+        }
+    }
+
+    fn reply_entry(&self, dialect: Dialect, attr: &VfsFileAttr, reply: ReplyEntry) {
         let fuse_attr = self.fuse_attr(attr);
-        reply.entry_with_ttls(self.attr_ttl, self.entry_ttl, &fuse_attr, attr.generation);
+        reply.entry_with_ttls(
+            self.effective_attr_ttl(dialect),
+            self.effective_entry_ttl(dialect),
+            &fuse_attr,
+            attr.generation,
+        );
     }
 
     #[inline]
     fn negative_entry_ttl(&self) -> Duration {
-        self.entry_ttl.min(DEFAULT_NEGATIVE_ENTRY_TTL)
+        self.entry_ttl.min(self.negative_entry_ttl)
     }
 
     /// Returns `true` if mounted read-only or dynamically fenced by a remote `Lease` takeover.
@@ -549,13 +618,21 @@ impl BottomlessFs {
 
 impl FuseHandler for BottomlessFs {
     fn init(&self, config: &mut KernelConfig) -> Result<(), FuseErrno> {
-        let negotiated = init_flags::negotiate(config.dialect, config.offered_flags);
+        let negotiated =
+            init_flags::negotiate_for_mount(config.dialect, config.offered_flags, self.read_only);
         config.negotiated_flags = negotiated;
 
-        if config.dialect == Dialect::Linux && (negotiated & init_flags::FUSE_WRITEBACK_CACHE) != 0
-        {
+        let is_linux = config.dialect == Dialect::Linux;
+        if is_linux && (negotiated & init_flags::FUSE_WRITEBACK_CACHE) != 0 {
             self.writeback_cache_enabled.store(true, Ordering::Release);
         }
+        // NEVER enable `no_opendir_support` on Darwin: bit 24 is `DARWIN_FUSE_THREAD_SAFE`.
+        let no_opendir = is_linux && (negotiated & init_flags::LINUX_FUSE_NO_OPENDIR_SUPPORT) != 0;
+        self.no_opendir_support.store(no_opendir, Ordering::Release);
+        // Enable `FUSE_NO_OPEN_SUPPORT` on Linux read-only mounts only (never RW, never Darwin).
+        let no_open =
+            is_linux && self.read_only && (negotiated & init_flags::FUSE_NO_OPEN_SUPPORT) != 0;
+        self.no_open_support.store(no_open, Ordering::Release);
 
         let max_io = match config.dialect {
             Dialect::Darwin => 4 * 1024 * 1024,
@@ -594,7 +671,7 @@ impl FuseHandler for BottomlessFs {
         match self.vfs.lookup(parent_id, name) {
             Ok(attr) => {
                 self.record_parent(attr.inode, parent_id);
-                self.reply_entry(&attr, reply);
+                self.reply_entry(req.dialect, &attr, reply);
             }
             Err(VfsError::NotFound)
                 if req.dialect == Dialect::Linux
@@ -611,9 +688,9 @@ impl FuseHandler for BottomlessFs {
         }
     }
 
-    fn getattr(&self, _req: &RequestCtx, ino: u64, _fh: Option<u64>, reply: ReplyAttr) {
+    fn getattr(&self, req: &RequestCtx, ino: u64, _fh: Option<u64>, reply: ReplyAttr) {
         match self.vfs.getattr(InodeId(ino)) {
-            Ok(attr) => reply.attr(self.attr_ttl, &self.fuse_attr(&attr)),
+            Ok(attr) => reply.attr(self.effective_attr_ttl(req.dialect), &self.fuse_attr(&attr)),
             Err(err) => reply.error(vfs_error_to_errno(&err)),
         }
     }
@@ -675,13 +752,17 @@ impl FuseHandler for BottomlessFs {
                 if should_clear_cap {
                     let _ = self.clear_security_capability(req.dialect, inode);
                 }
-                reply.attr(self.attr_ttl, &self.fuse_attr(&attr));
+                reply.attr(self.effective_attr_ttl(req.dialect), &self.fuse_attr(&attr));
             }
             Err(err) => reply.error(vfs_error_to_errno(&err)),
         }
     }
 
-    fn opendir(&self, _req: &RequestCtx, ino: u64, _raw_flags: i32, reply: ReplyOpen) {
+    fn opendir(&self, req: &RequestCtx, ino: u64, _raw_flags: i32, reply: ReplyOpen) {
+        if req.dialect == Dialect::Linux && self.no_opendir_support.load(Ordering::Acquire) {
+            reply.error(FuseErrno::ENOSYS);
+            return;
+        }
         match self.vfs.getattr(InodeId(ino)) {
             Ok(attr) if attr.kind == NodeKind::Directory => {
                 reply.opened(0, FopenFlags::FOPEN_CACHE_DIR);
@@ -704,13 +785,31 @@ impl FuseHandler for BottomlessFs {
 
     fn readdir(
         &self,
-        _req: &RequestCtx,
+        req: &RequestCtx,
         ino: u64,
         _fh: u64,
         offset: u64,
         mut reply: ReplyDirectory,
     ) {
         let dir_inode = InodeId(ino);
+        // When `FUSE_NO_OPENDIR_SUPPORT` skips `opendir`, validate directory type before emitting
+        // `.`/`..` so even tiny reply buffers return `ENOTDIR` for non-directories.
+        if offset <= 1
+            && req.dialect == Dialect::Linux
+            && self.no_opendir_support.load(Ordering::Acquire)
+        {
+            match self.vfs.getattr(dir_inode) {
+                Ok(attr) if attr.kind != NodeKind::Directory => {
+                    reply.error(FuseErrno::ENOTDIR);
+                    return;
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    reply.error(vfs_error_to_errno(&err));
+                    return;
+                }
+            }
+        }
         let parent_inode = self.parent_of(dir_inode);
 
         if offset == 0 && reply.add(ino, 1, FuseFileType::Directory, b".") {
@@ -749,12 +848,14 @@ impl FuseHandler for BottomlessFs {
 
     fn readdirplus(
         &self,
-        _req: &RequestCtx,
+        req: &RequestCtx,
         ino: u64,
         _fh: u64,
         offset: u64,
         mut reply: ReplyDirectoryPlus,
     ) {
+        let attr_ttl = self.effective_attr_ttl(req.dialect);
+        let entry_ttl = self.effective_entry_ttl(req.dialect);
         let dir_inode = InodeId(ino);
         if offset <= 1 {
             let dir_attr = match self.vfs.getattr(dir_inode) {
@@ -764,14 +865,18 @@ impl FuseHandler for BottomlessFs {
                     return;
                 }
             };
+            if dir_attr.kind != NodeKind::Directory {
+                reply.error(FuseErrno::ENOTDIR);
+                return;
+            }
             if offset == 0 {
                 let fuse_dir_attr = self.fuse_attr(&dir_attr);
                 if reply.add_with_ttls(
                     ino,
                     1,
                     b".",
-                    self.attr_ttl,
-                    self.entry_ttl,
+                    attr_ttl,
+                    entry_ttl,
                     &fuse_dir_attr,
                     dir_attr.generation,
                 ) {
@@ -790,8 +895,8 @@ impl FuseHandler for BottomlessFs {
                 parent_inode.0,
                 2,
                 b"..",
-                self.attr_ttl,
-                self.entry_ttl,
+                attr_ttl,
+                entry_ttl,
                 &fuse_parent_attr,
                 parent_attr.generation,
             ) {
@@ -815,8 +920,8 @@ impl FuseHandler for BottomlessFs {
                         item.entry.inode.0,
                         next_offset,
                         item.entry.name.as_bytes(),
-                        self.attr_ttl,
-                        self.entry_ttl,
+                        attr_ttl,
+                        entry_ttl,
                         &fuse_attr,
                         item.attr.generation,
                     ) {
@@ -847,6 +952,10 @@ impl FuseHandler for BottomlessFs {
             reply.error(FuseErrno::EROFS);
             return;
         }
+        if req.dialect == Dialect::Linux && self.no_open_support.load(Ordering::Acquire) {
+            reply.error(FuseErrno::ENOSYS);
+            return;
+        }
 
         let inode = InodeId(ino);
         if kill_suid_gid {
@@ -858,11 +967,16 @@ impl FuseHandler for BottomlessFs {
         match self.vfs.open(inode, vfs_flags) {
             Ok(opened) => {
                 let mut fopen_flags = FopenFlags::empty();
-                if self
-                    .write_gen_tracker
-                    .should_keep_cache(inode, opened.write_generation)
-                {
-                    fopen_flags |= FopenFlags::FOPEN_KEEP_CACHE;
+                // Apply `WriteGenTracker` `FOPEN_KEEP_CACHE` on Linux only (do not assume macFUSE
+                // honors `FOPEN_KEEP_CACHE`). Update tracking on `O_TRUNC` without advertising
+                // `FOPEN_KEEP_CACHE`.
+                if req.dialect == Dialect::Linux {
+                    let keep = self
+                        .write_gen_tracker
+                        .should_keep_cache(inode, opened.write_generation);
+                    if keep && !vfs_flags.contains(VfsOpenFlags::TRUNCATE) {
+                        fopen_flags |= FopenFlags::FOPEN_KEEP_CACHE;
+                    }
                 }
                 reply.opened(opened.fh.0, fopen_flags);
             }
@@ -872,8 +986,8 @@ impl FuseHandler for BottomlessFs {
 
     fn read(
         &self,
-        _req: &RequestCtx,
-        _ino: u64,
+        req: &RequestCtx,
+        ino: u64,
         read_in: ReadIn,
         scratch: &mut Vec<u8>,
         interrupts: &Arc<InterruptRegistry>,
@@ -881,13 +995,23 @@ impl FuseHandler for BottomlessFs {
     ) {
         // Inline Local Cache read directly into `MFMessageGetReplyBuffer` (macOS) or worker
         // scratch slice (Linux) via `Vfs::try_read_inline_into`. Only cold `Hydrate` misses
-        // move `ReplyRead` onto `remote_rt` with `FUSE_INTERRUPT` cancellation support.
+        // move `ReplyRead` onto `remote_rt` with `FUSE_INTERRUPT` cancellation and bounded
+        // wall-time timeout.
+        let use_inode_read = read_in.fh == 0
+            && req.dialect == Dialect::Linux
+            && self.no_open_support.load(Ordering::Acquire);
         let vfs_fh = VfsFileHandle(read_in.fh);
+        let inode = InodeId(ino);
         let (inline_res, filled) = {
             let mut target = reply.inline_buf(read_in.size, scratch);
-            let res = self
-                .vfs
-                .try_read_inline_into(vfs_fh, read_in.offset, &mut target);
+            let res = if use_inode_read {
+                self.vfs
+                    .try_read_inode_into(inode, read_in.offset, &mut target)
+                    .map(|(outcome, _)| outcome)
+            } else {
+                self.vfs
+                    .try_read_inline_into(vfs_fh, read_in.offset, &mut target)
+            };
             (res, target.filled().len())
         };
         match inline_res {
@@ -901,22 +1025,38 @@ impl FuseHandler for BottomlessFs {
                     }
                     InterruptRegistration::Registered { cancel_rx, guard } => {
                         let vfs = self.vfs.clone();
+                        let cold_read_timeout = self.cold_read_timeout;
                         self.spawn_remote(async move {
                             let _guard = guard;
+                            let read_fut = async move {
+                                if use_inode_read {
+                                    vfs.read_cold_inode_async(
+                                        inode,
+                                        read_in.offset,
+                                        read_in.size,
+                                        missing_chunks,
+                                    )
+                                    .await
+                                } else {
+                                    vfs.read_cold_async(
+                                        vfs_fh,
+                                        read_in.offset,
+                                        read_in.size,
+                                        missing_chunks,
+                                    )
+                                    .await
+                                }
+                            };
                             tokio::select! {
                                 biased;
                                 _ = cancel_rx => {
                                     reply.error(FuseErrno::EINTR);
                                 }
-                                res = vfs.read_cold_async(
-                                    vfs_fh,
-                                    read_in.offset,
-                                    read_in.size,
-                                    missing_chunks,
-                                ) => {
-                                    match res {
-                                        Ok(data) => reply.data(&data),
-                                        Err(err) => reply.error(vfs_error_to_errno(&err)),
+                                timed = tokio::time::timeout(cold_read_timeout, read_fut) => {
+                                    match timed {
+                                        Ok(Ok(data)) => reply.data(&data),
+                                        Ok(Err(err)) => reply.error(vfs_error_to_errno(&err)),
+                                        Err(_) => reply.error(FuseErrno::EIO),
                                     }
                                 }
                             }
@@ -995,18 +1135,19 @@ impl FuseHandler for BottomlessFs {
                     }
                 }
                 self.record_parent(attr.inode, parent_id);
-                let keep_cache = self
-                    .write_gen_tracker
-                    .should_keep_cache(attr.inode, opened.write_generation);
-                let open_flags = if keep_cache {
-                    FopenFlags::FOPEN_KEEP_CACHE
-                } else {
-                    FopenFlags::empty()
-                };
+                let mut open_flags = FopenFlags::empty();
+                if req.dialect == Dialect::Linux {
+                    let keep_cache = self
+                        .write_gen_tracker
+                        .should_keep_cache(attr.inode, opened.write_generation);
+                    if keep_cache && !vfs_flags.contains(VfsOpenFlags::TRUNCATE) {
+                        open_flags |= FopenFlags::FOPEN_KEEP_CACHE;
+                    }
+                }
                 let fuse_attr = self.fuse_attr(&attr);
                 reply.created_with_ttls(
-                    self.attr_ttl,
-                    self.entry_ttl,
+                    self.effective_attr_ttl(req.dialect),
+                    self.effective_entry_ttl(req.dialect),
                     &fuse_attr,
                     attr.generation,
                     opened.fh.0,
@@ -1039,7 +1180,7 @@ impl FuseHandler for BottomlessFs {
         match self.vfs.mkdir(parent_id, name, perm, principal) {
             Ok(attr) => {
                 self.record_parent(attr.inode, parent_id);
-                self.reply_entry(&attr, reply);
+                self.reply_entry(req.dialect, &attr, reply);
             }
             Err(err) => reply.error(vfs_error_to_errno(&err)),
         }
@@ -1119,7 +1260,7 @@ impl FuseHandler for BottomlessFs {
 
     fn link(
         &self,
-        _req: &RequestCtx,
+        req: &RequestCtx,
         ino: u64,
         new_parent: u64,
         new_name: &[u8],
@@ -1133,7 +1274,7 @@ impl FuseHandler for BottomlessFs {
         match self.vfs.link(InodeId(ino), new_parent_id, new_name) {
             Ok(attr) => {
                 self.record_parent(attr.inode, new_parent_id);
-                self.reply_entry(&attr, reply);
+                self.reply_entry(req.dialect, &attr, reply);
             }
             Err(err) => reply.error(vfs_error_to_errno(&err)),
         }
@@ -1159,7 +1300,7 @@ impl FuseHandler for BottomlessFs {
         match self.vfs.symlink(parent_id, link_name, target, principal) {
             Ok(attr) => {
                 self.record_parent(attr.inode, parent_id);
-                self.reply_entry(&attr, reply);
+                self.reply_entry(req.dialect, &attr, reply);
             }
             Err(err) => reply.error(vfs_error_to_errno(&err)),
         }
@@ -1340,7 +1481,14 @@ impl FuseHandler for BottomlessFs {
         }
     }
 
-    fn flush(&self, _req: &RequestCtx, ino: u64, _fh: u64, lock_owner: u64, reply: ReplyEmpty) {
+    fn flush(&self, req: &RequestCtx, ino: u64, _fh: u64, lock_owner: u64, reply: ReplyEmpty) {
+        // On macFUSE 5.5+ FSKit, returning `ENOSYS` permanently latches `_isFlushInhibited`
+        // and eliminates per-close flush RPCs without setting `FOPEN_NOFLUSH` (which is stripped
+        // on Darwin and breaks Linux `fcntl` lock release). Linux keeps POSIX lock release here.
+        if req.dialect == Dialect::Darwin {
+            reply.error(FuseErrno::ENOSYS);
+            return;
+        }
         match self
             .vfs
             .release_posix_locks(InodeId(ino), VfsLockOwner(lock_owner))
@@ -1350,7 +1498,15 @@ impl FuseHandler for BottomlessFs {
         }
     }
 
-    fn fsync(&self, _req: &RequestCtx, _ino: u64, fh: u64, datasync: bool, reply: ReplyEmpty) {
+    fn fsync(&self, req: &RequestCtx, ino: u64, fh: u64, datasync: bool, reply: ReplyEmpty) {
+        if req.dialect == Dialect::Linux && fh == 0 && self.no_open_support.load(Ordering::Acquire)
+        {
+            match self.vfs.getattr(InodeId(ino)) {
+                Ok(_) => reply.ok(),
+                Err(err) => reply.error(vfs_error_to_errno(&err)),
+            }
+            return;
+        }
         match self.vfs.fsync(VfsFileHandle(fh), datasync) {
             Ok(()) => reply.ok(),
             Err(err) => reply.error(vfs_error_to_errno(&err)),
@@ -1824,6 +1980,33 @@ mod tests {
         assert_eq!(over_replies[0].unique, 79);
         assert_eq!(
             over_replies[0].error,
+            -FuseErrno::EIO.to_wire(Dialect::Linux)
+        );
+
+        // Verify foreground cold-read timeout bounds stalled Hydrate reads and replies -EIO.
+        let mut timeout_cfg = MountConfig::new("cold-timeout");
+        timeout_cfg.cold_read_timeout = Duration::from_millis(50);
+        let timeout_fs = BottomlessFs::new(
+            Arc::new(SlowColdVfs),
+            Arc::new(SystemClock::new()),
+            timeout_cfg,
+        )
+        .unwrap();
+        let timed_msg = build_msg(Opcode::Read, 80, 2, &r_body);
+        dispatch_message(
+            &state,
+            &timeout_fs,
+            ReplySink::Mock(sink.clone()),
+            &timed_msg,
+            None,
+            None,
+            &mut scratch,
+        );
+        let timed_replies = sink.wait_for_count(1, Duration::from_secs(2));
+        assert_eq!(timed_replies.len(), 1);
+        assert_eq!(timed_replies[0].unique, 80);
+        assert_eq!(
+            timed_replies[0].error,
             -FuseErrno::EIO.to_wire(Dialect::Linux)
         );
     }
@@ -3518,5 +3701,616 @@ mod tests {
         };
         let fuse_attr = vfs_attr_to_fuse_for_mount(&vfs_attr, 501, 20);
         assert_eq!(fuse_attr.blksize, 262_144);
+    }
+
+    fn make_init_msg(unique: u64, minor: u32, max_readahead: u32, flags: u32) -> Vec<u8> {
+        let mut body = Vec::with_capacity(16);
+        body.extend_from_slice(&crate::wire::FUSE_KERNEL_VERSION.to_ne_bytes());
+        body.extend_from_slice(&minor.to_ne_bytes());
+        body.extend_from_slice(&max_readahead.to_ne_bytes());
+        body.extend_from_slice(&flags.to_ne_bytes());
+        build_msg(Opcode::Init, unique, 0, &body)
+    }
+
+    fn make_read_msg(unique: u64, ino: u64, fh: u64, offset: u64, size: u32) -> Vec<u8> {
+        let mut body = Vec::with_capacity(40);
+        body.extend_from_slice(&fh.to_ne_bytes());
+        body.extend_from_slice(&offset.to_ne_bytes());
+        body.extend_from_slice(&size.to_ne_bytes());
+        body.extend_from_slice(&0u32.to_ne_bytes());
+        body.extend_from_slice(&0u64.to_ne_bytes());
+        body.extend_from_slice(&0u32.to_ne_bytes());
+        body.extend_from_slice(&0u32.to_ne_bytes());
+        build_msg(Opcode::Read, unique, ino, &body)
+    }
+
+    fn make_open_msg(opcode: Opcode, unique: u64, ino: u64, raw_flags: i32) -> Vec<u8> {
+        let mut body = Vec::with_capacity(8);
+        body.extend_from_slice(&(raw_flags as u32).to_ne_bytes());
+        body.extend_from_slice(&0u32.to_ne_bytes());
+        build_msg(opcode, unique, ino, &body)
+    }
+
+    fn make_fs_with_config(config: MountConfig) -> (tempfile::TempDir, BottomlessFs) {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let clock: Arc<dyn Clock> = Arc::new(SystemClock::new());
+        let remote = OpenDalRemoteStore::from_uri("memory://").unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            init_volume(
+                InitOptions {
+                    name: "disp".into(),
+                    remote_uri: "memory://".into(),
+                    config_dir: Some(tmp.path().join("cfg")),
+                    data_dir: Some(data_dir.clone()),
+                    case_policy: CasePolicy::Sensitive,
+                    allow_spotlight: true,
+                    key_store_config: KeyStoreConfig::Env,
+                    s3_endpoint: None,
+                    s3_region: None,
+                    gdrive_account: None,
+                    tls_policy: None,
+                },
+                &remote,
+                None,
+                clock.as_ref(),
+            )
+            .await
+            .unwrap();
+        });
+        let vfs: Arc<dyn Vfs> = Arc::new(LocalVfs::open(&data_dir, clock.clone()).unwrap());
+        let fs = BottomlessFs::new(vfs, clock, config).unwrap();
+        (tmp, fs)
+    }
+
+    #[test]
+    fn darwin_flush_returns_enosys_while_linux_releases_posix_locks() {
+        let (_tmp, fs) = make_test_fs();
+        let owner = PrincipalId { uid: 501, gid: 20 };
+        let (attr, opened) = fs
+            .vfs
+            .create(
+                ROOT_INODE,
+                b"locked.txt",
+                0o644,
+                VfsOpenFlags::READ.union(VfsOpenFlags::WRITE),
+                owner,
+            )
+            .unwrap();
+        let lock_owner = VfsLockOwner(42);
+        fs.vfs
+            .setlk(
+                attr.inode,
+                lock_owner,
+                ByteRangeLock {
+                    start: 0,
+                    end: 100,
+                    kind: ByteRangeLockKind::Exclusive,
+                    pid: 123,
+                },
+                false,
+            )
+            .unwrap();
+
+        let darwin_state =
+            SessionState::new(Dialect::Darwin, SessionAcl::All, 501, 4 * 1024 * 1024);
+        let linux_state = SessionState::new(Dialect::Linux, SessionAcl::All, 501, 1024 * 1024);
+        let sink = MockSink::new();
+        let mut scratch = Vec::new();
+
+        let mut flush_body = Vec::with_capacity(24);
+        flush_body.extend_from_slice(&opened.fh.0.to_ne_bytes());
+        flush_body.extend_from_slice(&0u32.to_ne_bytes());
+        flush_body.extend_from_slice(&0u32.to_ne_bytes());
+        flush_body.extend_from_slice(&lock_owner.0.to_ne_bytes());
+        let flush_msg = build_msg(Opcode::Flush, 1, attr.inode.0, &flush_body);
+
+        // Darwin flush returns -ENOSYS (latches _isFlushInhibited) and does NOT drop the lock.
+        dispatch_message(
+            &darwin_state,
+            &fs,
+            ReplySink::Mock(sink.clone()),
+            &flush_msg,
+            None,
+            None,
+            &mut scratch,
+        );
+        let d_rep = sink.take_all().pop().unwrap();
+        assert_eq!(d_rep.error, -FuseErrno::ENOSYS.to_wire(Dialect::Darwin));
+        assert!(
+            fs.vfs
+                .getlk(
+                    attr.inode,
+                    VfsLockOwner(99),
+                    ByteRangeLock {
+                        start: 0,
+                        end: 10,
+                        kind: ByteRangeLockKind::Exclusive,
+                        pid: 456,
+                    },
+                )
+                .unwrap()
+                .is_some()
+        );
+
+        // Linux flush returns 0 and releases the POSIX lock.
+        dispatch_message(
+            &linux_state,
+            &fs,
+            ReplySink::Mock(sink.clone()),
+            &flush_msg,
+            None,
+            None,
+            &mut scratch,
+        );
+        let l_rep = sink.take_all().pop().unwrap();
+        assert_eq!(l_rep.error, 0);
+        assert!(
+            fs.vfs
+                .getlk(
+                    attr.inode,
+                    VfsLockOwner(99),
+                    ByteRangeLock {
+                        start: 0,
+                        end: 10,
+                        kind: ByteRangeLockKind::Exclusive,
+                        pid: 456,
+                    },
+                )
+                .unwrap()
+                .is_none()
+        );
+        fs.vfs.release(opened.fh).unwrap();
+    }
+
+    #[test]
+    fn linux_no_opendir_support_returns_enosys_never_on_darwin_and_enforces_enotdir() {
+        let (_tmp, fs) = make_test_fs();
+        let owner = PrincipalId { uid: 501, gid: 20 };
+        let (file_attr, fh) = fs
+            .vfs
+            .create(
+                ROOT_INODE,
+                b"regular.txt",
+                0o644,
+                VfsOpenFlags::WRITE,
+                owner,
+            )
+            .unwrap();
+        fs.vfs.release(fh.fh).unwrap();
+
+        let sink = MockSink::new();
+        let mut scratch = Vec::new();
+
+        // 1. Darwin init with bit 24 (DARWIN_FUSE_THREAD_SAFE) must NEVER enable no_opendir_support.
+        let darwin_state =
+            SessionState::new(Dialect::Darwin, SessionAcl::All, 501, 4 * 1024 * 1024);
+        dispatch_message(
+            &darwin_state,
+            &fs,
+            ReplySink::Mock(sink.clone()),
+            &make_init_msg(1, 19, 4 * 1024 * 1024, init_flags::DARWIN_FUSE_THREAD_SAFE),
+            None,
+            None,
+            &mut scratch,
+        );
+        assert_eq!(sink.take_all().pop().unwrap().error, 0);
+        assert!(!fs.is_no_opendir_support());
+
+        dispatch_message(
+            &darwin_state,
+            &fs,
+            ReplySink::Mock(sink.clone()),
+            &make_open_msg(Opcode::Opendir, 2, ROOT_INODE.0, 0),
+            None,
+            None,
+            &mut scratch,
+        );
+        let darwin_opendir = sink.take_all().pop().unwrap();
+        assert_eq!(darwin_opendir.error, 0);
+        let darwin_open_flags =
+            u32::from_ne_bytes(darwin_opendir.payload[8..12].try_into().unwrap());
+        assert_ne!(darwin_open_flags & FopenFlags::FOPEN_CACHE_DIR.bits(), 0);
+
+        // 2. Linux init with bit 24 (LINUX_FUSE_NO_OPENDIR_SUPPORT) enables no_opendir_support,
+        //    returns -ENOSYS from opendir, and enforces -ENOTDIR on readdir/readdirplus (even with
+        //    a tiny buffer that would otherwise stop after emitting ".").
+        let linux_state = SessionState::new(Dialect::Linux, SessionAcl::All, 501, 1024 * 1024);
+        dispatch_message(
+            &linux_state,
+            &fs,
+            ReplySink::Mock(sink.clone()),
+            &make_init_msg(
+                3,
+                36,
+                1024 * 1024,
+                init_flags::LINUX_FUSE_NO_OPENDIR_SUPPORT,
+            ),
+            None,
+            None,
+            &mut scratch,
+        );
+        assert_eq!(sink.take_all().pop().unwrap().error, 0);
+        assert!(fs.is_no_opendir_support());
+
+        dispatch_message(
+            &linux_state,
+            &fs,
+            ReplySink::Mock(sink.clone()),
+            &make_open_msg(Opcode::Opendir, 4, ROOT_INODE.0, 0),
+            None,
+            None,
+            &mut scratch,
+        );
+        assert_eq!(
+            sink.take_all().pop().unwrap().error,
+            -FuseErrno::ENOSYS.to_wire(Dialect::Linux)
+        );
+
+        // Tiny buffer size (32 B) for readdir and readdirplus on a regular file -> -ENOTDIR.
+        let rd_msg = make_read_msg(5, file_attr.inode.0, 0, 0, 32);
+        let mut readdir_msg = rd_msg.clone();
+        readdir_msg[4..8].copy_from_slice(&(Opcode::Readdir as u32).to_ne_bytes());
+        dispatch_message(
+            &linux_state,
+            &fs,
+            ReplySink::Mock(sink.clone()),
+            &readdir_msg,
+            None,
+            None,
+            &mut scratch,
+        );
+        assert_eq!(
+            sink.take_all().pop().unwrap().error,
+            -FuseErrno::ENOTDIR.to_wire(Dialect::Linux)
+        );
+
+        let mut readdirplus_msg = rd_msg;
+        readdirplus_msg[4..8].copy_from_slice(&(Opcode::Readdirplus as u32).to_ne_bytes());
+        dispatch_message(
+            &linux_state,
+            &fs,
+            ReplySink::Mock(sink.clone()),
+            &readdirplus_msg,
+            None,
+            None,
+            &mut scratch,
+        );
+        assert_eq!(
+            sink.take_all().pop().unwrap().error,
+            -FuseErrno::ENOTDIR.to_wire(Dialect::Linux)
+        );
+    }
+
+    #[test]
+    fn linux_ro_no_open_support_serves_handleless_reads_and_rw_or_darwin_never_negotiate_it() {
+        let sink = MockSink::new();
+        let mut scratch = Vec::new();
+        let owner = PrincipalId { uid: 501, gid: 20 };
+
+        // Linux RO mount negotiates FUSE_NO_OPEN_SUPPORT, returns -ENOSYS on O_RDONLY open,
+        // preserves -EROFS on O_WRONLY open, and serves handle-less fh=0 reads.
+        let mut ro_cfg = MountConfig::new("ro");
+        ro_cfg.read_only = true;
+        let (_tmp_ro, ro_fs) = make_fs_with_config(ro_cfg);
+        let (attr, opened) = ro_fs
+            .vfs
+            .create(ROOT_INODE, b"hello.txt", 0o644, VfsOpenFlags::WRITE, owner)
+            .unwrap();
+        ro_fs.vfs.write(opened.fh, 0, b"handleless-data").unwrap();
+        ro_fs.vfs.release(opened.fh).unwrap();
+
+        let linux_ro_state = SessionState::new(Dialect::Linux, SessionAcl::All, 501, 1024 * 1024);
+        dispatch_message(
+            &linux_ro_state,
+            &ro_fs,
+            ReplySink::Mock(sink.clone()),
+            &make_init_msg(
+                1,
+                36,
+                1024 * 1024,
+                init_flags::FUSE_NO_OPEN_SUPPORT | init_flags::FUSE_FLOCK_LOCKS,
+            ),
+            None,
+            None,
+            &mut scratch,
+        );
+        assert_eq!(sink.take_all().pop().unwrap().error, 0);
+        assert!(ro_fs.is_no_open_support());
+        assert_ne!(
+            linux_ro_state.negotiated_flags() & init_flags::FUSE_NO_OPEN_SUPPORT,
+            0
+        );
+        assert_eq!(
+            linux_ro_state.negotiated_flags() & init_flags::FUSE_FLOCK_LOCKS,
+            0
+        );
+
+        dispatch_message(
+            &linux_ro_state,
+            &ro_fs,
+            ReplySink::Mock(sink.clone()),
+            &make_open_msg(Opcode::Open, 2, attr.inode.0, 0 /* O_RDONLY */),
+            None,
+            None,
+            &mut scratch,
+        );
+        assert_eq!(
+            sink.take_all().pop().unwrap().error,
+            -FuseErrno::ENOSYS.to_wire(Dialect::Linux)
+        );
+
+        dispatch_message(
+            &linux_ro_state,
+            &ro_fs,
+            ReplySink::Mock(sink.clone()),
+            &make_open_msg(Opcode::Open, 3, attr.inode.0, 1 /* O_WRONLY */),
+            None,
+            None,
+            &mut scratch,
+        );
+        assert_eq!(
+            sink.take_all().pop().unwrap().error,
+            -FuseErrno::EROFS.to_wire(Dialect::Linux)
+        );
+
+        dispatch_message(
+            &linux_ro_state,
+            &ro_fs,
+            ReplySink::Mock(sink.clone()),
+            &make_read_msg(4, attr.inode.0, 0, 0, 64),
+            None,
+            None,
+            &mut scratch,
+        );
+        let read_rep = sink.take_all().pop().unwrap();
+        assert_eq!(read_rep.error, 0);
+        assert_eq!(read_rep.payload, b"handleless-data");
+
+        // Handle-less fsync(fh=0) on an existing inode succeeds (not -EBADF).
+        let mut fsync_body = Vec::with_capacity(16);
+        fsync_body.extend_from_slice(&0u64.to_ne_bytes()); // fh = 0
+        fsync_body.extend_from_slice(&0u32.to_ne_bytes()); // fsync_flags
+        fsync_body.extend_from_slice(&0u32.to_ne_bytes()); // padding
+        dispatch_message(
+            &linux_ro_state,
+            &ro_fs,
+            ReplySink::Mock(sink.clone()),
+            &build_msg(Opcode::Fsync, 7, attr.inode.0, &fsync_body),
+            None,
+            None,
+            &mut scratch,
+        );
+        assert_eq!(sink.take_all().pop().unwrap().error, 0);
+
+        // Darwin RO mount must NEVER negotiate FUSE_NO_OPEN_SUPPORT.
+        let mut darwin_ro_cfg = MountConfig::new("dro");
+        darwin_ro_cfg.read_only = true;
+        let (_tmp_dro, dro_fs) = make_fs_with_config(darwin_ro_cfg);
+        let darwin_ro_state =
+            SessionState::new(Dialect::Darwin, SessionAcl::All, 501, 4 * 1024 * 1024);
+        dispatch_message(
+            &darwin_ro_state,
+            &dro_fs,
+            ReplySink::Mock(sink.clone()),
+            &make_init_msg(5, 19, 4 * 1024 * 1024, init_flags::FUSE_NO_OPEN_SUPPORT),
+            None,
+            None,
+            &mut scratch,
+        );
+        assert_eq!(sink.take_all().pop().unwrap().error, 0);
+        assert!(!dro_fs.is_no_open_support());
+        assert_eq!(
+            darwin_ro_state.negotiated_flags() & init_flags::FUSE_NO_OPEN_SUPPORT,
+            0
+        );
+
+        // Linux RW mount must NEVER negotiate FUSE_NO_OPEN_SUPPORT.
+        let (_tmp_rw, rw_fs) = make_test_fs();
+        let linux_rw_state = SessionState::new(Dialect::Linux, SessionAcl::All, 501, 1024 * 1024);
+        dispatch_message(
+            &linux_rw_state,
+            &rw_fs,
+            ReplySink::Mock(sink.clone()),
+            &make_init_msg(6, 36, 1024 * 1024, init_flags::FUSE_NO_OPEN_SUPPORT),
+            None,
+            None,
+            &mut scratch,
+        );
+        assert_eq!(sink.take_all().pop().unwrap().error, 0);
+        assert!(!rw_fs.is_no_open_support());
+        assert_eq!(
+            linux_rw_state.negotiated_flags() & init_flags::FUSE_NO_OPEN_SUPPORT,
+            0
+        );
+    }
+
+    #[test]
+    fn write_gen_tracker_first_sight_keep_cache_invalidates_on_write_and_is_linux_only() {
+        let (_tmp, fs) = make_test_fs();
+        let owner = PrincipalId { uid: 501, gid: 20 };
+        let (attr, fh) = fs
+            .vfs
+            .create(ROOT_INODE, b"cache.txt", 0o644, VfsOpenFlags::WRITE, owner)
+            .unwrap();
+        fs.vfs.write(fh.fh, 0, b"v1").unwrap();
+        fs.vfs.release(fh.fh).unwrap();
+
+        let linux_state = SessionState::new(Dialect::Linux, SessionAcl::All, 501, 1024 * 1024);
+        let darwin_state =
+            SessionState::new(Dialect::Darwin, SessionAcl::All, 501, 4 * 1024 * 1024);
+        let sink = MockSink::new();
+        let mut scratch = Vec::new();
+
+        // 1. Darwin open never sets FOPEN_KEEP_CACHE.
+        dispatch_message(
+            &darwin_state,
+            &fs,
+            ReplySink::Mock(sink.clone()),
+            &make_open_msg(Opcode::Open, 1, attr.inode.0, 0),
+            None,
+            None,
+            &mut scratch,
+        );
+        let d_open = sink.take_all().pop().unwrap();
+        assert_eq!(d_open.error, 0);
+        let d_flags = u32::from_ne_bytes(d_open.payload[8..12].try_into().unwrap());
+        let d_fh = u64::from_ne_bytes(d_open.payload[0..8].try_into().unwrap());
+        assert_eq!(d_flags & FopenFlags::FOPEN_KEEP_CACHE.bits(), 0);
+        fs.vfs.release(VfsFileHandle(d_fh)).unwrap();
+
+        // 2. First-sight Linux open sets FOPEN_KEEP_CACHE.
+        dispatch_message(
+            &linux_state,
+            &fs,
+            ReplySink::Mock(sink.clone()),
+            &make_open_msg(Opcode::Open, 2, attr.inode.0, 0),
+            None,
+            None,
+            &mut scratch,
+        );
+        let l_open1 = sink.take_all().pop().unwrap();
+        let l_flags1 = u32::from_ne_bytes(l_open1.payload[8..12].try_into().unwrap());
+        let l_fh1 = u64::from_ne_bytes(l_open1.payload[0..8].try_into().unwrap());
+        assert_ne!(l_flags1 & FopenFlags::FOPEN_KEEP_CACHE.bits(), 0);
+        fs.vfs.release(VfsFileHandle(l_fh1)).unwrap();
+
+        // 3. Inline write bumps write_generation -> next Linux open clears FOPEN_KEEP_CACHE.
+        let wf = fs.vfs.open(attr.inode, VfsOpenFlags::WRITE).unwrap();
+        fs.vfs.write(wf.fh, 0, b"v2").unwrap();
+        fs.vfs.release(wf.fh).unwrap();
+
+        dispatch_message(
+            &linux_state,
+            &fs,
+            ReplySink::Mock(sink.clone()),
+            &make_open_msg(Opcode::Open, 3, attr.inode.0, 0),
+            None,
+            None,
+            &mut scratch,
+        );
+        let l_open2 = sink.take_all().pop().unwrap();
+        let l_flags2 = u32::from_ne_bytes(l_open2.payload[8..12].try_into().unwrap());
+        let l_fh2 = u64::from_ne_bytes(l_open2.payload[0..8].try_into().unwrap());
+        assert_eq!(l_flags2 & FopenFlags::FOPEN_KEEP_CACHE.bits(), 0);
+        fs.vfs.release(VfsFileHandle(l_fh2)).unwrap();
+
+        // 4. Subsequent unchanged Linux open sets FOPEN_KEEP_CACHE again.
+        dispatch_message(
+            &linux_state,
+            &fs,
+            ReplySink::Mock(sink.clone()),
+            &make_open_msg(Opcode::Open, 4, attr.inode.0, 0),
+            None,
+            None,
+            &mut scratch,
+        );
+        let l_open3 = sink.take_all().pop().unwrap();
+        let l_flags3 = u32::from_ne_bytes(l_open3.payload[8..12].try_into().unwrap());
+        let l_fh3 = u64::from_ne_bytes(l_open3.payload[0..8].try_into().unwrap());
+        assert_ne!(l_flags3 & FopenFlags::FOPEN_KEEP_CACHE.bits(), 0);
+        fs.vfs.release(VfsFileHandle(l_fh3)).unwrap();
+
+        // 5. Linux O_TRUNC omits FOPEN_KEEP_CACHE even if write_generation had not bumped yet.
+        dispatch_message(
+            &linux_state,
+            &fs,
+            ReplySink::Mock(sink.clone()),
+            &make_open_msg(
+                Opcode::Open,
+                5,
+                attr.inode.0,
+                0x200 | 1, /* O_TRUNC | O_WRONLY */
+            ),
+            None,
+            None,
+            &mut scratch,
+        );
+        let l_open4 = sink.take_all().pop().unwrap();
+        let l_flags4 = u32::from_ne_bytes(l_open4.payload[8..12].try_into().unwrap());
+        let l_fh4 = u64::from_ne_bytes(l_open4.payload[0..8].try_into().unwrap());
+        assert_eq!(l_flags4 & FopenFlags::FOPEN_KEEP_CACHE.bits(), 0);
+        fs.vfs.release(VfsFileHandle(l_fh4)).unwrap();
+    }
+
+    #[test]
+    fn single_writer_ttls_apply_on_linux_and_cap_on_darwin() {
+        let (_tmp, fs) = make_fs_with_config(MountConfig::new("sw").with_single_writer_ttls());
+        let owner = PrincipalId { uid: 501, gid: 20 };
+        let (_, fh) = fs
+            .vfs
+            .create(ROOT_INODE, b"ttl.txt", 0o644, VfsOpenFlags::WRITE, owner)
+            .unwrap();
+        fs.vfs.release(fh.fh).unwrap();
+
+        let linux_state = SessionState::new(Dialect::Linux, SessionAcl::All, 501, 1024 * 1024);
+        let darwin_state =
+            SessionState::new(Dialect::Darwin, SessionAcl::All, 501, 4 * 1024 * 1024);
+        let sink = MockSink::new();
+        let mut scratch = Vec::new();
+
+        // Linux positive lookup gets 300s / 300s; negative lookup gets 30s.
+        dispatch_message(
+            &linux_state,
+            &fs,
+            ReplySink::Mock(sink.clone()),
+            &make_lookup_msg(1, ROOT_INODE.0, b"ttl.txt"),
+            None,
+            None,
+            &mut scratch,
+        );
+        let l_pos = sink.take_all().pop().unwrap();
+        assert_eq!(
+            u64::from_ne_bytes(l_pos.payload[16..24].try_into().unwrap()),
+            SINGLE_WRITER_DEFAULT_TTL.as_secs()
+        );
+        assert_eq!(
+            u64::from_ne_bytes(l_pos.payload[24..32].try_into().unwrap()),
+            SINGLE_WRITER_DEFAULT_TTL.as_secs()
+        );
+
+        dispatch_message(
+            &linux_state,
+            &fs,
+            ReplySink::Mock(sink.clone()),
+            &make_lookup_msg(2, ROOT_INODE.0, b"missing.txt"),
+            None,
+            None,
+            &mut scratch,
+        );
+        let l_neg = sink.take_all().pop().unwrap();
+        assert_eq!(l_neg.error, 0);
+        assert_eq!(
+            u64::from_ne_bytes(l_neg.payload[0..8].try_into().unwrap()),
+            0
+        );
+        assert_eq!(
+            u64::from_ne_bytes(l_neg.payload[16..24].try_into().unwrap()),
+            SINGLE_WRITER_DEFAULT_NEGATIVE_ENTRY_TTL.as_secs()
+        );
+
+        // Darwin positive lookup caps at DARWIN_MAX_TTL (60s).
+        dispatch_message(
+            &darwin_state,
+            &fs,
+            ReplySink::Mock(sink.clone()),
+            &make_lookup_msg(3, ROOT_INODE.0, b"ttl.txt"),
+            None,
+            None,
+            &mut scratch,
+        );
+        let d_pos = sink.take_all().pop().unwrap();
+        assert_eq!(
+            u64::from_ne_bytes(d_pos.payload[16..24].try_into().unwrap()),
+            DARWIN_MAX_TTL.as_secs()
+        );
+        assert_eq!(
+            u64::from_ne_bytes(d_pos.payload[24..32].try_into().unwrap()),
+            DARWIN_MAX_TTL.as_secs()
+        );
     }
 }
