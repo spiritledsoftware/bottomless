@@ -344,8 +344,21 @@ impl Packer {
     /// `Dirty Chunks` until none remain, promote all eligible `pending_file_extents`, and
     /// `fdatasync(meta.db-wal)`.
     pub async fn flush(&self) -> Result<PackerRunSummary, PackerError> {
+        self.flush_with_lease_token()
+            .await
+            .map(|(summary, _)| summary)
+    }
+
+    /// Variant of [`Self::flush`] that also returns the [`LeaseVerificationToken`] from its
+    /// leading live uncached `Lease` verification so an immediately following
+    /// [`crate::replicator::Replicator::flush_with_lease_token`] can coalesce duplicate
+    /// `meta/leases/` listings while preserving `ADR-0001`/`0007` fencing safety.
+    pub async fn flush_with_lease_token(
+        &self,
+    ) -> Result<(PackerRunSummary, Option<LeaseVerificationToken>), PackerError> {
         let never = AtomicBool::new(false);
-        self.flush_cancellable(&never, |_, _| {}).await
+        self.flush_cancellable_with_lease_token(&never, |_, _| {})
+            .await
     }
 
     /// Cancellable variant of [`Self::flush`] reporting `(packs_uploaded, bytes_uploaded)` after

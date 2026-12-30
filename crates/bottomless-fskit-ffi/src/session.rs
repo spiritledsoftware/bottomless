@@ -896,10 +896,20 @@ impl BottomlessSession {
                 bg.pack_gc_handle.shutdown().await;
                 if is_writable {
                     let _ = tokio::task::spawn_blocking(move || hooks.call_push_all_dirty()).await;
-                    if bg.packer.flush().await.is_err() {
-                        close_errno = libc::EIO;
-                    }
-                    if bg.replicator.flush().await.is_err() && close_errno == 0 {
+                    let lease_token = match bg.packer.flush_with_lease_token().await {
+                        Ok((_, token)) => token,
+                        Err(_) => {
+                            close_errno = libc::EIO;
+                            None
+                        }
+                    };
+                    if bg
+                        .replicator
+                        .flush_with_lease_token(lease_token)
+                        .await
+                        .is_err()
+                        && close_errno == 0
+                    {
                         close_errno = libc::EIO;
                     }
                 }
