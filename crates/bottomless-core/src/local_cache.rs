@@ -3162,9 +3162,15 @@ impl LocalCache {
                         continue;
                     };
                     let cid = ChunkId::from_bytes(arr);
-                    let disk_bytes = match symlink_meta {
-                        Some(meta) => meta.len(),
-                        None => entry.metadata().map(|m| m.len()).unwrap_or(0),
+                    // Preserve the `d_type` fast path: already-indexed chunks never need a
+                    // `stat(2)` because `disk_bytes` is only consumed for unindexed backfills.
+                    let disk_bytes = if seen_in_db.contains_key(&cid) {
+                        0
+                    } else {
+                        match symlink_meta {
+                            Some(meta) => meta.len(),
+                            None => entry.metadata().map(|m| m.len()).unwrap_or(0),
+                        }
                     };
                     disk_files.insert(cid, disk_bytes);
                 }

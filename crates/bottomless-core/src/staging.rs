@@ -1,8 +1,7 @@
 //! Per-inode write staging (`work/<inode>.dat`), sparse hole detection, and bounded
 //! resynchronizing FastCDC re-chunking (DESIGN.md §5).
 
-use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
 use std::os::unix::fs::FileExt;
@@ -190,30 +189,54 @@ struct InodeStageState {
     seal_gen: u64,
 }
 
-/// Lock-free-ish min-heap of scheduled `seal_after_ns` deadlines (`O(log N)` push, `O(due)`
-/// tick drain) shared between [`StagingTable`] and every [`InodeStageSlot`].
+/// Ordered set of scheduled `seal_after_ns` deadlines (`O(log N)` replace, `O(due)` tick drain)
+/// with exactly one active entry per inode, so memory stays `O(active staged inodes)` even under
+/// repeated open/write/close or `setattr` deadline churn.
 #[derive(Debug, Default)]
 struct SealDeadlineHeap {
-    entries: Mutex<BinaryHeap<Reverse<(i64, InodeId)>>>,
+    state: Mutex<SealDeadlineState>,
+}
+
+#[derive(Debug, Default)]
+struct SealDeadlineState {
+    entries: BTreeSet<(i64, InodeId)>,
+    deadlines: HashMap<InodeId, i64>,
 }
 
 impl SealDeadlineHeap {
-    fn push(&self, deadline_ns: i64, inode: InodeId) {
-        self.entries.lock().push(Reverse((deadline_ns, inode)));
+    /// Replace `inode`'s scheduled deadline (or clear it when `None`).
+    fn set(&self, inode: InodeId, deadline_ns: Option<i64>) {
+        let mut state = self.state.lock();
+        if let Some(previous) = state.deadlines.remove(&inode) {
+            state.entries.remove(&(previous, inode));
+        }
+        if let Some(deadline_ns) = deadline_ns {
+            state.entries.insert((deadline_ns, inode));
+            state.deadlines.insert(inode, deadline_ns);
+        }
+    }
+
+    fn remove(&self, inode: InodeId) {
+        self.set(inode, None);
     }
 
     fn peek_deadline_ns(&self) -> Option<i64> {
-        self.entries.lock().peek().map(|entry| entry.0.0)
+        self.state
+            .lock()
+            .entries
+            .first()
+            .map(|&(deadline_ns, _)| deadline_ns)
     }
 
     fn pop_due(&self, now_ns: i64) -> Vec<(i64, InodeId)> {
-        let mut entries = self.entries.lock();
+        let mut state = self.state.lock();
         let mut due = Vec::new();
-        while let Some(Reverse((deadline_ns, inode))) = entries.peek().copied() {
+        while let Some(&(deadline_ns, inode)) = state.entries.first() {
             if deadline_ns > now_ns {
                 break;
             }
-            entries.pop();
+            state.entries.remove(&(deadline_ns, inode));
+            state.deadlines.remove(&inode);
             due.push((deadline_ns, inode));
         }
         due
@@ -296,14 +319,12 @@ impl InodeStageGuard<'_> {
     }
 
     /// Update only `seal_after_ns` on the active stage without touching `seal_gen` or the
-    /// attribute overlay, scheduling any `Some(deadline)` into the sealer deadline heap.
+    /// attribute overlay, replacing/scheduling/clearing this inode's deadline entry.
     #[inline]
     pub fn set_seal_after_ns(&mut self, deadline_ns: Option<i64>) -> bool {
         if let Some(stage) = self.guard.stage.as_mut() {
             stage.seal_after_ns = deadline_ns;
-            if let Some(deadline) = deadline_ns {
-                self.slot.deadline_heap.push(deadline, stage.inode);
-            }
+            self.slot.deadline_heap.set(stage.inode, deadline_ns);
             true
         } else {
             false
@@ -314,6 +335,14 @@ impl InodeStageGuard<'_> {
     #[inline]
     pub fn inline_pending(&self) -> Option<&PendingInline> {
         self.guard.inline_pending.as_ref()
+    }
+
+    /// Mutably borrow the coalesced inline write buffer so repeated writes can update it in place
+    /// without clearing the attribute seqlock to `None`. Callers MUST call [`Self::sync_overlay`]
+    /// after mutating before releasing the slot lock.
+    #[inline]
+    pub fn inline_pending_mut(&mut self) -> Option<&mut PendingInline> {
+        self.guard.inline_pending.as_mut()
     }
 
     #[inline]
@@ -329,10 +358,12 @@ impl InodeStageGuard<'_> {
         self.overlay_dirty = false;
     }
 
-    /// Remove and return the coalesced inline write buffer, clearing its attribute overlay.
+    /// Remove and return the coalesced inline write buffer, bumping `stage_clear_epoch` before
+    /// clearing its attribute overlay so `readdirplus` refreshes entries that saw pending attrs.
     pub fn take_inline_pending(&mut self) -> Option<PendingInline> {
         let taken = self.guard.inline_pending.take();
         if taken.is_some() {
+            self.slot.stage_clear_epoch.fetch_add(1, Ordering::Release);
             self.sync_overlay();
         }
         taken
@@ -364,9 +395,9 @@ impl InodeStageGuard<'_> {
     /// Install a [`StagedFile`], advance `seal_gen`, and publish its attribute overlay.
     pub fn set_stage(&mut self, stage: StagedFile) {
         let overlay = Some((stage.staged_size, stage.mtime_ns, stage.ctime_ns));
-        if let Some(deadline) = stage.seal_after_ns {
-            self.slot.deadline_heap.push(deadline, stage.inode);
-        }
+        self.slot
+            .deadline_heap
+            .set(stage.inode, stage.seal_after_ns);
         self.guard.inline_pending = None;
         self.guard.stage = Some(stage);
         self.guard.seal_gen = self.guard.seal_gen.wrapping_add(1);
@@ -378,7 +409,8 @@ impl InodeStageGuard<'_> {
     /// `stage_clear_epoch` (`Release`), and clear the attribute overlay.
     pub fn take_stage(&mut self) -> Option<StagedFile> {
         let taken = self.guard.stage.take();
-        if taken.is_some() {
+        if let Some(stage) = taken.as_ref() {
+            self.slot.deadline_heap.remove(stage.inode);
             self.guard.seal_gen = self.guard.seal_gen.wrapping_add(1);
             // Increment `stage_clear_epoch` BEFORE clearing the overlay so any reader that
             // observes `overlay == None` (Acquire) is guaranteed to see the incremented epoch.
@@ -2238,6 +2270,62 @@ mod tests {
         assert_eq!(table.pop_due_seal_inodes(500), vec![InodeId(4)]);
         assert!(table.pop_due_seal_inodes(i64::MAX).is_empty());
         assert_eq!(table.next_seal_deadline_ns(), None);
+
+        // Repeated deadline churn for one inode keeps exactly one active entry (O(active)).
+        install(InodeId(99), None);
+        for step in 1..=1_000i64 {
+            assert!(
+                table
+                    .slot(InodeId(99))
+                    .lock()
+                    .set_seal_after_ns(Some(step * 10))
+            );
+        }
+        {
+            let state = table.deadline_heap.state.lock();
+            assert_eq!(state.entries.len(), 1);
+            assert_eq!(state.deadlines.len(), 1);
+            assert_eq!(state.entries.first().copied(), Some((10_000, InodeId(99))));
+        }
+        assert_eq!(table.pop_due_seal_inodes(10_000), vec![InodeId(99)]);
+        assert_eq!(table.deadline_heap.state.lock().entries.len(), 0);
+    }
+
+    #[test]
+    fn inline_pending_seqlock_updates_in_place_and_bumps_clear_epoch_on_take() {
+        let table = StagingTable::new();
+        let inode = InodeId(7);
+        let slot = table.slot(inode);
+        let epoch_before = table.stage_clear_epoch();
+
+        {
+            let mut guard = slot.lock();
+            guard.set_inline_pending(PendingInline {
+                data: vec![1, 2, 3],
+                mtime_ns: 10,
+                ctime_ns: 20,
+            });
+        }
+        assert_eq!(table.staged_attr_overlay(inode), Some((3, 10, 20)));
+        assert_eq!(table.stage_clear_epoch(), epoch_before);
+
+        // In-place mutation keeps the overlay continuously `Some` and does not bump clear epoch.
+        {
+            let mut guard = slot.lock();
+            let pending = guard.inline_pending_mut().unwrap();
+            pending.data.extend_from_slice(&[4, 5]);
+            pending.mtime_ns = 30;
+            pending.ctime_ns = 40;
+            guard.sync_overlay();
+        }
+        assert_eq!(table.staged_attr_overlay(inode), Some((5, 30, 40)));
+        assert_eq!(table.stage_clear_epoch(), epoch_before);
+
+        // Clearing pending bumps `stage_clear_epoch` (Release) before clearing the overlay.
+        let taken = slot.lock().take_inline_pending().expect("pending taken");
+        assert_eq!(taken.data, vec![1, 2, 3, 4, 5]);
+        assert_eq!(table.staged_attr_overlay(inode), None);
+        assert_eq!(table.stage_clear_epoch(), epoch_before + 1);
     }
 
     #[test]

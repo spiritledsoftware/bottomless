@@ -875,9 +875,6 @@ impl LocalVfs {
     ///
     /// Explicitly skips open-unlinked (`nlink == 0`) staged files per DESIGN.md §5.
     pub fn seal_all_now(&self) -> Result<usize, VfsError> {
-        for inode in self.staging.active_inodes() {
-            self.flush_pending_inline_if_any(inode, false)?;
-        }
         let mut live_inodes = Vec::new();
         for inode in self.staging.active_inodes() {
             if self.handles.read().is_pending_unlink(inode) {
@@ -885,7 +882,14 @@ impl LocalVfs {
             }
             match self.meta.get_inode(inode) {
                 Ok(entry) if entry.attr.nlink == 0 => continue,
-                Ok(_) | Err(VfsError::NotFound) => live_inodes.push(inode),
+                Ok(_) => {
+                    self.flush_pending_inline_if_any(inode, false)?;
+                    live_inodes.push(inode);
+                }
+                Err(VfsError::NotFound) => {
+                    self.discard_pending_inline(inode);
+                    live_inodes.push(inode);
+                }
                 Err(e) => return Err(e),
             }
         }
@@ -1111,28 +1115,47 @@ impl LocalVfs {
 
         if !entry.is_chunked() && end <= INLINE_MAX_BYTES as u64 {
             let reservation = self.admit_write_bytes(data.len() as u64)?;
-            let (mut payload, prev_mtime_ns) = if let Some(pending) = guard.take_inline_pending() {
-                (pending.data, pending.mtime_ns)
-            } else {
-                (self.meta.read_inline_payload(inode)?, entry.attr.mtime_ns)
-            };
             let start = effective_offset as usize;
             let end_usize = end as usize;
-            if payload.len() < end_usize {
-                payload.resize(end_usize, 0);
-            }
-            payload[start..end_usize].copy_from_slice(data);
-            let mtime_ns = if preserve_mtime {
-                prev_mtime_ns
+            let (size, mtime_ns) = if guard.has_inline_pending() {
+                // Mutate the pending buffer in place and publish the updated seqlock snapshot only
+                // after it is consistent, never transiently clearing the overlay to `None`.
+                let (size, mtime_ns) = {
+                    let pending = guard.inline_pending_mut().expect("pending inline present");
+                    if pending.data.len() < end_usize {
+                        pending.data.resize(end_usize, 0);
+                    }
+                    pending.data[start..end_usize].copy_from_slice(data);
+                    let mtime_ns = if preserve_mtime {
+                        pending.mtime_ns
+                    } else {
+                        now_ns
+                    };
+                    pending.mtime_ns = mtime_ns;
+                    pending.ctime_ns = now_ns;
+                    (pending.len(), mtime_ns)
+                };
+                guard.sync_overlay();
+                (size, mtime_ns)
             } else {
-                now_ns
+                let mut payload = self.meta.read_inline_payload(inode)?;
+                if payload.len() < end_usize {
+                    payload.resize(end_usize, 0);
+                }
+                payload[start..end_usize].copy_from_slice(data);
+                let mtime_ns = if preserve_mtime {
+                    entry.attr.mtime_ns
+                } else {
+                    now_ns
+                };
+                let size = payload.len() as u64;
+                guard.set_inline_pending(PendingInline {
+                    data: payload,
+                    mtime_ns,
+                    ctime_ns: now_ns,
+                });
+                (size, mtime_ns)
             };
-            let size = payload.len() as u64;
-            guard.set_inline_pending(PendingInline {
-                data: payload,
-                mtime_ns,
-                ctime_ns: now_ns,
-            });
             self.handles.write().clear_freshly_created(inode);
             if let Some(sm) = self.space_manager() {
                 sm.record_inline_write_bytes(data.len() as u64);
@@ -1242,6 +1265,18 @@ impl LocalVfs {
             }
         }
         Ok(None)
+    }
+
+    /// Drop any coalesced inline buffer for an open-unlinked (`nlink == 0`) inode without
+    /// committing it to `meta.db` (DESIGN.md §5).
+    fn discard_pending_inline(&self, inode: InodeId) {
+        if let Some(slot) = self.staging.get_existing_slot(inode) {
+            let mut guard = slot.lock();
+            if guard.take_inline_pending().is_some() {
+                drop(guard);
+                self.staging.prune_if_idle(inode);
+            }
+        }
     }
 
     fn release_open_reservation(&self, inode: InodeId) {
