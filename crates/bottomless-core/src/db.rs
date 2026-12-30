@@ -671,12 +671,12 @@ pub fn read_volume_id_readonly(data_dir: &Path) -> Result<VolumeId, DbError> {
     if let Some(path_str) = meta_path.to_str() {
         let mut encoded = String::with_capacity(path_str.len() + 32);
         encoded.push_str("file:");
-        for b in path_str.bytes() {
-            match b {
-                b'?' => encoded.push_str("%3F"),
-                b'#' => encoded.push_str("%23"),
-                b'%' => encoded.push_str("%25"),
-                _ => encoded.push(b as char),
+        for ch in path_str.chars() {
+            match ch {
+                '?' => encoded.push_str("%3F"),
+                '#' => encoded.push_str("%23"),
+                '%' => encoded.push_str("%25"),
+                _ => encoded.push(ch),
             }
         }
         encoded.push_str("?mode=ro&immutable=1");

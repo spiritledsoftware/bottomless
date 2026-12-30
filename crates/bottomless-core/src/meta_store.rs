@@ -1058,6 +1058,27 @@ impl MetaStore {
         self.fs_ring.write().set_capacity(capacity);
     }
 
+    /// Record an immediate in-memory mutation for `inode` (used by staged writes, `PendingInline`
+    /// writes, and staged truncates that defer `WriteOp` submission until debounce/seal/flush).
+    pub fn record_fs_mutation_inode(&self, inode: InodeId) {
+        if inode == ROOT_INODE {
+            return;
+        }
+        let conn = self.read_pool.checkout();
+        let events = match resolve_inode_paths(&conn, inode) {
+            Ok(paths) => paths
+                .into_iter()
+                .filter(|p| !p.is_empty())
+                .map(FsMutationEvent::Path)
+                .collect::<Vec<_>>(),
+            Err(()) => vec![FsMutationEvent::FullRescan],
+        };
+        drop(conn);
+        if !events.is_empty() {
+            self.fs_ring.write().record_batch(events);
+        }
+    }
+
     pub fn meta_db_path(&self) -> &Path {
         &self.meta_db_path
     }
@@ -3603,9 +3624,9 @@ fn join_rel_path(dir_path: &str, name: &str) -> String {
     }
 }
 
-fn resolve_dir_path(conn: &Connection, dir: InodeId) -> Option<String> {
+fn resolve_dir_path(conn: &Connection, dir: InodeId) -> Result<Option<String>, ()> {
     if dir == ROOT_INODE {
-        return Some(String::new());
+        return Ok(Some(String::new()));
     }
     let mut components: Vec<String> = Vec::new();
     let mut cur = dir;
@@ -3614,45 +3635,53 @@ fn resolve_dir_path(conn: &Connection, dir: InodeId) -> Option<String> {
             .prepare_cached(
                 "SELECT parent_inode, name FROM dentries WHERE child_inode = ?1 LIMIT 1",
             )
-            .ok()?
+            .map_err(|_| ())?
             .query_row([cur.0 as i64], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()
-            .ok()?;
-        let (parent_raw, name) = row?;
+            .map_err(|_| ())?;
+        let Some((parent_raw, name)) = row else {
+            return Ok(None);
+        };
         components.push(name);
         let parent = InodeId(parent_raw as u64);
         if parent == ROOT_INODE {
             components.reverse();
-            return Some(components.join("/"));
+            return Ok(Some(components.join("/")));
         }
         cur = parent;
     }
-    None
+    Err(())
 }
 
-fn resolve_inode_paths(conn: &Connection, inode: InodeId) -> Vec<String> {
+fn resolve_inode_paths(conn: &Connection, inode: InodeId) -> Result<Vec<String>, ()> {
     if inode == ROOT_INODE {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    let Ok(mut stmt) = conn
+    let mut stmt = conn
         .prepare_cached("SELECT parent_inode, name FROM dentries WHERE child_inode = ?1 LIMIT ?2")
-    else {
-        return Vec::new();
-    };
-    let Ok(rows) = stmt.query_map(
-        params![inode.0 as i64, FSMONITOR_MAX_HARDLINK_PATHS as i64],
-        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
-    ) else {
-        return Vec::new();
-    };
-    let mut paths = Vec::new();
-    for row in rows.flatten() {
-        let (parent_raw, name) = row;
-        if let Some(dir_path) = resolve_dir_path(conn, InodeId(parent_raw as u64)) {
+        .map_err(|_| ())?;
+    let rows = stmt
+        .query_map(
+            params![inode.0 as i64, (FSMONITOR_MAX_HARDLINK_PATHS + 1) as i64],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+        )
+        .map_err(|_| ())?;
+    let mut links = Vec::new();
+    for row in rows {
+        links.push(row.map_err(|_| ())?);
+        if links.len() > FSMONITOR_MAX_HARDLINK_PATHS {
+            return Err(());
+        }
+    }
+    drop(stmt);
+
+    let mut paths = Vec::with_capacity(links.len());
+    for (parent_raw, name) in links {
+        if let Some(dir_path) = resolve_dir_path(conn, InodeId(parent_raw as u64))? {
             paths.push(join_rel_path(&dir_path, &name));
         }
     }
-    paths
+    Ok(paths)
 }
 
 fn collect_renamed_dir_descendants(
@@ -3670,6 +3699,7 @@ fn collect_renamed_dir_descendants(
         let Ok(mut stmt) = conn.prepare_cached(
             "SELECT child_inode, child_kind, name FROM dentries WHERE parent_inode = ?1",
         ) else {
+            out.push(FsMutationEvent::FullRescan);
             return;
         };
         let Ok(rows) = stmt.query_map([cur_dir.0 as i64], |r| {
@@ -3679,11 +3709,18 @@ fn collect_renamed_dir_descendants(
                 r.get::<_, String>(2)?,
             ))
         }) else {
+            out.push(FsMutationEvent::FullRescan);
             return;
         };
         let mut children = Vec::new();
-        for row in rows.flatten() {
-            children.push(row);
+        for row in rows {
+            match row {
+                Ok(entry) => children.push(entry),
+                Err(_) => {
+                    out.push(FsMutationEvent::FullRescan);
+                    return;
+                }
+            }
         }
         drop(stmt);
 
@@ -3711,26 +3748,35 @@ fn collect_fs_mutation_events(
 ) {
     match hint {
         FsMutationHint::None => {}
-        FsMutationHint::ParentName { parent, name } => {
-            if let Some(dir_path) = resolve_dir_path(conn, parent) {
-                out.push(FsMutationEvent::Path(join_rel_path(&dir_path, &name)));
-            }
-        }
-        FsMutationHint::Inode(inode) => {
-            for path in resolve_inode_paths(conn, inode) {
-                if !path.is_empty() {
-                    out.push(FsMutationEvent::Path(path));
+        FsMutationHint::ParentName { parent, name } => match resolve_dir_path(conn, parent) {
+            Ok(Some(dir_path)) => out.push(FsMutationEvent::Path(join_rel_path(&dir_path, &name))),
+            Ok(None) => {}
+            Err(()) => out.push(FsMutationEvent::FullRescan),
+        },
+        FsMutationHint::Inode(inode) => match resolve_inode_paths(conn, inode) {
+            Ok(paths) => {
+                for path in paths {
+                    if !path.is_empty() {
+                        out.push(FsMutationEvent::Path(path));
+                    }
                 }
             }
-        }
+            Err(()) => out.push(FsMutationEvent::FullRescan),
+        },
         FsMutationHint::Rename {
             parent,
             name,
             new_parent,
             new_name,
         } => {
-            let old_path = resolve_dir_path(conn, parent).map(|d| join_rel_path(&d, &name));
-            let new_path = resolve_dir_path(conn, new_parent).map(|d| join_rel_path(&d, &new_name));
+            let old_res = resolve_dir_path(conn, parent);
+            let new_res = resolve_dir_path(conn, new_parent);
+            let (Ok(old_dir), Ok(new_dir)) = (old_res, new_res) else {
+                out.push(FsMutationEvent::FullRescan);
+                return;
+            };
+            let old_path = old_dir.map(|d| join_rel_path(&d, &name));
+            let new_path = new_dir.map(|d| join_rel_path(&d, &new_name));
             if let Some(ref p) = old_path {
                 out.push(FsMutationEvent::Path(p.clone()));
             }
@@ -3739,7 +3785,7 @@ fn collect_fs_mutation_events(
             }
             if let (Some(old_p), Some(new_p)) = (old_path, new_path) {
                 let dst_folded = fold_filename_cow(&new_name, case_policy);
-                if let Ok(Some((child_id, child_kind_raw))) = conn
+                match conn
                     .prepare_cached(
                         "SELECT child_inode, child_kind FROM dentries WHERE parent_inode = ?1 AND name_folded = ?2",
                     )
@@ -3748,16 +3794,20 @@ fn collect_fs_mutation_events(
                             Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
                         })
                         .optional()
-                    })
-                    && child_kind_raw == NodeKind::Directory.as_db_i64()
-                {
-                    collect_renamed_dir_descendants(
-                        conn,
-                        InodeId(child_id as u64),
-                        &old_p,
-                        &new_p,
-                        out,
-                    );
+                    }) {
+                    Ok(Some((child_id, child_kind_raw)))
+                        if child_kind_raw == NodeKind::Directory.as_db_i64() =>
+                    {
+                        collect_renamed_dir_descendants(
+                            conn,
+                            InodeId(child_id as u64),
+                            &old_p,
+                            &new_p,
+                            out,
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(_) => out.push(FsMutationEvent::FullRescan),
                 }
             }
         }

@@ -147,6 +147,7 @@ struct FsmonitorArgs {
     version: u32,
 
     /// Opaque token supplied by Git from the previous fsmonitor query
+    #[arg(allow_hyphen_values = true)]
     token: Option<String>,
 
     /// Optional Volume-relative repository subdirectory prefix (auto-detected from cwd when omitted)

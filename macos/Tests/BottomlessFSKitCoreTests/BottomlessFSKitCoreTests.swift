@@ -804,7 +804,7 @@ struct ConcurrencyAndFenceHardeningTests {
         }
     }
 
-    @Test("DeterministicVolumeUUID derives stable RFC 4122 v5 container and Volume UUIDs")
+    @Test("DeterministicVolumeUUID derives stable RFC 9562 v8 container and Volume UUIDs")
     func deterministicVolumeUUIDStableAndDomainSeparated() {
         let volA = "550e8400-e29b-41d4-a716-446655440000"
         let volAUpper = "  550E8400-E29B-41D4-A716-446655440000 \n"
@@ -826,10 +826,10 @@ struct ConcurrencyAndFenceHardeningTests {
         #expect(c1 != cB)
         #expect(v1 != vB)
 
-        // RFC 4122 version 5 (0x50) and variant 1 (0x80) bits set.
+        // RFC 9562 version 8 (0x80) and variant 1 (0x80) bits set.
         for derived in [c1, v1, cB, vB] {
             let b = derived.uuid
-            #expect((b.6 & 0xF0) == 0x50)
+            #expect((b.6 & 0xF0) == 0x80)
             #expect((b.8 & 0xC0) == 0x80)
         }
     }

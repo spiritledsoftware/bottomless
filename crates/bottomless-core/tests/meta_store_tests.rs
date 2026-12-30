@@ -2269,3 +2269,93 @@ fn fsmonitor_ring_tracks_mutations_renames_prefixes_overflow_and_restart() {
     assert!(after_restart.paths.is_empty());
     assert_ne!(after_restart.token, fresh_tok);
 }
+
+#[test]
+fn fsmonitor_reports_staged_chunked_and_pending_inline_edits_before_seal() {
+    let dir = TempDir::new().unwrap();
+    let clock = Arc::new(ManualClock::new(1_700_000_000_000_000_000));
+    let volume_id = VolumeId::new_v4();
+    let conn = init_meta_db(
+        &dir.path().join("meta.db"),
+        volume_id,
+        CasePolicy::Sensitive,
+        clock.now_ns(),
+        true,
+    )
+    .unwrap();
+    drop(conn);
+
+    // Default `LocalVfs::open` uses the 3s `DEFAULT_SEAL_DEBOUNCE_NS` delay so staged writes
+    // and staged truncates stay unsealed until debounce expires.
+    let vfs = LocalVfs::open(dir.path(), clock).unwrap();
+    let meta = vfs.meta_store();
+    let owner = PrincipalId {
+        uid: 1000,
+        gid: 1000,
+    };
+
+    let repo_dir = vfs.mkdir(ROOT_INODE, b"repo", 0o755, owner).unwrap().inode;
+
+    // Seed and seal a chunked (> 4 KiB) file and a small inline file.
+    let (big_attr, big_open) = vfs
+        .create(repo_dir, b"big.bin", 0o644, OpenFlags::WRITE, owner)
+        .unwrap();
+    vfs.write(big_open.fh, 0, &vec![0xAA; 16 * 1024]).unwrap();
+    vfs.release(big_open.fh).unwrap();
+    vfs.seal_all_now().unwrap();
+
+    let (small_attr, small_open) = vfs
+        .create(repo_dir, b"small.txt", 0o644, OpenFlags::WRITE, owner)
+        .unwrap();
+    vfs.write(small_open.fh, 0, b"hello").unwrap();
+    vfs.release(small_open.fh).unwrap();
+
+    // Capture a clean token after initial setup.
+    let mut tok = meta.fsmonitor_current_token();
+    let idle = meta.fsmonitor_since(Some(&tok), Some("repo"));
+    assert!(!idle.trivial_rescan);
+    assert!(idle.paths.is_empty());
+
+    // 1. Edit existing chunked (> 4 KiB) file without fsync/release/seal -> must appear immediately.
+    let edit_open = vfs.open(big_attr.inode, OpenFlags::WRITE).unwrap();
+    vfs.write(edit_open.fh, 0, b"patch").unwrap();
+    let after_chunked_write = meta.fsmonitor_since(Some(&tok), Some("repo"));
+    assert!(!after_chunked_write.trivial_rescan);
+    assert!(
+        after_chunked_write.paths.contains(&"big.bin".to_owned()),
+        "staged chunked edit must appear before seal: {:?}",
+        after_chunked_write.paths
+    );
+    vfs.release(edit_open.fh).unwrap();
+    tok = meta.fsmonitor_current_token();
+
+    // 2. Staged truncate (setattr size) on existing chunked file -> must appear immediately before seal.
+    vfs.setattr(
+        big_attr.inode,
+        SetAttr {
+            size: Some(8 * 1024),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let after_truncate = meta.fsmonitor_since(Some(&tok), Some("repo"));
+    assert!(!after_truncate.trivial_rescan);
+    assert!(
+        after_truncate.paths.contains(&"big.bin".to_owned()),
+        "staged truncate must appear before seal: {:?}",
+        after_truncate.paths
+    );
+    tok = after_truncate.token;
+
+    // 3. PendingInline write on existing inline file before release/fsync -> must appear immediately.
+    let inline_open = vfs.open(small_attr.inode, OpenFlags::WRITE).unwrap();
+    vfs.write(inline_open.fh, 0, b"world").unwrap();
+    let after_inline_write = meta.fsmonitor_since(Some(&tok), Some("repo"));
+    assert!(!after_inline_write.trivial_rescan);
+    assert!(
+        after_inline_write.paths.contains(&"small.txt".to_owned()),
+        "PendingInline edit must appear before flush/release: {:?}",
+        after_inline_write.paths
+    );
+    vfs.release(inline_open.fh).unwrap();
+}
