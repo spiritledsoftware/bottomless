@@ -651,3 +651,50 @@ pub fn ensure_local_db(path: &Path, now_ns: i64) -> Result<Connection, DbError> 
     tx.commit()?;
     Ok(conn)
 }
+
+/// Strictly read-only lookup of `volume_meta.volume_id` from `<data_dir>/meta.db`.
+///
+/// Attempts SQLite `mode=ro&immutable=1` first so probing never creates `-wal`/`-shm`
+/// sidecars or acquires write locks (ADR-0011), falling back to a plain `SQLITE_OPEN_READ_ONLY`
+/// connection only when `volume_meta` has not yet been checkpointed out of `meta.db-wal`.
+pub fn read_volume_id_readonly(data_dir: &Path) -> Result<VolumeId, DbError> {
+    let meta_path = data_dir.join("meta.db");
+    let query_volume_id = |conn: &Connection| -> Result<VolumeId, DbError> {
+        let raw: String =
+            conn.query_row("SELECT volume_id FROM volume_meta WHERE id = 1", [], |r| {
+                r.get(0)
+            })?;
+        raw.parse::<VolumeId>()
+            .map_err(|e| DbError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e)))
+    };
+
+    if let Some(path_str) = meta_path.to_str() {
+        let mut encoded = String::with_capacity(path_str.len() + 32);
+        encoded.push_str("file:");
+        for b in path_str.bytes() {
+            match b {
+                b'?' => encoded.push_str("%3F"),
+                b'#' => encoded.push_str("%23"),
+                b'%' => encoded.push_str("%25"),
+                _ => encoded.push(b as char),
+            }
+        }
+        encoded.push_str("?mode=ro&immutable=1");
+        if let Ok(conn) = Connection::open_with_flags(
+            &encoded,
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_URI
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        ) && let Ok(vol_id) = query_volume_id(&conn)
+        {
+            return Ok(vol_id);
+        }
+    }
+
+    let conn = Connection::open_with_flags(
+        &meta_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    let _ = conn.execute_batch("PRAGMA query_only = ON; PRAGMA busy_timeout = 1000;");
+    query_volume_id(&conn)
+}

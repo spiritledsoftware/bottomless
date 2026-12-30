@@ -1,6 +1,6 @@
 //! Dedicated SQLite writer thread (opportunistic group commit) and read-only connection pool.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
@@ -35,6 +35,206 @@ use crate::vfs::{
 /// Maximum number of queued non-fsync write requests coalesced into a single
 /// `BEGIN IMMEDIATE ... COMMIT` transaction (DESIGN.md §3.3).
 pub const MAX_GROUP_COMMIT_BATCH: usize = 64;
+
+/// Maximum number of path mutation entries retained in `MetaStore`'s in-memory
+/// `core.fsmonitor` ring buffer before oldest entries are evicted.
+pub const FSMONITOR_RING_CAPACITY: usize = 65_536;
+
+/// Soft serialized-path byte budget for a single `fsmonitor_since` response so IPC
+/// payloads stay safely under the `1 MiB` NDJSON line limit (overflowing cleanly to
+/// `trivial_rescan = true`).
+const FSMONITOR_MAX_RESPONSE_BYTES: usize = 512 * 1024;
+
+/// Maximum descendant entries expanded into the mutation ring when a directory is renamed;
+/// larger directory renames record a `FullRescan` watermark instead of flooding the ring.
+const FSMONITOR_MAX_RENAME_DIR_DESCENDANTS: usize = 512;
+
+/// Maximum directory depth walked when resolving an inode or parent back to `ROOT_INODE`.
+const FSMONITOR_MAX_PATH_DEPTH: usize = 256;
+
+/// Maximum hardlink paths expanded for a single inode mutation.
+const FSMONITOR_MAX_HARDLINK_PATHS: usize = 16;
+
+/// Result of querying `MetaStore`'s in-memory mutation ring for Git `core.fsmonitor` v2.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FsMonitorSnapshot {
+    pub token: String,
+    pub trivial_rescan: bool,
+    pub paths: Vec<String>,
+}
+
+enum FsMutationEvent {
+    Path(String),
+    FullRescan,
+}
+
+struct FsMutationEntry {
+    commit_seq: u64,
+    path: String,
+}
+
+struct FsMutationRing {
+    session_id: String,
+    capacity: usize,
+    next_seq: u64,
+    evicted_through_seq: u64,
+    full_rescan_through_seq: u64,
+    entries: VecDeque<FsMutationEntry>,
+}
+
+impl FsMutationRing {
+    fn new(capacity: usize) -> Self {
+        Self {
+            session_id: uuid::Uuid::new_v4().simple().to_string(),
+            capacity: capacity.max(1),
+            next_seq: 0,
+            evicted_through_seq: 0,
+            full_rescan_through_seq: 0,
+            entries: VecDeque::new(),
+        }
+    }
+
+    fn current_token(&self) -> String {
+        format!("{}:{}", self.session_id, self.next_seq)
+    }
+
+    fn record_batch(&mut self, events: Vec<FsMutationEvent>) {
+        for event in events {
+            match event {
+                FsMutationEvent::Path(path) => {
+                    if path.is_empty() {
+                        continue;
+                    }
+                    self.next_seq = self.next_seq.saturating_add(1);
+                    while self.entries.len() >= self.capacity {
+                        if let Some(evicted) = self.entries.pop_front() {
+                            self.evicted_through_seq =
+                                self.evicted_through_seq.max(evicted.commit_seq);
+                        }
+                    }
+                    self.entries.push_back(FsMutationEntry {
+                        commit_seq: self.next_seq,
+                        path,
+                    });
+                }
+                FsMutationEvent::FullRescan => {
+                    self.next_seq = self.next_seq.saturating_add(1);
+                    self.full_rescan_through_seq = self.next_seq;
+                }
+            }
+        }
+    }
+
+    fn set_capacity(&mut self, capacity: usize) {
+        self.capacity = capacity.max(1);
+        while self.entries.len() > self.capacity {
+            if let Some(evicted) = self.entries.pop_front() {
+                self.evicted_through_seq = self.evicted_through_seq.max(evicted.commit_seq);
+            }
+        }
+    }
+
+    fn query_since(
+        &self,
+        since_token: Option<&str>,
+        prefix: Option<&str>,
+        case_policy: CasePolicy,
+    ) -> FsMonitorSnapshot {
+        let token = self.current_token();
+        let Some(raw_token) = since_token.map(str::trim).filter(|s| !s.is_empty()) else {
+            return FsMonitorSnapshot {
+                token,
+                trivial_rescan: true,
+                paths: Vec::new(),
+            };
+        };
+        let Some((sess, seq_str)) = raw_token.split_once(':') else {
+            return FsMonitorSnapshot {
+                token,
+                trivial_rescan: true,
+                paths: Vec::new(),
+            };
+        };
+        let Ok(since_seq) = seq_str.parse::<u64>() else {
+            return FsMonitorSnapshot {
+                token,
+                trivial_rescan: true,
+                paths: Vec::new(),
+            };
+        };
+        if sess != self.session_id || since_seq > self.next_seq {
+            return FsMonitorSnapshot {
+                token,
+                trivial_rescan: true,
+                paths: Vec::new(),
+            };
+        }
+        if since_seq == self.next_seq {
+            return FsMonitorSnapshot {
+                token,
+                trivial_rescan: false,
+                paths: Vec::new(),
+            };
+        }
+        if since_seq < self.evicted_through_seq || since_seq < self.full_rescan_through_seq {
+            return FsMonitorSnapshot {
+                token,
+                trivial_rescan: true,
+                paths: Vec::new(),
+            };
+        }
+
+        let norm_prefix = prefix
+            .map(|p| p.trim_matches('/'))
+            .filter(|p| !p.is_empty());
+        let start_idx = self.entries.partition_point(|e| e.commit_seq <= since_seq);
+        let mut unique = BTreeSet::new();
+        let mut approx_bytes = 0usize;
+        for entry in self.entries.iter().skip(start_idx) {
+            if let Some(rel) = strip_fsmonitor_prefix(&entry.path, norm_prefix, case_policy)
+                && unique.insert(rel.to_owned())
+            {
+                approx_bytes = approx_bytes.saturating_add(rel.len() + 4);
+                if approx_bytes > FSMONITOR_MAX_RESPONSE_BYTES {
+                    return FsMonitorSnapshot {
+                        token,
+                        trivial_rescan: true,
+                        paths: Vec::new(),
+                    };
+                }
+            }
+        }
+
+        FsMonitorSnapshot {
+            token,
+            trivial_rescan: false,
+            paths: unique.into_iter().collect(),
+        }
+    }
+}
+
+fn strip_fsmonitor_prefix<'a>(
+    path: &'a str,
+    prefix: Option<&str>,
+    case_policy: CasePolicy,
+) -> Option<&'a str> {
+    let Some(pfx) = prefix else {
+        return (!path.is_empty()).then_some(path);
+    };
+    if case_policy == CasePolicy::Sensitive {
+        let rest = path.strip_prefix(pfx)?.strip_prefix('/')?;
+        return (!rest.is_empty()).then_some(rest);
+    }
+    let mut rest = path;
+    for pfx_comp in pfx.split('/') {
+        let (path_comp, after_slash) = rest.split_once('/')?;
+        if fold_filename_cow(path_comp, case_policy) != fold_filename_cow(pfx_comp, case_policy) {
+            return None;
+        }
+        rest = after_slash;
+    }
+    (!rest.is_empty()).then_some(rest)
+}
 
 /// Maximum number of read-only SQLite connections in the pool (DESIGN.md §3.3).
 pub const MAX_READ_POOL_SIZE: usize = 16;
@@ -665,6 +865,7 @@ pub struct MetaStore {
     commit_batches: Arc<AtomicU64>,
     submitted_ops: AtomicU64,
     inode_count: Arc<AtomicU64>,
+    fs_ring: Arc<RwLock<FsMutationRing>>,
 }
 
 impl std::fmt::Debug for MetaStore {
@@ -789,10 +990,12 @@ impl MetaStore {
         let read_pool = ReadPool::open(&meta_db_path, checkpoint_guard.clone())?;
         let (tx, rx) = mpsc::channel::<WriterMsg>();
         let commit_batches = Arc::new(AtomicU64::new(0));
+        let fs_ring = Arc::new(RwLock::new(FsMutationRing::new(FSMONITOR_RING_CAPACITY)));
 
         let writer_cache = cache.clone();
         let writer_batches = commit_batches.clone();
         let writer_inode_count = inode_count.clone();
+        let writer_fs_ring = fs_ring.clone();
         let writer_handle = thread::Builder::new()
             .name("bottomless-meta-writer".into())
             .spawn(move || {
@@ -807,6 +1010,7 @@ impl MetaStore {
                     handle_hooks,
                     writer_batches,
                     writer_inode_count,
+                    writer_fs_ring,
                     checkpoint_guard,
                     clock,
                     initial_commit_ts_ns,
@@ -826,7 +1030,32 @@ impl MetaStore {
             commit_batches,
             submitted_ops: AtomicU64::new(0),
             inode_count,
+            fs_ring,
         })
+    }
+
+    /// Query the in-memory writer-thread mutation ring for paths changed since `since_token`.
+    ///
+    /// When `prefix` is provided (e.g. a nested Git repository inside the `Volume`), only paths
+    /// strictly inside `prefix/` are returned with `prefix/` stripped.
+    pub fn fsmonitor_since(
+        &self,
+        since_token: Option<&str>,
+        prefix: Option<&str>,
+    ) -> FsMonitorSnapshot {
+        self.fs_ring
+            .read()
+            .query_since(since_token, prefix, self.case_policy)
+    }
+
+    /// Return the current `fsmonitor` session token (`<session_id>:<commit_seq>`).
+    pub fn fsmonitor_current_token(&self) -> String {
+        self.fs_ring.read().current_token()
+    }
+
+    /// Override the bounded in-memory `fsmonitor` ring capacity (intended for testing overflow).
+    pub fn set_fsmonitor_ring_capacity(&self, capacity: usize) {
+        self.fs_ring.write().set_capacity(capacity);
     }
 
     pub fn meta_db_path(&self) -> &Path {
@@ -2466,6 +2695,7 @@ fn writer_loop(
     handle_hooks: HandleHooks,
     commit_batches: Arc<AtomicU64>,
     inode_count: Arc<AtomicU64>,
+    fs_ring: Arc<RwLock<FsMutationRing>>,
     checkpoint_guard: Arc<RwLock<()>>,
     clock: Arc<dyn Clock>,
     mut last_commit_ts_ns: i64,
@@ -2518,6 +2748,7 @@ fn writer_loop(
                         &handle_hooks,
                         &commit_batches,
                         &inode_count,
+                        &fs_ring,
                         &checkpoint_guard,
                         clock.as_ref(),
                         &mut last_commit_ts_ns,
@@ -2563,6 +2794,7 @@ fn writer_loop(
             &handle_hooks,
             &commit_batches,
             &inode_count,
+            &fs_ring,
             clock.as_ref(),
             &mut last_commit_ts_ns,
             &mut batch,
@@ -2582,6 +2814,7 @@ fn run_mixed_batch_with_barriers(
     handle_hooks: &HandleHooks,
     commit_batches: &AtomicU64,
     inode_count: &AtomicU64,
+    fs_ring: &RwLock<FsMutationRing>,
     checkpoint_guard: &RwLock<()>,
     clock: &dyn Clock,
     last_commit_ts_ns: &mut i64,
@@ -2600,6 +2833,7 @@ fn run_mixed_batch_with_barriers(
                     handle_hooks,
                     commit_batches,
                     inode_count,
+                    fs_ring,
                     clock,
                     last_commit_ts_ns,
                     scratch,
@@ -2629,6 +2863,7 @@ fn run_mixed_batch_with_barriers(
             handle_hooks,
             commit_batches,
             inode_count,
+            fs_ring,
             clock,
             last_commit_ts_ns,
             scratch,
@@ -2756,6 +2991,7 @@ fn execute_group_commit_batch(
     handle_hooks: &HandleHooks,
     commit_batches: &AtomicU64,
     inode_count: &AtomicU64,
+    fs_ring: &RwLock<FsMutationRing>,
     clock: &dyn Clock,
     last_commit_ts_ns: &mut i64,
     batch: &mut Vec<WriteTask>,
@@ -2776,12 +3012,14 @@ fn execute_group_commit_batch(
             matches!(task.op, WriteOp::Mkdir { .. } | WriteOp::Symlink { .. });
         let task_needs_wal_sync = task.needs_post_commit_wal_sync();
         let mut op_deletes: Vec<InodeId> = Vec::new();
+        let mut op_fs_events: Vec<FsMutationEvent> = Vec::new();
 
         match execute_write_op(
             conn,
             case_policy,
             handle_hooks,
             &mut op_deletes,
+            &mut op_fs_events,
             clock,
             last_commit_ts_ns,
             task.op,
@@ -2818,6 +3056,9 @@ fn execute_group_commit_batch(
                 }
 
                 commit_batches.fetch_add(1, Ordering::Release);
+                if !op_fs_events.is_empty() {
+                    fs_ring.write().record_batch(op_fs_events);
+                }
                 let mut delta: i64 = 0;
                 if is_mkdir_or_symlink
                     || matches!(op_ok.outcome, WriteOutcome::Created { is_new: true, .. })
@@ -2883,6 +3124,8 @@ fn execute_group_commit_batch(
     let mut create_reservations: Vec<InodeId> = Vec::new();
     let mut batch_deletes: Vec<InodeId> = Vec::new();
     let mut op_deletes: Vec<InodeId> = Vec::new();
+    let mut batch_fs_events: Vec<FsMutationEvent> = Vec::new();
+    let mut op_fs_events: Vec<FsMutationEvent> = Vec::new();
     let mut batch_dead_chunks: Vec<ChunkId> = Vec::new();
     let mut batch_state_syncs = ChunkStateSyncBatch::default();
     let mut batch_pin_sync = ChunkPinSync::default();
@@ -2908,12 +3151,14 @@ fn execute_group_commit_batch(
             matches!(task.op, WriteOp::Mkdir { .. } | WriteOp::Symlink { .. });
         let task_needs_wal_sync = task.needs_post_commit_wal_sync();
         op_deletes.clear();
+        op_fs_events.clear();
 
         match execute_write_op(
             conn,
             case_policy,
             handle_hooks,
             &mut op_deletes,
+            &mut op_fs_events,
             clock,
             last_commit_ts_ns,
             task.op,
@@ -2963,6 +3208,7 @@ fn execute_group_commit_batch(
                         needs_wal_sync = true;
                     }
                     batch_deletes.append(&mut op_deletes);
+                    batch_fs_events.append(&mut op_fs_events);
                     batch_dead_chunks.append(&mut op_ok.dead_chunks);
                     if let Some(sync) = op_ok.state_sync.take() {
                         batch_state_syncs.push(sync);
@@ -3029,6 +3275,9 @@ fn execute_group_commit_batch(
     }
 
     commit_batches.fetch_add(1, Ordering::Release);
+    if !batch_fs_events.is_empty() {
+        fs_ring.write().record_batch(batch_fs_events);
+    }
     apply_inode_count_delta(inode_count, batch_inode_delta);
 
     let wal_sync_err = if needs_wal_sync {
@@ -3288,7 +3537,261 @@ fn no_dead(res: Result<(WriteOutcome, Vec<CacheMutation>), VfsError>) -> ExecOpR
     })
 }
 
+enum FsMutationHint {
+    None,
+    ParentName {
+        parent: InodeId,
+        name: String,
+    },
+    Inode(InodeId),
+    Rename {
+        parent: InodeId,
+        name: String,
+        new_parent: InodeId,
+        new_name: String,
+    },
+}
+
+fn fs_mutation_hint(op: &WriteOp) -> FsMutationHint {
+    match op {
+        WriteOp::Create { parent, name, .. }
+        | WriteOp::Mkdir { parent, name, .. }
+        | WriteOp::Symlink { parent, name, .. }
+        | WriteOp::Unlink { parent, name, .. }
+        | WriteOp::Rmdir { parent, name, .. } => FsMutationHint::ParentName {
+            parent: *parent,
+            name: name.clone(),
+        },
+        WriteOp::Link {
+            new_parent,
+            new_name,
+            ..
+        } => FsMutationHint::ParentName {
+            parent: *new_parent,
+            name: new_name.clone(),
+        },
+        WriteOp::Rename {
+            parent,
+            name,
+            new_parent,
+            new_name,
+            ..
+        } => FsMutationHint::Rename {
+            parent: *parent,
+            name: name.clone(),
+            new_parent: *new_parent,
+            new_name: new_name.clone(),
+        },
+        WriteOp::SetAttr { inode, .. }
+        | WriteOp::TruncateOnOpen { inode, .. }
+        | WriteOp::WriteInline { inode, .. }
+        | WriteOp::FlushInline { inode, .. }
+        | WriteOp::SetXattr { inode, .. }
+        | WriteOp::RemoveXattr { inode, .. }
+        | WriteOp::SyncStagedAttr { inode, .. }
+        | WriteOp::SealChunks { inode, .. }
+        | WriteOp::SealInline { inode, .. } => FsMutationHint::Inode(*inode),
+        _ => FsMutationHint::None,
+    }
+}
+
+fn join_rel_path(dir_path: &str, name: &str) -> String {
+    if dir_path.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{dir_path}/{name}")
+    }
+}
+
+fn resolve_dir_path(conn: &Connection, dir: InodeId) -> Option<String> {
+    if dir == ROOT_INODE {
+        return Some(String::new());
+    }
+    let mut components: Vec<String> = Vec::new();
+    let mut cur = dir;
+    for _ in 0..FSMONITOR_MAX_PATH_DEPTH {
+        let row: Option<(i64, String)> = conn
+            .prepare_cached(
+                "SELECT parent_inode, name FROM dentries WHERE child_inode = ?1 LIMIT 1",
+            )
+            .ok()?
+            .query_row([cur.0 as i64], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()
+            .ok()?;
+        let (parent_raw, name) = row?;
+        components.push(name);
+        let parent = InodeId(parent_raw as u64);
+        if parent == ROOT_INODE {
+            components.reverse();
+            return Some(components.join("/"));
+        }
+        cur = parent;
+    }
+    None
+}
+
+fn resolve_inode_paths(conn: &Connection, inode: InodeId) -> Vec<String> {
+    if inode == ROOT_INODE {
+        return Vec::new();
+    }
+    let Ok(mut stmt) = conn
+        .prepare_cached("SELECT parent_inode, name FROM dentries WHERE child_inode = ?1 LIMIT ?2")
+    else {
+        return Vec::new();
+    };
+    let Ok(rows) = stmt.query_map(
+        params![inode.0 as i64, FSMONITOR_MAX_HARDLINK_PATHS as i64],
+        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+    ) else {
+        return Vec::new();
+    };
+    let mut paths = Vec::new();
+    for row in rows.flatten() {
+        let (parent_raw, name) = row;
+        if let Some(dir_path) = resolve_dir_path(conn, InodeId(parent_raw as u64)) {
+            paths.push(join_rel_path(&dir_path, &name));
+        }
+    }
+    paths
+}
+
+fn collect_renamed_dir_descendants(
+    conn: &Connection,
+    dir_inode: InodeId,
+    old_prefix: &str,
+    new_prefix: &str,
+    out: &mut Vec<FsMutationEvent>,
+) {
+    let mut queue: VecDeque<(InodeId, String)> = VecDeque::new();
+    queue.push_back((dir_inode, String::new()));
+    let mut visited = 0usize;
+
+    while let Some((cur_dir, rel_dir)) = queue.pop_front() {
+        let Ok(mut stmt) = conn.prepare_cached(
+            "SELECT child_inode, child_kind, name FROM dentries WHERE parent_inode = ?1",
+        ) else {
+            return;
+        };
+        let Ok(rows) = stmt.query_map([cur_dir.0 as i64], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        }) else {
+            return;
+        };
+        let mut children = Vec::new();
+        for row in rows.flatten() {
+            children.push(row);
+        }
+        drop(stmt);
+
+        for (child_raw, child_kind_raw, name) in children {
+            visited += 1;
+            if visited > FSMONITOR_MAX_RENAME_DIR_DESCENDANTS {
+                out.push(FsMutationEvent::FullRescan);
+                return;
+            }
+            let rel = join_rel_path(&rel_dir, &name);
+            out.push(FsMutationEvent::Path(format!("{old_prefix}/{rel}")));
+            out.push(FsMutationEvent::Path(format!("{new_prefix}/{rel}")));
+            if child_kind_raw == NodeKind::Directory.as_db_i64() {
+                queue.push_back((InodeId(child_raw as u64), rel));
+            }
+        }
+    }
+}
+
+fn collect_fs_mutation_events(
+    conn: &Connection,
+    case_policy: CasePolicy,
+    hint: FsMutationHint,
+    out: &mut Vec<FsMutationEvent>,
+) {
+    match hint {
+        FsMutationHint::None => {}
+        FsMutationHint::ParentName { parent, name } => {
+            if let Some(dir_path) = resolve_dir_path(conn, parent) {
+                out.push(FsMutationEvent::Path(join_rel_path(&dir_path, &name)));
+            }
+        }
+        FsMutationHint::Inode(inode) => {
+            for path in resolve_inode_paths(conn, inode) {
+                if !path.is_empty() {
+                    out.push(FsMutationEvent::Path(path));
+                }
+            }
+        }
+        FsMutationHint::Rename {
+            parent,
+            name,
+            new_parent,
+            new_name,
+        } => {
+            let old_path = resolve_dir_path(conn, parent).map(|d| join_rel_path(&d, &name));
+            let new_path = resolve_dir_path(conn, new_parent).map(|d| join_rel_path(&d, &new_name));
+            if let Some(ref p) = old_path {
+                out.push(FsMutationEvent::Path(p.clone()));
+            }
+            if let Some(ref p) = new_path {
+                out.push(FsMutationEvent::Path(p.clone()));
+            }
+            if let (Some(old_p), Some(new_p)) = (old_path, new_path) {
+                let dst_folded = fold_filename_cow(&new_name, case_policy);
+                if let Ok(Some((child_id, child_kind_raw))) = conn
+                    .prepare_cached(
+                        "SELECT child_inode, child_kind FROM dentries WHERE parent_inode = ?1 AND name_folded = ?2",
+                    )
+                    .and_then(|mut s| {
+                        s.query_row(params![new_parent.0 as i64, dst_folded.as_ref()], |r| {
+                            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+                        })
+                        .optional()
+                    })
+                    && child_kind_raw == NodeKind::Directory.as_db_i64()
+                {
+                    collect_renamed_dir_descendants(
+                        conn,
+                        InodeId(child_id as u64),
+                        &old_p,
+                        &new_p,
+                        out,
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn execute_write_op(
+    conn: &Connection,
+    case_policy: CasePolicy,
+    handle_hooks: &HandleHooks,
+    op_deletes: &mut Vec<InodeId>,
+    op_fs_events: &mut Vec<FsMutationEvent>,
+    clock: &dyn Clock,
+    last_commit_ts_ns: &mut i64,
+    op: WriteOp,
+) -> ExecOpResult {
+    let hint = fs_mutation_hint(&op);
+    let res = execute_write_op_inner(
+        conn,
+        case_policy,
+        handle_hooks,
+        op_deletes,
+        clock,
+        last_commit_ts_ns,
+        op,
+    )?;
+    if !matches!(res.outcome, WriteOutcome::SkippedUnlinked) {
+        collect_fs_mutation_events(conn, case_policy, hint, op_fs_events);
+    }
+    Ok(res)
+}
+
+fn execute_write_op_inner(
     conn: &Connection,
     case_policy: CasePolicy,
     handle_hooks: &HandleHooks,

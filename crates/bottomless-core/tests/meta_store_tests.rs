@@ -2164,3 +2164,108 @@ fn warm_lookup_dentry_skips_parent_inode_while_preserving_non_dir_checks() {
         Err(VfsError::NotFound)
     ));
 }
+
+#[test]
+fn fsmonitor_ring_tracks_mutations_renames_prefixes_overflow_and_restart() {
+    let (dir, clock, vfs) = setup_vfs(CasePolicy::Sensitive);
+    let meta = vfs.meta_store();
+    let owner = PrincipalId {
+        uid: 1000,
+        gid: 1000,
+    };
+
+    // Unknown/initial token requests a trivial full rescan and returns the current session token.
+    let init = meta.fsmonitor_since(None, None);
+    assert!(init.trivial_rescan);
+    assert!(init.paths.is_empty());
+    let mut tok = init.token;
+
+    // Querying again with no changes returns trivial_rescan = false and empty paths.
+    let idle = meta.fsmonitor_since(Some(&tok), None);
+    assert!(!idle.trivial_rescan);
+    assert!(idle.paths.is_empty());
+    assert_eq!(idle.token, tok);
+
+    // Create nested repo + outside file, edit, setattr, rename file, rename dir with child, delete.
+    let repo_dir = vfs.mkdir(ROOT_INODE, b"repo", 0o755, owner).unwrap().inode;
+    let src_dir = vfs.mkdir(repo_dir, b"src", 0o755, owner).unwrap().inode;
+    let (a_attr, a_open) = vfs
+        .create(src_dir, b"a.rs", 0o644, OpenFlags::WRITE, owner)
+        .unwrap();
+    vfs.write(a_open.fh, 0, b"fn main() {}").unwrap();
+    vfs.release(a_open.fh).unwrap();
+    vfs.setattr(
+        a_attr.inode,
+        SetAttr {
+            mode: Some(0o600),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let (_out_attr, out_open) = vfs
+        .create(ROOT_INODE, b"outside.txt", 0o644, OpenFlags::WRITE, owner)
+        .unwrap();
+    vfs.release(out_open.fh).unwrap();
+
+    // Failed unlink must not pollute the ring.
+    assert!(matches!(
+        vfs.unlink(repo_dir, b"does-not-exist"),
+        Err(VfsError::NotFound)
+    ));
+
+    // Prefix-scoped query for nested `repo` strips `repo/` and excludes `outside.txt`.
+    let snap_repo = meta.fsmonitor_since(Some(&tok), Some("repo"));
+    assert!(!snap_repo.trivial_rescan);
+    assert!(snap_repo.paths.contains(&"src".to_owned()));
+    assert!(snap_repo.paths.contains(&"src/a.rs".to_owned()));
+    assert!(!snap_repo.paths.iter().any(|p| p.contains("outside.txt")));
+    assert!(!snap_repo.paths.iter().any(|p| p.contains("does-not-exist")));
+
+    // Volume-root query includes `outside.txt` and `repo/src/a.rs`.
+    let snap_root = meta.fsmonitor_since(Some(&tok), None);
+    assert!(!snap_root.trivial_rescan);
+    assert!(snap_root.paths.contains(&"outside.txt".to_owned()));
+    assert!(snap_root.paths.contains(&"repo/src/a.rs".to_owned()));
+    tok = snap_root.token;
+
+    // File rename records both old and new paths; directory rename records old/new dir + descendants.
+    vfs.rename(src_dir, b"a.rs", src_dir, b"b.rs").unwrap();
+    vfs.rename(repo_dir, b"src", repo_dir, b"lib").unwrap();
+    vfs.unlink(ROOT_INODE, b"outside.txt").unwrap();
+
+    let snap_rename = meta.fsmonitor_since(Some(&tok), Some("repo"));
+    assert!(!snap_rename.trivial_rescan);
+    assert!(snap_rename.paths.contains(&"src/a.rs".to_owned()));
+    assert!(snap_rename.paths.contains(&"src/b.rs".to_owned()));
+    assert!(snap_rename.paths.contains(&"src".to_owned()));
+    assert!(snap_rename.paths.contains(&"lib".to_owned()));
+    assert!(snap_rename.paths.contains(&"lib/b.rs".to_owned()));
+
+    let snap_del = meta.fsmonitor_since(Some(&tok), None);
+    assert!(snap_del.paths.contains(&"outside.txt".to_owned()));
+    tok = snap_del.token;
+
+    // Ring overflow forces trivial_rescan = true.
+    meta.set_fsmonitor_ring_capacity(4);
+    for i in 0..8 {
+        let name = format!("f{i}.txt");
+        let (_attr, fh) = vfs
+            .create(repo_dir, name.as_bytes(), 0o644, OpenFlags::WRITE, owner)
+            .unwrap();
+        vfs.release(fh.fh).unwrap();
+    }
+    let overflow = meta.fsmonitor_since(Some(&tok), Some("repo"));
+    assert!(overflow.trivial_rescan);
+    assert!(overflow.paths.is_empty());
+    let fresh_tok = overflow.token;
+
+    // Reopening MetaStore (daemon restart) mints a new session_id -> prior token triggers rescan.
+    drop(vfs);
+    let reopened = LocalVfs::open(dir.path(), clock).unwrap();
+    let after_restart = reopened
+        .meta_store()
+        .fsmonitor_since(Some(&fresh_tok), None);
+    assert!(after_restart.trivial_rescan);
+    assert!(after_restart.paths.is_empty());
+    assert_ne!(after_restart.token, fresh_tok);
+}

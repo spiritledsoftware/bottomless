@@ -20,7 +20,7 @@ use bottomless_core::config::{
     AppConfig, KeyStoreConfig, MAX_FSKIT_SOCKET_PATH_BYTES, MountBackend, PlatformPaths,
     VolumeConfig, fskit_app_group_socket_path, resolve_app_group_id,
 };
-use bottomless_core::ipc::{IpcClient, StatusReport};
+use bottomless_core::ipc::{FsMonitorReport, IpcClient, StatusReport};
 use bottomless_core::keystore::{EnvKeyStore, KeyStore, KeyfileKeyStore, RECOVERY_KEY_ENV_VAR};
 use bottomless_core::macos_sandbox::{
     BootstrapError, BootstrapSecretPayload, BootstrapServer, DEFAULT_BOOTSTRAP_TIMEOUT,
@@ -710,6 +710,33 @@ pub async fn probe_live_ipc_socket_with_status(
     for candidate in candidates {
         let client = IpcClient::new(&candidate.path);
         if let Ok(report) = client.status().await {
+            return Ok(Some((
+                LiveIpcSocket {
+                    path: candidate.path,
+                    kind: candidate.kind,
+                },
+                report,
+            )));
+        }
+    }
+    if let Some(err) = missing_fskit_entitlement_error(&preflight, volume) {
+        return Err(err);
+    }
+    Ok(None)
+}
+
+/// Single-connect variant of [`probe_live_ipc_socket`] that queries `IpcRequest::FsMonitor`
+/// over the same Unix stream connection instead of probing and reconnecting.
+pub async fn probe_live_ipc_socket_with_fsmonitor(
+    config_dir: Option<PathBuf>,
+    volume: &str,
+    since_token: Option<String>,
+    prefix: Option<String>,
+) -> Result<Option<(LiveIpcSocket, FsMonitorReport)>, String> {
+    let (candidates, preflight) = live_ipc_candidates(config_dir, volume)?;
+    for candidate in candidates {
+        let client = IpcClient::new(&candidate.path);
+        if let Ok(report) = client.fsmonitor(since_token.clone(), prefix.clone()).await {
             return Ok(Some((
                 LiveIpcSocket {
                     path: candidate.path,
