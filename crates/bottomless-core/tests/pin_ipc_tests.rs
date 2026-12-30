@@ -13,12 +13,15 @@ use bottomless_core::ipc::{
     CancellationToken, IpcClient, IpcError, IpcHandler, IpcHandlerError, IpcRequest, IpcServer,
     ProgressSender, StatusReport, VolumeIpcHandler,
 };
+use bottomless_core::lease::{LEASE_REMOTE_PREFIX, LeaseManager};
 use bottomless_core::local_vfs::LocalVfs;
 use bottomless_core::macos_sandbox::{
     BootstrapClient, BootstrapError, BootstrapSecretPayload, BootstrapServer,
 };
+use bottomless_core::manifest::LeaseRecord;
 use bottomless_core::packer::{Packer, PackerConfig};
-use bottomless_core::remote::OpenDalRemoteStore;
+use bottomless_core::remote::{FaultInjectingRemoteStore, OpenDalRemoteStore, RemoteStore};
+use bottomless_core::replicator::{Replicator, ReplicatorConfig, ReplicatorError};
 use bottomless_core::space_manager::SpaceManagerConfig;
 use bottomless_core::vfs::{
     CasePolicy, InodeId, OpenFlags, PrincipalId, ROOT_INODE, Vfs, VfsError,
@@ -943,4 +946,173 @@ async fn pin_sync_returns_newly_pinned_uncached_and_hydrates_evicted_chunks() {
 
     assert_exact_pin_invariant(dir.path());
     assert!(lc.filter_uncached_chunks_db(&mixed).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn ipc_flush_coalesces_lease_check_and_preserves_fencing_safety() {
+    let dir = tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(1_700_000_000_000_000_000));
+    let volume_id = VolumeId::new_v4();
+    let master = MasterKey::from_bytes([0x55; 32]);
+    let keys = VolumeKeys::derive(&master, &volume_id);
+    let holder_id = Uuid::new_v4();
+
+    init_meta_db(
+        &dir.path().join("meta.db"),
+        volume_id,
+        CasePolicy::Sensitive,
+        clock.now_ns(),
+        true,
+    )
+    .unwrap();
+    init_local_db(&dir.path().join("local.db"), holder_id, clock.now_ns()).unwrap();
+
+    let inner_remote: Arc<dyn RemoteStore> = Arc::new(OpenDalRemoteStore::in_memory().unwrap());
+    let fault_remote = Arc::new(FaultInjectingRemoteStore::new(inner_remote));
+    fault_remote.enable_op_recording(true);
+
+    let lease_epoch1 = LeaseRecord {
+        volume_id,
+        epoch: 1,
+        holder_id,
+        acquired_at_ns: clock.now_ns(),
+    };
+    let (lease_path1, lease_ct1) = lease_epoch1.encrypt(&keys).unwrap();
+    fault_remote.put(&lease_path1, lease_ct1).await.unwrap();
+
+    let vfs = Arc::new(
+        LocalVfs::open_with_runtime(
+            dir.path(),
+            keys.clone(),
+            clock.clone(),
+            0,
+            fault_remote.clone(),
+            SpaceManagerConfig::default(),
+        )
+        .unwrap(),
+    );
+    let lease_manager = Arc::new(
+        LeaseManager::from_local_cache(
+            vfs.local_cache(),
+            fault_remote.clone(),
+            volume_id,
+            keys.clone(),
+            clock.clone(),
+        )
+        .unwrap(),
+    );
+    let packer = Arc::new(
+        Packer::new(vfs.clone(), fault_remote.clone(), PackerConfig::default())
+            .with_lease_manager(lease_manager.clone()),
+    );
+    let replicator = Arc::new(Replicator::new(
+        vfs.clone(),
+        fault_remote.clone(),
+        lease_manager.clone(),
+        ReplicatorConfig::default(),
+    ));
+
+    let sock_dir = tempdir().unwrap();
+    let sock_path = sock_dir.path().join("flush-coalesce.sock");
+    let handler = Arc::new(
+        VolumeIpcHandler::new(
+            "flush-coalesce-vol",
+            None,
+            false,
+            vfs.clone(),
+            vfs.pin_propagator(),
+            Some(packer.clone()),
+            Some(lease_manager.clone()),
+            None,
+        )
+        .with_replicator(replicator.clone()),
+    );
+    let server = IpcServer::bind(&sock_path, handler).unwrap();
+    let client = IpcClient::new(&sock_path);
+
+    let count_lease_lists = |remote: &FaultInjectingRemoteStore| -> usize {
+        remote
+            .recorded_ops()
+            .into_iter()
+            .filter(|op| op.op == "list" && op.path == LEASE_REMOTE_PREFIX)
+            .count()
+    };
+
+    // 1. First IPC flush (Pack upload + initial full `.bsnap` snapshot): must execute
+    //    EXACTLY ONE live `meta/leases/` listing shared across Packer and Replicator.
+    write_chunked_file(&vfs, ROOT_INODE, "a.bin", 1, 128 * 1024);
+    fault_remote.clear_recorded_ops();
+    client.request(&IpcRequest::Flush, |_| {}).await.unwrap();
+    assert_eq!(
+        count_lease_lists(&fault_remote),
+        1,
+        "IPC flush (Pack + initial snapshot) must coalesce to 1 live Lease verification"
+    );
+
+    // 2. Second IPC flush (Pack upload + incremental `.bwal`): must also execute EXACTLY ONE
+    //    live `meta/leases/` listing shared across Packer and Replicator.
+    write_chunked_file(&vfs, ROOT_INODE, "b.bin", 2, 128 * 1024);
+    fault_remote.clear_recorded_ops();
+    client.request(&IpcRequest::Flush, |_| {}).await.unwrap();
+    assert_eq!(
+        count_lease_lists(&fault_remote),
+        1,
+        "IPC flush (Pack + incremental .bwal) must coalesce to 1 live Lease verification"
+    );
+
+    // 3. Fencing safety: if `invalidate_verify_cache()` bumped `verify_generation` (e.g.
+    //    transport retry) OR the token expired (`Packer` took >= TTL), Replicator MUST re-verify
+    //    live and halt with LeaseFenced when another host has taken epoch 2.
+    write_chunked_file(&vfs, ROOT_INODE, "c.bin", 3, 128 * 1024);
+    let never = AtomicBool::new(false);
+    let (_, tok_invalidated) = packer
+        .flush_cancellable_with_lease_token(&never, |_, _| {})
+        .await
+        .unwrap();
+    assert!(tok_invalidated.is_some());
+    lease_manager.invalidate_verify_cache();
+    fault_remote.clear_recorded_ops();
+    replicator
+        .flush_with_lease_token(tok_invalidated)
+        .await
+        .unwrap();
+    assert_eq!(
+        count_lease_lists(&fault_remote),
+        1,
+        "invalidated flush token must force a fresh live meta/leases/ listing"
+    );
+
+    write_chunked_file(&vfs, ROOT_INODE, "d.bin", 4, 128 * 1024);
+    let (_, tok) = packer
+        .flush_cancellable_with_lease_token(&never, |_, _| {})
+        .await
+        .unwrap();
+    assert!(tok.is_some());
+
+    // Simulate another host acquiring epoch 2 AND Packer taking longer than TTL (31s).
+    let lease_epoch2 = LeaseRecord {
+        volume_id,
+        epoch: 2,
+        holder_id: Uuid::new_v4(),
+        acquired_at_ns: clock.now_ns() + 1_000_000_000,
+    };
+    let (lease_path2, lease_ct2) = lease_epoch2.encrypt(&keys).unwrap();
+    fault_remote.put(&lease_path2, lease_ct2).await.unwrap();
+    clock.advance_ns(31_000_000_000);
+
+    let err = replicator
+        .flush_with_lease_token(tok)
+        .await
+        .expect_err("expired flush token must re-verify live and detect epoch-2 fencing");
+    assert!(matches!(err, ReplicatorError::LeaseFenced));
+    assert!(lease_manager.is_fenced());
+
+    // Subsequent IPC flush must fail immediately with EROFS.
+    let ipc_err = client
+        .request(&IpcRequest::Flush, |_| {})
+        .await
+        .expect_err("fenced volume must reject IPC flush with EROFS");
+    assert!(matches!(ipc_err, IpcError::Remote { ref code, .. } if code == "EROFS"));
+
+    server.shutdown().await;
 }

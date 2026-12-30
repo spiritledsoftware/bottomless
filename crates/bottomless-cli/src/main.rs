@@ -1665,13 +1665,17 @@ async fn run_mount(args: MountArgs) -> Result<(), String> {
     {
         pack_gc_handle.shutdown().await;
         packer_handle.shutdown().await;
-        if let Err(err) = packer.flush().await {
-            eprintln!(
-                "warning: best-effort unmount Pack flush failed (dirty data remains safely queued locally): {err}"
-            );
-        }
+        let lease_token = match packer.flush_with_lease_token().await {
+            Ok((_, token)) => token,
+            Err(err) => {
+                eprintln!(
+                    "warning: best-effort unmount Pack flush failed (dirty data remains safely queued locally): {err}"
+                );
+                None
+            }
+        };
         replicator_handle.shutdown().await;
-        if let Err(err) = replicator.flush().await {
+        if let Err(err) = replicator.flush_with_lease_token(lease_token).await {
             eprintln!(
                 "warning: best-effort unmount metadata WAL replication failed (metadata remains safely in local WAL): {err}"
             );
@@ -2136,10 +2140,16 @@ async fn run_flush(args: FlushArgs) -> Result<(), String> {
         PackerConfig::for_data_dir(&vol_cfg.data_dir),
     )
     .with_lease_manager(Arc::clone(&lease_manager));
-    let summary = packer.flush().await.map_err(|e| e.to_string())?;
+    let (summary, lease_token) = packer
+        .flush_with_lease_token()
+        .await
+        .map_err(|e| e.to_string())?;
 
     let replicator = Replicator::new(vfs, remote, lease_manager, ReplicatorConfig::default());
-    let rep_summary = replicator.flush().await.map_err(|e| e.to_string())?;
+    let rep_summary = replicator
+        .flush_with_lease_token(lease_token)
+        .await
+        .map_err(|e| e.to_string())?;
 
     if args.json {
         let report = FlushReport {

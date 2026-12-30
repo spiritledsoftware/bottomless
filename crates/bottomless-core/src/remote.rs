@@ -1406,6 +1406,16 @@ async fn delete_batch_one<S: RemoteStore + ?Sized>(
     }
 }
 
+/// Remote object returned by [`RemoteStore::list_with_ids`], optionally carrying a
+/// backend-native object identifier (e.g., Google Drive `fileId`) from the live listing so
+/// callers such as `verify_lease_uncached()` can download the listed object directly in 1 RTT
+/// without re-resolving its path or caching its existence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedObject {
+    pub path: String,
+    pub object_id: Option<String>,
+}
+
 /// Explicit object-storage seam implemented via Apache OpenDAL and the direct Google Drive client.
 #[async_trait]
 pub trait RemoteStore: Send + Sync {
@@ -1418,9 +1428,27 @@ pub trait RemoteStore: Send + Sync {
     }
     async fn put_if_not_exists(&self, path: &str, data: Vec<u8>) -> Result<bool, RemoteError>;
     async fn get(&self, path: &str) -> Result<Vec<u8>, RemoteError>;
+    /// Download an object directly by a backend-native `object_id` obtained from a fresh
+    /// [`Self::list_with_ids`] call, falling back to [`Self::get`] on backends without IDs.
+    async fn get_by_id(&self, path: &str, object_id: Option<&str>) -> Result<Vec<u8>, RemoteError> {
+        let _ = object_id;
+        self.get(path).await
+    }
     async fn get_range(&self, path: &str, range: Range<u64>) -> Result<Vec<u8>, RemoteError>;
     async fn exists(&self, path: &str) -> Result<bool, RemoteError>;
     async fn list(&self, prefix: &str) -> Result<Vec<String>, RemoteError>;
+    /// List objects under `prefix`, optionally returning backend-native object IDs captured
+    /// from the same live remote listing.
+    async fn list_with_ids(&self, prefix: &str) -> Result<Vec<ListedObject>, RemoteError> {
+        let paths = self.list(prefix).await?;
+        Ok(paths
+            .into_iter()
+            .map(|path| ListedObject {
+                path,
+                object_id: None,
+            })
+            .collect())
+    }
     async fn delete(&self, path: &str) -> Result<(), RemoteError>;
 
     /// Delete a batch of remote paths with bounded HTTP/2 concurrency (`buffer_unordered(8)`),
@@ -2510,6 +2538,21 @@ impl RemoteStore for OpenDalRemoteStore {
         .await
     }
 
+    async fn get_by_id(&self, path: &str, object_id: Option<&str>) -> Result<Vec<u8>, RemoteError> {
+        if let (RemoteBackend::Gdrive(gd), Some(file_id)) = (&self.backend, object_id) {
+            let span = tracing::debug_span!("remote.get_by_id", path = %path, file_id = %file_id);
+            return async {
+                let start = Instant::now();
+                let res = gd.download_media_by_id(file_id, None).await;
+                self.metrics.record_remote_get(start.elapsed());
+                res
+            }
+            .instrument(span)
+            .await;
+        }
+        self.get(path).await
+    }
+
     async fn get_range(&self, path: &str, range: Range<u64>) -> Result<Vec<u8>, RemoteError> {
         let span = tracing::debug_span!(
             "remote.get_range",
@@ -2588,6 +2631,26 @@ impl RemoteStore for OpenDalRemoteStore {
         }
         .instrument(span)
         .await
+    }
+
+    async fn list_with_ids(&self, prefix: &str) -> Result<Vec<ListedObject>, RemoteError> {
+        if let RemoteBackend::Gdrive(gd) = &self.backend {
+            let span = tracing::debug_span!("remote.list_with_ids", prefix = %prefix);
+            return async {
+                self.metrics.record_remote_list();
+                gd.list_with_ids(prefix).await
+            }
+            .instrument(span)
+            .await;
+        }
+        let paths = self.list(prefix).await?;
+        Ok(paths
+            .into_iter()
+            .map(|path| ListedObject {
+                path,
+                object_id: None,
+            })
+            .collect())
     }
 
     async fn delete(&self, path: &str) -> Result<(), RemoteError> {
@@ -2990,6 +3053,12 @@ impl RemoteStore for FaultInjectingRemoteStore {
         self.inner.get(path).await
     }
 
+    async fn get_by_id(&self, path: &str, object_id: Option<&str>) -> Result<Vec<u8>, RemoteError> {
+        self.get_calls.fetch_add(1, Ordering::SeqCst);
+        self.maybe_record_op("get", path, &Method::GET);
+        self.inner.get_by_id(path, object_id).await
+    }
+
     async fn get_range(&self, path: &str, range: Range<u64>) -> Result<Vec<u8>, RemoteError> {
         self.get_range_calls.fetch_add(1, Ordering::SeqCst);
         let lane = current_remote_lane(&Method::GET);
@@ -3054,6 +3123,12 @@ impl RemoteStore for FaultInjectingRemoteStore {
         self.list_calls.fetch_add(1, Ordering::SeqCst);
         self.maybe_record_op("list", prefix, &Method::GET);
         self.inner.list(prefix).await
+    }
+
+    async fn list_with_ids(&self, prefix: &str) -> Result<Vec<ListedObject>, RemoteError> {
+        self.list_calls.fetch_add(1, Ordering::SeqCst);
+        self.maybe_record_op("list", prefix, &Method::GET);
+        self.inner.list_with_ids(prefix).await
     }
 
     async fn delete(&self, path: &str) -> Result<(), RemoteError> {

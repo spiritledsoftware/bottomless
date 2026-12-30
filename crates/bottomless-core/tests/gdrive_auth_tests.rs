@@ -4,7 +4,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bottomless_core::gdrive_auth::{
-    GdriveAuthError, LoopbackRedirectListener, parse_oauth_callback_input,
+    CachedGdriveAccessToken, GDRIVE_ACCESS_TOKEN_SAFETY_MARGIN_SECS, GdriveAuthError,
+    GdriveCredentials, LoopbackRedirectListener, decrypt_cached_access_token,
+    encrypt_cached_access_token, parse_oauth_callback_input,
     resolve_gdrive_oauth_client_with_default, wait_for_oauth_code_loopback_or_reader,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -288,4 +290,67 @@ async fn loopback_or_stdin_race_invariants() {
         .unwrap_err();
         assert!(matches!(err, GdriveAuthError::CallbackTimeout));
     }
+}
+
+#[test]
+fn cached_access_token_aead_and_safety_margin_invariants() {
+    let creds = GdriveCredentials {
+        client_id: "cid-1".into(),
+        client_secret: "csec-1".into(),
+        refresh_token: "rtok-1".into(),
+    };
+    let now = 1_800_000_000u64;
+    let tok = CachedGdriveAccessToken {
+        access_token: "ya29.super-secret-token".into(),
+        expires_at_unix_secs: now + 3600,
+    };
+
+    let ct = encrypt_cached_access_token(&creds, "/vol-a/", &tok).unwrap();
+    assert!(
+        !ct.windows(tok.access_token.len())
+            .any(|w| w == tok.access_token.as_bytes()),
+        "ciphertext must not contain plaintext access token"
+    );
+
+    let dec = decrypt_cached_access_token(&creds, "/vol-a/", &ct).unwrap();
+    assert_eq!(dec, tok);
+    assert_eq!(
+        dec.remaining_ttl_at(now),
+        Some(Duration::from_secs(
+            3600 - GDRIVE_ACCESS_TOKEN_SAFETY_MARGIN_SECS
+        ))
+    );
+
+    // Tampered ciphertext, wrong scope AAD, and rotated refresh_token must all fail closed.
+    let mut tampered = ct.clone();
+    let last = tampered.len() - 1;
+    tampered[last] ^= 0x01;
+    assert!(decrypt_cached_access_token(&creds, "/vol-a/", &tampered).is_err());
+    assert!(decrypt_cached_access_token(&creds, "/vol-b/", &ct).is_err());
+
+    let rotated = GdriveCredentials {
+        client_id: creds.client_id.clone(),
+        client_secret: creds.client_secret.clone(),
+        refresh_token: "rtok-2".into(),
+    };
+    assert!(decrypt_cached_access_token(&rotated, "/vol-a/", &ct).is_err());
+
+    // Exact 120s safety margin boundary and backward-clock-skew sanity bound.
+    let below_margin = CachedGdriveAccessToken {
+        access_token: "ya29.short".into(),
+        expires_at_unix_secs: now + GDRIVE_ACCESS_TOKEN_SAFETY_MARGIN_SECS - 1,
+    };
+    assert_eq!(below_margin.remaining_ttl_at(now), None);
+
+    let at_margin = CachedGdriveAccessToken {
+        access_token: "ya29.exact".into(),
+        expires_at_unix_secs: now + GDRIVE_ACCESS_TOKEN_SAFETY_MARGIN_SECS,
+    };
+    assert!(at_margin.remaining_ttl_at(now).is_some());
+
+    let clock_skewed = CachedGdriveAccessToken {
+        access_token: "ya29.skew".into(),
+        expires_at_unix_secs: now + 48 * 3600,
+    };
+    assert_eq!(clock_skewed.remaining_ttl_at(now), None);
 }

@@ -20,7 +20,7 @@ use crate::bpack::{
 };
 use crate::circuit_breaker::CircuitBreaker;
 use crate::crypto::ChunkId;
-use crate::lease::{LeaseError, LeaseManager};
+use crate::lease::{LeaseError, LeaseManager, LeaseVerificationToken};
 use crate::local_vfs::LocalVfs;
 use crate::meta_store::CommitPackRequest;
 use crate::remote::{RemoteError, RemoteStore, with_retry_exhaustion_tracker};
@@ -344,8 +344,21 @@ impl Packer {
     /// `Dirty Chunks` until none remain, promote all eligible `pending_file_extents`, and
     /// `fdatasync(meta.db-wal)`.
     pub async fn flush(&self) -> Result<PackerRunSummary, PackerError> {
+        self.flush_with_lease_token()
+            .await
+            .map(|(summary, _)| summary)
+    }
+
+    /// Variant of [`Self::flush`] that also returns the [`LeaseVerificationToken`] from its
+    /// leading live uncached `Lease` verification so an immediately following
+    /// [`crate::replicator::Replicator::flush_with_lease_token`] can coalesce duplicate
+    /// `meta/leases/` listings while preserving `ADR-0001`/`0007` fencing safety.
+    pub async fn flush_with_lease_token(
+        &self,
+    ) -> Result<(PackerRunSummary, Option<LeaseVerificationToken>), PackerError> {
         let never = AtomicBool::new(false);
-        self.flush_cancellable(&never, |_, _| {}).await
+        self.flush_cancellable_with_lease_token(&never, |_, _| {})
+            .await
     }
 
     /// Cancellable variant of [`Self::flush`] reporting `(packs_uploaded, bytes_uploaded)` after
@@ -353,8 +366,26 @@ impl Packer {
     pub async fn flush_cancellable<F>(
         &self,
         cancelled: &AtomicBool,
-        mut on_progress: F,
+        on_progress: F,
     ) -> Result<PackerRunSummary, PackerError>
+    where
+        F: FnMut(u64, u64),
+    {
+        self.flush_cancellable_with_lease_token(cancelled, on_progress)
+            .await
+            .map(|(summary, _)| summary)
+    }
+
+    /// Cancellable variant of [`Self::flush`] that also returns the [`LeaseVerificationToken`]
+    /// produced by its leading live uncached `Lease` verification, allowing an immediately
+    /// following [`crate::replicator::Replicator::flush_with_lease_token`] inside a single
+    /// `flush` operation to coalesce duplicate `meta/leases/` listings while preserving
+    /// `ADR-0001`/`0007` fencing safety.
+    pub async fn flush_cancellable_with_lease_token<F>(
+        &self,
+        cancelled: &AtomicBool,
+        mut on_progress: F,
+    ) -> Result<(PackerRunSummary, Option<LeaseVerificationToken>), PackerError>
     where
         F: FnMut(u64, u64),
     {
@@ -366,7 +397,7 @@ impl Packer {
             return Err(PackerError::Cancelled);
         }
         self.ensure_not_fenced().await?;
-        self.verify_lease_uncached().await?;
+        let lease_token = self.verify_lease_uncached_token().await?;
 
         let vfs = self.vfs.clone();
         let sealed_inodes = spawn_blocking_vfs(move || vfs.flush_all_staged()).await?;
@@ -418,7 +449,7 @@ impl Packer {
         let vfs = self.vfs.clone();
         spawn_blocking_vfs(move || vfs.meta_store().fsync_wal()).await?;
 
-        Ok(summary)
+        Ok((summary, lease_token))
     }
 
     /// Spawn a background Tokio task that periodically runs [`Packer::tick`] until shutdown,
@@ -537,16 +568,19 @@ impl Packer {
         Ok(())
     }
 
-    async fn verify_lease_uncached(&self) -> Result<(), PackerError> {
+    async fn verify_lease_uncached_token(
+        &self,
+    ) -> Result<Option<LeaseVerificationToken>, PackerError> {
         if let Some(lm) = &self.lease_manager {
-            match lm.verify_lease_uncached().await {
-                Ok(_) => {
+            match lm.verify_lease_uncached_token().await {
+                Ok((_, token)) => {
                     if let Some(ref slot) = self.auth_error {
                         *slot.write() = None;
                     }
                     if let Some(ref cb) = self.circuit_breaker {
                         cb.record_external_success();
                     }
+                    return Ok(Some(token));
                 }
                 Err(err) => {
                     if let LeaseError::Remote(ref rerr) = err {
@@ -563,7 +597,7 @@ impl Packer {
                 }
             }
         }
-        Ok(())
+        Ok(None)
     }
 
     fn host_free_bytes(&self) -> u64 {

@@ -1107,12 +1107,12 @@ impl VolumeIpcHandler {
             _ = cancel.cancelled() => {
                 return Err(IpcHandlerError::new("ECANCELED", "flush cancelled"));
             }
-            r = packer.flush_cancellable(&cancel_flag, move |packs, bytes| {
+            r = packer.flush_cancellable_with_lease_token(&cancel_flag, move |packs, bytes| {
                 prog_clone.send("flush", packs, packs, bytes, bytes, None);
             }) => r,
         };
-        let summary = match res {
-            Ok(s) => s,
+        let (summary, lease_token) = match res {
+            Ok(pair) => pair,
             Err(PackerError::Cancelled) => {
                 return Err(IpcHandlerError::new("ECANCELED", "flush cancelled"));
             }
@@ -1143,7 +1143,7 @@ impl VolumeIpcHandler {
                 _ = cancel.cancelled() => {
                     return Err(IpcHandlerError::new("ECANCELED", "flush cancelled"));
                 }
-                r = replicator.flush() => r,
+                r = replicator.flush_with_lease_token(lease_token) => r,
             };
             match rep_res {
                 Ok(_) => {

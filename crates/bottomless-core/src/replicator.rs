@@ -19,7 +19,14 @@ use uuid::Uuid;
 
 use crate::bpack::PackId;
 use crate::crypto::{CryptoError, VolumeId, VolumeKeys, decrypt_aead, encrypt_aead};
-use crate::lease::{LeaseError, LeaseManager, list_verified_leases};
+use crate::lease::{LeaseError, LeaseManager, LeaseVerificationToken, list_verified_leases};
+
+#[derive(Debug, Clone, Copy)]
+enum LeaseCheckMode {
+    Uncached,
+    UncachedOrToken(Option<LeaseVerificationToken>),
+    BurstCached,
+}
 use crate::local_cache::{LocalCache, LocalReplicationState};
 use crate::local_vfs::LocalVfs;
 use crate::manifest::epoch_prefix;
@@ -2111,7 +2118,9 @@ impl Replicator {
     /// - Otherwise, if `5s` elapsed or WAL grew by `>= 2 MiB` -> `fdatasync(meta.db-wal)`,
     ///   parse/verify WAL, and ship deduplicated `.bwal` batch.
     pub async fn tick(&self) -> Result<ReplicatorRunSummary, ReplicatorError> {
-        let (mut summary, prune_target) = self.run_pass_locked(false, false, true).await?;
+        let (mut summary, prune_target) = self
+            .run_pass_locked(false, LeaseCheckMode::BurstCached, true)
+            .await?;
         if let Some((epoch, holder_id)) = prune_target {
             self.run_prune_unlocked(epoch, holder_id, &mut summary)
                 .await?;
@@ -2126,7 +2135,9 @@ impl Replicator {
 
     /// Trigger immediate metadata replication after a `Pack` commit (`DESIGN.md` §8).
     pub async fn on_pack_commit(&self) -> Result<ReplicatorRunSummary, ReplicatorError> {
-        let (mut summary, prune_target) = self.run_pass_locked(true, false, false).await?;
+        let (mut summary, prune_target) = self
+            .run_pass_locked(true, LeaseCheckMode::BurstCached, false)
+            .await?;
         if let Some((epoch, holder_id)) = prune_target {
             self.run_prune_unlocked(epoch, holder_id, &mut summary)
                 .await?;
@@ -2147,7 +2158,22 @@ impl Replicator {
     /// obsolete snapshot/WAL pruning (`prune_old_snapshots`); if a snapshot completed,
     /// `prune_pending` is latched so any active or subsequent prune drains obsolete generations.
     pub async fn flush(&self) -> Result<ReplicatorRunSummary, ReplicatorError> {
-        let (summary, _prune_target) = self.run_pass_locked(true, true, false).await?;
+        self.flush_with_lease_token(None).await
+    }
+
+    /// Explicit flush replication reusing a fresh [`LeaseVerificationToken`] obtained from an
+    /// immediately preceding `Packer::flush_cancellable_with_lease_token` inside the same `flush`.
+    ///
+    /// If `token` is `None`, stale (`>= verify_cache_ttl_ns`), invalidated by a retry/error, or
+    /// belongs to a different `LeaseManager`, transparently performs a full live uncached Lease
+    /// verification before mutating remote objects (`ADR-0001`/`0007`).
+    pub async fn flush_with_lease_token(
+        &self,
+        lease_token: Option<LeaseVerificationToken>,
+    ) -> Result<ReplicatorRunSummary, ReplicatorError> {
+        let (summary, _prune_target) = self
+            .run_pass_locked(true, LeaseCheckMode::UncachedOrToken(lease_token), false)
+            .await?;
         Ok(summary)
     }
 
@@ -2160,7 +2186,12 @@ impl Replicator {
             let mut checkpointed = false;
             let mut completed = false;
             let target = self
-                .run_online_checkpoint_and_snapshot(&mut summary, &mut checkpointed, &mut completed)
+                .run_online_checkpoint_and_snapshot(
+                    LeaseCheckMode::Uncached,
+                    &mut summary,
+                    &mut checkpointed,
+                    &mut completed,
+                )
                 .await?;
             (summary, target)
         };
@@ -2172,11 +2203,11 @@ impl Replicator {
     async fn run_pass_locked(
         &self,
         force_ship: bool,
-        uncached_lease: bool,
+        lease_mode: LeaseCheckMode,
         allow_offline_checkpoint: bool,
     ) -> Result<(ReplicatorRunSummary, Option<(u64, Uuid)>), ReplicatorError> {
         let _guard = self.run_lock.lock().await;
-        self.run_pass(force_ship, uncached_lease, allow_offline_checkpoint)
+        self.run_pass(force_ship, lease_mode, allow_offline_checkpoint)
             .await
     }
 
@@ -2286,7 +2317,10 @@ impl Replicator {
                         if immediate {
                             pack_debounce_deadline = None;
                             pack_debounce_first_at = None;
-                            match self.run_pass_locked(true, false, false).await {
+                            match self
+                                .run_pass_locked(true, LeaseCheckMode::BurstCached, false)
+                                .await
+                            {
                                 Ok((_, prune_target)) => {
                                     if let Some(target) = prune_target {
                                         maybe_spawn_prune(&self, &mut active_prune, target);
@@ -2325,7 +2359,10 @@ impl Replicator {
                     _ = debounce_sleep, if pack_debounce_deadline.is_some() => {
                         pack_debounce_deadline = None;
                         pack_debounce_first_at = None;
-                        match self.run_pass_locked(true, false, false).await {
+                        match self
+                                .run_pass_locked(true, LeaseCheckMode::BurstCached, false)
+                                .await
+                            {
                             Ok((_, prune_target)) => {
                                 if let Some(target) = prune_target {
                                     maybe_spawn_prune(&self, &mut active_prune, target);
@@ -2357,7 +2394,10 @@ impl Replicator {
                         }
                     }
                     _ = tokio::time::sleep(next_delay), if pack_debounce_deadline.is_none() => {
-                        match self.run_pass_locked(false, false, true).await {
+                        match self
+                            .run_pass_locked(false, LeaseCheckMode::BurstCached, true)
+                            .await
+                        {
                             Ok((_, prune_target)) => {
                                 if let Some(target) = prune_target {
                                     maybe_spawn_prune(&self, &mut active_prune, target);
@@ -2509,7 +2549,7 @@ impl Replicator {
     async fn run_pass(
         &self,
         force_ship: bool,
-        uncached_lease: bool,
+        lease_mode: LeaseCheckMode,
         allow_offline_checkpoint: bool,
     ) -> Result<(ReplicatorRunSummary, Option<(u64, Uuid)>), ReplicatorError> {
         self.ensure_not_fenced().await?;
@@ -2571,8 +2611,17 @@ impl Replicator {
         if needs_snapshot {
             let mut checkpointed = false;
             let mut completed = false;
+            let snap_lease_mode = match lease_mode {
+                LeaseCheckMode::UncachedOrToken(tok) => LeaseCheckMode::UncachedOrToken(tok),
+                LeaseCheckMode::Uncached | LeaseCheckMode::BurstCached => LeaseCheckMode::Uncached,
+            };
             match self
-                .run_online_checkpoint_and_snapshot(&mut summary, &mut checkpointed, &mut completed)
+                .run_online_checkpoint_and_snapshot(
+                    snap_lease_mode,
+                    &mut summary,
+                    &mut checkpointed,
+                    &mut completed,
+                )
                 .await
             {
                 Ok(prune_target) => return Ok((summary, Some(prune_target))),
@@ -2694,6 +2743,7 @@ impl Replicator {
                 let mut completed = false;
                 let prune_target = self
                     .run_online_checkpoint_and_snapshot(
+                        LeaseCheckMode::Uncached,
                         &mut summary,
                         &mut checkpointed,
                         &mut completed,
@@ -2714,6 +2764,7 @@ impl Replicator {
                 let mut completed = false;
                 let prune_target = self
                     .run_online_checkpoint_and_snapshot(
+                        LeaseCheckMode::Uncached,
                         &mut summary,
                         &mut checkpointed,
                         &mut completed,
@@ -2750,7 +2801,12 @@ impl Replicator {
             let mut checkpointed = false;
             let mut completed = false;
             let prune_target = self
-                .run_online_checkpoint_and_snapshot(&mut summary, &mut checkpointed, &mut completed)
+                .run_online_checkpoint_and_snapshot(
+                    LeaseCheckMode::Uncached,
+                    &mut summary,
+                    &mut checkpointed,
+                    &mut completed,
+                )
                 .await?;
             return Ok((summary, Some(prune_target)));
         }
@@ -2781,7 +2837,7 @@ impl Replicator {
         }
 
         // Verify Lease BEFORE shipping `.bwal`.
-        self.verify_lease(uncached_lease).await?;
+        self.verify_lease(lease_mode).await?;
 
         let epoch = self.lease_manager.local_epoch();
         let holder_id = self.lease_manager.local_holder_id();
@@ -2923,11 +2979,12 @@ impl Replicator {
     /// snapshot generations under `prune_lock` via [`Self::run_prune_unlocked`].
     async fn run_online_checkpoint_and_snapshot(
         &self,
+        lease_mode: LeaseCheckMode,
         summary: &mut ReplicatorRunSummary,
         checkpointed: &mut bool,
         completed: &mut bool,
     ) -> Result<(u64, Uuid), ReplicatorError> {
-        self.verify_lease(true).await?;
+        self.verify_lease(lease_mode).await?;
 
         let epoch = self.lease_manager.local_epoch();
         let holder_id = self.lease_manager.local_holder_id();
@@ -3277,11 +3334,17 @@ impl Replicator {
         Ok(())
     }
 
-    async fn verify_lease(&self, uncached: bool) -> Result<(), ReplicatorError> {
-        let res = if uncached {
-            self.lease_manager.verify_lease_uncached().await.map(|_| ())
-        } else {
-            self.lease_manager.verify_lease_for_upload().await
+    async fn verify_lease(&self, mode: LeaseCheckMode) -> Result<(), ReplicatorError> {
+        let res = match mode {
+            LeaseCheckMode::Uncached => {
+                self.lease_manager.verify_lease_uncached().await.map(|_| ())
+            }
+            LeaseCheckMode::UncachedOrToken(token) => {
+                self.lease_manager
+                    .verify_lease_uncached_or_reuse(token)
+                    .await
+            }
+            LeaseCheckMode::BurstCached => self.lease_manager.verify_lease_for_upload().await,
         };
         res.map_err(map_lease_error)
     }
@@ -3318,7 +3381,7 @@ impl Replicator {
 
         loop {
             if attempt > 0 {
-                self.verify_lease(true).await?;
+                self.verify_lease(LeaseCheckMode::Uncached).await?;
             }
             let payload = if attempt < max_retries {
                 buf.as_ref().expect("buffer present").clone()

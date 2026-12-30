@@ -30,14 +30,19 @@ use serde_json::json;
 use smallvec::SmallVec;
 use tokio::sync::{Mutex as AsyncMutex, oneshot};
 use url::form_urlencoded;
+use zeroize::Zeroizing;
 
 use crate::db::open_local_db_normal;
-use crate::gdrive_auth::{GdriveCredentials, is_invalid_grant_error};
+use crate::gdrive_auth::{
+    CachedGdriveAccessToken, GDRIVE_ACCESS_TOKEN_SAFETY_MARGIN_SECS, GdriveCredentials,
+    decrypt_cached_access_token, encrypt_cached_access_token, is_invalid_grant_error,
+};
 use crate::metrics::VolumeMetrics;
 use crate::remote::{
-    BypassTransportRetries, GdriveErrorClass, PriorityLimiterConfig, RemoteError, RemoteLane,
-    classify_gdrive_error_body, compute_jittered_backoff, mark_transport_retries_exhausted,
-    parse_retry_after, with_default_remote_lane, with_remote_lane, with_retry_exhaustion_tracker,
+    BypassTransportRetries, GdriveErrorClass, ListedObject, PriorityLimiterConfig, RemoteError,
+    RemoteLane, classify_gdrive_error_body, compute_jittered_backoff,
+    mark_transport_retries_exhausted, parse_retry_after, with_default_remote_lane,
+    with_remote_lane, with_retry_exhaustion_tracker,
 };
 
 const OAUTH_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
@@ -248,6 +253,13 @@ fn now_unix_ns() -> i64 {
         .unwrap_or(0)
 }
 
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 fn is_path_in_subtree(path: &str, dir: &str) -> bool {
     if dir.is_empty() {
         return true;
@@ -265,6 +277,7 @@ struct PersistedSyncMeta {
     page_token: Option<String>,
     mydrive_root_id: Option<String>,
     root_ancestors: Vec<(String, String)>,
+    preloaded_token: Option<(Zeroizing<String>, Instant)>,
 }
 
 #[derive(Default, Clone)]
@@ -345,6 +358,10 @@ enum DbOp {
         overlay: CooldownOverlay,
         reply: oneshot::Sender<Result<(), rusqlite::Error>>,
     },
+    PutAccessToken {
+        ciphertext: Vec<u8>,
+    },
+    DeleteAccessToken,
 }
 
 /// Dedicated single-threaded FIFO worker owning [`LocalCacheDb`].
@@ -622,7 +639,7 @@ fn apply_single_change(
                         } else {
                             format!("{parent_rel}/{}", file.name)
                         };
-                        if is_lease_path(&child_rel) {
+                        if is_lease_file_path(&child_rel) {
                             continue;
                         }
                         let existing: Vec<(String, bool)> = {
@@ -685,7 +702,7 @@ fn flush_cooldown_overlay_tx(
         )?;
     }
     for (rel, id) in &overlay.live_folders {
-        if is_lease_path(rel) || invalidated_file_ids.contains(id) {
+        if is_lease_file_path(rel) || invalidated_file_ids.contains(id) {
             continue;
         }
         tx.execute(
@@ -700,7 +717,7 @@ fn flush_cooldown_overlay_tx(
         )?;
     }
     for (rel, ids) in &overlay.live_files {
-        if is_lease_path(rel) {
+        if is_lease_file_path(rel) {
             continue;
         }
         let valid_ids: SmallVec<[&str; 1]> = ids
@@ -748,7 +765,7 @@ fn load_preload_rows_tx(
         })?;
         for row in rows {
             let (rel, id) = row?;
-            if !is_lease_path(&rel) && !id.is_empty() {
+            if !is_lease_file_path(&rel) && !id.is_empty() {
                 preload_folders.push((rel, id));
             }
         }
@@ -767,7 +784,7 @@ fn load_preload_rows_tx(
         let mut index_by_path: HashMap<String, usize> = HashMap::new();
         for row in rows {
             let (rel, id) = row?;
-            if is_lease_path(&rel) || id.is_empty() {
+            if is_lease_file_path(&rel) || id.is_empty() {
                 continue;
             }
             if let Some(&idx) = index_by_path.get(&rel) {
@@ -809,8 +826,43 @@ impl LocalCacheDb {
         scope: String,
         root_segments: &[String],
         max_persisted_file_rows: usize,
+        credentials: &GdriveCredentials,
     ) -> Result<(Self, PersistedSyncMeta), crate::db::DbError> {
         let mut conn = open_local_db_normal(path)?;
+        let preloaded_token = {
+            let ct_opt: Option<Vec<u8>> = conn
+                .query_row(
+                    "SELECT ciphertext FROM gdrive_token_cache WHERE scope = ?1",
+                    params![&scope],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            match ct_opt {
+                Some(ct) => match decrypt_cached_access_token(credentials, &scope, &ct) {
+                    Ok(cached) => match cached.remaining_ttl_at(now_unix_secs()) {
+                        Some(ttl) => Some((
+                            Zeroizing::new(cached.access_token.clone()),
+                            Instant::now() + ttl,
+                        )),
+                        None => {
+                            let _ = conn.execute(
+                                "DELETE FROM gdrive_token_cache WHERE scope = ?1",
+                                params![&scope],
+                            );
+                            None
+                        }
+                    },
+                    Err(_) => {
+                        let _ = conn.execute(
+                            "DELETE FROM gdrive_token_cache WHERE scope = ?1",
+                            params![&scope],
+                        );
+                        None
+                    }
+                },
+                None => None,
+            }
+        };
         let row: Option<(String, String, String)> = conn
             .query_row(
                 "SELECT page_token, mydrive_root_id, root_ancestors_json
@@ -880,6 +932,7 @@ impl LocalCacheDb {
                 page_token,
                 mydrive_root_id,
                 root_ancestors,
+                preloaded_token,
             },
         ))
     }
@@ -1007,7 +1060,35 @@ impl LocalCacheDb {
                 }
                 let _ = reply.send(res);
             }
+            DbOp::PutAccessToken { ciphertext } => {
+                if let Err(e) = self.put_access_token(&ciphertext) {
+                    tracing::warn!(error = %e, "failed to persist encrypted Drive access token in local.db");
+                }
+            }
+            DbOp::DeleteAccessToken => {
+                if let Err(e) = self.delete_access_token() {
+                    tracing::warn!(error = %e, "failed to delete Drive access token from local.db");
+                }
+            }
         }
+    }
+
+    fn put_access_token(&mut self, ciphertext: &[u8]) -> Result<(), rusqlite::Error> {
+        let now = now_unix_ns();
+        self.conn.execute(
+            "INSERT OR REPLACE INTO gdrive_token_cache (scope, ciphertext, updated_at_ns)
+             VALUES (?1, ?2, ?3)",
+            params![&self.scope, ciphertext, now],
+        )?;
+        Ok(())
+    }
+
+    fn delete_access_token(&mut self) -> Result<(), rusqlite::Error> {
+        self.conn.execute(
+            "DELETE FROM gdrive_token_cache WHERE scope = ?1",
+            params![&self.scope],
+        )?;
+        Ok(())
     }
 
     fn get_folder(&self, rel: &str) -> Result<Option<String>, rusqlite::Error> {
@@ -1185,7 +1266,7 @@ impl LocalCacheDb {
                  VALUES (?1, ?2, ?3, ?4, ?5)",
             )?;
             for (child_rel, entry) in listed_entries {
-                if is_lease_path(child_rel) {
+                if is_lease_file_path(child_rel) {
                     continue;
                 }
                 match entry {
@@ -1400,11 +1481,13 @@ impl LocalCacheDb {
                 }
             }
 
-            // Defense in depth: remove any Lease paths if externally injected into `local.db`.
+            // Defense in depth: remove any Lease file rows (`meta/leases/*`) if externally
+            // injected into `local.db`, while preserving immutable ancestor folder `meta/leases`.
+            let (lease_lo, lease_hi) = subtree_bounds("meta/leases");
             tx.execute(
                 "DELETE FROM gdrive_path_cache
-                 WHERE scope = ?1 AND (rel_path = 'meta/leases' OR rel_path LIKE 'meta/leases/%')",
-                params![&self.scope],
+                 WHERE scope = ?1 AND rel_path >= ?2 AND rel_path < ?3",
+                params![&self.scope, &lease_lo, &lease_hi],
             )?;
 
             let anc_json = serde_json::to_string(&effective_root_ancestors)
@@ -1422,12 +1505,21 @@ impl LocalCacheDb {
                 ],
             )?;
 
-            let preloaded = load_preload_rows_tx(&tx, &self.scope, file_capacity, folder_capacity)?;
+            // When `changes.is_empty()` and the scope was not wiped, skip scanning the full
+            // `gdrive_path_cache` table into RAM: indexed L2 `local.db` lookups promote hot
+            // folders and files lazily on demand with zero extra HTTP RTTs.
+            let preloaded = if changes.is_empty() && !wiped_scope {
+                (Vec::new(), Vec::new())
+            } else {
+                load_preload_rows_tx(&tx, &self.scope, file_capacity, folder_capacity)?
+            };
             tx.commit()?;
             preloaded
         };
 
-        let _ = self.maybe_prune_file_rows(true);
+        if !changes.is_empty() || wiped_scope || !overlay.is_empty_mutations() {
+            let _ = self.maybe_prune_file_rows(true);
+        }
 
         Ok(DeltaApplyOutcome {
             wiped_scope,
@@ -1542,7 +1634,7 @@ impl RamPathCache {
     }
 
     fn get_folder_l1(&mut self, rel: &str) -> (Option<String>, bool, u64) {
-        if is_lease_path(rel) {
+        if is_lease_file_path(rel) {
             return (None, false, self.mutation_gen);
         }
         if let Some(id) = self.folders.get(rel) {
@@ -1552,7 +1644,7 @@ impl RamPathCache {
     }
 
     fn get_file_l1(&mut self, rel: &str) -> (Option<String>, bool, u64) {
-        if is_lease_path(rel) {
+        if is_lease_file_path(rel) {
             return (None, false, self.mutation_gen);
         }
         if let Some(entry) = self.files.get(rel) {
@@ -1562,13 +1654,13 @@ impl RamPathCache {
     }
 
     fn promote_folder_from_l2(&mut self, rel: String, id: String, expected_gen: u64) {
-        if self.db_synced && self.mutation_gen == expected_gen && !is_lease_path(&rel) {
+        if self.db_synced && self.mutation_gen == expected_gen && !is_lease_file_path(&rel) {
             self.folders.put(rel, id);
         }
     }
 
     fn promote_file_from_l2(&mut self, rel: String, ids: SmallVec<[String; 1]>, expected_gen: u64) {
-        if self.db_synced && self.mutation_gen == expected_gen && !is_lease_path(&rel) {
+        if self.db_synced && self.mutation_gen == expected_gen && !is_lease_file_path(&rel) {
             self.files.put(
                 rel,
                 CachedFileEntry {
@@ -1585,7 +1677,7 @@ impl RamPathCache {
         id: String,
         root_ancestors: Option<Vec<(String, String)>>,
     ) -> bool {
-        if is_lease_path(&rel) {
+        if is_lease_file_path(&rel) {
             return false;
         }
         self.mutation_gen = self.mutation_gen.wrapping_add(1);
@@ -1615,7 +1707,7 @@ impl RamPathCache {
     }
 
     fn append_file_from_put(&mut self, rel: String, id: String) -> bool {
-        if is_lease_path(&rel) {
+        if is_lease_file_path(&rel) {
             return false;
         }
         self.mutation_gen = self.mutation_gen.wrapping_add(1);
@@ -1695,7 +1787,7 @@ impl RamPathCache {
         scanned_ids: SmallVec<[String; 1]>,
         scan_is_complete: bool,
     ) -> bool {
-        if is_lease_path(&rel) {
+        if is_lease_file_path(&rel) {
             return false;
         }
         let merged = self.merge_scanned_file_ids_ram(&rel, scanned_ids, scan_is_complete);
@@ -1720,7 +1812,7 @@ impl RamPathCache {
             return false;
         }
         for (child_rel, entry) in listed_entries {
-            if is_lease_path(child_rel) {
+            if is_lease_file_path(child_rel) {
                 continue;
             }
             match entry {
@@ -2029,10 +2121,12 @@ pub(crate) struct DirectGdriveClient {
     credentials: GdriveCredentials,
     transport: HttpTransporter,
     limiter_config: PriorityLimiterConfig,
-    token: AsyncMutex<Option<(String, Instant)>>,
+    token: AsyncMutex<Option<(Zeroizing<String>, Instant)>>,
     /// Bounded RAM LRU relative-path -> Google Drive file/folder ID(s) cache, preserving
     /// duplicate file IDs (`SmallVec<[String; 1]>`). Never holds SQLite I/O locks.
-    /// `meta/leases` and `meta/leases/*` are strictly excluded (`ADR-0001`/`0007`).
+    /// Lease files (`meta/leases/*`) are strictly excluded (`ADR-0001`/`0007`), while immutable
+    /// ancestor folder IDs (`""`, `"meta"`, `"meta/leases"`) may be cached and self-heal on
+    /// `404` or empty live listings.
     path_cache: Mutex<RamPathCache>,
     /// Optional dedicated single-threaded FIFO worker owning the `PRAGMA synchronous = NORMAL`
     /// SQLite persistence connection for `local.db`. Every op is enqueued while holding
@@ -2105,8 +2199,18 @@ fn escape_drive_query(s: &str) -> String {
     out
 }
 
-/// `Lease` paths (`meta/leases` and `meta/leases/*`) MUST NEVER use `path_cache` (`ADR-0001`/`0007`).
-fn is_lease_path(rel_path: &str) -> bool {
+/// `Lease` file paths (`meta/leases/*`) MUST NEVER use `path_cache` (`ADR-0001`/`0007`).
+///
+/// Immutable ancestor folder IDs (`""`, `"meta"`, `"meta/leases"`) ARE cacheable (and self-heal
+/// on `404` / empty listing) so `verify_lease_uncached()` executes a live `files.list` + direct
+/// `download_media_by_id` in `<= 2` RTTs.
+fn is_lease_file_path(rel_path: &str) -> bool {
+    rel_path.starts_with("meta/leases/")
+}
+
+/// `Lease` directory or file paths (`meta/leases` or `meta/leases/*`) that MUST NEVER block on
+/// or trigger `changes.list` / `startPageToken` delta sync (`ADR-0001`/`0007`).
+fn is_lease_dir_or_file_path(rel_path: &str) -> bool {
     rel_path == "meta/leases" || rel_path.starts_with("meta/leases/")
 }
 
@@ -2227,12 +2331,13 @@ impl DirectGdriveClient {
             .max(1);
         let max_persisted_file_rows = capacity.saturating_mul(4).max(MIN_PERSISTED_FILE_ROWS);
 
-        let (local_db, sync_meta) = match local_db_path {
+        let (local_db, mut sync_meta) = match local_db_path {
             Some(path) => match LocalCacheDb::open(
                 &path,
                 root_display.clone(),
                 &root_segments,
                 max_persisted_file_rows,
+                &credentials,
             ) {
                 Ok((db, meta)) => match LocalDbWorker::spawn(db) {
                     Ok(worker) => (Some(worker), meta),
@@ -2248,6 +2353,7 @@ impl DirectGdriveClient {
                                 page_token: None,
                                 mydrive_root_id: None,
                                 root_ancestors: Vec::new(),
+                                preloaded_token: None,
                             },
                         )
                     }
@@ -2264,6 +2370,7 @@ impl DirectGdriveClient {
                             page_token: None,
                             mydrive_root_id: None,
                             root_ancestors: Vec::new(),
+                            preloaded_token: None,
                         },
                     )
                 }
@@ -2274,10 +2381,12 @@ impl DirectGdriveClient {
                     page_token: None,
                     mydrive_root_id: None,
                     root_ancestors: Vec::new(),
+                    preloaded_token: None,
                 },
             ),
         };
 
+        let preloaded_token = sync_meta.preloaded_token.take();
         let has_local_db = local_db.is_some();
         let delta_synced = !has_local_db;
         let ram_cache =
@@ -2288,7 +2397,7 @@ impl DirectGdriveClient {
             credentials,
             transport,
             limiter_config,
-            token: AsyncMutex::new(None),
+            token: AsyncMutex::new(preloaded_token),
             path_cache: Mutex::new(ram_cache),
             local_db,
             delta_synced: AtomicBool::new(delta_synced),
@@ -2308,9 +2417,18 @@ impl DirectGdriveClient {
     }
 
     /// Eagerly prime the cached OAuth2 access token once before fanning out concurrent requests
-    /// during Volume cold startup.
+    /// during Volume cold startup. When `local.db` holds a persisted `changes.list` page token,
+    /// also runs the fast 1-RTT delta sync (skipping full SQLite preload when `changes.is_empty()`)
+    /// so subsequent parallel `meta/volume.json` and `meta/leases/` verification safely reuse
+    /// delta-validated L2 folder/file IDs without ever trusting unverified/trashed entries.
     pub(crate) async fn prime_auth(&self) -> Result<(), RemoteError> {
-        self.access_token(None).await.map(|_| ())
+        self.access_token(None).await?;
+        let has_pending_delta = !self.delta_synced.load(Ordering::Acquire)
+            && self.path_cache.lock().pending_page_token.is_some();
+        if has_pending_delta {
+            self.ensure_delta_synced().await?;
+        }
+        Ok(())
     }
 
     async fn fetch_mydrive_root_id(&self) -> Result<Option<String>, RemoteError> {
@@ -2732,18 +2850,46 @@ impl DirectGdriveClient {
         }
     }
 
+    fn delete_persisted_access_token(&self) {
+        if let Some(ref db) = self.local_db {
+            let _ = db.send(DbOp::DeleteAccessToken);
+        }
+    }
+
+    fn persist_access_token(&self, access_token: &str, raw_expires_in_secs: u64) {
+        if raw_expires_in_secs < GDRIVE_ACCESS_TOKEN_SAFETY_MARGIN_SECS {
+            return;
+        }
+        let Some(ref db) = self.local_db else {
+            return;
+        };
+        let cached = CachedGdriveAccessToken {
+            access_token: access_token.to_string(),
+            expires_at_unix_secs: now_unix_secs().saturating_add(raw_expires_in_secs),
+        };
+        match encrypt_cached_access_token(&self.credentials, &self.root_display, &cached) {
+            Ok(ciphertext) => {
+                let _ = db.send(DbOp::PutAccessToken { ciphertext });
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "failed to encrypt Drive access token for local.db cache");
+            }
+        }
+    }
+
     async fn access_token(&self, failed_token: Option<&str>) -> Result<String, RemoteError> {
         let mut guard = self.token.lock().await;
         if let Some((ref tok, expires_at)) = *guard
             && Instant::now() < expires_at
             && failed_token.is_none_or(|failed| failed != tok.as_str())
         {
-            return Ok(tok.clone());
+            return Ok((**tok).clone());
         }
 
         // Clear any rejected or expired token before refreshing so a failed refresh (e.g.
-        // `invalid_grant`) never leaves a known-dead token cached for subsequent callers.
+        // `invalid_grant`) never leaves a known-dead token cached in RAM or `local.db`.
         *guard = None;
+        self.delete_persisted_access_token();
 
         let form_body = form_urlencoded::Serializer::new(String::new())
             .append_pair("client_id", &self.credentials.client_id)
@@ -2793,13 +2939,13 @@ impl DirectGdriveClient {
         let parsed: TokenResponse = serde_json::from_slice(&body_bytes).map_err(|e| {
             RemoteError::Backend(format!("parse Google OAuth token response failed: {e}"))
         })?;
-        let ttl_secs = parsed
-            .expires_in
-            .unwrap_or(3600)
-            .saturating_sub(120)
+        let raw_expires_in = parsed.expires_in.unwrap_or(3600);
+        let ttl_secs = raw_expires_in
+            .saturating_sub(GDRIVE_ACCESS_TOKEN_SAFETY_MARGIN_SECS)
             .max(30);
         let expires_at = Instant::now() + Duration::from_secs(ttl_secs);
-        *guard = Some((parsed.access_token.clone(), expires_at));
+        self.persist_access_token(&parsed.access_token, raw_expires_in);
+        *guard = Some((Zeroizing::new(parsed.access_token.clone()), expires_at));
         Ok(parsed.access_token)
     }
 
@@ -2996,7 +3142,7 @@ impl DirectGdriveClient {
     }
 
     async fn cached_folder_id(&self, rel: &str) -> Option<String> {
-        if is_lease_path(rel) {
+        if is_lease_file_path(rel) {
             return None;
         }
         let (l1_hit, l2_rx, gen_before) = {
@@ -3027,7 +3173,7 @@ impl DirectGdriveClient {
     }
 
     async fn cached_file_id(&self, rel: &str) -> Option<String> {
-        if is_lease_path(rel) {
+        if is_lease_file_path(rel) {
             return None;
         }
         let (l1_hit, l2_rx, gen_before) = {
@@ -3064,7 +3210,7 @@ impl DirectGdriveClient {
         id: String,
         root_ancestors: Option<Vec<(String, String)>>,
     ) {
-        if is_lease_path(&rel) {
+        if is_lease_file_path(&rel) {
             return;
         }
         let mut cache = self.path_cache.lock();
@@ -3082,7 +3228,7 @@ impl DirectGdriveClient {
     }
 
     fn cache_append_file_id_from_put(&self, rel: String, id: String) {
-        if is_lease_path(&rel) {
+        if is_lease_file_path(&rel) {
             return;
         }
         let mut cache = self.path_cache.lock();
@@ -3152,45 +3298,46 @@ impl DirectGdriveClient {
     async fn resolve_existing_root(
         &self,
         bypass_cache: bool,
-        is_lease: bool,
-    ) -> Result<Option<String>, RemoteError> {
-        let bypass = bypass_cache || is_lease;
-        if !bypass && let Some(id) = self.lookup_folder_cache("").await {
-            return Ok(Some(id));
+    ) -> Result<Option<(String, bool)>, RemoteError> {
+        if !bypass_cache && let Some(id) = self.lookup_folder_cache("").await {
+            return Ok(Some((id, true)));
         }
         let mut cur_id = "root".to_string();
         let mut ancestors: Vec<(String, String)> = Vec::with_capacity(self.root_segments.len());
+        let mut unambiguous = true;
         for seg in &self.root_segments {
             let found = self.find_child_in_parent(&cur_id, seg, Some(true)).await?;
+            if found.len() > 1 {
+                unambiguous = false;
+            }
             let Some(item) = found.into_iter().next() else {
-                if !is_lease {
-                    self.cache_remove_subtree("").await;
-                }
+                self.cache_remove_subtree("").await;
                 return Ok(None);
             };
             cur_id = item.id;
             ancestors.push((seg.clone(), cur_id.clone()));
         }
-        if !is_lease {
+        if unambiguous {
             let anc_opt = (!ancestors.is_empty()).then_some(ancestors);
             self.cache_folder_id(String::new(), cur_id.clone(), anc_opt);
+        } else {
+            self.cache_remove_subtree("").await;
         }
-        Ok(Some(cur_id))
+        Ok(Some((cur_id, false)))
     }
 
-    async fn ensure_root_locked(
-        &self,
-        bypass_cache: bool,
-        is_lease: bool,
-    ) -> Result<String, RemoteError> {
-        let bypass = bypass_cache || is_lease;
-        if !bypass && let Some(id) = self.lookup_folder_cache("").await {
-            return Ok(id);
+    async fn ensure_root_locked(&self, bypass_cache: bool) -> Result<(String, bool), RemoteError> {
+        if !bypass_cache && let Some(id) = self.lookup_folder_cache("").await {
+            return Ok((id, true));
         }
         let mut cur_id = "root".to_string();
         let mut ancestors: Vec<(String, String)> = Vec::with_capacity(self.root_segments.len());
+        let mut unambiguous = true;
         for seg in &self.root_segments {
             let found = self.find_child_in_parent(&cur_id, seg, Some(true)).await?;
+            if found.len() > 1 {
+                unambiguous = false;
+            }
             cur_id = if let Some(item) = found.into_iter().next() {
                 item.id
             } else {
@@ -3198,97 +3345,240 @@ impl DirectGdriveClient {
             };
             ancestors.push((seg.clone(), cur_id.clone()));
         }
-        if !is_lease {
+        if unambiguous {
             let anc_opt = (!ancestors.is_empty()).then_some(ancestors);
             self.cache_folder_id(String::new(), cur_id.clone(), anc_opt);
+        } else {
+            self.cache_remove_subtree("").await;
         }
-        Ok(cur_id)
+        Ok((cur_id, false))
+    }
+
+    /// Resolve ALL matching folder IDs for `rel_dir` (used for `meta/leases` paths so duplicate
+    /// sibling `root`/`meta`/`leases` folders on Google Drive never hide a newer fencing `Lease`
+    /// record). Only caches the single-ID fast path when every traversed ancestor is unambiguous
+    /// (`len == 1`), and NEVER reads unsynced `local.db` rows before `ensure_delta_synced()`.
+    async fn resolve_existing_folder_ids_all(
+        &self,
+        rel_dir: &str,
+        bypass_cache: bool,
+    ) -> Result<(Vec<String>, bool), RemoteError> {
+        let rel = normalize_rel_path(rel_dir);
+        if !bypass_cache && let Some(id) = self.lookup_folder_cache(&rel).await {
+            return Ok((vec![id], true));
+        }
+
+        let mut cur_parents = vec!["root".to_string()];
+        let mut ancestors: Vec<(String, String)> = Vec::with_capacity(self.root_segments.len());
+        let mut unambiguous = true;
+
+        for seg in &self.root_segments {
+            let mut next_parents = Vec::new();
+            for pid in &cur_parents {
+                let found = self.find_child_in_parent(pid, seg, Some(true)).await?;
+                for item in found {
+                    if !item.id.is_empty() && !next_parents.iter().any(|id| id == &item.id) {
+                        next_parents.push(item.id);
+                    }
+                }
+            }
+            if next_parents.is_empty() {
+                self.cache_remove_subtree("").await;
+                return Ok((Vec::new(), false));
+            }
+            if next_parents.len() != 1 {
+                unambiguous = false;
+            } else if unambiguous {
+                ancestors.push((seg.clone(), next_parents[0].clone()));
+            }
+            cur_parents = next_parents;
+        }
+        if unambiguous {
+            let anc_opt = (!ancestors.is_empty()).then_some(ancestors);
+            self.cache_folder_id(String::new(), cur_parents[0].clone(), anc_opt);
+        } else {
+            self.cache_remove_subtree("").await;
+        }
+
+        if rel.is_empty() {
+            return Ok((cur_parents, false));
+        }
+
+        let mut prefix = String::new();
+        for seg in rel.split('/').filter(|s| !s.is_empty()) {
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(seg);
+            let mut next_parents = Vec::new();
+            for pid in &cur_parents {
+                let found = self.find_child_in_parent(pid, seg, Some(true)).await?;
+                for item in found {
+                    if !item.id.is_empty() && !next_parents.iter().any(|id| id == &item.id) {
+                        next_parents.push(item.id);
+                    }
+                }
+            }
+            if next_parents.is_empty() {
+                self.cache_remove_subtree(&prefix).await;
+                return Ok((Vec::new(), false));
+            }
+            if next_parents.len() != 1 {
+                unambiguous = false;
+            }
+            if unambiguous {
+                self.cache_folder_id(prefix.clone(), next_parents[0].clone(), None);
+            } else {
+                self.cache_remove_subtree(&prefix).await;
+            }
+            cur_parents = next_parents;
+        }
+
+        Ok((cur_parents, false))
     }
 
     async fn resolve_existing_folder_inner(
         &self,
         rel_dir: &str,
         bypass_cache: bool,
-        is_lease: bool,
-    ) -> Result<Option<String>, RemoteError> {
+    ) -> Result<Option<(String, bool)>, RemoteError> {
         let rel = normalize_rel_path(rel_dir);
-        let lease = is_lease || is_lease_path(&rel);
-        let bypass = bypass_cache || lease;
-        if !bypass && let Some(id) = self.lookup_folder_cache(&rel).await {
-            return Ok(Some(id));
-        }
-        let Some(mut cur_id) = self.resolve_existing_root(bypass, lease).await? else {
-            return Ok(None);
-        };
-        if rel.is_empty() {
-            return Ok(Some(cur_id));
-        }
+        let mut force_live = bypass_cache;
 
-        let mut prefix = String::new();
-        for seg in rel.split('/').filter(|s| !s.is_empty()) {
-            if !prefix.is_empty() {
-                prefix.push('/');
+        for attempt in 0..2 {
+            if !force_live && let Some(id) = self.lookup_folder_cache(&rel).await {
+                return Ok(Some((id, true)));
             }
-            prefix.push_str(seg);
-            if !bypass && let Some(cached) = self.cached_folder_id(&prefix).await {
-                cur_id = cached;
-                continue;
-            }
-            let found = self.find_child_in_parent(&cur_id, seg, Some(true)).await?;
-            let Some(item) = found.into_iter().next() else {
-                if !lease {
-                    self.cache_remove_subtree(&prefix).await;
-                }
+            let Some((mut cur_id, mut used_cache)) = self.resolve_existing_root(force_live).await?
+            else {
                 return Ok(None);
             };
-            cur_id = item.id;
-            if !lease {
-                self.cache_folder_id(prefix.clone(), cur_id.clone(), None);
+            if rel.is_empty() {
+                return Ok(Some((cur_id, used_cache)));
             }
+
+            let mut prefix = String::new();
+            let mut retry_live = false;
+            let mut unambiguous = true;
+            for seg in rel.split('/').filter(|s| !s.is_empty()) {
+                let parent_prefix = prefix.clone();
+                if !prefix.is_empty() {
+                    prefix.push('/');
+                }
+                prefix.push_str(seg);
+                if !force_live && let Some(cached) = self.cached_folder_id(&prefix).await {
+                    cur_id = cached;
+                    used_cache = true;
+                    continue;
+                }
+                let found = match self.find_child_in_parent(&cur_id, seg, Some(true)).await {
+                    Ok(items) => items,
+                    Err(RemoteError::NotFound(_)) if used_cache && !force_live && attempt == 0 => {
+                        self.cache_remove_subtree(&parent_prefix).await;
+                        retry_live = true;
+                        break;
+                    }
+                    Err(err) => return Err(err),
+                };
+                if found.len() > 1 {
+                    unambiguous = false;
+                }
+                let Some(item) = found.into_iter().next() else {
+                    self.cache_remove_subtree(&prefix).await;
+                    return Ok(None);
+                };
+                cur_id = item.id;
+                used_cache = false;
+                if unambiguous {
+                    self.cache_folder_id(prefix.clone(), cur_id.clone(), None);
+                } else {
+                    self.cache_remove_subtree(&prefix).await;
+                }
+            }
+            if retry_live {
+                force_live = true;
+                continue;
+            }
+            return Ok(Some((cur_id, used_cache)));
         }
-        Ok(Some(cur_id))
+        Ok(None)
     }
 
     async fn ensure_folder_inner(
         &self,
         rel_dir: &str,
-        is_lease: bool,
-    ) -> Result<String, RemoteError> {
+        bypass_cache: bool,
+    ) -> Result<(String, bool), RemoteError> {
         let rel = normalize_rel_path(rel_dir);
-        let lease = is_lease || is_lease_path(&rel);
-        if !lease && let Some(id) = self.lookup_folder_cache(&rel).await {
-            return Ok(id);
+        if !bypass_cache && let Some(id) = self.lookup_folder_cache(&rel).await {
+            return Ok((id, true));
         }
         let _guard = self.dir_lock.lock().await;
-        if !lease && let Some(id) = self.cached_folder_id(&rel).await {
-            return Ok(id);
-        }
-        let mut cur_id = self.ensure_root_locked(lease, lease).await?;
-        if rel.is_empty() {
-            return Ok(cur_id);
-        }
-
-        let mut prefix = String::new();
-        for seg in rel.split('/').filter(|s| !s.is_empty()) {
-            if !prefix.is_empty() {
-                prefix.push('/');
+        let mut force_live = bypass_cache;
+        for attempt in 0..2 {
+            if !force_live && let Some(id) = self.cached_folder_id(&rel).await {
+                return Ok((id, true));
             }
-            prefix.push_str(seg);
-            if !lease && let Some(cached) = self.cached_folder_id(&prefix).await {
-                cur_id = cached;
+            let (mut cur_id, mut used_cache) = self.ensure_root_locked(force_live).await?;
+            if rel.is_empty() {
+                return Ok((cur_id, used_cache));
+            }
+
+            let mut prefix = String::new();
+            let mut retry_live = false;
+            let mut unambiguous = true;
+            for seg in rel.split('/').filter(|s| !s.is_empty()) {
+                let parent_prefix = prefix.clone();
+                if !prefix.is_empty() {
+                    prefix.push('/');
+                }
+                prefix.push_str(seg);
+                if !force_live && let Some(cached) = self.cached_folder_id(&prefix).await {
+                    cur_id = cached;
+                    used_cache = true;
+                    continue;
+                }
+                let found = match self.find_child_in_parent(&cur_id, seg, Some(true)).await {
+                    Ok(items) => items,
+                    Err(RemoteError::NotFound(_)) if used_cache && !force_live && attempt == 0 => {
+                        self.cache_remove_subtree(&parent_prefix).await;
+                        retry_live = true;
+                        break;
+                    }
+                    Err(err) => return Err(err),
+                };
+                if found.len() > 1 {
+                    unambiguous = false;
+                }
+                cur_id = if let Some(item) = found.into_iter().next() {
+                    item.id
+                } else {
+                    match self.create_folder_in_parent(&cur_id, seg).await {
+                        Ok(id) => id,
+                        Err(RemoteError::NotFound(_))
+                            if used_cache && !force_live && attempt == 0 =>
+                        {
+                            self.cache_remove_subtree(&parent_prefix).await;
+                            retry_live = true;
+                            break;
+                        }
+                        Err(err) => return Err(err),
+                    }
+                };
+                used_cache = false;
+                if unambiguous {
+                    self.cache_folder_id(prefix.clone(), cur_id.clone(), None);
+                } else {
+                    self.cache_remove_subtree(&prefix).await;
+                }
+            }
+            if retry_live {
+                force_live = true;
                 continue;
             }
-            let found = self.find_child_in_parent(&cur_id, seg, Some(true)).await?;
-            cur_id = if let Some(item) = found.into_iter().next() {
-                item.id
-            } else {
-                self.create_folder_in_parent(&cur_id, seg).await?
-            };
-            if !lease {
-                self.cache_folder_id(prefix.clone(), cur_id.clone(), None);
-            }
+            return Ok((cur_id, used_cache));
         }
-        Ok(cur_id)
+        unreachable!("ensure_folder_inner loop returns within 2 attempts")
     }
 
     async fn resolve_file_id(
@@ -3296,93 +3586,132 @@ impl DirectGdriveClient {
         rel_path: &str,
         bypass_cache: bool,
     ) -> Result<Option<String>, RemoteError> {
-        let lease = is_lease_path(rel_path);
-        let bypass = bypass_cache || lease;
-        if !bypass && let Some(id) = self.lookup_file_cache(rel_path).await {
+        let lease_file = is_lease_file_path(rel_path);
+        if !bypass_cache
+            && !lease_file
+            && let Some(id) = self.lookup_file_cache(rel_path).await
+        {
             return Ok(Some(id));
         }
         let (parent, name) = split_parent_name(rel_path);
         if name.is_empty() {
             return Ok(None);
         }
-        // Pass `bypass` (not just `lease`) so 404 retries and `exists()` self-heal stale parent
-        // folders rather than querying `files.list` against a deleted parent folder ID.
-        let Some(parent_id) = self
-            .resolve_existing_folder_inner(parent, bypass, lease)
-            .await?
-        else {
-            return Ok(None);
-        };
-        let put_before = self.snapshot_put_state();
-        let found = self
-            .find_child_in_parent(&parent_id, name, Some(false))
-            .await?;
-        if found.is_empty() {
-            if !lease {
-                // T3 #100 TOCTOU invariant: acquire `path_cache.lock()` FIRST, then check
-                // `scan_had_no_overlapping_puts` and enqueue DB removal under the same lock.
-                let reply_rx = {
-                    let mut cache = self.path_cache.lock();
-                    if self.scan_had_no_overlapping_puts(put_before) {
-                        let (_, should_persist) = cache.remove_path(rel_path);
-                        if should_persist {
-                            let (tx, rx) = oneshot::channel();
-                            self.enqueue_db_op_locked(
-                                &mut cache,
-                                DbOp::RemovePath {
-                                    rel: rel_path.to_string(),
-                                    reply: tx,
-                                },
-                            )
-                            .then_some(rx)
+
+        let mut bypass_folder = bypass_cache;
+        for attempt in 0..2 {
+            let (parent_ids, used_cached_folder) = if lease_file {
+                self.resolve_existing_folder_ids_all(parent, bypass_folder)
+                    .await?
+            } else {
+                match self
+                    .resolve_existing_folder_inner(parent, bypass_folder)
+                    .await?
+                {
+                    Some((id, used)) => (vec![id], used),
+                    None => (Vec::new(), false),
+                }
+            };
+            if parent_ids.is_empty() {
+                return Ok(None);
+            }
+            let put_before = self.snapshot_put_state();
+            let mut found = Vec::new();
+            let mut retry_stale = false;
+            for parent_id in &parent_ids {
+                match self
+                    .find_child_in_parent(parent_id, name, Some(false))
+                    .await
+                {
+                    Ok(items) => found.extend(items),
+                    Err(RemoteError::NotFound(_)) if used_cached_folder && attempt == 0 => {
+                        self.cache_remove_subtree(parent).await;
+                        retry_stale = true;
+                        break;
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            if retry_stale {
+                bypass_folder = true;
+                continue;
+            }
+            if found.is_empty() {
+                if lease_file && used_cached_folder && attempt == 0 {
+                    self.cache_remove_subtree(parent).await;
+                    bypass_folder = true;
+                    continue;
+                }
+                if !lease_file {
+                    // T3 #100 TOCTOU invariant: acquire `path_cache.lock()` FIRST, then check
+                    // `scan_had_no_overlapping_puts` and enqueue DB removal under the same lock.
+                    let reply_rx = {
+                        let mut cache = self.path_cache.lock();
+                        if self.scan_had_no_overlapping_puts(put_before) {
+                            let (_, should_persist) = cache.remove_path(rel_path);
+                            if should_persist {
+                                let (tx, rx) = oneshot::channel();
+                                self.enqueue_db_op_locked(
+                                    &mut cache,
+                                    DbOp::RemovePath {
+                                        rel: rel_path.to_string(),
+                                        reply: tx,
+                                    },
+                                )
+                                .then_some(rx)
+                            } else {
+                                None
+                            }
                         } else {
                             None
                         }
-                    } else {
-                        None
-                    }
-                };
-                self.await_invalidation_reply(reply_rx, "resolve_file_id empty")
-                    .await;
+                    };
+                    self.await_invalidation_reply(reply_rx, "resolve_file_id empty")
+                        .await;
+                }
+                return Ok(None);
             }
-            return Ok(None);
-        }
-        let mut ids: SmallVec<[String; 1]> = SmallVec::new();
-        for item in found {
-            if !ids.iter().any(|existing| existing == &item.id) {
-                ids.push(item.id);
+            let mut ids: SmallVec<[String; 1]> = SmallVec::new();
+            for item in found {
+                if !ids.iter().any(|existing| existing == &item.id) {
+                    ids.push(item.id);
+                }
             }
-        }
-        let first_id = ids[0].clone();
-        if !lease {
-            // T3 #100 TOCTOU invariant: acquire `path_cache.lock()` FIRST, then compute
-            // `scan_is_complete` and perform RAM merge + FIFO DB enqueue under the same lock.
-            let mut cache = self.path_cache.lock();
-            let scan_is_complete = self.scan_had_no_overlapping_puts(put_before);
-            let should_persist =
-                cache.merge_scanned_file_ids(rel_path.to_string(), ids.clone(), scan_is_complete);
-            if should_persist {
-                self.enqueue_db_op_locked(
-                    &mut cache,
-                    DbOp::MergeScannedFileIds {
-                        rel: rel_path.to_string(),
-                        scanned_ids: ids.into_iter().collect(),
-                        scan_is_complete,
-                    },
+            let first_id = ids[0].clone();
+            if !lease_file {
+                // T3 #100 TOCTOU invariant: acquire `path_cache.lock()` FIRST, then compute
+                // `scan_is_complete` and perform RAM merge + FIFO DB enqueue under the same lock.
+                let mut cache = self.path_cache.lock();
+                let scan_is_complete = self.scan_had_no_overlapping_puts(put_before);
+                let should_persist = cache.merge_scanned_file_ids(
+                    rel_path.to_string(),
+                    ids.clone(),
+                    scan_is_complete,
                 );
+                if should_persist {
+                    self.enqueue_db_op_locked(
+                        &mut cache,
+                        DbOp::MergeScannedFileIds {
+                            rel: rel_path.to_string(),
+                            scanned_ids: ids.into_iter().collect(),
+                            scan_is_complete,
+                        },
+                    );
+                }
             }
+            return Ok(Some(first_id));
         }
-        Ok(Some(first_id))
+        Ok(None)
     }
 
     pub(crate) async fn create_dir(&self, path: &str) -> Result<(), RemoteError> {
         with_default_remote_lane(RemoteLane::Background, async {
             let rel = normalize_rel_path(path);
-            let lease = is_lease_path(&rel);
-            if !lease {
+            let lease_any = is_lease_dir_or_file_path(&rel);
+            if !lease_any {
                 self.ensure_delta_synced().await?;
             }
-            let _ = self.ensure_folder_inner(&rel, lease).await?;
+            let _ = self.ensure_folder_inner(&rel, false).await?;
             Ok(())
         })
         .await
@@ -3436,12 +3765,13 @@ impl DirectGdriveClient {
     pub(crate) async fn put_bytes(&self, path: &str, data: Bytes) -> Result<(), RemoteError> {
         with_default_remote_lane(RemoteLane::Background, async {
             let rel = normalize_rel_path(path);
-            let lease = is_lease_path(&rel);
-            if !lease {
+            let lease_file = is_lease_file_path(&rel);
+            let lease_any = is_lease_dir_or_file_path(&rel);
+            if !lease_any {
                 self.ensure_delta_synced().await?;
             }
             let _put_guard = PutGenerationGuard::enter(&self.in_flight_puts, &self.put_generation);
-            if !lease {
+            if !lease_file {
                 self.path_cache.lock().downgrade_for_put(&rel);
             }
             let (parent, name) = split_parent_name(&rel);
@@ -3450,13 +3780,14 @@ impl DirectGdriveClient {
                     "cannot put empty path '{path}'"
                 )));
             }
-            let parent_id = self.ensure_folder_inner(parent, lease).await?;
+            let (mut parent_id, mut used_cached_parent) =
+                self.ensure_folder_inner(parent, false).await?;
 
             // For mutable paths (e.g. `meta/volume.json`), overwrite existing file via PATCH.
             // If a cached file ID returns 404, re-resolve once bypassing cache before falling
             // back to POST so we never create duplicate same-named files on Google Drive.
             if !is_immutable_path(&rel) {
-                let mut bypass_cache = lease;
+                let mut bypass_cache = lease_file;
                 for attempt in 0..2 {
                     let Some(existing_id) = self.resolve_file_id(&rel, bypass_cache).await? else {
                         break;
@@ -3464,7 +3795,7 @@ impl DirectGdriveClient {
                     match self.patch_existing_file(&existing_id, data.clone()).await? {
                         None => return Ok(()),
                         Some(StatusCode::NOT_FOUND) => {
-                            if !lease {
+                            if !lease_file {
                                 let _ = self.cache_remove_path(&rel).await;
                             }
                             if attempt == 0 && !bypass_cache {
@@ -3478,11 +3809,23 @@ impl DirectGdriveClient {
                 }
             }
 
-            let file_id = if data.len() <= MULTIPART_UPLOAD_MAX_BYTES {
-                self.upload_multipart(&parent_id, name, data).await?
-            } else {
-                self.upload_resumable_single_put(&parent_id, name, data)
-                    .await?
+            let file_id = loop {
+                let upload_res = if data.len() <= MULTIPART_UPLOAD_MAX_BYTES {
+                    self.upload_multipart(&parent_id, name, data.clone()).await
+                } else {
+                    self.upload_resumable_single_put(&parent_id, name, data.clone())
+                        .await
+                };
+                match upload_res {
+                    Ok(id) => break id,
+                    Err(RemoteError::NotFound(_)) if used_cached_parent => {
+                        self.cache_remove_subtree(parent).await;
+                        let (fresh_parent, _) = self.ensure_folder_inner(parent, true).await?;
+                        parent_id = fresh_parent;
+                        used_cached_parent = false;
+                    }
+                    Err(err) => return Err(err),
+                }
             };
             self.cache_append_file_id_from_put(rel, file_id);
             Ok(())
@@ -3891,6 +4234,8 @@ impl DirectGdriveClient {
         }
 
         if status == StatusCode::UNAUTHORIZED {
+            *self.token.lock().await = None;
+            self.delete_persisted_access_token();
             if classify_gdrive_error_body(resp_bytes) == GdriveErrorClass::InvalidGrant {
                 return Err(Self::map_http_error(
                     status,
@@ -3899,7 +4244,6 @@ impl DirectGdriveClient {
                     context,
                 ));
             }
-            *self.token.lock().await = None;
             let err = Self::map_http_error(status, resp_headers, resp_bytes, context);
             if !self
                 .sleep_resumable_backoff(
@@ -4220,9 +4564,13 @@ impl DirectGdriveClient {
         .await
     }
 
-    async fn download_media(
+    /// Download a Google Drive object directly by its `file_id` (1 RTT, zero path/folder lookup).
+    ///
+    /// Used by `verify_lease_uncached()` with the `file_id` returned by a live `list_with_ids`
+    /// call and by the cold-mount manifest fast path.
+    pub(crate) async fn download_media_by_id(
         &self,
-        path: &str,
+        file_id: &str,
         range: Option<Range<u64>>,
     ) -> Result<Vec<u8>, RemoteError> {
         if let Some(ref r) = range
@@ -4230,17 +4578,7 @@ impl DirectGdriveClient {
         {
             return Ok(Vec::new());
         }
-        let rel = normalize_rel_path(path);
-        let lease = is_lease_path(&rel);
-        if !lease {
-            self.ensure_delta_synced().await?;
-        }
-        let mut bypass_cache = lease;
-
-        for attempt in 0..2 {
-            let Some(file_id) = self.resolve_file_id(&rel, bypass_cache).await? else {
-                return Err(RemoteError::NotFound(rel));
-            };
+        with_default_remote_lane(RemoteLane::Foreground, async {
             let uri = format!("{DRIVE_FILES_API}/{file_id}?alt=media&supportsAllDrives=true");
             // ADR-0002: Packs are already compressed + AEAD-encrypted; force identity transfer so
             // proxies or HTTP stacks never re-encode or shift Range-GET byte offsets.
@@ -4253,11 +4591,6 @@ impl DirectGdriveClient {
             let (status, resp_headers, bytes) = self
                 .send_authed(Method::GET, &uri, &headers, Buffer::new())
                 .await?;
-            if status == StatusCode::NOT_FOUND && attempt == 0 && !bypass_cache {
-                let _ = self.cache_remove_path(&rel).await;
-                bypass_cache = true;
-                continue;
-            }
             if !status.is_success() {
                 return Err(Self::map_http_error(
                     status,
@@ -4266,7 +4599,44 @@ impl DirectGdriveClient {
                     "drive media GET",
                 ));
             }
-            return Ok(bytes.to_vec());
+            Ok(bytes.to_vec())
+        })
+        .await
+    }
+
+    async fn download_media(
+        &self,
+        path: &str,
+        range: Option<Range<u64>>,
+    ) -> Result<Vec<u8>, RemoteError> {
+        if let Some(ref r) = range
+            && r.start >= r.end
+        {
+            return Ok(Vec::new());
+        }
+        let rel = normalize_rel_path(path);
+        let lease_file = is_lease_file_path(&rel);
+        let lease_any = is_lease_dir_or_file_path(&rel);
+        if !lease_any {
+            self.ensure_delta_synced().await?;
+        }
+        let mut bypass_cache = false;
+
+        for attempt in 0..2 {
+            let Some(file_id) = self.resolve_file_id(&rel, bypass_cache).await? else {
+                return Err(RemoteError::NotFound(rel));
+            };
+            match self.download_media_by_id(&file_id, range.clone()).await {
+                Ok(bytes) => return Ok(bytes),
+                Err(RemoteError::NotFound(_)) if attempt == 0 && !bypass_cache => {
+                    if !lease_file {
+                        let _ = self.cache_remove_path(&rel).await;
+                    }
+                    bypass_cache = true;
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }
         }
         Err(RemoteError::NotFound(rel))
     }
@@ -4290,11 +4660,12 @@ impl DirectGdriveClient {
     pub(crate) async fn exists(&self, path: &str) -> Result<bool, RemoteError> {
         with_default_remote_lane(RemoteLane::Foreground, async {
             let rel = normalize_rel_path(path);
-            let lease = is_lease_path(&rel);
-            if !lease {
+            let lease_file = is_lease_file_path(&rel);
+            let lease_any = is_lease_dir_or_file_path(&rel);
+            if !lease_any {
                 self.ensure_delta_synced().await?;
             }
-            let cached_id = if lease {
+            let cached_id = if lease_file {
                 None
             } else {
                 self.lookup_file_cache(&rel).await
@@ -4329,114 +4700,161 @@ impl DirectGdriveClient {
         .await
     }
 
-    pub(crate) async fn list(&self, prefix: &str) -> Result<Vec<String>, RemoteError> {
+    pub(crate) async fn list_with_ids(
+        &self,
+        prefix: &str,
+    ) -> Result<Vec<ListedObject>, RemoteError> {
         with_default_remote_lane(RemoteLane::Foreground, async {
             let rel_dir = normalize_rel_path(prefix);
-            let lease = is_lease_path(&rel_dir);
-            if !lease {
+            let is_lease_dir = is_lease_dir_or_file_path(&rel_dir);
+            if !is_lease_dir {
                 self.ensure_delta_synced().await?;
             }
             let mut attempt = 0usize;
 
             loop {
-                let bypass_folder = lease || attempt > 0;
-                let Some(folder_id) = self
-                    .resolve_existing_folder_inner(&rel_dir, bypass_folder, lease)
-                    .await?
-                else {
-                    return Ok(Vec::new());
+                let bypass_folder = attempt > 0;
+                let (folder_ids, used_cached_folder) = if is_lease_dir {
+                    self.resolve_existing_folder_ids_all(&rel_dir, bypass_folder)
+                        .await?
+                } else {
+                    match self
+                        .resolve_existing_folder_inner(&rel_dir, bypass_folder)
+                        .await?
+                    {
+                        Some((id, used)) => (vec![id], used),
+                        None => (Vec::new(), false),
+                    }
                 };
+                if folder_ids.is_empty() {
+                    return Ok(Vec::new());
+                }
 
                 let put_before = self.snapshot_put_state();
-                let q = format!(
-                    "'{}' in parents and trashed = false",
-                    escape_drive_query(&folder_id)
-                );
                 let mut out = Vec::new();
                 let mut seen = HashSet::new();
                 let mut listed_entries: HashMap<String, ListedChild> = HashMap::new();
-                let mut page_token: Option<String> = None;
                 let mut retry_stale_folder = false;
 
-                loop {
-                    let uri = {
-                        let mut ser = form_urlencoded::Serializer::new(String::new());
-                        ser.append_pair("q", &q)
-                            .append_pair("pageSize", "1000")
-                            .append_pair("fields", "nextPageToken,files(id,name,mimeType)")
-                            .append_pair("supportsAllDrives", "true")
-                            .append_pair("includeItemsFromAllDrives", "true");
-                        if let Some(ref tok) = page_token {
-                            ser.append_pair("pageToken", tok);
-                        }
-                        format!("{DRIVE_FILES_API}?{}", ser.finish())
-                    };
+                'folders: for folder_id in &folder_ids {
+                    let q = format!(
+                        "'{}' in parents and trashed = false",
+                        escape_drive_query(folder_id)
+                    );
+                    let mut page_token: Option<String> = None;
 
-                    let (status, headers, bytes) = self
-                        .send_authed(Method::GET, &uri, &[], Buffer::new())
-                        .await?;
-                    if status == StatusCode::NOT_FOUND {
-                        if !lease {
+                    loop {
+                        let uri = {
+                            let mut ser = form_urlencoded::Serializer::new(String::new());
+                            ser.append_pair("q", &q)
+                                .append_pair("pageSize", "1000")
+                                .append_pair("fields", "nextPageToken,files(id,name,mimeType)")
+                                .append_pair("supportsAllDrives", "true")
+                                .append_pair("includeItemsFromAllDrives", "true");
+                            if let Some(ref tok) = page_token {
+                                ser.append_pair("pageToken", tok);
+                            }
+                            format!("{DRIVE_FILES_API}?{}", ser.finish())
+                        };
+
+                        let (status, headers, bytes) = self
+                            .send_authed(Method::GET, &uri, &[], Buffer::new())
+                            .await?;
+                        if status == StatusCode::NOT_FOUND {
                             self.cache_remove_subtree(&rel_dir).await;
-                        }
-                        if attempt == 0 {
-                            retry_stale_folder = true;
+                            if attempt == 0 && used_cached_folder {
+                                retry_stale_folder = true;
+                                break 'folders;
+                            }
+                            if folder_ids.len() == 1 {
+                                return Ok(Vec::new());
+                            }
                             break;
                         }
-                        return Ok(Vec::new());
-                    }
-                    if !status.is_success() {
-                        return Err(Self::map_http_error(status, &headers, &bytes, "drive list"));
-                    }
+                        if !status.is_success() {
+                            return Err(Self::map_http_error(
+                                status,
+                                &headers,
+                                &bytes,
+                                "drive list",
+                            ));
+                        }
 
-                    let parsed: DriveFileList = serde_json::from_slice(&bytes).map_err(|e| {
-                        RemoteError::Backend(format!("parse drive list failed: {e}"))
-                    })?;
-                    for item in parsed.files {
-                        let child_rel = if rel_dir.is_empty() {
-                            item.name
-                        } else {
-                            format!("{rel_dir}/{}", item.name)
-                        };
-                        let is_folder = item.mime_type == FOLDER_MIME_TYPE;
-                        if !is_lease_path(&child_rel) {
-                            match listed_entries.entry(child_rel.clone()) {
-                                std::collections::hash_map::Entry::Vacant(e) => {
-                                    if is_folder {
-                                        e.insert(ListedChild::Folder(item.id));
-                                    } else {
-                                        let mut ids = SmallVec::new();
-                                        ids.push(item.id);
-                                        e.insert(ListedChild::Files(ids));
-                                    }
-                                }
-                                std::collections::hash_map::Entry::Occupied(mut e) => {
-                                    match e.get_mut() {
-                                        ListedChild::Folder(_) if is_folder => {}
-                                        ListedChild::Files(ids) if !is_folder => {
-                                            if !ids.iter().any(|existing| existing == &item.id) {
-                                                ids.push(item.id);
-                                            }
+                        let parsed: DriveFileList =
+                            serde_json::from_slice(&bytes).map_err(|e| {
+                                RemoteError::Backend(format!("parse drive list failed: {e}"))
+                            })?;
+                        for item in parsed.files {
+                            let child_rel = if rel_dir.is_empty() {
+                                item.name
+                            } else {
+                                format!("{rel_dir}/{}", item.name)
+                            };
+                            let is_folder = item.mime_type == FOLDER_MIME_TYPE;
+                            if !is_lease_file_path(&child_rel) {
+                                match listed_entries.entry(child_rel.clone()) {
+                                    std::collections::hash_map::Entry::Vacant(e) => {
+                                        if is_folder {
+                                            e.insert(ListedChild::Folder(item.id.clone()));
+                                        } else {
+                                            let mut ids = SmallVec::new();
+                                            ids.push(item.id.clone());
+                                            e.insert(ListedChild::Files(ids));
                                         }
-                                        _ => {
-                                            *e.get_mut() = ListedChild::Ambiguous;
+                                    }
+                                    std::collections::hash_map::Entry::Occupied(mut e) => {
+                                        match e.get_mut() {
+                                            ListedChild::Folder(existing_id) if is_folder => {
+                                                if existing_id != &item.id {
+                                                    *e.get_mut() = ListedChild::Ambiguous;
+                                                }
+                                            }
+                                            ListedChild::Files(ids) if !is_folder => {
+                                                if !ids.iter().any(|existing| existing == &item.id)
+                                                {
+                                                    ids.push(item.id.clone());
+                                                }
+                                            }
+                                            _ => {
+                                                *e.get_mut() = ListedChild::Ambiguous;
+                                            }
                                         }
                                     }
                                 }
                             }
+                            if !is_folder {
+                                let dedup_key = if is_lease_file_path(&child_rel) {
+                                    (child_rel.clone(), item.id.clone())
+                                } else {
+                                    (child_rel.clone(), String::new())
+                                };
+                                if seen.insert(dedup_key) {
+                                    let object_id = (!item.id.is_empty()).then_some(item.id);
+                                    out.push(ListedObject {
+                                        path: child_rel,
+                                        object_id,
+                                    });
+                                }
+                            }
                         }
-                        if !is_folder && seen.insert(child_rel.clone()) {
-                            out.push(child_rel);
-                        }
-                    }
 
-                    match parsed.next_page_token {
-                        Some(tok) if !tok.is_empty() => page_token = Some(tok),
-                        _ => break,
+                        match parsed.next_page_token {
+                            Some(tok) if !tok.is_empty() => page_token = Some(tok),
+                            _ => break,
+                        }
                     }
                 }
 
-                if retry_stale_folder {
+                // On Google Drive, querying a stale/trashed folder ID with `files.list` often
+                // returns `200 OK` with `files: []` rather than `404`. Because `meta/leases/`
+                // always holds at least one Lease record on an initialized Volume, self-heal
+                // cached `meta/leases` folder IDs on an empty listing as well as on `404`.
+                if retry_stale_folder
+                    || (is_lease_dir && out.is_empty() && attempt == 0 && used_cached_folder)
+                {
+                    if !retry_stale_folder {
+                        self.cache_remove_subtree(&rel_dir).await;
+                    }
                     attempt += 1;
                     continue;
                 }
@@ -4464,6 +4882,18 @@ impl DirectGdriveClient {
         .await
     }
 
+    pub(crate) async fn list(&self, prefix: &str) -> Result<Vec<String>, RemoteError> {
+        let objects = self.list_with_ids(prefix).await?;
+        let mut seen = HashSet::with_capacity(objects.len());
+        let mut out = Vec::with_capacity(objects.len());
+        for obj in objects {
+            if seen.insert(obj.path.clone()) {
+                out.push(obj.path);
+            }
+        }
+        Ok(out)
+    }
+
     async fn delete_file_id(&self, file_id: &str) -> Result<(), RemoteError> {
         let uri = format!("{DRIVE_FILES_API}/{file_id}?supportsAllDrives=true");
         let (status, headers, bytes) = self
@@ -4483,11 +4913,12 @@ impl DirectGdriveClient {
     pub(crate) async fn delete(&self, path: &str) -> Result<(), RemoteError> {
         with_default_remote_lane(RemoteLane::Background, async {
             let rel = normalize_rel_path(path);
-            let lease = is_lease_path(&rel);
-            if !lease {
+            let lease_file = is_lease_file_path(&rel);
+            let lease_any = is_lease_dir_or_file_path(&rel);
+            if !lease_any {
                 self.ensure_delta_synced().await?;
             }
-            let cached_entry = if lease {
+            let cached_entry = if lease_file {
                 None
             } else {
                 self.cache_remove_path(&rel).await
@@ -4500,7 +4931,7 @@ impl DirectGdriveClient {
             // Consume cached file ID(s) directly ONLY when populated by a complete scan in the
             // current session (`complete_for_delete == true`), strictly excluding `meta/leases/*`
             // (`ADR-0001`/`0007`), entries reloaded from `local.db`, and single-PUT entries.
-            if !lease
+            if !lease_file
                 && let Some(entry) = cached_entry
                 && entry.complete_for_delete
                 && !entry.ids.is_empty()
@@ -4511,23 +4942,54 @@ impl DirectGdriveClient {
                 }
                 return Ok(());
             }
-            if !lease {
+            if !lease_file {
                 self.metrics.record_path_cache_miss();
             }
 
-            // Cache miss, reloaded/incomplete entry, ambiguity, or `meta/leases/` path:
-            // fall back to live Drive lookup so all duplicate IDs are discovered and deleted.
-            let Some(parent_id) = self
-                .resolve_existing_folder_inner(parent, lease, lease)
-                .await?
-            else {
+            // Cache miss, reloaded/incomplete entry, ambiguity, or `meta/leases/*` file:
+            // fall back to live Drive lookup so all duplicate IDs are discovered and deleted,
+            // while still reusing cached ancestor folder IDs (self-healing on 404).
+            let mut bypass_folder = false;
+            for attempt in 0..2 {
+                let (parent_ids, used_cached_folder) = if lease_file {
+                    self.resolve_existing_folder_ids_all(parent, bypass_folder)
+                        .await?
+                } else {
+                    match self
+                        .resolve_existing_folder_inner(parent, bypass_folder)
+                        .await?
+                    {
+                        Some((id, used)) => (vec![id], used),
+                        None => (Vec::new(), false),
+                    }
+                };
+                if parent_ids.is_empty() {
+                    return Ok(());
+                }
+                let mut matches = Vec::new();
+                let mut retry_stale = false;
+                for parent_id in &parent_ids {
+                    match self
+                        .find_child_in_parent(parent_id, name, Some(false))
+                        .await
+                    {
+                        Ok(items) => matches.extend(items),
+                        Err(RemoteError::NotFound(_)) if used_cached_folder && attempt == 0 => {
+                            self.cache_remove_subtree(parent).await;
+                            retry_stale = true;
+                            break;
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+                if retry_stale {
+                    bypass_folder = true;
+                    continue;
+                }
+                for item in matches {
+                    self.delete_file_id(&item.id).await?;
+                }
                 return Ok(());
-            };
-            let matches = self
-                .find_child_in_parent(&parent_id, name, Some(false))
-                .await?;
-            for item in matches {
-                self.delete_file_id(&item.id).await?;
             }
             Ok(())
         })
