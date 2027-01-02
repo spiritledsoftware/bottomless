@@ -135,7 +135,8 @@ gui/501/com.bottomless.mount.work = {
 fn doctor_macfuse_cask_pkg_pluginkit_linux_fuse_and_keystore_health() {
     let tmp = tempdir().unwrap();
 
-    // Uninstalled Homebrew Caskroom macFUSE .pkg detection.
+    // Uninstalled Homebrew Caskroom macFUSE .pkg detection (with version-aware sorting so
+    // `5.10.0` beats `5.10.0-beta.1` and `5.5.0`, unlike lexicographic path ordering).
     let cask_root = tmp.path().join("Caskroom");
     let pkg_dir = cask_root.join("macfuse/5.5.0/Extras");
     fs::create_dir_all(&pkg_dir).unwrap();
@@ -144,6 +145,22 @@ fn doctor_macfuse_cask_pkg_pluginkit_linux_fuse_and_keystore_health() {
     assert_eq!(
         find_uninstalled_macfuse_cask_pkg(&[cask_root.as_path()]),
         Some(pkg.clone())
+    );
+    let beta_dir = cask_root.join("macfuse/5.10.0-beta.1/Extras");
+    fs::create_dir_all(&beta_dir).unwrap();
+    let beta_pkg = beta_dir.join("macFUSE 5.10.0-beta.1.pkg");
+    fs::write(&beta_pkg, b"fake-pkg-beta").unwrap();
+    assert_eq!(
+        find_uninstalled_macfuse_cask_pkg(&[cask_root.as_path()]),
+        Some(beta_pkg)
+    );
+    let newer_dir = cask_root.join("macfuse/5.10.0/Extras");
+    fs::create_dir_all(&newer_dir).unwrap();
+    let newer_pkg = newer_dir.join("macFUSE 5.10.0.pkg");
+    fs::write(&newer_pkg, b"fake-pkg-newer").unwrap();
+    assert_eq!(
+        find_uninstalled_macfuse_cask_pkg(&[cask_root.as_path()]),
+        Some(newer_pkg)
     );
     assert_eq!(find_uninstalled_macfuse_cask_pkg(&[tmp.path()]), None);
 
@@ -451,6 +468,10 @@ async fn resolve_cli_volume_and_path_two_arg_compatibility_when_cwd_inside_mount
     .unwrap();
     assert_eq!(rel_res.volume, "work");
     assert_eq!(rel_res.volume_path, "/projects/file.bin");
+    assert_eq!(
+        rel_res.live_socket, None,
+        "unmounted Volume must not fabricate an unverified FuseDaemon live_socket"
+    );
 
     let rooted_res = resolve_cli_volume_and_path_with_cwd(
         "work",
@@ -462,6 +483,10 @@ async fn resolve_cli_volume_and_path_two_arg_compatibility_when_cwd_inside_mount
     .unwrap();
     assert_eq!(rooted_res.volume, "work");
     assert_eq!(rooted_res.volume_path, "/projects/file.bin");
+    assert_eq!(
+        rooted_res.live_socket, None,
+        "unmounted Volume must not fabricate an unverified FuseDaemon live_socket"
+    );
 
     // 1-arg path with no mounted Volumes returns a clear actionable error.
     let err = resolve_cli_volume_and_path_with_cwd(

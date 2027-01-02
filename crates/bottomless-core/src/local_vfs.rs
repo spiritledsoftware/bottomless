@@ -2360,7 +2360,7 @@ fn recover_surviving_work_files(
             &stage,
             plan,
             ChunkSyncMode::Full,
-            stage.mtime_ns,
+            now_ns,
             false,
         )?;
         if committed {
@@ -3044,6 +3044,7 @@ impl Vfs for LocalVfs {
         }
 
         let mut attr = created.attr.clone();
+        let is_writable = flags.contains(OpenFlags::WRITE) || flags.contains(OpenFlags::APPEND);
         if !is_new && flags.contains(OpenFlags::TRUNCATE) {
             if let Some(h) = self.hydrator() {
                 h.read_ahead().reset(attr.inode);
@@ -3060,8 +3061,16 @@ impl Vfs for LocalVfs {
                     sm.sub_dirty(before_dirty);
                 }
                 stage.persist_stage_meta_if_dirty(&self.local_cache)?;
-                guard.set_seal_after_ns(None);
+                if is_writable {
+                    guard.set_seal_after_ns(None);
+                } else if !self.handles.read().has_writable_handles(attr.inode)
+                    && guard.stage().and_then(|s| s.seal_after_ns).is_none()
+                {
+                    guard.set_seal_after_ns(Some(now_ns.saturating_add(self.seal_debounce_ns)));
+                }
                 guard.sync_overlay();
+                drop(guard);
+                self.meta.record_fs_mutation_inode(attr.inode);
                 attr.size = 0;
                 attr.mtime_ns = now_ns;
                 attr.ctime_ns = now_ns;
@@ -3070,7 +3079,7 @@ impl Vfs for LocalVfs {
                 self.staging.prune_if_idle(attr.inode);
             }
         } else if !is_new
-            && (flags.contains(OpenFlags::WRITE) || flags.contains(OpenFlags::APPEND))
+            && is_writable
             && let Some(slot) = self.staging.get_existing_slot(attr.inode)
         {
             let mut guard = slot.lock();

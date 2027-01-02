@@ -2776,3 +2776,106 @@ async fn har_gc_fragmentation_scoring_prioritizes_fragmented_packs_preserving_sn
         "P_fragmented must remain untouched remotely when host is fenced"
     );
 }
+
+#[tokio::test]
+async fn verify_volume_rejects_negative_and_out_of_range_meta_db_chunk_integers() {
+    let env = setup_env("verify-bounds").await;
+    let vfs = Arc::new(
+        LocalVfs::open_with_keys(&env.data_dir, env.keys.clone(), env.clock.clone()).unwrap(),
+    );
+    let lm = Arc::new(
+        LeaseManager::open(
+            &env.data_dir,
+            env.remote.clone(),
+            env.volume_id,
+            env.keys.clone(),
+            env.clock.clone(),
+        )
+        .unwrap()
+        .with_settle_window(Duration::ZERO),
+    );
+    let packer = Packer::new(
+        vfs.clone(),
+        env.remote.clone(),
+        PackerConfig {
+            retry_base_backoff: Duration::ZERO,
+            ..Default::default()
+        },
+    )
+    .with_lease_manager(lm);
+
+    write_chunked_file(&vfs, "data.bin", 42, 16 * 1024);
+    packer.flush().await.unwrap();
+    drop(packer);
+    drop(vfs);
+
+    // Baseline verification must pass before corruption.
+    let clean = verify_volume(
+        &env.data_dir,
+        env.remote.as_ref(),
+        env.volume_id,
+        &env.keys,
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(clean.ok, "baseline verify must pass: {clean:?}");
+
+    let meta_path = env.data_dir.join("meta.db");
+    let cases: [(&str, &str, &str); 5] = [
+        (
+            "UPDATE chunks SET compression = 256 WHERE refcount > 0",
+            "UPDATE chunks SET compression = 1 WHERE refcount > 0",
+            "compression",
+        ),
+        (
+            "UPDATE chunks SET raw_len = -1 WHERE refcount > 0",
+            "UPDATE chunks SET raw_len = 16384 WHERE refcount > 0",
+            "raw_len",
+        ),
+        (
+            "UPDATE chunks SET pack_offset = -5 WHERE refcount > 0",
+            "UPDATE chunks SET pack_offset = 0 WHERE refcount > 0",
+            "pack_offset",
+        ),
+        (
+            "UPDATE chunks SET pack_enc_len = 5000000000 WHERE refcount > 0",
+            "UPDATE chunks SET pack_enc_len = 100 WHERE refcount > 0",
+            "pack_enc_len",
+        ),
+        (
+            "UPDATE packs SET created_epoch = -1",
+            "UPDATE packs SET created_epoch = 1",
+            "created_epoch",
+        ),
+    ];
+
+    for (corrupt_sql, restore_sql, expected_field) in cases {
+        {
+            let conn = open_meta_db(&meta_path).unwrap();
+            conn.execute_batch(corrupt_sql).unwrap();
+        }
+        let report = verify_volume(
+            &env.data_dir,
+            env.remote.as_ref(),
+            env.volume_id,
+            &env.keys,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(
+            !report.ok,
+            "verify_volume must fail when {expected_field} is invalid: {report:?}"
+        );
+        assert!(
+            report.errors.iter().any(|e| e.contains(expected_field)),
+            "expected error mentioning {expected_field}, got: {:?}",
+            report.errors
+        );
+        {
+            let conn = open_meta_db(&meta_path).unwrap();
+            conn.execute_batch(restore_sql).unwrap();
+        }
+    }
+}

@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use bottomless_core::clock::ManualClock;
 use bottomless_core::config::{AppConfig, KeyStoreConfig};
 use bottomless_core::crypto::{MasterKey, VolumeKeys};
@@ -5,7 +7,7 @@ use bottomless_core::db::{open_local_db, open_meta_db, query_persist_wal};
 use bottomless_core::init::{InitOptions, init_volume};
 use bottomless_core::keystore::{EnvKeyStore, InMemoryKeyStore, KeyStore};
 use bottomless_core::manifest::{LeaseRecord, MANIFEST_REMOTE_PATH, VolumeManifest};
-use bottomless_core::remote::{OpenDalRemoteStore, RemoteStore};
+use bottomless_core::remote::{FaultInjectingRemoteStore, OpenDalRemoteStore, RemoteStore};
 use bottomless_core::vfs::CasePolicy;
 use tempfile::tempdir;
 
@@ -213,4 +215,76 @@ async fn init_volume_keystore_failure_leaves_remote_untouched() {
         !data_dir.exists(),
         "local data_dir must not be created if KeyStore persistence fails"
     );
+}
+
+#[tokio::test]
+async fn init_volume_rolls_back_remote_objects_on_lease_put_and_config_save_failure() {
+    let tmp = tempdir().unwrap();
+    let inner = Arc::new(OpenDalRemoteStore::in_memory().unwrap());
+    let remote = FaultInjectingRemoteStore::new(inner);
+    let keystore = InMemoryKeyStore::new();
+    let clock = ManualClock::new(1_735_000_000_000_000_000);
+    let config_dir = tmp.path().join("config");
+    let data_dir = tmp.path().join("data");
+
+    let make_opts = || InitOptions {
+        name: "rollback-vol".to_string(),
+        remote_uri: "memory://".to_string(),
+        config_dir: Some(config_dir.clone()),
+        data_dir: Some(data_dir.clone()),
+        case_policy: CasePolicy::Sensitive,
+        allow_spotlight: false,
+        key_store_config: KeyStoreConfig::Keychain,
+        s3_endpoint: None,
+        s3_region: None,
+        gdrive_account: None,
+        tls_policy: None,
+    };
+
+    // 1. Fail epoch-1 Lease put AFTER `meta/volume.json` has been written.
+    remote.fail_after_next_puts(1);
+    let err = init_volume(make_opts(), &remote, Some(&keystore), &clock)
+        .await
+        .expect_err("lease put failure must fail init_volume");
+    assert!(matches!(err, bottomless_core::init::InitError::Remote(_)));
+    assert!(
+        !remote.exists(MANIFEST_REMOTE_PATH).await.unwrap(),
+        "remote manifest must be rolled back when lease put fails"
+    );
+    assert!(
+        !data_dir.exists(),
+        "local data_dir must be rolled back when lease put fails"
+    );
+
+    // 2. Fail `app_config.save` after remote manifest + epoch-1 Lease have both landed
+    //    by placing a directory at `<config_dir>/config.toml.tmp`.
+    remote.clear_put_errors();
+    let blocking_tmp = config_dir.join("config.toml.tmp");
+    std::fs::create_dir_all(&blocking_tmp).unwrap();
+    let err = init_volume(make_opts(), &remote, Some(&keystore), &clock)
+        .await
+        .expect_err("config save failure must fail init_volume");
+    assert!(matches!(err, bottomless_core::init::InitError::Config(_)));
+    assert!(
+        !remote.exists(MANIFEST_REMOTE_PATH).await.unwrap(),
+        "remote manifest must be rolled back when config.toml save fails"
+    );
+    let leases = remote.list("meta/leases/").await.unwrap_or_default();
+    assert!(
+        leases.iter().all(|p| !p.ends_with(".json.enc")),
+        "remote epoch-1 lease must be rolled back when config.toml save fails: {leases:?}"
+    );
+    assert!(
+        !data_dir.exists(),
+        "local data_dir must be rolled back when config.toml save fails"
+    );
+
+    // 3. After clearing the blocker, retrying `init_volume` on the same remote succeeds cleanly
+    //    (not wedged with `RemoteAlreadyInitialized`).
+    std::fs::remove_dir(&blocking_tmp).unwrap();
+    let ok = init_volume(make_opts(), &remote, Some(&keystore), &clock)
+        .await
+        .expect("retry after rollback must succeed");
+    assert!(remote.exists(MANIFEST_REMOTE_PATH).await.unwrap());
+    assert!(keystore.load_master_key(&ok.volume_id).is_ok());
 }

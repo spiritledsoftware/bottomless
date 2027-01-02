@@ -1336,10 +1336,81 @@ pub struct DoctorReport {
     pub hints: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum NaturalSegment {
+    Text(String),
+    Number(u128),
+}
+
+fn natural_sort_key(input: &str) -> Vec<NaturalSegment> {
+    let mut out = Vec::new();
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            let digits = &input[start..i];
+            if let Ok(n) = digits.parse::<u128>() {
+                out.push(NaturalSegment::Number(n));
+            } else {
+                out.push(NaturalSegment::Text(digits.to_owned()));
+            }
+        } else {
+            let start = i;
+            while i < bytes.len() && !bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            out.push(NaturalSegment::Text(input[start..i].to_ascii_lowercase()));
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct VersionSortKey {
+    numeric_parts: Vec<u128>,
+    is_stable: bool,
+    remainder: Vec<NaturalSegment>,
+}
+
+fn cask_version_sort_key(version_dir_name: &str) -> VersionSortKey {
+    let trimmed = version_dir_name.trim().trim_start_matches(['v', 'V']);
+    let mut numeric_parts = Vec::new();
+    let mut rest = trimmed;
+    loop {
+        let digit_end = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digit_end == 0 {
+            break;
+        }
+        let Ok(num) = rest[..digit_end].parse::<u128>() else {
+            break;
+        };
+        numeric_parts.push(num);
+        rest = &rest[digit_end..];
+        if let Some(after_dot) = rest.strip_prefix('.')
+            && after_dot.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        {
+            rest = after_dot;
+        } else {
+            break;
+        }
+    }
+    let is_stable = rest.is_empty();
+    let remainder = natural_sort_key(rest);
+    VersionSortKey {
+        numeric_parts,
+        is_stable,
+        remainder,
+    }
+}
+
 /// Scan Homebrew Caskroom directories for an unpacked `macFUSE *.pkg` installer left behind when
 /// `brew install --cask macfuse` downloaded the cask without completing the root `.pkg` install.
 pub fn find_uninstalled_macfuse_cask_pkg(caskroom_roots: &[&Path]) -> Option<PathBuf> {
-    let mut candidates: Vec<PathBuf> = Vec::new();
+    let mut candidates: Vec<(VersionSortKey, Vec<NaturalSegment>, PathBuf)> = Vec::new();
     for root in caskroom_roots {
         let macfuse_dir = root.join("macfuse");
         let Ok(versions) = std::fs::read_dir(&macfuse_dir) else {
@@ -1350,6 +1421,8 @@ pub fn find_uninstalled_macfuse_cask_pkg(caskroom_roots: &[&Path]) -> Option<Pat
             if !ver_path.is_dir() {
                 continue;
             }
+            let ver_name = ver_entry.file_name().to_string_lossy().into_owned();
+            let ver_key = cask_version_sort_key(&ver_name);
             for search_dir in [ver_path.join("Extras"), ver_path.clone()] {
                 let Ok(files) = std::fs::read_dir(&search_dir) else {
                     continue;
@@ -1361,14 +1434,14 @@ pub fn find_uninstalled_macfuse_cask_pkg(caskroom_roots: &[&Path]) -> Option<Pat
                         && name.to_ascii_lowercase().contains("macfuse")
                         && name.to_ascii_lowercase().ends_with(".pkg")
                     {
-                        candidates.push(path);
+                        candidates.push((ver_key.clone(), natural_sort_key(name), path));
                     }
                 }
             }
         }
     }
     candidates.sort();
-    candidates.pop()
+    candidates.pop().map(|(_, _, path)| path)
 }
 
 fn find_executable_in_paths(name: &str, search_paths: &[PathBuf]) -> Option<PathBuf> {

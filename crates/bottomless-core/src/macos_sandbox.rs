@@ -544,8 +544,10 @@ fn peer_euid(stream: &UnixStream) -> Result<u32, BootstrapError> {
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn peer_euid(_stream: &UnixStream) -> Result<u32, BootstrapError> {
-    // SAFETY: `geteuid()` is always safe on Unix.
-    Ok(unsafe { libc::geteuid() })
+    Err(BootstrapError::Io(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "peer UID verification for Unix domain sockets is unsupported on this platform",
+    )))
 }
 
 /// Result of side-effect-free macOS FSKit CLI entitlement preflight (`SecCodeCopySelf`, ADR-0011).

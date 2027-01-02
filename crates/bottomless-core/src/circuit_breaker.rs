@@ -270,40 +270,36 @@ impl CircuitBreaker {
     }
 
     /// Record a remote success observed by an external caller (e.g. `Packer` or startup `Lease`
-    /// verification) so the breaker transitions back to `Closed` when remote storage is reachable.
+    /// verification) so the breaker transitions back to `Closed` when `Open` or resets the failure
+    /// streak when `Closed`, without bypassing an in-flight `HalfOpen` probe.
     pub fn record_external_success(&self) {
-        let g = self.inner.lock();
-        let generation = g.generation;
-        let is_probe = matches!(g.state, BreakerState::HalfOpen);
-        drop(g);
-        self.record_success_for(generation, is_probe);
+        let mut g = self.inner.lock();
+        Self::apply_success_locked(&mut g, None, false);
     }
 
     /// Record a [`RemoteError`] observed by an external caller (e.g. `Packer` or startup `Lease`
-    /// verification) so transport/availability failures trip `Open` and surface offline status.
+    /// verification) so transport/availability failures trip `Open` and surface offline status,
+    /// without bypassing an in-flight `HalfOpen` probe.
     pub fn record_external_remote_error(&self, err: &RemoteError) {
-        let g = self.inner.lock();
-        let generation = g.generation;
-        let is_probe = matches!(g.state, BreakerState::HalfOpen);
-        drop(g);
-        self.record_remote_error_for(generation, is_probe, err);
+        if err.is_transport_or_availability() {
+            let now_ns = self.clock.now_ns();
+            let should_notify = {
+                let mut g = self.inner.lock();
+                Self::apply_transport_failure_locked(&mut g, now_ns, None, false)
+            };
+            if should_notify {
+                self.opened_notify.notify_one();
+            }
+        } else {
+            let mut g = self.inner.lock();
+            Self::apply_reachable_non_transport_error_locked(&mut g, None, false);
+        }
     }
 
     /// Record a successful remote response for `permit_gen`.
     fn record_success_for(&self, permit_gen: u64, is_probe: bool) {
         let mut g = self.inner.lock();
-        if g.generation != permit_gen {
-            return;
-        }
-        if matches!(g.state, BreakerState::HalfOpen) && !is_probe {
-            return;
-        }
-        if !matches!(g.state, BreakerState::Closed) {
-            g.generation = g.generation.wrapping_add(1);
-        }
-        g.state = BreakerState::Closed;
-        g.consecutive_transport_failures = 0;
-        g.last_probe_backoff_ns = BREAKER_INITIAL_PROBE_BACKOFF_NS;
+        Self::apply_success_locked(&mut g, Some(permit_gen), is_probe);
     }
 
     /// Record a [`RemoteError`] for `permit_gen`.
@@ -322,49 +318,10 @@ impl CircuitBreaker {
 
     fn record_transport_failure_for(&self, permit_gen: u64, is_probe: bool) {
         let now_ns = self.clock.now_ns();
-        let mut should_notify = false;
-        {
+        let should_notify = {
             let mut g = self.inner.lock();
-            if g.generation != permit_gen {
-                return;
-            }
-            match g.state {
-                BreakerState::Closed => {
-                    g.consecutive_transport_failures =
-                        g.consecutive_transport_failures.saturating_add(1);
-                    if g.consecutive_transport_failures >= BREAKER_TRIP_THRESHOLD {
-                        let backoff = BREAKER_INITIAL_PROBE_BACKOFF_NS;
-                        g.generation = g.generation.wrapping_add(1);
-                        g.last_opened_at_ns = now_ns;
-                        g.last_probe_backoff_ns = backoff;
-                        g.state = BreakerState::Open {
-                            opened_at_ns: now_ns,
-                            next_probe_at_ns: now_ns.saturating_add(backoff),
-                            probe_backoff_ns: backoff,
-                        };
-                        should_notify = true;
-                    }
-                }
-                BreakerState::HalfOpen => {
-                    if !is_probe {
-                        return;
-                    }
-                    let next_backoff = g
-                        .last_probe_backoff_ns
-                        .saturating_mul(2)
-                        .min(BREAKER_MAX_PROBE_BACKOFF_NS);
-                    g.generation = g.generation.wrapping_add(1);
-                    g.last_probe_backoff_ns = next_backoff;
-                    g.state = BreakerState::Open {
-                        opened_at_ns: g.last_opened_at_ns,
-                        next_probe_at_ns: now_ns.saturating_add(next_backoff),
-                        probe_backoff_ns: next_backoff,
-                    };
-                    should_notify = true;
-                }
-                BreakerState::Open { .. } => {}
-            }
-        }
+            Self::apply_transport_failure_locked(&mut g, now_ns, Some(permit_gen), is_probe)
+        };
         if should_notify {
             self.opened_notify.notify_one();
         }
@@ -372,14 +329,96 @@ impl CircuitBreaker {
 
     fn record_reachable_non_transport_error_for(&self, permit_gen: u64, is_probe: bool) {
         let mut g = self.inner.lock();
-        if g.generation != permit_gen {
+        Self::apply_reachable_non_transport_error_locked(&mut g, Some(permit_gen), is_probe);
+    }
+
+    fn apply_success_locked(g: &mut Inner, expected_gen: Option<u64>, is_probe: bool) {
+        if let Some(permit_gen) = expected_gen
+            && g.generation != permit_gen
+        {
             return;
         }
+        if matches!(g.state, BreakerState::HalfOpen) && !is_probe {
+            return;
+        }
+        if !matches!(g.state, BreakerState::Closed) {
+            g.generation = g.generation.wrapping_add(1);
+        }
+        g.state = BreakerState::Closed;
         g.consecutive_transport_failures = 0;
-        if matches!(g.state, BreakerState::HalfOpen) && is_probe {
+        g.last_probe_backoff_ns = BREAKER_INITIAL_PROBE_BACKOFF_NS;
+    }
+
+    fn apply_transport_failure_locked(
+        g: &mut Inner,
+        now_ns: i64,
+        expected_gen: Option<u64>,
+        is_probe: bool,
+    ) -> bool {
+        if let Some(permit_gen) = expected_gen
+            && g.generation != permit_gen
+        {
+            return false;
+        }
+        match g.state {
+            BreakerState::Closed => {
+                g.consecutive_transport_failures =
+                    g.consecutive_transport_failures.saturating_add(1);
+                if g.consecutive_transport_failures >= BREAKER_TRIP_THRESHOLD {
+                    let backoff = BREAKER_INITIAL_PROBE_BACKOFF_NS;
+                    g.generation = g.generation.wrapping_add(1);
+                    g.last_opened_at_ns = now_ns;
+                    g.last_probe_backoff_ns = backoff;
+                    g.state = BreakerState::Open {
+                        opened_at_ns: now_ns,
+                        next_probe_at_ns: now_ns.saturating_add(backoff),
+                        probe_backoff_ns: backoff,
+                    };
+                    return true;
+                }
+                false
+            }
+            BreakerState::HalfOpen => {
+                if !is_probe {
+                    return false;
+                }
+                let next_backoff = g
+                    .last_probe_backoff_ns
+                    .saturating_mul(2)
+                    .min(BREAKER_MAX_PROBE_BACKOFF_NS);
+                g.generation = g.generation.wrapping_add(1);
+                g.last_probe_backoff_ns = next_backoff;
+                g.state = BreakerState::Open {
+                    opened_at_ns: g.last_opened_at_ns,
+                    next_probe_at_ns: now_ns.saturating_add(next_backoff),
+                    probe_backoff_ns: next_backoff,
+                };
+                true
+            }
+            BreakerState::Open { .. } => false,
+        }
+    }
+
+    fn apply_reachable_non_transport_error_locked(
+        g: &mut Inner,
+        expected_gen: Option<u64>,
+        is_probe: bool,
+    ) {
+        if let Some(permit_gen) = expected_gen
+            && g.generation != permit_gen
+        {
+            return;
+        }
+        if matches!(g.state, BreakerState::HalfOpen) {
+            if !is_probe {
+                return;
+            }
             g.generation = g.generation.wrapping_add(1);
             g.state = BreakerState::Closed;
+            g.consecutive_transport_failures = 0;
             g.last_probe_backoff_ns = BREAKER_INITIAL_PROBE_BACKOFF_NS;
+        } else {
+            g.consecutive_transport_failures = 0;
         }
     }
 
@@ -446,5 +485,64 @@ impl Drop for BreakerPermit {
         if !self.resolved && self.is_probe {
             self.breaker.release_abandoned_probe(self.generation);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::clock::ManualClock;
+
+    #[test]
+    fn external_callbacks_do_not_bypass_half_open_single_probe_guard() {
+        let clock = Arc::new(ManualClock::new(1_000_000_000));
+        let breaker = Arc::new(CircuitBreaker::new(clock.clone()));
+
+        // Trip Open via 3 external transport failures.
+        for _ in 0..BREAKER_TRIP_THRESHOLD {
+            breaker.record_external_remote_error(&RemoteError::Backend("timeout".into()));
+        }
+        assert!(matches!(breaker.state(), BreakerState::Open { .. }));
+
+        // Advance past initial probe backoff and acquire the single HalfOpen probe permit.
+        clock.advance_ns(BREAKER_INITIAL_PROBE_BACKOFF_NS);
+        let probe = breaker.acquire().expect("single probe permit");
+        assert!(probe.is_probe());
+        assert_eq!(breaker.state(), BreakerState::HalfOpen);
+        assert!(
+            breaker.acquire().is_err(),
+            "second concurrent acquire must be rejected while HalfOpen probe is in flight"
+        );
+
+        // Unrelated external callbacks must NOT hijack or abort the in-flight HalfOpen probe.
+        breaker.record_external_remote_error(&RemoteError::Backend("bg transport err".into()));
+        assert_eq!(breaker.state(), BreakerState::HalfOpen);
+
+        breaker.record_external_remote_error(&RemoteError::NotFound("bg 404".into()));
+        assert_eq!(breaker.state(), BreakerState::HalfOpen);
+
+        breaker.record_external_success();
+        assert_eq!(breaker.state(), BreakerState::HalfOpen);
+
+        // The real probe permit still owns the transition and closes cleanly.
+        probe.record_success();
+        assert_eq!(breaker.state(), BreakerState::Closed);
+
+        // Verify HalfOpen probe failure doubles backoff, and external success while Open still closes.
+        for _ in 0..BREAKER_TRIP_THRESHOLD {
+            breaker.record_external_remote_error(&RemoteError::Backend("timeout".into()));
+        }
+        clock.advance_ns(BREAKER_INITIAL_PROBE_BACKOFF_NS);
+        let failing_probe = breaker.acquire().expect("probe permit");
+        failing_probe.record_remote_error(&RemoteError::Backend("still offline".into()));
+        match breaker.state() {
+            BreakerState::Open {
+                probe_backoff_ns, ..
+            } => assert_eq!(probe_backoff_ns, BREAKER_INITIAL_PROBE_BACKOFF_NS * 2),
+            other => panic!("expected Open with doubled backoff, got {other:?}"),
+        }
+
+        breaker.record_external_success();
+        assert_eq!(breaker.state(), BreakerState::Closed);
     }
 }

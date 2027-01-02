@@ -22,7 +22,10 @@ use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::bpack::{PackId, decode_chunk_record, decode_pack_footer, pack_remote_path};
+use crate::bpack::{
+    COMPRESSION_NONE, COMPRESSION_ZSTD, PackId, decode_chunk_record, decode_pack_footer,
+    pack_remote_path,
+};
 use crate::crypto::{ChunkId, VolumeId, VolumeKeys};
 use crate::lease::{list_verified_leases, read_local_lease_state_readonly, select_lease_winner};
 use crate::manifest::{MANIFEST_REMOTE_PATH, VolumeManifest};
@@ -628,7 +631,7 @@ fn audit_meta_db(meta_db_path: &Path) -> Result<MetaAuditSnapshot, VerifyError> 
                 pack_id.to_hex()
             ));
         }
-        let (Some(pack_offset), Some(pack_enc_len)) = (off_opt, enc_opt) else {
+        let (Some(pack_offset_i64), Some(pack_enc_len_i64)) = (off_opt, enc_opt) else {
             meta_errors.push(format!(
                 "live packed chunk {} is missing pack_offset/pack_enc_len",
                 chunk_id.to_hex()
@@ -636,17 +639,60 @@ fn audit_meta_db(meta_db_path: &Path) -> Result<MetaAuditSnapshot, VerifyError> 
             continue;
         };
 
-        let created_epoch = created_epoch_i64.max(0) as u64;
+        let Ok(created_epoch) = u64::try_from(created_epoch_i64) else {
+            meta_errors.push(format!(
+                "live chunk {} references Pack {} with invalid negative created_epoch {created_epoch_i64}",
+                chunk_id.to_hex(),
+                pack_id.to_hex()
+            ));
+            continue;
+        };
+        let Ok(pack_offset) = u64::try_from(pack_offset_i64) else {
+            meta_errors.push(format!(
+                "live chunk {} has invalid negative pack_offset {pack_offset_i64}",
+                chunk_id.to_hex()
+            ));
+            continue;
+        };
+        let Ok(pack_enc_len) = u32::try_from(pack_enc_len_i64) else {
+            meta_errors.push(format!(
+                "live chunk {} has out-of-range pack_enc_len {pack_enc_len_i64}",
+                chunk_id.to_hex()
+            ));
+            continue;
+        };
+        let Ok(raw_len) = u32::try_from(raw_len) else {
+            meta_errors.push(format!(
+                "live chunk {} has out-of-range raw_len {raw_len}",
+                chunk_id.to_hex()
+            ));
+            continue;
+        };
+        let Ok(compression) = u8::try_from(comp) else {
+            meta_errors.push(format!(
+                "live chunk {} has out-of-range compression {comp}",
+                chunk_id.to_hex()
+            ));
+            continue;
+        };
+        if !matches!(compression, COMPRESSION_NONE | COMPRESSION_ZSTD) {
+            meta_errors.push(format!(
+                "live chunk {} has unsupported compression {compression}",
+                chunk_id.to_hex()
+            ));
+            continue;
+        }
+
         referenced_packs.insert(pack_id, created_epoch);
         chunks_by_pack
             .entry(pack_id)
             .or_default()
             .push(LiveChunkMeta {
                 chunk_id,
-                pack_offset: pack_offset.max(0) as u64,
-                pack_enc_len: pack_enc_len.max(0) as u32,
-                raw_len: raw_len.max(0) as u32,
-                compression: comp.max(0) as u8,
+                pack_offset,
+                pack_enc_len,
+                raw_len,
+                compression,
             });
     }
     drop(stmt);
