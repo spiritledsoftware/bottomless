@@ -757,43 +757,8 @@ mod tests {
     use super::*;
     use crate::reply::mock::MockSink;
 
-    #[test]
-    fn acl_exempts_linux_writeback_kernel_ops_and_allows_darwin_root_probes() {
-        let linux_owner = SessionState::new(Dialect::Linux, SessionAcl::Owner, 1000, 1024 * 1024);
-        assert!(linux_owner.allows_request(Opcode::Lookup as u32, 1000));
-        assert!(!linux_owner.allows_request(Opcode::Lookup as u32, 1001));
-        assert!(!linux_owner.allows_request(Opcode::Lookup as u32, 0));
-        // Writeback kworker ops at uid=0 MUST be exempted on Linux!
-        assert!(linux_owner.allows_request(Opcode::Write as u32, 0));
-        assert!(linux_owner.allows_request(Opcode::Fsync as u32, 0));
-        assert!(linux_owner.allows_request(Opcode::Release as u32, 0));
-        assert!(linux_owner.allows_request(Opcode::Flush as u32, 0));
-        assert!(linux_owner.allows_request(Opcode::Forget as u32, 0));
-
-        // macOS 27+ Owner allows mount_uid AND uid=0 (internal macFUSE STATFS probes)
-        let darwin_owner =
-            SessionState::new(Dialect::Darwin, SessionAcl::Owner, 501, 4 * 1024 * 1024);
-        assert!(darwin_owner.allows_request(Opcode::Statfs as u32, 0));
-        assert!(darwin_owner.allows_request(Opcode::Lookup as u32, 501));
-        assert!(!darwin_owner.allows_request(Opcode::Lookup as u32, 502));
-
-        // macOS < 27 All allows every UID
-        let darwin_all = SessionState::new(Dialect::Darwin, SessionAcl::All, 501, 4 * 1024 * 1024);
-        assert!(darwin_all.allows_request(Opcode::Lookup as u32, 0));
-        assert!(darwin_all.allows_request(Opcode::Lookup as u32, 999));
-    }
-
-    #[test]
-    fn no_reply_opcodes_never_emit_reply_even_on_decode_error() {
-        struct DummyHandler;
-        impl FuseHandler for DummyHandler {
-            fn init(&self, _: &mut KernelConfig) -> Result<(), FuseErrno> {
-                Ok(())
-            }
-            fn lookup(&self, _: &RequestCtx, _: u64, _: &[u8], r: ReplyEntry) {
-                r.error(FuseErrno::ENOENT);
-            }
-            fn forget(&self, _: &RequestCtx, _: u64, _: u64) {}
+    macro_rules! enoent_handler_methods {
+        () => {
             fn getattr(&self, _: &RequestCtx, _: u64, _: Option<u64>, r: ReplyAttr) {
                 r.error(FuseErrno::ENOENT);
             }
@@ -926,6 +891,47 @@ mod tests {
             ) {
                 r.error(FuseErrno::ENOENT);
             }
+        };
+    }
+
+    #[test]
+    fn acl_exempts_linux_writeback_kernel_ops_and_allows_darwin_root_probes() {
+        let linux_owner = SessionState::new(Dialect::Linux, SessionAcl::Owner, 1000, 1024 * 1024);
+        assert!(linux_owner.allows_request(Opcode::Lookup as u32, 1000));
+        assert!(!linux_owner.allows_request(Opcode::Lookup as u32, 1001));
+        assert!(!linux_owner.allows_request(Opcode::Lookup as u32, 0));
+        // Writeback kworker ops at uid=0 MUST be exempted on Linux!
+        assert!(linux_owner.allows_request(Opcode::Write as u32, 0));
+        assert!(linux_owner.allows_request(Opcode::Fsync as u32, 0));
+        assert!(linux_owner.allows_request(Opcode::Release as u32, 0));
+        assert!(linux_owner.allows_request(Opcode::Flush as u32, 0));
+        assert!(linux_owner.allows_request(Opcode::Forget as u32, 0));
+
+        // macOS 27+ Owner allows mount_uid AND uid=0 (internal macFUSE STATFS probes)
+        let darwin_owner =
+            SessionState::new(Dialect::Darwin, SessionAcl::Owner, 501, 4 * 1024 * 1024);
+        assert!(darwin_owner.allows_request(Opcode::Statfs as u32, 0));
+        assert!(darwin_owner.allows_request(Opcode::Lookup as u32, 501));
+        assert!(!darwin_owner.allows_request(Opcode::Lookup as u32, 502));
+
+        // macOS < 27 All allows every UID
+        let darwin_all = SessionState::new(Dialect::Darwin, SessionAcl::All, 501, 4 * 1024 * 1024);
+        assert!(darwin_all.allows_request(Opcode::Lookup as u32, 0));
+        assert!(darwin_all.allows_request(Opcode::Lookup as u32, 999));
+    }
+
+    #[test]
+    fn no_reply_opcodes_never_emit_reply_even_on_decode_error() {
+        struct DummyHandler;
+        impl FuseHandler for DummyHandler {
+            fn init(&self, _: &mut KernelConfig) -> Result<(), FuseErrno> {
+                Ok(())
+            }
+            fn lookup(&self, _: &RequestCtx, _: u64, _: &[u8], r: ReplyEntry) {
+                r.error(FuseErrno::ENOENT);
+            }
+            fn forget(&self, _: &RequestCtx, _: u64, _: u64) {}
+            enoent_handler_methods!();
         }
 
         let state = SessionState::new(Dialect::Linux, SessionAcl::Owner, 1000, 1024 * 1024);
@@ -1016,138 +1022,7 @@ mod tests {
                 self.forgotten_sum
                     .fetch_add(ino * 100 + nlookup, Ordering::Relaxed);
             }
-            fn getattr(&self, _: &RequestCtx, _: u64, _: Option<u64>, r: ReplyAttr) {
-                r.error(FuseErrno::ENOENT);
-            }
-            fn setattr(&self, _: &RequestCtx, _: u64, _: SetattrIn, r: ReplyAttr) {
-                r.error(FuseErrno::ENOENT);
-            }
-            fn readlink(&self, _: &RequestCtx, _: u64, r: ReplyData) {
-                r.error(FuseErrno::ENOENT);
-            }
-            fn symlink(&self, _: &RequestCtx, _: u64, _: &[u8], _: &[u8], r: ReplyEntry) {
-                r.error(FuseErrno::ENOENT);
-            }
-            fn mkdir(&self, _: &RequestCtx, _: u64, _: &[u8], _: u32, _: u32, r: ReplyEntry) {
-                r.error(FuseErrno::ENOENT);
-            }
-            fn unlink(&self, _: &RequestCtx, _: u64, _: &[u8], r: ReplyEmpty) {
-                r.error(FuseErrno::ENOENT);
-            }
-            fn rmdir(&self, _: &RequestCtx, _: u64, _: &[u8], r: ReplyEmpty) {
-                r.error(FuseErrno::ENOENT);
-            }
-            fn rename(
-                &self,
-                _: &RequestCtx,
-                _: u64,
-                _: &[u8],
-                _: u64,
-                _: &[u8],
-                _: RenameFlags,
-                r: ReplyEmpty,
-            ) {
-                r.error(FuseErrno::ENOENT);
-            }
-            fn link(&self, _: &RequestCtx, _: u64, _: u64, _: &[u8], r: ReplyEntry) {
-                r.error(FuseErrno::ENOENT);
-            }
-            fn open(&self, _: &RequestCtx, _: u64, _: i32, _: bool, r: ReplyOpen) {
-                r.error(FuseErrno::ENOENT);
-            }
-            fn read(
-                &self,
-                _: &RequestCtx,
-                _: u64,
-                _: ReadIn,
-                _: &mut Vec<u8>,
-                _: &Arc<InterruptRegistry>,
-                r: ReplyRead,
-            ) {
-                r.error(FuseErrno::ENOENT);
-            }
-            fn write(&self, _: &RequestCtx, _: u64, _: WriteIn<'_>, r: ReplyWrite) {
-                r.error(FuseErrno::ENOENT);
-            }
-            fn statfs(&self, _: &RequestCtx, _: u64, r: ReplyStatfs) {
-                r.error(FuseErrno::ENOENT);
-            }
-            fn release(
-                &self,
-                _: &RequestCtx,
-                _: u64,
-                _: u64,
-                _: i32,
-                _: bool,
-                _: u64,
-                r: ReplyEmpty,
-            ) {
-                r.error(FuseErrno::ENOENT);
-            }
-            fn fsync(&self, _: &RequestCtx, _: u64, _: u64, _: bool, r: ReplyEmpty) {
-                r.error(FuseErrno::ENOENT);
-            }
-            fn setxattr(
-                &self,
-                _: &RequestCtx,
-                _: u64,
-                _: &[u8],
-                _: &[u8],
-                _: i32,
-                _: u32,
-                r: ReplyEmpty,
-            ) {
-                r.error(FuseErrno::ENOENT);
-            }
-            fn getxattr(&self, _: &RequestCtx, _: u64, _: &[u8], _: u32, _: u32, r: ReplyXattr) {
-                r.error(FuseErrno::ENOENT);
-            }
-            fn listxattr(&self, _: &RequestCtx, _: u64, _: u32, _: u32, r: ReplyXattr) {
-                r.error(FuseErrno::ENOENT);
-            }
-            fn removexattr(&self, _: &RequestCtx, _: u64, _: &[u8], r: ReplyEmpty) {
-                r.error(FuseErrno::ENOENT);
-            }
-            fn flush(&self, _: &RequestCtx, _: u64, _: u64, _: u64, r: ReplyEmpty) {
-                r.error(FuseErrno::ENOENT);
-            }
-            fn opendir(&self, _: &RequestCtx, _: u64, _: i32, r: ReplyOpen) {
-                r.error(FuseErrno::ENOENT);
-            }
-            fn readdir(&self, _: &RequestCtx, _: u64, _: u64, _: u64, r: ReplyDirectory) {
-                r.error(FuseErrno::ENOENT);
-            }
-            fn readdirplus(&self, _: &RequestCtx, _: u64, _: u64, _: u64, r: ReplyDirectoryPlus) {
-                r.error(FuseErrno::ENOENT);
-            }
-            fn releasedir(&self, _: &RequestCtx, _: u64, _: u64, _: i32, r: ReplyEmpty) {
-                r.error(FuseErrno::ENOENT);
-            }
-            fn fsyncdir(&self, _: &RequestCtx, _: u64, _: u64, _: bool, r: ReplyEmpty) {
-                r.error(FuseErrno::ENOENT);
-            }
-            fn getlk(&self, _: &RequestCtx, _: u64, _: LockIn, r: ReplyLock) {
-                r.error(FuseErrno::ENOENT);
-            }
-            fn setlk(&self, _: &RequestCtx, _: u64, _: LockIn, _: bool, r: ReplyEmpty) {
-                r.error(FuseErrno::ENOENT);
-            }
-            fn access(&self, _: &RequestCtx, _: u64, _: AccessFlags, r: ReplyEmpty) {
-                r.error(FuseErrno::ENOENT);
-            }
-            fn create(
-                &self,
-                _: &RequestCtx,
-                _: u64,
-                _: &[u8],
-                _: u32,
-                _: u32,
-                _: i32,
-                _: bool,
-                r: ReplyCreate,
-            ) {
-                r.error(FuseErrno::ENOENT);
-            }
+            enoent_handler_methods!();
         }
 
         let handler = RecordingHandler {

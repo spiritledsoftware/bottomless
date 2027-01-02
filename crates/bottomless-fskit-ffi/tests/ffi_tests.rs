@@ -46,6 +46,156 @@ extern "C" fn read_cb(
     let _ = tx.send((errno_code, bytes, copied_attr));
 }
 
+fn init_test_volume(
+    remote_dir: &std::path::Path,
+    data_dir: &std::path::Path,
+    config_dir: &std::path::Path,
+    name: &str,
+    case_policy: CasePolicy,
+    allow_spotlight: bool,
+) -> (bottomless_core::crypto::VolumeId, MasterKey) {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let remote = OpenDalRemoteStore::from_fs(remote_dir).unwrap();
+    let ks = InMemoryKeyStore::new();
+    let clock = SystemClock::new();
+    let init = rt
+        .block_on(init_volume(
+            InitOptions {
+                name: name.into(),
+                remote_uri: format!("file://{}", remote_dir.display()),
+                config_dir: Some(config_dir.to_path_buf()),
+                data_dir: Some(data_dir.to_path_buf()),
+                case_policy,
+                allow_spotlight,
+                key_store_config: KeyStoreConfig::Env,
+                s3_endpoint: None,
+                s3_region: None,
+                gdrive_account: None,
+                tls_policy: None,
+            },
+            &remote,
+            Some(&ks),
+            &clock,
+        ))
+        .unwrap();
+    let master_key = MasterKey::from_recovery_key(&init.recovery_key).unwrap();
+    (init.volume_id, master_key)
+}
+
+fn open_test_session(
+    data_dir: &std::path::Path,
+    remote_dir: &std::path::Path,
+    name: &str,
+    volume_id: bottomless_core::crypto::VolumeId,
+    master_key: MasterKey,
+) -> *mut BottomlessSession {
+    BottomlessSession::into_raw(Arc::new(
+        BottomlessSession::open_local_for_test(
+            data_dir,
+            remote_dir,
+            name.into(),
+            volume_id,
+            master_key,
+            None,
+            false,
+            OwnedCacheHooks::default(),
+        )
+        .unwrap(),
+    ))
+}
+
+fn init_and_open_test_session(
+    remote_dir: &std::path::Path,
+    data_dir: &std::path::Path,
+    config_dir: &std::path::Path,
+    name: &str,
+    case_policy: CasePolicy,
+    allow_spotlight: bool,
+) -> *mut BottomlessSession {
+    let (volume_id, master_key) = init_test_volume(
+        remote_dir,
+        data_dir,
+        config_dir,
+        name,
+        case_policy,
+        allow_spotlight,
+    );
+    open_test_session(data_dir, remote_dir, name, volume_id, master_key)
+}
+
+fn pack_and_evict_session(
+    session: *mut BottomlessSession,
+    remote_dir: &std::path::Path,
+    data_dir: &std::path::Path,
+    inode: u64,
+) {
+    let sess_ref = unsafe { &*session };
+    let vfs = sess_ref.vfs.clone();
+    let remote_for_pack = Arc::new(OpenDalRemoteStore::from_fs(remote_dir).unwrap());
+    let packer = bottomless_core::packer::Packer::new(
+        vfs.clone(),
+        remote_for_pack,
+        bottomless_core::packer::PackerConfig::for_data_dir(data_dir),
+    );
+    sess_ref.remote_rt_handle.block_on(packer.flush()).unwrap();
+    let evictor = vfs.evictor().unwrap();
+    for ext in vfs
+        .meta_store()
+        .read_extents(bottomless_core::vfs::InodeId(inode))
+        .unwrap()
+    {
+        if let Some(cid) = ext.chunk_id {
+            evictor.evict_chunk(cid).unwrap();
+        }
+    }
+}
+
+fn decode_packed_dir_entries(
+    packed: BottomlessByteBuf,
+    hdr_sz: usize,
+    read: impl Fn(*const u8) -> (u32, u32, u64, u64, u8),
+) -> Vec<(u64, u64, u8, String)> {
+    let mut decoded = Vec::new();
+    let mut off = 0usize;
+    while off < packed.len {
+        let (name_len, entry_stride, cookie, inode, kind) = read(unsafe { packed.ptr.add(off) });
+        let name_len = name_len as usize;
+        let stride = entry_stride as usize;
+        assert!(stride >= hdr_sz + name_len);
+        assert_eq!(stride % 8, 0);
+        let name_slice =
+            unsafe { std::slice::from_raw_parts(packed.ptr.add(off + hdr_sz), name_len) };
+        let name = std::str::from_utf8(name_slice).unwrap().to_owned();
+        decoded.push((cookie, inode, kind, name));
+        off += stride;
+    }
+    assert_eq!(off, packed.len);
+    decoded
+}
+
+fn decode_readdirplus_entries(packed: BottomlessByteBuf) -> Vec<(u64, u64, u8, String)> {
+    decode_packed_dir_entries(packed, size_of::<BottomlessDirEntryHeader>(), |p| {
+        let h = unsafe { ptr::read(p.cast::<BottomlessDirEntryHeader>()) };
+        (
+            h.name_len,
+            h.entry_stride,
+            h.cookie,
+            h.attr.inode,
+            h.attr.kind,
+        )
+    })
+}
+
+fn decode_readdir_lite_entries(packed: BottomlessByteBuf) -> Vec<(u64, u64, u8, String)> {
+    decode_packed_dir_entries(packed, size_of::<BottomlessDirEntryLiteHeader>(), |p| {
+        let h = unsafe { ptr::read(p.cast::<BottomlessDirEntryLiteHeader>()) };
+        (h.name_len, h.entry_stride, h.cookie, h.inode, h.kind)
+    })
+}
+
 #[test]
 fn c_header_struct_layouts_match_rust_repr_c_byte_for_byte() {
     let tmp = TempDir::new().unwrap();
@@ -297,34 +447,14 @@ fn full_c_abi_round_trip_lifecycle() {
     assert!(!data_dir.exists());
 
     // Initialize a case-insensitive Volume so we can test canonical lookup spelling too
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let remote = OpenDalRemoteStore::from_fs(&remote_dir).unwrap();
-    let ks = InMemoryKeyStore::new();
-    let clock = SystemClock::new();
-    let init = rt
-        .block_on(init_volume(
-            InitOptions {
-                name: "ffi-vol".into(),
-                remote_uri: format!("file://{}", remote_dir.display()),
-                config_dir: Some(config_dir),
-                data_dir: Some(data_dir.clone()),
-                case_policy: CasePolicy::Insensitive,
-                allow_spotlight: false,
-                key_store_config: KeyStoreConfig::Env,
-                s3_endpoint: None,
-                s3_region: None,
-                gdrive_account: None,
-                tls_policy: None,
-            },
-            &remote,
-            Some(&ks),
-            &clock,
-        ))
-        .unwrap();
-    let master_key = MasterKey::from_recovery_key(&init.recovery_key).unwrap();
+    let init = init_test_volume(
+        &remote_dir,
+        &data_dir,
+        &config_dir,
+        "ffi-vol",
+        CasePolicy::Insensitive,
+        false,
+    );
 
     // 2. Probe valid Volume data_dir succeeds strictly read-only
     let data_c = CString::new(data_dir.to_str().unwrap()).unwrap();
@@ -332,19 +462,7 @@ fn full_c_abi_round_trip_lifecycle() {
     assert!(!data_dir.join("volume.lock").exists());
 
     // 3. Open session via pure-Rust test helper (zero test C symbols exported in staticlib)
-    let session = BottomlessSession::into_raw(Arc::new(
-        BottomlessSession::open_local_for_test(
-            &data_dir,
-            &remote_dir,
-            "ffi-vol".into(),
-            init.volume_id,
-            master_key,
-            None,
-            false,
-            OwnedCacheHooks::default(),
-        )
-        .unwrap(),
-    ));
+    let session = open_test_session(&data_dir, &remote_dir, "ffi-vol", init.0, init.1);
     assert!(!session.is_null());
     assert!(!unsafe { bottomless_session_is_fenced(session) });
     assert!(!unsafe { bottomless_session_is_readonly(session) });
@@ -557,28 +675,7 @@ fn full_c_abi_round_trip_lifecycle() {
     assert_eq!(unsafe { bottomless_vfs_release(session, fh) }, 0);
 
     // 8. Pack + evict Chunks, then verify try_read_inline_into -> -1 and read_cold_async hydrates!
-    {
-        let sess_ref = unsafe { &*session };
-        let vfs = sess_ref.vfs.clone();
-        let remote_for_pack =
-            std::sync::Arc::new(OpenDalRemoteStore::from_fs(&remote_dir).unwrap());
-        let packer = bottomless_core::packer::Packer::new(
-            vfs.clone(),
-            remote_for_pack,
-            bottomless_core::packer::PackerConfig::for_data_dir(&data_dir),
-        );
-        sess_ref.remote_rt_handle.block_on(packer.flush()).unwrap();
-        let evictor = vfs.evictor().unwrap();
-        for ext in vfs
-            .meta_store()
-            .read_extents(bottomless_core::vfs::InodeId(file_attr.inode))
-            .unwrap()
-        {
-            if let Some(cid) = ext.chunk_id {
-                evictor.evict_chunk(cid).unwrap();
-            }
-        }
-    }
+    pack_and_evict_session(session, &remote_dir, &data_dir, file_attr.inode);
 
     let mut ro_fh = 0u64;
     assert_eq!(
@@ -820,17 +917,10 @@ fn full_c_abi_round_trip_lifecycle() {
     );
     // Root includes `.metadata_never_index` seeded by `init_volume(allow_spotlight = false)` + our 4 entries.
     assert_eq!(entry_count, 5);
-    let mut names = Vec::new();
-    let mut off = 0usize;
-    let hdr_sz = size_of::<BottomlessDirEntryHeader>();
-    while off < packed.len {
-        let hdr = unsafe { ptr::read(packed.ptr.add(off).cast::<BottomlessDirEntryHeader>()) };
-        let name_slice = unsafe {
-            std::slice::from_raw_parts(packed.ptr.add(off + hdr_sz), hdr.name_len as usize)
-        };
-        names.push(std::str::from_utf8(name_slice).unwrap().to_owned());
-        off += hdr.entry_stride as usize;
-    }
+    let names: Vec<String> = decode_readdirplus_entries(packed)
+        .into_iter()
+        .map(|(_, _, _, name)| name)
+        .collect();
     unsafe { bottomless_byte_buf_free(packed) };
     assert!(names.contains(&"HelloWorld.TXT".to_owned()));
     assert!(names.contains(&"subdir".to_owned()));
@@ -894,48 +984,14 @@ fn fenced_session_allows_draining_fence_write_then_returns_erofs_after_downgrade
     let data_dir = tmp.path().join("data");
     let config_dir = tmp.path().join("config");
 
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let remote = OpenDalRemoteStore::from_fs(&remote_dir).unwrap();
-    let ks = InMemoryKeyStore::new();
-    let clock = SystemClock::new();
-    let init = rt
-        .block_on(init_volume(
-            InitOptions {
-                name: "fence-vol".into(),
-                remote_uri: format!("file://{}", remote_dir.display()),
-                config_dir: Some(config_dir),
-                data_dir: Some(data_dir.clone()),
-                case_policy: CasePolicy::Sensitive,
-                allow_spotlight: false,
-                key_store_config: KeyStoreConfig::Env,
-                s3_endpoint: None,
-                s3_region: None,
-                gdrive_account: None,
-                tls_policy: None,
-            },
-            &remote,
-            Some(&ks),
-            &clock,
-        ))
-        .unwrap();
-    let master_key = MasterKey::from_recovery_key(&init.recovery_key).unwrap();
-
-    let session = BottomlessSession::into_raw(Arc::new(
-        BottomlessSession::open_local_for_test(
-            &data_dir,
-            &remote_dir,
-            "fence-vol".into(),
-            init.volume_id,
-            master_key,
-            None,
-            false,
-            OwnedCacheHooks::default(),
-        )
-        .unwrap(),
-    ));
+    let session = init_and_open_test_session(
+        &remote_dir,
+        &data_dir,
+        &config_dir,
+        "fence-vol",
+        CasePolicy::Sensitive,
+        false,
+    );
 
     let mut file_attr = BottomlessFileAttr::default();
     assert_eq!(
@@ -1073,48 +1129,14 @@ fn close_async_completes_cleanly_with_in_flight_read_cold_async() {
     let data_dir = tmp.path().join("data");
     let config_dir = tmp.path().join("config");
 
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let remote = OpenDalRemoteStore::from_fs(&remote_dir).unwrap();
-    let ks = InMemoryKeyStore::new();
-    let clock = SystemClock::new();
-    let init = rt
-        .block_on(init_volume(
-            InitOptions {
-                name: "inflight-vol".into(),
-                remote_uri: format!("file://{}", remote_dir.display()),
-                config_dir: Some(config_dir),
-                data_dir: Some(data_dir.clone()),
-                case_policy: CasePolicy::Sensitive,
-                allow_spotlight: false,
-                key_store_config: KeyStoreConfig::Env,
-                s3_endpoint: None,
-                s3_region: None,
-                gdrive_account: None,
-                tls_policy: None,
-            },
-            &remote,
-            Some(&ks),
-            &clock,
-        ))
-        .unwrap();
-    let master_key = MasterKey::from_recovery_key(&init.recovery_key).unwrap();
-
-    let session = BottomlessSession::into_raw(Arc::new(
-        BottomlessSession::open_local_for_test(
-            &data_dir,
-            &remote_dir,
-            "inflight-vol".into(),
-            init.volume_id,
-            master_key,
-            None,
-            false,
-            OwnedCacheHooks::default(),
-        )
-        .unwrap(),
-    ));
+    let session = init_and_open_test_session(
+        &remote_dir,
+        &data_dir,
+        &config_dir,
+        "inflight-vol",
+        CasePolicy::Sensitive,
+        false,
+    );
 
     let mut file_attr = BottomlessFileAttr::default();
     assert_eq!(
@@ -1168,27 +1190,7 @@ fn close_async_completes_cleanly_with_in_flight_read_cold_async() {
     assert_eq!(unsafe { bottomless_vfs_release(session, fh) }, 0);
 
     // Pack and evict so `read_cold_async` must Hydrate from remote.
-    {
-        let sess_ref = unsafe { &*session };
-        let vfs = sess_ref.vfs.clone();
-        let remote_for_pack = Arc::new(OpenDalRemoteStore::from_fs(&remote_dir).unwrap());
-        let packer = bottomless_core::packer::Packer::new(
-            vfs.clone(),
-            remote_for_pack,
-            bottomless_core::packer::PackerConfig::for_data_dir(&data_dir),
-        );
-        sess_ref.remote_rt_handle.block_on(packer.flush()).unwrap();
-        let evictor = vfs.evictor().unwrap();
-        for ext in vfs
-            .meta_store()
-            .read_extents(bottomless_core::vfs::InodeId(file_attr.inode))
-            .unwrap()
-        {
-            if let Some(cid) = ext.chunk_id {
-                evictor.evict_chunk(cid).unwrap();
-            }
-        }
-    }
+    pack_and_evict_session(session, &remote_dir, &data_dir, file_attr.inode);
 
     let mut ro_fh = 0u64;
     assert_eq!(
@@ -1238,48 +1240,14 @@ fn readdirplus_limited_streams_packed_pages_with_exact_cookies_and_bounds() {
     let data_dir = tmp.path().join("data");
     let config_dir = tmp.path().join("config");
 
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let remote = OpenDalRemoteStore::from_fs(&remote_dir).unwrap();
-    let ks = InMemoryKeyStore::new();
-    let clock = SystemClock::new();
-    let init = rt
-        .block_on(init_volume(
-            InitOptions {
-                name: "page-vol".into(),
-                remote_uri: format!("file://{}", remote_dir.display()),
-                config_dir: Some(config_dir),
-                data_dir: Some(data_dir.clone()),
-                case_policy: CasePolicy::Sensitive,
-                allow_spotlight: true,
-                key_store_config: KeyStoreConfig::Env,
-                s3_endpoint: None,
-                s3_region: None,
-                gdrive_account: None,
-                tls_policy: None,
-            },
-            &remote,
-            Some(&ks),
-            &clock,
-        ))
-        .unwrap();
-    let master_key = MasterKey::from_recovery_key(&init.recovery_key).unwrap();
-
-    let session = BottomlessSession::into_raw(Arc::new(
-        BottomlessSession::open_local_for_test(
-            &data_dir,
-            &remote_dir,
-            "page-vol".into(),
-            init.volume_id,
-            master_key,
-            None,
-            false,
-            OwnedCacheHooks::default(),
-        )
-        .unwrap(),
-    ));
+    let session = init_and_open_test_session(
+        &remote_dir,
+        &data_dir,
+        &config_dir,
+        "page-vol",
+        CasePolicy::Sensitive,
+        true,
+    );
 
     let mut dir_attr = BottomlessFileAttr::default();
     assert_eq!(
@@ -1338,45 +1306,6 @@ fn readdirplus_limited_streams_packed_pages_with_exact_cookies_and_bounds() {
         }
     }
 
-    let decode_packed = |packed: BottomlessByteBuf| -> Vec<(u64, u64, u8, String)> {
-        let mut decoded = Vec::new();
-        let mut off = 0usize;
-        let hdr_sz = size_of::<BottomlessDirEntryHeader>();
-        while off < packed.len {
-            let hdr = unsafe { ptr::read(packed.ptr.add(off).cast::<BottomlessDirEntryHeader>()) };
-            assert!(hdr.entry_stride as usize >= hdr_sz + hdr.name_len as usize);
-            assert_eq!(hdr.entry_stride % 8, 0);
-            let name_slice = unsafe {
-                std::slice::from_raw_parts(packed.ptr.add(off + hdr_sz), hdr.name_len as usize)
-            };
-            let name = std::str::from_utf8(name_slice).unwrap().to_owned();
-            decoded.push((hdr.cookie, hdr.attr.inode, hdr.attr.kind, name));
-            off += hdr.entry_stride as usize;
-        }
-        assert_eq!(off, packed.len);
-        decoded
-    };
-
-    let decode_packed_lite = |packed: BottomlessByteBuf| -> Vec<(u64, u64, u8, String)> {
-        let mut decoded = Vec::new();
-        let mut off = 0usize;
-        let hdr_sz = size_of::<BottomlessDirEntryLiteHeader>();
-        while off < packed.len {
-            let hdr =
-                unsafe { ptr::read(packed.ptr.add(off).cast::<BottomlessDirEntryLiteHeader>()) };
-            assert!(hdr.entry_stride as usize >= hdr_sz + hdr.name_len as usize);
-            assert_eq!(hdr.entry_stride % 8, 0);
-            let name_slice = unsafe {
-                std::slice::from_raw_parts(packed.ptr.add(off + hdr_sz), hdr.name_len as usize)
-            };
-            let name = std::str::from_utf8(name_slice).unwrap().to_owned();
-            decoded.push((hdr.cookie, hdr.inode, hdr.kind, name));
-            off += hdr.entry_stride as usize;
-        }
-        assert_eq!(off, packed.len);
-        decoded
-    };
-
     // Baseline unbounded listing.
     let mut full_packed = BottomlessByteBuf::empty();
     let mut full_count = 0usize;
@@ -1393,7 +1322,7 @@ fn readdirplus_limited_streams_packed_pages_with_exact_cookies_and_bounds() {
         0
     );
     assert_eq!(full_count, 65);
-    let expected = decode_packed(full_packed);
+    let expected = decode_readdirplus_entries(full_packed);
     unsafe { bottomless_byte_buf_free(full_packed) };
 
     // Page through with both `readdirplus_limited` and `readdir_limited` across multiple page
@@ -1430,7 +1359,7 @@ fn readdirplus_limited_streams_packed_pages_with_exact_cookies_and_bounds() {
                 assert_eq!(verifier, baseline_verifier);
             }
             assert!(count <= page_size);
-            let page = decode_packed(packed);
+            let page = decode_readdirplus_entries(packed);
             unsafe { bottomless_byte_buf_free(packed) };
             assert_eq!(page.len(), count);
             if let Some(last) = page.last() {
@@ -1475,7 +1404,7 @@ fn readdirplus_limited_streams_packed_pages_with_exact_cookies_and_bounds() {
             assert_eq!(rc, 0);
             assert_eq!(verifier, baseline_verifier);
             assert!(count <= page_size);
-            let page = decode_packed_lite(packed);
+            let page = decode_readdir_lite_entries(packed);
             unsafe { bottomless_byte_buf_free(packed) };
             assert_eq!(page.len(), count);
             if let Some(last) = page.last() {

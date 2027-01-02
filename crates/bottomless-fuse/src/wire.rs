@@ -1167,20 +1167,35 @@ pub const fn parse_xattr_flags_for_dialect(
     }
 }
 
-/// Decode wire `F_RDLCK` / `F_WRLCK` / `F_UNLCK` for `dialect` into [`FlockKind`].
-pub const fn decode_flock_kind(dialect: Dialect, typ: u32) -> Result<FlockKind, FuseErrno> {
+enum WireLockKind {
+    Shared,
+    Exclusive,
+    Unlock,
+}
+
+const fn decode_wire_lock_kind(dialect: Dialect, typ: u32) -> Result<WireLockKind, FuseErrno> {
     let (rd, wr, un) = match dialect {
         Dialect::Linux => (0u32, 1u32, 2u32),
         Dialect::Darwin => (1u32, 3u32, 2u32),
     };
     if typ == rd {
-        Ok(FlockKind::Shared)
+        Ok(WireLockKind::Shared)
     } else if typ == wr {
-        Ok(FlockKind::Exclusive)
+        Ok(WireLockKind::Exclusive)
     } else if typ == un {
-        Ok(FlockKind::Unlock)
+        Ok(WireLockKind::Unlock)
     } else {
         Err(FuseErrno::EINVAL)
+    }
+}
+
+/// Decode wire `F_RDLCK` / `F_WRLCK` / `F_UNLCK` for `dialect` into [`FlockKind`].
+pub const fn decode_flock_kind(dialect: Dialect, typ: u32) -> Result<FlockKind, FuseErrno> {
+    match decode_wire_lock_kind(dialect, typ) {
+        Ok(WireLockKind::Shared) => Ok(FlockKind::Shared),
+        Ok(WireLockKind::Exclusive) => Ok(FlockKind::Exclusive),
+        Ok(WireLockKind::Unlock) => Ok(FlockKind::Unlock),
+        Err(err) => Err(err),
     }
 }
 
@@ -1189,18 +1204,11 @@ pub const fn decode_byte_range_kind(
     dialect: Dialect,
     typ: u32,
 ) -> Result<ByteRangeLockKind, FuseErrno> {
-    let (rd, wr, un) = match dialect {
-        Dialect::Linux => (0u32, 1u32, 2u32),
-        Dialect::Darwin => (1u32, 3u32, 2u32),
-    };
-    if typ == rd {
-        Ok(ByteRangeLockKind::Shared)
-    } else if typ == wr {
-        Ok(ByteRangeLockKind::Exclusive)
-    } else if typ == un {
-        Ok(ByteRangeLockKind::Unlock)
-    } else {
-        Err(FuseErrno::EINVAL)
+    match decode_wire_lock_kind(dialect, typ) {
+        Ok(WireLockKind::Shared) => Ok(ByteRangeLockKind::Shared),
+        Ok(WireLockKind::Exclusive) => Ok(ByteRangeLockKind::Exclusive),
+        Ok(WireLockKind::Unlock) => Ok(ByteRangeLockKind::Unlock),
+        Err(err) => Err(err),
     }
 }
 
@@ -1486,15 +1494,11 @@ pub fn encode_create_out<'a>(
 }
 
 pub fn encode_write_out(size: u32) -> [u8; 8] {
-    let mut out = [0u8; 8];
-    out[0..4].copy_from_slice(&size.to_ne_bytes());
-    out
+    encode_reply_buf_out(size)
 }
 
 pub fn encode_getxattr_out(size: u32) -> [u8; 8] {
-    let mut out = [0u8; 8];
-    out[0..4].copy_from_slice(&size.to_ne_bytes());
-    out
+    encode_reply_buf_out(size)
 }
 
 pub fn encode_statfs_out(stat: &StatFs) -> [u8; 80] {
@@ -1532,6 +1536,19 @@ pub const fn align8(n: usize) -> usize {
     (n + 7) & !7
 }
 
+macro_rules! push_tail {
+    ($buf:expr, $ino:expr, $offset:expr, $namelen:expr, $kind:expr, $name:expr, $fixed:expr, $entry_size:expr) => {{
+        let buf = &mut $buf;
+        buf.extend_from_slice(&$ino.to_ne_bytes());
+        buf.extend_from_slice(&$offset.to_ne_bytes());
+        buf.extend_from_slice(&$namelen.to_ne_bytes());
+        buf.extend_from_slice(&$kind.dirent_type().to_ne_bytes());
+        buf.extend_from_slice($name);
+        let pad = $entry_size - ($fixed + $name.len());
+        buf.resize(buf.len() + pad, 0);
+    }};
+}
+
 /// Incremental `FUSE_READDIR` buffer writer respecting `max_size`.
 pub struct DirEntryList {
     buf: Vec<u8>,
@@ -1555,14 +1572,7 @@ impl DirEntryList {
         let Ok(namelen) = u32::try_from(name.len()) else {
             return true;
         };
-        self.buf.extend_from_slice(&ino.to_ne_bytes());
-        self.buf.extend_from_slice(&offset.to_ne_bytes());
-        self.buf.extend_from_slice(&namelen.to_ne_bytes());
-        self.buf
-            .extend_from_slice(&kind.dirent_type().to_ne_bytes());
-        self.buf.extend_from_slice(name);
-        let pad = entry_size - (24 + name.len());
-        self.buf.resize(self.buf.len() + pad, 0);
+        push_tail!(self.buf, ino, offset, namelen, kind, name, 24, entry_size);
         false
     }
 
@@ -1584,16 +1594,14 @@ impl DirEntryList {
 /// Incremental `FUSE_READDIRPLUS` buffer writer respecting `max_size` and `Dialect`.
 pub struct DirEntryPlusList {
     dialect: Dialect,
-    buf: Vec<u8>,
-    max_size: usize,
+    inner: DirEntryList,
 }
 
 impl DirEntryPlusList {
     pub fn new(dialect: Dialect, max_size: usize) -> Self {
         Self {
             dialect,
-            buf: Vec::with_capacity(max_size.min(64 * 1024)),
-            max_size,
+            inner: DirEntryList::new(max_size),
         }
     }
 
@@ -1611,34 +1619,36 @@ impl DirEntryPlusList {
     ) -> bool {
         let fixed = entry_out_wire_size(self.dialect) + 24;
         let entry_size = align8(fixed + name.len());
-        if self.buf.len().saturating_add(entry_size) > self.max_size {
+        if self.inner.buf.len().saturating_add(entry_size) > self.inner.max_size {
             return true;
         }
         let Ok(namelen) = u32::try_from(name.len()) else {
             return true;
         };
         push_entry_out(
-            &mut self.buf,
+            &mut self.inner.buf,
             self.dialect,
             attr_ttl,
             entry_ttl,
             attr,
             generation,
         );
-        self.buf.extend_from_slice(&ino.to_ne_bytes());
-        self.buf.extend_from_slice(&offset.to_ne_bytes());
-        self.buf.extend_from_slice(&namelen.to_ne_bytes());
-        self.buf
-            .extend_from_slice(&attr.kind.dirent_type().to_ne_bytes());
-        self.buf.extend_from_slice(name);
-        let pad = entry_size - (fixed + name.len());
-        self.buf.resize(self.buf.len() + pad, 0);
+        push_tail!(
+            self.inner.buf,
+            ino,
+            offset,
+            namelen,
+            attr.kind,
+            name,
+            fixed,
+            entry_size
+        );
         false
     }
 
     /// Remaining wire buffer capacity in bytes.
     pub fn remaining_bytes(&self) -> usize {
-        self.max_size.saturating_sub(self.buf.len())
+        self.inner.remaining_bytes()
     }
 
     /// Lower bound on the wire size of a single `fuse_direntplus` entry (8-byte aligned).
@@ -1647,7 +1657,7 @@ impl DirEntryPlusList {
     }
 
     pub fn into_bytes(self) -> Vec<u8> {
-        self.buf
+        self.inner.into_bytes()
     }
 }
 

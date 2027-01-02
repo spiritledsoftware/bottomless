@@ -220,48 +220,36 @@ impl ReplyRead {
 
     /// Complete an inline read that wrote `n` bytes into the [`ReadBuf`] returned by
     /// [`Self::inline_buf`].
-    pub(crate) fn finish_inline(mut self, n: usize, scratch: &[u8]) {
-        let Some(inner) = self.raw.inner.take() else {
-            return;
-        };
-        let rb_opt = self.reply_buf.take();
-        if let Some(mut rb) = rb_opt {
-            if !self.used_direct_reply_buf {
-                if rb.copy_from_slice(&scratch[..n]).is_err() {
-                    send_error_inner(&inner, FuseErrno::EIO);
-                    rb.release();
-                    return;
-                }
-            } else if n > rb.capacity() {
-                send_error_inner(&inner, FuseErrno::EIO);
-                rb.release();
-                return;
-            }
-            send_reply_buf_out(&inner, n);
-            // Release `rb` (`MFRelease`) strictly AFTER `send_iov` returns.
-            rb.release();
-        } else {
-            send_inline_data(&inner, &scratch[..n]);
-        }
+    pub(crate) fn finish_inline(self, n: usize, scratch: &[u8]) {
+        let used_direct = self.used_direct_reply_buf;
+        self.complete(&scratch[..n], used_direct);
     }
 
     /// Complete a read (typically a cold async `Hydrate` read on `remote_rt`) with `bytes`.
-    pub(crate) fn data(mut self, bytes: &[u8]) {
+    pub(crate) fn data(self, bytes: &[u8]) {
+        self.complete(bytes, false);
+    }
+
+    fn complete(mut self, bytes: &[u8], used_direct_reply_buf: bool) {
         let Some(inner) = self.raw.inner.take() else {
             return;
         };
-        let rb_opt = self.reply_buf.take();
-        if let Some(mut rb) = rb_opt {
-            if rb.copy_from_slice(bytes).is_err() {
-                send_error_inner(&inner, FuseErrno::EIO);
-                rb.release();
-                return;
-            }
-            send_reply_buf_out(&inner, bytes.len());
-            rb.release();
-        } else {
+        let Some(mut rb) = self.reply_buf.take() else {
             send_inline_data(&inner, bytes);
+            return;
+        };
+        let ok = if used_direct_reply_buf {
+            bytes.len() <= rb.capacity()
+        } else {
+            rb.copy_from_slice(bytes).is_ok()
+        };
+        if !ok {
+            send_error_inner(&inner, FuseErrno::EIO);
+        } else {
+            send_reply_buf_out(&inner, bytes.len());
         }
+        // Release `rb` (`MFRelease`) strictly AFTER `send_iov` returns.
+        rb.release();
     }
 
     /// Complete a read with an error (`-errno`), sending a 1-iovec header without `fuse_reply_buf_out`.

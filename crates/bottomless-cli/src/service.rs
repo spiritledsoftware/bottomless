@@ -168,25 +168,7 @@ fn absolutize_with_base(path: &Path, cwd: Option<&Path>) -> Result<PathBuf, Stri
         }
         base.join(path)
     };
-    let mut normalized = PathBuf::new();
-    for comp in joined.components() {
-        match comp {
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                // Pop prior normal segments without ever popping past root/prefix.
-                if matches!(
-                    normalized.components().next_back(),
-                    Some(std::path::Component::Normal(_))
-                ) {
-                    normalized.pop();
-                }
-            }
-            std::path::Component::Prefix(p) => normalized.push(p.as_os_str()),
-            std::path::Component::RootDir => normalized.push(comp.as_os_str()),
-            std::path::Component::Normal(seg) => normalized.push(seg),
-        }
-    }
-    Ok(normalized)
+    Ok(crate::paths::lexical_normalize(&joined))
 }
 
 /// Determine whether `--config-dir` should be embedded in a rendered service definition,
@@ -832,7 +814,17 @@ pub fn remove_service_definition_idempotent(path: &Path) -> Result<bool, String>
     }
 }
 
-fn default_service_binary() -> PathBuf {
+/// Default service log file path for `platform` (macOS logs under the Volume data dir; Linux uses
+/// the systemd journal).
+pub fn default_service_log_file(platform: ServicePlatform, data_dir: &Path) -> Option<PathBuf> {
+    match platform {
+        ServicePlatform::Macos => Some(data_dir.join("daemon.log")),
+        ServicePlatform::Linux => None,
+    }
+}
+
+/// Default CLI binary path used when installing a service without an explicit `--binary`.
+pub fn default_service_binary() -> PathBuf {
     #[cfg(target_os = "macos")]
     {
         let app_cli = PathBuf::from(crate::fskit::MACOS_APP_CLI_PATH);
@@ -905,6 +897,16 @@ fn launchctl_bootout_and_wait(label: &str) {
     }
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn subprocess_failure_detail(status: std::process::ExitStatus, stderr: &[u8]) -> String {
+    let stderr = String::from_utf8_lossy(stderr).trim().to_string();
+    if stderr.is_empty() {
+        status.to_string()
+    } else {
+        stderr
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn launchctl_bootstrap_and_enable(label: &str, plist_path: &Path) -> Result<(), String> {
     let domain = launchd_domain_target();
@@ -921,17 +923,10 @@ fn launchctl_bootstrap_and_enable(label: &str, plist_path: &Path) -> Result<(), 
         .output()
         .map_err(|e| format!("failed to run `launchctl bootstrap`: {e}"))?;
     if !bootstrap.status.success() {
-        let stderr = String::from_utf8_lossy(&bootstrap.stderr)
-            .trim()
-            .to_string();
         return Err(format!(
             "`launchctl bootstrap {domain} {}` failed: {}",
             plist_path.display(),
-            if stderr.is_empty() {
-                bootstrap.status.to_string()
-            } else {
-                stderr
-            }
+            subprocess_failure_detail(bootstrap.status, &bootstrap.stderr)
         ));
     }
 
@@ -940,14 +935,9 @@ fn launchctl_bootstrap_and_enable(label: &str, plist_path: &Path) -> Result<(), 
         .output()
         .map_err(|e| format!("failed to run `launchctl enable`: {e}"))?;
     if !enable.status.success() {
-        let stderr = String::from_utf8_lossy(&enable.stderr).trim().to_string();
         return Err(format!(
             "`launchctl enable {service_target}` failed: {}",
-            if stderr.is_empty() {
-                enable.status.to_string()
-            } else {
-                stderr
-            }
+            subprocess_failure_detail(enable.status, &enable.stderr)
         ));
     }
 
@@ -983,15 +973,10 @@ fn systemctl_load_idempotent(unit_name: &str) -> Result<(), String> {
             .output()
             .map_err(|e| format!("failed to run `systemctl {}`: {e}", args.join(" ")))?;
         if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
             return Err(format!(
                 "`systemctl {}` failed: {}",
                 args.join(" "),
-                if stderr.is_empty() {
-                    out.status.to_string()
-                } else {
-                    stderr
-                }
+                subprocess_failure_detail(out.status, &out.stderr)
             ));
         }
     }
@@ -1056,10 +1041,7 @@ pub fn install_service(opts: &ServiceInstallOptions) -> Result<ServiceInstallRes
     };
     let log_file = match opts.log_file.as_deref() {
         Some(p) => Some(absolutize_with_cwd(p, &cwd)),
-        None => match platform {
-            ServicePlatform::Macos => Some(vol_cfg.data_dir.join("daemon.log")),
-            ServicePlatform::Linux => None,
-        },
+        None => default_service_log_file(platform, &vol_cfg.data_dir),
     };
 
     let rendered = render_service_template(&ServiceTemplateOptions {
@@ -1164,6 +1146,18 @@ struct ServiceManagerQuery {
     last_exit_code: Option<i32>,
 }
 
+impl ServiceManagerQuery {
+    fn inactive(enabled: Option<bool>, state: String) -> Self {
+        Self {
+            enabled,
+            active: false,
+            state,
+            pid: None,
+            last_exit_code: None,
+        }
+    }
+}
+
 async fn query_single_service_status(
     platform: ServicePlatform,
     volume: &str,
@@ -1248,13 +1242,7 @@ fn query_macos_service_manager(label: &str, installed: bool) -> ServiceManagerQu
         } else {
             "not-installed".to_string()
         };
-        ServiceManagerQuery {
-            enabled,
-            active: false,
-            state,
-            pid: None,
-            last_exit_code: None,
-        }
+        ServiceManagerQuery::inactive(enabled, state)
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -1264,13 +1252,7 @@ fn query_macos_service_manager(label: &str, installed: bool) -> ServiceManagerQu
         } else {
             "not-installed".to_string()
         };
-        ServiceManagerQuery {
-            enabled: None,
-            active: false,
-            state,
-            pid: None,
-            last_exit_code: None,
-        }
+        ServiceManagerQuery::inactive(None, state)
     }
 }
 
@@ -1312,13 +1294,7 @@ fn query_linux_service_manager(unit_name: &str, installed: bool) -> ServiceManag
         } else {
             "not-installed".to_string()
         };
-        ServiceManagerQuery {
-            enabled: None,
-            active: false,
-            state,
-            pid: None,
-            last_exit_code: None,
-        }
+        ServiceManagerQuery::inactive(None, state)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -1328,12 +1304,6 @@ fn query_linux_service_manager(unit_name: &str, installed: bool) -> ServiceManag
         } else {
             "not-installed".to_string()
         };
-        ServiceManagerQuery {
-            enabled: None,
-            active: false,
-            state,
-            pid: None,
-            last_exit_code: None,
-        }
+        ServiceManagerQuery::inactive(None, state)
     }
 }

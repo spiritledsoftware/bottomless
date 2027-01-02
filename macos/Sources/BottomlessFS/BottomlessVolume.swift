@@ -1522,115 +1522,65 @@ final class BottomlessVolume: FSVolume,
         )
         var dirVerifier: UInt64 = 0
 
+        func fetchPage(
+            _ offset: UInt64, _ maxEntries: Int, _ eof: inout Bool,
+            _ consume: (UnsafeRawBufferPointer) throws -> Void
+        ) throws -> Int32 {
+            var packedBuf = BottomlessByteBuf(ptr: nil, len: 0, cap: 0)
+            var pageVerifier: UInt64 = 0
+            var pageEof = false
+            let readPage = attributes != nil
+                ? bottomless_vfs_readdirplus_limited : bottomless_vfs_readdir_limited
+            let pageRc = readPage(
+                active.session, dirItem.inode, offset, maxEntries, &packedBuf, nil,
+                &pageVerifier, &pageEof)
+            defer { bottomless_byte_buf_free(packedBuf) }
+            if pageRc != 0 { return pageRc }
+            if dirVerifier == 0 && pageVerifier != 0 { dirVerifier = pageVerifier }
+            eof = pageEof
+            if let ptr = packedBuf.ptr, packedBuf.len > 0 {
+                try consume(UnsafeRawBufferPointer(start: ptr, count: packedBuf.len))
+            }
+            return 0
+        }
+
+        func packEntry(
+            cookie: UInt64, inode: UInt64, kind: UInt8, nameBytes: UnsafeRawBufferPointer,
+            includeDots: Bool, attributes: FSItem.Attributes?
+        ) -> Bool {
+            packer.packEntry(
+                name: FSFileName(data: Data(nameBytes)),
+                itemType: toFSItemType(kind),
+                itemID: fsItemIdentifier(forCoreInode: inode),
+                nextCookie: FSDirectoryCookie(rawValue: DirectoryEnumerator.nextFSCookie(
+                    entryCookie: cookie, includeDots: includeDots)),
+                attributes: attributes)
+        }
+
         let rc: Int32
         if attributes != nil {
             rc = DirectoryEnumerator.streamPages(
                 startOffset: vfsOffset,
                 pageSize: DirectoryEnumerator.defaultPageSize,
-                fetchPage: { offset, maxEntries, eof, consume in
-                    var packedBuf = BottomlessByteBuf(ptr: nil, len: 0, cap: 0)
-                    var pageVerifier: UInt64 = 0
-                    var pageEof = false
-                    let pageRc = bottomless_vfs_readdirplus_limited(
-                        active.session,
-                        dirItem.inode,
-                        offset,
-                        maxEntries,
-                        &packedBuf,
-                        nil,
-                        &pageVerifier,
-                        &pageEof
-                    )
-                    defer {
-                        bottomless_byte_buf_free(packedBuf)
-                    }
-                    if pageRc != 0 {
-                        return pageRc
-                    }
-                    if dirVerifier == 0 && pageVerifier != 0 {
-                        dirVerifier = pageVerifier
-                    }
-                    eof = pageEof
-                    if let ptr = packedBuf.ptr, packedBuf.len > 0 {
-                        let raw = UnsafeRawBufferPointer(start: ptr, count: packedBuf.len)
-                        try consume(raw)
-                    }
-                    return 0
-                },
+                fetchPage: fetchPage,
                 onEntry: { entryCookie, entryAttr, nameBytes in
-                    let fsName = FSFileName(data: Data(nameBytes))
-                    let itemType = toFSItemType(entryAttr.kind)
-                    let itemID = fsItemIdentifier(forCoreInode: entryAttr.inode)
-                    let nextCookieRaw = DirectoryEnumerator.nextFSCookie(
-                        entryCookie: entryCookie,
-                        includeDots: false
-                    )
-                    let nextCookie = FSDirectoryCookie(rawValue: nextCookieRaw)
-                    let entryAttrs = makeFSAttributes(
-                        from: entryAttr,
-                        mountUid: mountUid,
-                        mountGid: mountGid,
-                        parentCoreInode: dirItem.inode
-                    )
-                    return packer.packEntry(
-                        name: fsName,
-                        itemType: itemType,
-                        itemID: itemID,
-                        nextCookie: nextCookie,
-                        attributes: entryAttrs
-                    )
+                    packEntry(
+                        cookie: entryCookie, inode: entryAttr.inode, kind: entryAttr.kind,
+                        nameBytes: nameBytes, includeDots: false,
+                        attributes: makeFSAttributes(
+                            from: entryAttr, mountUid: mountUid, mountGid: mountGid,
+                            parentCoreInode: dirItem.inode))
                 }
             )
         } else {
             rc = DirectoryEnumerator.streamLitePages(
                 startOffset: vfsOffset,
                 pageSize: DirectoryEnumerator.defaultPageSize,
-                fetchPage: { offset, maxEntries, eof, consume in
-                    var packedBuf = BottomlessByteBuf(ptr: nil, len: 0, cap: 0)
-                    var pageVerifier: UInt64 = 0
-                    var pageEof = false
-                    let pageRc = bottomless_vfs_readdir_limited(
-                        active.session,
-                        dirItem.inode,
-                        offset,
-                        maxEntries,
-                        &packedBuf,
-                        nil,
-                        &pageVerifier,
-                        &pageEof
-                    )
-                    defer {
-                        bottomless_byte_buf_free(packedBuf)
-                    }
-                    if pageRc != 0 {
-                        return pageRc
-                    }
-                    if dirVerifier == 0 && pageVerifier != 0 {
-                        dirVerifier = pageVerifier
-                    }
-                    eof = pageEof
-                    if let ptr = packedBuf.ptr, packedBuf.len > 0 {
-                        let raw = UnsafeRawBufferPointer(start: ptr, count: packedBuf.len)
-                        try consume(raw)
-                    }
-                    return 0
-                },
+                fetchPage: fetchPage,
                 onEntry: { entryCookie, entryInode, entryKind, nameBytes in
-                    let fsName = FSFileName(data: Data(nameBytes))
-                    let itemType = toFSItemType(entryKind)
-                    let itemID = fsItemIdentifier(forCoreInode: entryInode)
-                    let nextCookieRaw = DirectoryEnumerator.nextFSCookie(
-                        entryCookie: entryCookie,
-                        includeDots: true
-                    )
-                    let nextCookie = FSDirectoryCookie(rawValue: nextCookieRaw)
-                    return packer.packEntry(
-                        name: fsName,
-                        itemType: itemType,
-                        itemID: itemID,
-                        nextCookie: nextCookie,
-                        attributes: nil
-                    )
+                    packEntry(
+                        cookie: entryCookie, inode: entryInode, kind: entryKind,
+                        nameBytes: nameBytes, includeDots: true, attributes: nil)
                 }
             )
         }

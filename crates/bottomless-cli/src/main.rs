@@ -17,8 +17,8 @@ use bottomless_cli::paths::{absolutize_with_cwd, prepare_mountpoint, resolve_cli
 use bottomless_cli::redirect::{RedirectApplyOutcome, apply_redirect, remove_redirect};
 use bottomless_cli::service::{
     ServiceInstallOptions, ServicePlatform, ServiceStatusReport, ServiceTemplateOptions,
-    install_service, query_service_status, render_service_template,
-    resolve_embedded_config_dir_from_env, uninstall_service,
+    default_service_binary, default_service_log_file, install_service, query_service_status,
+    render_service_template, resolve_embedded_config_dir_from_env, uninstall_service,
 };
 use bottomless_cli::setup::{
     AuthGdriveFlowOptions, InlineOAuthParams, SetupOptions, ensure_gdrive_credentials_for_init,
@@ -1090,6 +1090,112 @@ async fn run_upgrade_cmd(args: UpgradeArgs) -> Result<(), String> {
     Ok(())
 }
 
+fn keyfile_passphrase_from_env(passphrase_env: &str) -> Result<String, String> {
+    let passphrase = std::env::var(passphrase_env).map_err(|_| {
+        format!("keyfile passphrase environment variable '{passphrase_env}' is not set")
+    })?;
+    if passphrase.is_empty() {
+        return Err(format!(
+            "keyfile passphrase environment variable '{passphrase_env}' must not be empty"
+        ));
+    }
+    Ok(passphrase)
+}
+
+struct CliKeyStore {
+    keystore: Option<Box<dyn KeyStore>>,
+    config: KeyStoreConfig,
+}
+
+fn resolve_cli_keystore(
+    key_store: KeyStoreArg,
+    config_dir: Option<PathBuf>,
+    volume: &str,
+    keyfile: Option<PathBuf>,
+    passphrase_env: &str,
+) -> Result<CliKeyStore, String> {
+    match key_store {
+        KeyStoreArg::Keychain => Ok(CliKeyStore {
+            keystore: Some(Box::new(OsKeychainKeyStore::new())),
+            config: KeyStoreConfig::Keychain,
+        }),
+        KeyStoreArg::Keyfile => {
+            let paths = PlatformPaths::resolve(config_dir, None).map_err(|e| e.to_string())?;
+            let keyfile_path =
+                keyfile.unwrap_or_else(|| paths.config_dir.join(format!("{volume}.key.json")));
+            let passphrase = keyfile_passphrase_from_env(passphrase_env)?;
+            Ok(CliKeyStore {
+                keystore: Some(Box::new(KeyfileKeyStore::new(
+                    keyfile_path.clone(),
+                    passphrase,
+                ))),
+                config: KeyStoreConfig::Keyfile { path: keyfile_path },
+            })
+        }
+        KeyStoreArg::Env => Ok(CliKeyStore {
+            keystore: None,
+            config: KeyStoreConfig::Env,
+        }),
+    }
+}
+
+fn open_uri_remote_with_keystore(
+    remote_uri: &str,
+    keystore: Option<&dyn KeyStore>,
+    s3_endpoint: Option<&str>,
+    s3_region: Option<&str>,
+    gdrive_account: Option<&str>,
+    volume_name: &str,
+    tls_policy: TlsPolicy,
+) -> Result<OpenDalRemoteStore, String> {
+    let env_keystore_fallback = EnvKeyStore::from_env();
+    let remote_keystore: Option<&dyn KeyStore> = match keystore {
+        Some(ks) => Some(ks),
+        None => Some(&env_keystore_fallback),
+    };
+    OpenDalRemoteStore::from_uri_with_keystore_and_tls(
+        remote_uri,
+        remote_keystore,
+        s3_endpoint,
+        s3_region,
+        gdrive_account,
+        Some(volume_name),
+        tls_policy,
+    )
+    .map_err(|e| e.to_string())
+}
+
+async fn ipc_request(
+    live: &LiveIpcSocket,
+    request: &IpcRequest,
+    suppress_progress: bool,
+) -> Result<serde_json::Value, String> {
+    let client = IpcClient::new(&live.path);
+    client
+        .request(request, |p| {
+            emit_progress_stderr(p, suppress_progress);
+        })
+        .await
+        .map_err(|e| e.to_string())
+}
+
+fn finish_ipc_report<R: serde::de::DeserializeOwned>(
+    data: serde_json::Value,
+    json: bool,
+    render: impl FnOnce(R),
+) -> Result<(), String> {
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&data).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+    let report: R = serde_json::from_value(data).map_err(|e| e.to_string())?;
+    render(report);
+    Ok(())
+}
+
 fn build_volume_keystore(
     vol_cfg: &VolumeConfig,
     passphrase_env: &str,
@@ -1097,14 +1203,7 @@ fn build_volume_keystore(
     match &vol_cfg.key_store {
         KeyStoreConfig::Keychain => Ok(Box::new(OsKeychainKeyStore::new())),
         KeyStoreConfig::Keyfile { path } => {
-            let passphrase = std::env::var(passphrase_env).map_err(|_| {
-                format!("keyfile passphrase environment variable '{passphrase_env}' is not set")
-            })?;
-            if passphrase.is_empty() {
-                return Err(format!(
-                    "keyfile passphrase environment variable '{passphrase_env}' must not be empty"
-                ));
-            }
+            let passphrase = keyfile_passphrase_from_env(passphrase_env)?;
             Ok(Box::new(KeyfileKeyStore::new(path.clone(), passphrase)))
         }
         KeyStoreConfig::Env => Ok(Box::new(EnvKeyStore::from_env())),
@@ -1241,36 +1340,18 @@ async fn verify_remote_manifest(
 }
 
 async fn run_auth_gdrive(args: AuthGdriveArgs) -> Result<(), String> {
-    let keystore: Box<dyn KeyStore> = match args.key_store {
-        KeyStoreArg::Keychain => Box::new(OsKeychainKeyStore::new()),
-        KeyStoreArg::Keyfile => {
-            let paths =
-                PlatformPaths::resolve(args.config_dir.clone(), None).map_err(|e| e.to_string())?;
-            let keyfile_path = args
-                .keyfile
-                .clone()
-                .unwrap_or_else(|| paths.config_dir.join(format!("{}.key.json", args.volume)));
-            let passphrase = std::env::var(&args.passphrase_env).map_err(|_| {
-                format!(
-                    "keyfile passphrase environment variable '{}' is not set",
-                    args.passphrase_env
-                )
-            })?;
-            if passphrase.is_empty() {
-                return Err(format!(
-                    "keyfile passphrase environment variable '{}' must not be empty",
-                    args.passphrase_env
-                ));
-            }
-            Box::new(KeyfileKeyStore::new(keyfile_path, passphrase))
-        }
-        KeyStoreArg::Env => {
-            return Err(
-                "--key-store env is read-only and cannot persist Google Drive OAuth credentials; use --key-store keychain or --key-store keyfile"
-                    .to_string(),
-            );
-        }
-    };
+    let keystore = resolve_cli_keystore(
+        args.key_store,
+        args.config_dir.clone(),
+        &args.volume,
+        args.keyfile.clone(),
+        &args.passphrase_env,
+    )?
+    .keystore
+    .ok_or_else(|| {
+        "--key-store env is read-only and cannot persist Google Drive OAuth credentials; use --key-store keychain or --key-store keyfile"
+            .to_string()
+    })?;
 
     let tls_policy = resolve_cli_tls_policy(
         args.config_dir.as_deref(),
@@ -1299,41 +1380,16 @@ async fn run_auth_gdrive(args: AuthGdriveArgs) -> Result<(), String> {
 async fn run_init(args: InitArgs) -> Result<(), String> {
     let clock = SystemClock::new();
 
-    let (keystore, key_store_config): (Option<Box<dyn KeyStore>>, KeyStoreConfig) =
-        match args.key_store {
-            KeyStoreArg::Keychain => (
-                Some(Box::new(OsKeychainKeyStore::new())),
-                KeyStoreConfig::Keychain,
-            ),
-            KeyStoreArg::Keyfile => {
-                let paths = PlatformPaths::resolve(args.config_dir.clone(), None)
-                    .map_err(|e| e.to_string())?;
-                let keyfile_path = args
-                    .keyfile
-                    .clone()
-                    .unwrap_or_else(|| paths.config_dir.join(format!("{}.key.json", args.name)));
-                let passphrase = std::env::var(&args.passphrase_env).map_err(|_| {
-                    format!(
-                        "keyfile passphrase environment variable '{}' is not set",
-                        args.passphrase_env
-                    )
-                })?;
-                if passphrase.is_empty() {
-                    return Err(format!(
-                        "keyfile passphrase environment variable '{}' must not be empty",
-                        args.passphrase_env
-                    ));
-                }
-                (
-                    Some(Box::new(KeyfileKeyStore::new(
-                        keyfile_path.clone(),
-                        passphrase,
-                    ))),
-                    KeyStoreConfig::Keyfile { path: keyfile_path },
-                )
-            }
-            KeyStoreArg::Env => (None, KeyStoreConfig::Env),
-        };
+    let CliKeyStore {
+        keystore,
+        config: key_store_config,
+    } = resolve_cli_keystore(
+        args.key_store,
+        args.config_dir.clone(),
+        &args.name,
+        args.keyfile.clone(),
+        &args.passphrase_env,
+    )?;
 
     let effective_tls_policy = resolve_cli_tls_policy(
         args.config_dir.as_deref(),
@@ -1360,21 +1416,15 @@ async fn run_init(args: InitArgs) -> Result<(), String> {
     )
     .await?;
 
-    let env_keystore_fallback = EnvKeyStore::from_env();
-    let remote_keystore: Option<&dyn KeyStore> = match keystore.as_deref() {
-        Some(ks) => Some(ks),
-        None => Some(&env_keystore_fallback),
-    };
-    let remote = OpenDalRemoteStore::from_uri_with_keystore_and_tls(
+    let remote = open_uri_remote_with_keystore(
         &args.remote,
-        remote_keystore,
+        keystore.as_deref(),
         args.s3_endpoint.as_deref(),
         args.s3_region.as_deref(),
         args.gdrive_account.as_deref(),
-        Some(&args.name),
+        &args.name,
         effective_tls_policy,
-    )
-    .map_err(|e| e.to_string())?;
+    )?;
 
     let persist_key = keystore.is_some();
     let result = init_volume(
@@ -1773,6 +1823,24 @@ async fn run_mount(args: MountArgs) -> Result<(), String> {
     mount_cfg.fenced_flag = Some(lease_manager.fenced_flag());
     mount_cfg.runtime_handle = Some(tokio::runtime::Handle::current());
 
+    macro_rules! shutdown_mount_services {
+        ($pin_handle:ident, $bg_services:ident, $evictor_handle:ident, $probe_handle:ident) => {{
+            $pin_handle.shutdown().await;
+            if let Some((_, packer_handle, _, replicator_handle, _, pack_gc_handle)) = $bg_services
+            {
+                pack_gc_handle.shutdown().await;
+                packer_handle.shutdown().await;
+                replicator_handle.shutdown().await;
+            }
+            if let Some(ev_handle) = $evictor_handle {
+                ev_handle.shutdown().await;
+            }
+            if let Some(p_handle) = $probe_handle {
+                p_handle.shutdown().await;
+            }
+        }};
+    }
+
     let mp_for_mount = mountpoint.clone();
     let mount_res =
         tokio::task::spawn_blocking(move || mount_volume(vfs, clock, &mp_for_mount, mount_cfg))
@@ -1782,18 +1850,7 @@ async fn run_mount(args: MountArgs) -> Result<(), String> {
     let mounted = match mount_res {
         Ok(m) => m,
         Err(err) => {
-            pin_handle.shutdown().await;
-            if let Some((_, packer_handle, _, replicator_handle, _, pack_gc_handle)) = bg_services {
-                pack_gc_handle.shutdown().await;
-                packer_handle.shutdown().await;
-                replicator_handle.shutdown().await;
-            }
-            if let Some(ev_handle) = evictor_handle {
-                ev_handle.shutdown().await;
-            }
-            if let Some(p_handle) = probe_handle {
-                p_handle.shutdown().await;
-            }
+            shutdown_mount_services!(pin_handle, bg_services, evictor_handle, probe_handle);
             return Err(err);
         }
     };
@@ -1823,18 +1880,7 @@ async fn run_mount(args: MountArgs) -> Result<(), String> {
         Ok(h) => h,
         Err(err) => {
             let _ = tokio::task::spawn_blocking(move || mounted.unmount()).await;
-            pin_handle.shutdown().await;
-            if let Some((_, packer_handle, _, replicator_handle, _, pack_gc_handle)) = bg_services {
-                pack_gc_handle.shutdown().await;
-                packer_handle.shutdown().await;
-                replicator_handle.shutdown().await;
-            }
-            if let Some(ev_handle) = evictor_handle {
-                ev_handle.shutdown().await;
-            }
-            if let Some(p_handle) = probe_handle {
-                p_handle.shutdown().await;
-            }
+            shutdown_mount_services!(pin_handle, bg_services, evictor_handle, probe_handle);
             return Err(format!(
                 "failed to bind IPC socket '{}': {err}",
                 socket_path.display()
@@ -2348,116 +2394,68 @@ async fn run_pin(args: PinArgs) -> Result<(), String> {
     let (live, volume_path) =
         resolve_volume_path_and_socket(&args.volume_or_path, args.path.as_deref(), args.config_dir)
             .await?;
-    let client = IpcClient::new(&live.path);
-    let suppress_progress = args.json;
-    let data = client
-        .request(&IpcRequest::Pin { path: volume_path }, |p| {
-            emit_progress_stderr(p, suppress_progress);
-        })
-        .await
-        .map_err(|e| e.to_string())?;
-
-    if args.json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&data).map_err(|e| e.to_string())?
-        );
-        return Ok(());
-    }
-
-    let report: PinReport = serde_json::from_value(data).map_err(|e| e.to_string())?;
-    if report.already_pinned {
-        println!(
-            "Path '{}' (inode {}) is already pinned",
-            report.path, report.inode
-        );
-    } else if report.pending_propagation {
-        println!(
-            "Pinned '{}' (inode {}); subtree propagation queued in background",
-            report.path, report.inode
-        );
-    } else {
-        println!(
-            "Pinned '{}' (inode {}): {} newly pinned chunks ({} queued for Hydrate)",
-            report.path, report.inode, report.chunks_newly_pinned, report.chunks_queued_hydrate
-        );
-    }
-    Ok(())
+    let data = ipc_request(&live, &IpcRequest::Pin { path: volume_path }, args.json).await?;
+    finish_ipc_report(data, args.json, |report: PinReport| {
+        if report.already_pinned {
+            println!(
+                "Path '{}' (inode {}) is already pinned",
+                report.path, report.inode
+            );
+        } else if report.pending_propagation {
+            println!(
+                "Pinned '{}' (inode {}); subtree propagation queued in background",
+                report.path, report.inode
+            );
+        } else {
+            println!(
+                "Pinned '{}' (inode {}): {} newly pinned chunks ({} queued for Hydrate)",
+                report.path, report.inode, report.chunks_newly_pinned, report.chunks_queued_hydrate
+            );
+        }
+    })
 }
 
 async fn run_unpin(args: UnpinArgs) -> Result<(), String> {
     let (live, volume_path) =
         resolve_volume_path_and_socket(&args.volume_or_path, args.path.as_deref(), args.config_dir)
             .await?;
-    let client = IpcClient::new(&live.path);
-    let suppress_progress = args.json;
-    let data = client
-        .request(&IpcRequest::Unpin { path: volume_path }, |p| {
-            emit_progress_stderr(p, suppress_progress);
-        })
-        .await
-        .map_err(|e| e.to_string())?;
-
-    if args.json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&data).map_err(|e| e.to_string())?
-        );
-        return Ok(());
-    }
-
-    let report: UnpinReport = serde_json::from_value(data).map_err(|e| e.to_string())?;
-    if !report.was_pinned {
-        println!(
-            "Path '{}' (inode {}) was not directly pinned",
-            report.path, report.inode
-        );
-    } else if report.pending_propagation {
-        println!(
-            "Unpinned '{}' (inode {}); subtree propagation queued in background",
-            report.path, report.inode
-        );
-    } else {
-        println!(
-            "Unpinned '{}' (inode {}): {} chunks unpinned",
-            report.path, report.inode, report.chunks_unpinned
-        );
-    }
-    Ok(())
+    let data = ipc_request(&live, &IpcRequest::Unpin { path: volume_path }, args.json).await?;
+    finish_ipc_report(data, args.json, |report: UnpinReport| {
+        if !report.was_pinned {
+            println!(
+                "Path '{}' (inode {}) was not directly pinned",
+                report.path, report.inode
+            );
+        } else if report.pending_propagation {
+            println!(
+                "Unpinned '{}' (inode {}); subtree propagation queued in background",
+                report.path, report.inode
+            );
+        } else {
+            println!(
+                "Unpinned '{}' (inode {}): {} chunks unpinned",
+                report.path, report.inode, report.chunks_unpinned
+            );
+        }
+    })
 }
 
 async fn run_hydrate(args: HydrateArgs) -> Result<(), String> {
     let (live, volume_path) =
         resolve_volume_path_and_socket(&args.volume_or_path, args.path.as_deref(), args.config_dir)
             .await?;
-    let client = IpcClient::new(&live.path);
-    let suppress_progress = args.json;
-    let data = client
-        .request(&IpcRequest::Hydrate { path: volume_path }, |p| {
-            emit_progress_stderr(p, suppress_progress);
-        })
-        .await
-        .map_err(|e| e.to_string())?;
-
-    if args.json {
+    let data = ipc_request(&live, &IpcRequest::Hydrate { path: volume_path }, args.json).await?;
+    finish_ipc_report(data, args.json, |report: HydrateReport| {
         println!(
-            "{}",
-            serde_json::to_string_pretty(&data).map_err(|e| e.to_string())?
+            "Hydrated '{}' (inode {}, {} files): {} chunks hydrated ({} bytes), {} already cached",
+            report.path,
+            report.inode,
+            report.files_scanned,
+            report.chunks_hydrated,
+            report.bytes_hydrated,
+            report.chunks_already_cached
         );
-        return Ok(());
-    }
-
-    let report: HydrateReport = serde_json::from_value(data).map_err(|e| e.to_string())?;
-    println!(
-        "Hydrated '{}' (inode {}, {} files): {} chunks hydrated ({} bytes), {} already cached",
-        report.path,
-        report.inode,
-        report.files_scanned,
-        report.chunks_hydrated,
-        report.bytes_hydrated,
-        report.chunks_already_cached
-    );
-    Ok(())
+    })
 }
 
 async fn run_evict(args: EvictArgs) -> Result<(), String> {
@@ -2475,33 +2473,21 @@ async fn run_evict(args: EvictArgs) -> Result<(), String> {
         (live, Some(volume_path))
     };
 
-    let client = IpcClient::new(&live.path);
-    let suppress_progress = args.json;
-    let data = client
-        .request(
-            &IpcRequest::Evict {
-                path: evict_path,
-                target_bytes: args.target_bytes,
-            },
-            |p| emit_progress_stderr(p, suppress_progress),
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-
-    if args.json {
+    let data = ipc_request(
+        &live,
+        &IpcRequest::Evict {
+            path: evict_path,
+            target_bytes: args.target_bytes,
+        },
+        args.json,
+    )
+    .await?;
+    finish_ipc_report(data, args.json, |report: EvictReport| {
         println!(
-            "{}",
-            serde_json::to_string_pretty(&data).map_err(|e| e.to_string())?
+            "Evicted {} chunks ({} bytes freed, {} skipped)",
+            report.chunks_evicted, report.bytes_freed, report.chunks_skipped
         );
-        return Ok(());
-    }
-
-    let report: EvictReport = serde_json::from_value(data).map_err(|e| e.to_string())?;
-    println!(
-        "Evicted {} chunks ({} bytes freed, {} skipped)",
-        report.chunks_evicted, report.bytes_freed, report.chunks_skipped
-    );
-    Ok(())
+    })
 }
 
 async fn run_flush(args: FlushArgs) -> Result<(), String> {
@@ -2509,33 +2495,18 @@ async fn run_flush(args: FlushArgs) -> Result<(), String> {
 
     // Route over live daemon/FSKit IPC when mounted; fall back to standalone offline flush otherwise.
     if let Some(live) = probe_live_ipc_socket(args.config_dir, &args.volume).await? {
-        let client = IpcClient::new(&live.path);
-        let suppress_progress = args.json;
-        let data = client
-            .request(&IpcRequest::Flush, |p| {
-                emit_progress_stderr(p, suppress_progress);
-            })
-            .await
-            .map_err(|e| e.to_string())?;
-
-        if args.json {
+        let data = ipc_request(&live, &IpcRequest::Flush, args.json).await?;
+        finish_ipc_report(data, args.json, |report: FlushReport| {
             println!(
-                "{}",
-                serde_json::to_string_pretty(&data).map_err(|e| e.to_string())?
+                "Flushed Bottomless Volume '{}' (via live daemon): sealed {} files, uploaded {} packs ({} chunks, {} bytes), promoted {} inodes",
+                args.volume,
+                report.sealed_inodes,
+                report.packs_uploaded,
+                report.chunks_packed,
+                report.bytes_uploaded,
+                report.promoted_inodes
             );
-            return Ok(());
-        }
-
-        let report: FlushReport = serde_json::from_value(data).map_err(|e| e.to_string())?;
-        println!(
-            "Flushed Bottomless Volume '{}' (via live daemon): sealed {} files, uploaded {} packs ({} chunks, {} bytes), promoted {} inodes",
-            args.volume,
-            report.sealed_inodes,
-            report.packs_uploaded,
-            report.chunks_packed,
-            report.bytes_uploaded,
-            report.promoted_inodes
-        );
+        })?;
         return Ok(());
     }
 
@@ -2646,40 +2617,16 @@ async fn run_flush(args: FlushArgs) -> Result<(), String> {
 async fn run_restore(args: RestoreArgs) -> Result<(), String> {
     let clock = SystemClock::new();
 
-    let (keystore, key_store_config): (Option<Box<dyn KeyStore>>, KeyStoreConfig) =
-        match args.key_store {
-            KeyStoreArg::Keychain => (
-                Some(Box::new(OsKeychainKeyStore::new())),
-                KeyStoreConfig::Keychain,
-            ),
-            KeyStoreArg::Keyfile => {
-                let paths = PlatformPaths::resolve(args.config_dir.clone(), None)
-                    .map_err(|e| e.to_string())?;
-                let keyfile_path = args
-                    .keyfile
-                    .unwrap_or_else(|| paths.config_dir.join(format!("{}.key.json", args.name)));
-                let passphrase = std::env::var(&args.passphrase_env).map_err(|_| {
-                    format!(
-                        "keyfile passphrase environment variable '{}' is not set",
-                        args.passphrase_env
-                    )
-                })?;
-                if passphrase.is_empty() {
-                    return Err(format!(
-                        "keyfile passphrase environment variable '{}' must not be empty",
-                        args.passphrase_env
-                    ));
-                }
-                (
-                    Some(Box::new(KeyfileKeyStore::new(
-                        keyfile_path.clone(),
-                        passphrase,
-                    ))),
-                    KeyStoreConfig::Keyfile { path: keyfile_path },
-                )
-            }
-            KeyStoreArg::Env => (None, KeyStoreConfig::Env),
-        };
+    let CliKeyStore {
+        keystore,
+        config: key_store_config,
+    } = resolve_cli_keystore(
+        args.key_store,
+        args.config_dir.clone(),
+        &args.name,
+        args.keyfile,
+        &args.passphrase_env,
+    )?;
 
     let effective_tls_policy = resolve_cli_tls_policy(
         args.config_dir.as_deref(),
@@ -2687,21 +2634,15 @@ async fn run_restore(args: RestoreArgs) -> Result<(), String> {
         args.tls_policy.map(Into::into),
     )?;
 
-    let env_keystore_fallback = EnvKeyStore::from_env();
-    let remote_keystore: Option<&dyn KeyStore> = match keystore.as_deref() {
-        Some(ks) => Some(ks),
-        None => Some(&env_keystore_fallback),
-    };
-    let remote = OpenDalRemoteStore::from_uri_with_keystore_and_tls(
+    let remote = open_uri_remote_with_keystore(
         &args.remote,
-        remote_keystore,
+        keystore.as_deref(),
         args.s3_endpoint.as_deref(),
         args.s3_region.as_deref(),
         args.gdrive_account.as_deref(),
-        Some(&args.name),
+        &args.name,
         effective_tls_policy,
-    )
-    .map_err(|e| e.to_string())?;
+    )?;
 
     let mut opts = RestoreOptions::new(args.name, args.remote);
     opts.config_dir = args.config_dir;
@@ -2761,28 +2702,17 @@ async fn run_gc(args: GcArgs) -> Result<(), String> {
 
     // Route over live daemon/FSKit IPC when mounted; fall back to standalone direct GC otherwise.
     if let Some(live) = probe_live_ipc_socket(args.config_dir, &args.volume).await? {
-        let client = IpcClient::new(&live.path);
-        let suppress_progress = args.json;
-        let data = client
-            .request(
-                &IpcRequest::Gc {
-                    sweep_orphans: args.sweep_orphans,
-                },
-                |p| emit_progress_stderr(p, suppress_progress),
-            )
-            .await
-            .map_err(|e| e.to_string())?;
-
-        if args.json {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&data).map_err(|e| e.to_string())?
-            );
-            return Ok(());
-        }
-
-        let report: GcReport = serde_json::from_value(data).map_err(|e| e.to_string())?;
-        print_gc_report(&args.volume, &report, true);
+        let data = ipc_request(
+            &live,
+            &IpcRequest::Gc {
+                sweep_orphans: args.sweep_orphans,
+            },
+            args.json,
+        )
+        .await?;
+        finish_ipc_report(data, args.json, |report: GcReport| {
+            print_gc_report(&args.volume, &report, true);
+        })?;
         return Ok(());
     }
 
@@ -3373,26 +3303,11 @@ fn run_service_template(args: ServiceTemplateArgs) -> Result<(), String> {
         }
     };
 
-    let binary = args
-        .binary
-        .or_else(|| {
-            #[cfg(target_os = "macos")]
-            {
-                let app_cli = PathBuf::from(bottomless_cli::fskit::MACOS_APP_CLI_PATH);
-                if app_cli.exists() {
-                    return Some(app_cli);
-                }
-            }
-            std::env::current_exe().ok()
-        })
-        .unwrap_or_else(|| PathBuf::from("/usr/local/bin/bottomless"));
+    let binary = args.binary.unwrap_or_else(default_service_binary);
 
     let log_file = match args.log_file {
         Some(p) => Some(p),
-        None => match args.platform {
-            ServicePlatform::Macos => Some(default_data_dir.join("daemon.log")),
-            ServicePlatform::Linux => None,
-        },
+        None => default_service_log_file(args.platform, &default_data_dir),
     };
 
     let rendered = render_service_template(&ServiceTemplateOptions {

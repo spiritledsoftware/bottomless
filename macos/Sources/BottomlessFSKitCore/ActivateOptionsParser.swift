@@ -48,6 +48,19 @@ public struct ActivatedVolumeOptions: Equatable, Sendable {
 /// and standalone `-v/-b/-n/-g/-k/-c/-r/-m/--rdonly` flags, plus optional security-scoped
 /// URLs from `FSTaskOptions.url(forOption:)`.
 public enum ActivateOptionsParser {
+    private static var valueOptions: [String: WritableKeyPath<ActivatedVolumeOptions, String?>] {
+        [
+            "v": \.volumeName, "volume": \.volumeName,
+            "b": \.bootstrapId, "bootstrap": \.bootstrapId,
+            "n": \.bootstrapNonce, "nonce": \.bootstrapNonce,
+            "g": \.appGroupId, "group": \.appGroupId,
+            "k": \.keychainAccessGroup, "keychain": \.keychainAccessGroup,
+            "c": \.configPath, "config": \.configPath,
+            "r": \.remoteDirOverride, "remote": \.remoteDirOverride,
+            "m": \.mountpoint, "mountpoint": \.mountpoint,
+        ]
+    }
+
     public static func parse(
         taskOptions: [String],
         urlForOption: ((String) -> URL?)? = nil
@@ -65,62 +78,6 @@ public enum ActivateOptionsParser {
                 } else {
                     index += 1
                 }
-            case "-v":
-                if index + 1 < taskOptions.count {
-                    result.volumeName = nonEmpty(taskOptions[index + 1])
-                    index += 2
-                } else {
-                    index += 1
-                }
-            case "-b":
-                if index + 1 < taskOptions.count {
-                    result.bootstrapId = nonEmpty(taskOptions[index + 1])
-                    index += 2
-                } else {
-                    index += 1
-                }
-            case "-n":
-                if index + 1 < taskOptions.count {
-                    result.bootstrapNonce = nonEmpty(taskOptions[index + 1])
-                    index += 2
-                } else {
-                    index += 1
-                }
-            case "-g":
-                if index + 1 < taskOptions.count {
-                    result.appGroupId = nonEmpty(taskOptions[index + 1])
-                    index += 2
-                } else {
-                    index += 1
-                }
-            case "-k":
-                if index + 1 < taskOptions.count {
-                    result.keychainAccessGroup = nonEmpty(taskOptions[index + 1])
-                    index += 2
-                } else {
-                    index += 1
-                }
-            case "-c":
-                if index + 1 < taskOptions.count {
-                    result.configPath = nonEmpty(taskOptions[index + 1])
-                    index += 2
-                } else {
-                    index += 1
-                }
-            case "-r":
-                if index + 1 < taskOptions.count {
-                    result.remoteDirOverride = nonEmpty(taskOptions[index + 1])
-                    index += 2
-                } else {
-                    index += 1
-                }
-            case "-m":
-                if index + 1 < taskOptions.count {
-                    result.mountpoint = nonEmpty(taskOptions[index + 1])
-                    index += 2
-                } else {
-                    index += 1
-                }
             case "--rdonly", "-ro", "--read-only":
                 result.readOnly = true
                 index += 1
@@ -128,24 +85,22 @@ public enum ActivateOptionsParser {
                 result.noXattr = true
                 index += 1
             default:
-                if arg.hasPrefix("-o") && arg.count > 2 {
-                    parseCommaSeparated(String(arg.dropFirst(2)), into: &result)
-                } else if arg.hasPrefix("-v") && arg.count > 2 {
-                    result.volumeName = nonEmpty(String(arg.dropFirst(2)))
-                } else if arg.hasPrefix("-b") && arg.count > 2 {
-                    result.bootstrapId = nonEmpty(String(arg.dropFirst(2)))
-                } else if arg.hasPrefix("-n") && arg.count > 2 {
-                    result.bootstrapNonce = nonEmpty(String(arg.dropFirst(2)))
-                } else if arg.hasPrefix("-g") && arg.count > 2 {
-                    result.appGroupId = nonEmpty(String(arg.dropFirst(2)))
-                } else if arg.hasPrefix("-k") && arg.count > 2 {
-                    result.keychainAccessGroup = nonEmpty(String(arg.dropFirst(2)))
-                } else if arg.hasPrefix("-c") && arg.count > 2 {
-                    result.configPath = nonEmpty(String(arg.dropFirst(2)))
-                } else if arg.hasPrefix("-r") && arg.count > 2 {
-                    result.remoteDirOverride = nonEmpty(String(arg.dropFirst(2)))
-                } else if arg.hasPrefix("-m") && arg.count > 2 {
-                    result.mountpoint = nonEmpty(String(arg.dropFirst(2)))
+                let body = arg.hasPrefix("-") ? arg.dropFirst() : ""
+                if let key = body.first {
+                    let tail = String(body.dropFirst())
+                    if tail.isEmpty {
+                        if let path = Self.valueOptions[String(key)],
+                           index + 1 < taskOptions.count
+                        {
+                            result[keyPath: path] = nonEmpty(taskOptions[index + 1])
+                            index += 2
+                            continue
+                        }
+                    } else if key == "o" {
+                        parseCommaSeparated(tail, into: &result)
+                    } else if let path = Self.valueOptions[String(key)] {
+                        result[keyPath: path] = nonEmpty(tail)
+                    }
                 }
                 index += 1
             }
@@ -173,29 +128,12 @@ public enum ActivateOptionsParser {
             if let eq = token.firstIndex(of: "=") {
                 let key = String(token[..<eq])
                 let value = String(token[token.index(after: eq)...])
-                switch key {
-                case "v", "volume":
-                    result.volumeName = nonEmpty(value)
-                case "b", "bootstrap":
-                    result.bootstrapId = nonEmpty(value)
-                case "n", "nonce":
-                    result.bootstrapNonce = nonEmpty(value)
-                case "g", "group":
-                    result.appGroupId = nonEmpty(value)
-                case "k", "keychain":
-                    result.keychainAccessGroup = nonEmpty(value)
-                case "c", "config":
-                    result.configPath = nonEmpty(value)
-                case "r", "remote":
-                    result.remoteDirOverride = nonEmpty(value)
-                case "m", "mountpoint":
-                    result.mountpoint = nonEmpty(value)
-                case "rdonly", "ro", "readonly":
+                if let path = valueOptions[key] {
+                    result[keyPath: path] = nonEmpty(value)
+                } else if key == "rdonly" || key == "ro" || key == "readonly" {
                     result.readOnly = (value != "0" && value.lowercased() != "false")
-                case "noxattr":
+                } else if key == "noxattr" {
                     result.noXattr = (value != "0" && value.lowercased() != "false")
-                default:
-                    break
                 }
             } else {
                 let flag = String(token)

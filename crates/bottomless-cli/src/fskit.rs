@@ -8,6 +8,7 @@
 
 use std::ffi::OsStr;
 use std::fs::OpenOptions;
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, ExitCode};
 use std::sync::Arc;
@@ -526,38 +527,27 @@ pub fn extract_file_remote_dir(remote_uri: &str) -> Option<PathBuf> {
     Some(PathBuf::from(path_str))
 }
 
+fn fskit_option_token_is_valid(value: &str) -> bool {
+    !value.is_empty() && !value.contains(',') && !value.contains('\0')
+}
+
+fn validate_mount_option_token(value: &str, label: &str) -> Result<(), String> {
+    if !fskit_option_token_is_valid(value) {
+        return Err(format!(
+            "{label} '{value}' cannot be passed in FSKit mount options"
+        ));
+    }
+    Ok(())
+}
+
 /// Build the exact `mount -F -t bottomless -o ... <data_dir> <mountpoint>` argument vector.
 ///
 /// Guarantees no secrets ever appear in `argv`: only the opaque 8-hex bootstrap ID crosses `-o`
 /// (the 128-bit nonce is written to a `0600` sibling file unlinked on read, ADR-0011).
 pub fn build_fskit_mount_args(spec: &FskitMountArgsSpec) -> Result<Vec<String>, String> {
-    if spec.volume_name.is_empty()
-        || spec.volume_name.contains(',')
-        || spec.volume_name.contains('\0')
-    {
-        return Err(format!(
-            "Volume name '{}' cannot be passed in FSKit mount options",
-            spec.volume_name
-        ));
-    }
-    if spec.app_group_id.is_empty()
-        || spec.app_group_id.contains(',')
-        || spec.app_group_id.contains('\0')
-    {
-        return Err(format!(
-            "App Group identifier '{}' cannot be passed in FSKit mount options",
-            spec.app_group_id
-        ));
-    }
-    if spec.keychain_group.is_empty()
-        || spec.keychain_group.contains(',')
-        || spec.keychain_group.contains('\0')
-    {
-        return Err(format!(
-            "Keychain access group '{}' cannot be passed in FSKit mount options",
-            spec.keychain_group
-        ));
-    }
+    validate_mount_option_token(&spec.volume_name, "Volume name")?;
+    validate_mount_option_token(&spec.app_group_id, "App Group identifier")?;
+    validate_mount_option_token(&spec.keychain_group, "Keychain access group")?;
 
     let data_dir = spec.data_dir.to_str().ok_or_else(|| {
         format!(
@@ -598,7 +588,7 @@ pub fn build_fskit_mount_args(spec: &FskitMountArgsSpec) -> Result<Vec<String>, 
     }
 
     if let Some(ref id) = spec.bootstrap_id {
-        if id.is_empty() || id.contains(',') || id.contains('\0') {
+        if !fskit_option_token_is_valid(id) {
             return Err(
                 "bootstrap option token must be non-empty and must not contain commas or NUL"
                     .to_string(),
@@ -678,20 +668,24 @@ fn missing_fskit_entitlement_error(
     None
 }
 
-/// Probe for a live Volume IPC socket across the macOS App Group container (only when the CLI
-/// carries valid FSKit entitlements, preventing TCC modals on unbundled builds) and the standard
-/// `bottomless-fuse` runtime socket.
-pub async fn probe_live_ipc_socket(
+async fn probe_live_ipc_candidates<T, Fut, E>(
     config_dir: Option<PathBuf>,
     volume: &str,
-) -> Result<Option<LiveIpcSocket>, String> {
+    mut attempt: impl FnMut(&LiveIpcCandidate) -> Fut,
+) -> Result<Option<(LiveIpcSocket, T)>, String>
+where
+    Fut: Future<Output = Result<T, E>>,
+{
     let (candidates, preflight) = live_ipc_candidates(config_dir, volume)?;
     for candidate in candidates {
-        if IpcClient::is_daemon_running(&candidate.path).await {
-            return Ok(Some(LiveIpcSocket {
-                path: candidate.path,
-                kind: candidate.kind,
-            }));
+        if let Ok(value) = attempt(&candidate).await {
+            return Ok(Some((
+                LiveIpcSocket {
+                    path: candidate.path,
+                    kind: candidate.kind,
+                },
+                value,
+            )));
         }
     }
     if let Some(err) = missing_fskit_entitlement_error(&preflight, volume) {
@@ -700,29 +694,38 @@ pub async fn probe_live_ipc_socket(
     Ok(None)
 }
 
+/// Probe for a live Volume IPC socket across the macOS App Group container (only when the CLI
+/// carries valid FSKit entitlements, preventing TCC modals on unbundled builds) and the standard
+/// `bottomless-fuse` runtime socket.
+pub async fn probe_live_ipc_socket(
+    config_dir: Option<PathBuf>,
+    volume: &str,
+) -> Result<Option<LiveIpcSocket>, String> {
+    Ok(probe_live_ipc_candidates(config_dir, volume, |candidate| {
+        let path = candidate.path.clone();
+        async move {
+            if IpcClient::is_daemon_running(&path).await {
+                Ok(())
+            } else {
+                Err(())
+            }
+        }
+    })
+    .await?
+    .map(|(live, ())| live))
+}
+
 /// Single-connect variant of [`probe_live_ipc_socket`] that also queries the daemon's
 /// [`StatusReport`] over the same Unix stream connection instead of probing and reconnecting.
 pub async fn probe_live_ipc_socket_with_status(
     config_dir: Option<PathBuf>,
     volume: &str,
 ) -> Result<Option<(LiveIpcSocket, StatusReport)>, String> {
-    let (candidates, preflight) = live_ipc_candidates(config_dir, volume)?;
-    for candidate in candidates {
+    probe_live_ipc_candidates(config_dir, volume, |candidate| {
         let client = IpcClient::new(&candidate.path);
-        if let Ok(report) = client.status().await {
-            return Ok(Some((
-                LiveIpcSocket {
-                    path: candidate.path,
-                    kind: candidate.kind,
-                },
-                report,
-            )));
-        }
-    }
-    if let Some(err) = missing_fskit_entitlement_error(&preflight, volume) {
-        return Err(err);
-    }
-    Ok(None)
+        async move { client.status().await }
+    })
+    .await
 }
 
 /// Single-connect variant of [`probe_live_ipc_socket`] that queries `IpcRequest::FsMonitor`
@@ -733,23 +736,13 @@ pub async fn probe_live_ipc_socket_with_fsmonitor(
     since_token: Option<String>,
     prefix: Option<String>,
 ) -> Result<Option<(LiveIpcSocket, FsMonitorReport)>, String> {
-    let (candidates, preflight) = live_ipc_candidates(config_dir, volume)?;
-    for candidate in candidates {
+    probe_live_ipc_candidates(config_dir, volume, move |candidate| {
         let client = IpcClient::new(&candidate.path);
-        if let Ok(report) = client.fsmonitor(since_token.clone(), prefix.clone()).await {
-            return Ok(Some((
-                LiveIpcSocket {
-                    path: candidate.path,
-                    kind: candidate.kind,
-                },
-                report,
-            )));
-        }
-    }
-    if let Some(err) = missing_fskit_entitlement_error(&preflight, volume) {
-        return Err(err);
-    }
-    Ok(None)
+        let since = since_token.clone();
+        let prefix = prefix.clone();
+        async move { client.fsmonitor(since, prefix).await }
+    })
+    .await
 }
 
 #[cfg(target_os = "macos")]
@@ -1041,6 +1034,10 @@ fn encode_hex_lower(bytes: &[u8]) -> String {
     out
 }
 
+fn env_non_empty(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|s| !s.is_empty())
+}
+
 fn build_bootstrap_payload(
     volume_name: &str,
     vol_cfg: &VolumeConfig,
@@ -1106,41 +1103,24 @@ fn build_bootstrap_payload(
         payload.s3_access_key_id = access_key;
         payload.s3_secret_access_key = secret_key;
         payload.s3_session_token = session_token;
-        payload.s3_region = std::env::var("AWS_REGION")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                std::env::var("AWS_DEFAULT_REGION")
-                    .ok()
-                    .filter(|s| !s.is_empty())
-            });
-        payload.s3_endpoint = std::env::var("AWS_ENDPOINT_URL")
-            .ok()
-            .filter(|s| !s.is_empty());
+        payload.s3_region =
+            env_non_empty("AWS_REGION").or_else(|| env_non_empty("AWS_DEFAULT_REGION"));
+        payload.s3_endpoint = env_non_empty("AWS_ENDPOINT_URL");
     }
 
     Ok(payload)
 }
 
 fn resolve_aws_credentials() -> (Option<String>, Option<String>, Option<String>) {
-    let env_access = std::env::var("AWS_ACCESS_KEY_ID")
-        .ok()
-        .filter(|s| !s.is_empty());
-    let env_secret = std::env::var("AWS_SECRET_ACCESS_KEY")
-        .ok()
-        .filter(|s| !s.is_empty());
-    let env_token = std::env::var("AWS_SESSION_TOKEN")
-        .ok()
-        .filter(|s| !s.is_empty());
+    let env_access = env_non_empty("AWS_ACCESS_KEY_ID");
+    let env_secret = env_non_empty("AWS_SECRET_ACCESS_KEY");
+    let env_token = env_non_empty("AWS_SESSION_TOKEN");
 
     if env_access.is_some() || env_secret.is_some() {
         return (env_access, env_secret, env_token);
     }
 
-    let profile = std::env::var("AWS_PROFILE")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "default".to_string());
+    let profile = env_non_empty("AWS_PROFILE").unwrap_or_else(|| "default".to_string());
     let creds_path = std::env::var_os("AWS_SHARED_CREDENTIALS_FILE")
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
@@ -1304,7 +1284,7 @@ pub struct KeyStoreHealth {
 }
 
 /// Platform-specific FUSE diagnostics reported by `bottomless doctor`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FuseDiagnostic {
     pub available: bool,
     pub summary: String,
@@ -1540,16 +1520,13 @@ pub fn diagnose_linux_fuse_at(dev_fuse: &Path, path_env: Option<&OsStr>) -> Fuse
     FuseDiagnostic {
         available,
         summary,
-        macfuse_version: None,
-        noappledouble_ready: None,
-        macfuse_extension: None,
-        uninstalled_cask_pkg: None,
         install_hint,
         dev_fuse_exists: Some(dev_fuse_exists),
         dev_fuse_rw: Some(dev_fuse_rw),
         dev_fuse_error,
         fusermount3_path,
         fusermount_path,
+        ..Default::default()
     }
 }
 
@@ -1583,13 +1560,8 @@ fn diagnose_fuse_host() -> FuseDiagnostic {
                     macfuse_version: Some(ver.to_string()),
                     noappledouble_ready: Some(noappledouble_ready),
                     macfuse_extension: Some(macfuse_ext),
-                    uninstalled_cask_pkg: None,
                     install_hint,
-                    dev_fuse_exists: None,
-                    dev_fuse_rw: None,
-                    dev_fuse_error: None,
-                    fusermount3_path: None,
-                    fusermount_path: None,
+                    ..Default::default()
                 }
             }
             Err(err) => {
@@ -1616,18 +1588,11 @@ fn diagnose_fuse_host() -> FuseDiagnostic {
                     )
                 };
                 FuseDiagnostic {
-                    available: false,
                     summary,
-                    macfuse_version: None,
-                    noappledouble_ready: None,
                     macfuse_extension: Some(macfuse_ext),
                     uninstalled_cask_pkg: pkg,
                     install_hint,
-                    dev_fuse_exists: None,
-                    dev_fuse_rw: None,
-                    dev_fuse_error: None,
-                    fusermount3_path: None,
-                    fusermount_path: None,
+                    ..Default::default()
                 }
             }
         }
@@ -1639,18 +1604,8 @@ fn diagnose_fuse_host() -> FuseDiagnostic {
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         FuseDiagnostic {
-            available: false,
             summary: "unsupported platform".to_string(),
-            macfuse_version: None,
-            noappledouble_ready: None,
-            macfuse_extension: None,
-            uninstalled_cask_pkg: None,
-            install_hint: None,
-            dev_fuse_exists: None,
-            dev_fuse_rw: None,
-            dev_fuse_error: None,
-            fusermount3_path: None,
-            fusermount_path: None,
+            ..Default::default()
         }
     }
 }
