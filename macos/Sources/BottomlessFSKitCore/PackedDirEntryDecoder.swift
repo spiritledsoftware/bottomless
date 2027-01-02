@@ -188,30 +188,32 @@ public enum DirectoryEnumerator {
         startOffset: UInt64,
         limit: Int,
         fetchPage: (_ offset: UInt64, _ maxEntries: Int, _ eof: inout Bool, _ consume: (UnsafeRawBufferPointer) throws -> Void) throws -> Int32,
-        scanPage: @escaping (UnsafeRawBufferPointer, PageScanState) throws -> Void
+        scanPage: (UnsafeRawBufferPointer, inout PageScanState) throws -> Void
     ) -> Int32 {
-        var currentOffset = startOffset
-        while true {
-            let state = PageScanState(lastCookie: currentOffset)
-            var pageEof = false
-            let rc: Int32
-            do {
-                rc = try fetchPage(currentOffset, limit, &pageEof) { raw in
-                    try scanPage(raw, state)
+        withoutActuallyEscaping(scanPage) { scanPage in
+            var currentOffset = startOffset
+            while true {
+                var state = PageScanState(lastCookie: currentOffset)
+                var pageEof = false
+                let rc: Int32
+                do {
+                    rc = try fetchPage(currentOffset, limit, &pageEof) { raw in
+                        try scanPage(raw, &state)
+                    }
+                } catch {
+                    return EIO
                 }
-            } catch {
-                return EIO
+                if rc != 0 { return rc }
+                if state.stoppedEarly || pageEof || state.visitedCount == 0 || state.visitedCount < limit { return 0 }
+                if state.lastCookie <= currentOffset || state.lastCookie == UInt64.max { return 0 }
+                currentOffset = state.lastCookie
             }
-            if rc != 0 { return rc }
-            if state.stoppedEarly || pageEof || state.visitedCount == 0 || state.visitedCount < limit { return 0 }
-            if state.lastCookie <= currentOffset || state.lastCookie == UInt64.max { return 0 }
-            currentOffset = state.lastCookie
         }
     }
 }
 
 /// Per-page accumulator shared between the paging loop and `PackedDirEntryDecoder` callbacks.
-private final class PageScanState {
+private struct PageScanState {
     var visitedCount = 0
     var lastCookie: UInt64
     var stoppedEarly = false

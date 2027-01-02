@@ -8,7 +8,6 @@
 
 use std::ffi::OsStr;
 use std::fs::OpenOptions;
-use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, ExitCode};
 use std::sync::Arc;

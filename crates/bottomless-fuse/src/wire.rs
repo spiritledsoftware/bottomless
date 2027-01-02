@@ -1255,12 +1255,18 @@ pub fn encode_out_header(len: u32, error: i32, unique: u64) -> [u8; FUSE_OUT_HEA
     out
 }
 
+/// Encode a single native-endian `u32` padded with 4 zero bytes.
+#[inline]
+fn encode_u32_padded(value: u32) -> [u8; 8] {
+    let mut out = [0u8; 8];
+    out[0..4].copy_from_slice(&value.to_ne_bytes());
+    out
+}
+
 /// Encode 8-byte `struct fuse_reply_buf_out` (`{ size, padding: 0 }`).
 #[inline]
 pub fn encode_reply_buf_out(size: u32) -> [u8; FUSE_REPLY_BUF_OUT_SIZE] {
-    let mut out = [0u8; FUSE_REPLY_BUF_OUT_SIZE];
-    out[0..4].copy_from_slice(&size.to_ne_bytes());
-    out
+    encode_u32_padded(size)
 }
 
 /// Parameters for encoding `struct fuse_init_out`.
@@ -1494,11 +1500,11 @@ pub fn encode_create_out<'a>(
 }
 
 pub fn encode_write_out(size: u32) -> [u8; 8] {
-    encode_reply_buf_out(size)
+    encode_u32_padded(size)
 }
 
 pub fn encode_getxattr_out(size: u32) -> [u8; 8] {
-    encode_reply_buf_out(size)
+    encode_u32_padded(size)
 }
 
 pub fn encode_statfs_out(stat: &StatFs) -> [u8; 80] {
@@ -1536,17 +1542,24 @@ pub const fn align8(n: usize) -> usize {
     (n + 7) & !7
 }
 
-macro_rules! push_tail {
-    ($buf:expr, $ino:expr, $offset:expr, $namelen:expr, $kind:expr, $name:expr, $fixed:expr, $entry_size:expr) => {{
-        let buf = &mut $buf;
-        buf.extend_from_slice(&$ino.to_ne_bytes());
-        buf.extend_from_slice(&$offset.to_ne_bytes());
-        buf.extend_from_slice(&$namelen.to_ne_bytes());
-        buf.extend_from_slice(&$kind.dirent_type().to_ne_bytes());
-        buf.extend_from_slice($name);
-        let pad = $entry_size - ($fixed + $name.len());
-        buf.resize(buf.len() + pad, 0);
-    }};
+#[allow(clippy::too_many_arguments)]
+fn push_dirent_tail(
+    buf: &mut Vec<u8>,
+    ino: u64,
+    offset: u64,
+    namelen: u32,
+    kind: FuseFileType,
+    name: &[u8],
+    fixed: usize,
+    entry_size: usize,
+) {
+    buf.extend_from_slice(&ino.to_ne_bytes());
+    buf.extend_from_slice(&offset.to_ne_bytes());
+    buf.extend_from_slice(&namelen.to_ne_bytes());
+    buf.extend_from_slice(&kind.dirent_type().to_ne_bytes());
+    buf.extend_from_slice(name);
+    let pad = entry_size - (fixed + name.len());
+    buf.resize(buf.len() + pad, 0);
 }
 
 /// Incremental `FUSE_READDIR` buffer writer respecting `max_size`.
@@ -1572,7 +1585,16 @@ impl DirEntryList {
         let Ok(namelen) = u32::try_from(name.len()) else {
             return true;
         };
-        push_tail!(self.buf, ino, offset, namelen, kind, name, 24, entry_size);
+        push_dirent_tail(
+            &mut self.buf,
+            ino,
+            offset,
+            namelen,
+            kind,
+            name,
+            24,
+            entry_size,
+        );
         false
     }
 
@@ -1633,15 +1655,15 @@ impl DirEntryPlusList {
             attr,
             generation,
         );
-        push_tail!(
-            self.inner.buf,
+        push_dirent_tail(
+            &mut self.inner.buf,
             ino,
             offset,
             namelen,
             attr.kind,
             name,
             fixed,
-            entry_size
+            entry_size,
         );
         false
     }

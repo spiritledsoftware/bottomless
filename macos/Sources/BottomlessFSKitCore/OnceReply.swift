@@ -2,7 +2,7 @@ import Foundation
 import os
 
 /// Shared take-once slot backing the typed reply guards below.
-private final class OnceReplyCore<Handler>: @unchecked Sendable {
+private struct OnceReplyCore<Handler>: @unchecked Sendable {
     private let state: OSAllocatedUnfairLock<Handler?>
     init(_ handler: Handler) { self.state = OSAllocatedUnfairLock(uncheckedState: handler) }
     var hasFired: Bool { state.withLockUnchecked { $0 == nil } }
