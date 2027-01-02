@@ -576,9 +576,9 @@ impl LinuxSession {
                         linux_worker_loop(w_state, w_handler, worker_fd);
                     })
             },
-            move || {
+            move |has_workers| {
                 teardown_cleanup.force_cleanup_on_drop();
-                poll_fd_dead(&teardown_cleanup.master_fd, LINUX_DROP_POLL_TIMEOUT_MS)
+                has_workers && poll_fd_dead(&teardown_cleanup.master_fd, LINUX_DROP_POLL_TIMEOUT_MS)
             },
         )?;
 
@@ -680,9 +680,7 @@ fn linux_worker_loop<H: FuseHandler>(
         );
         match action {
             DispatchAction::Continue => {}
-            DispatchAction::InitFailed
-            | DispatchAction::Destroy
-            | DispatchAction::TransportError => {
+            DispatchAction::InitFailed | DispatchAction::Destroy => {
                 state.mark_shutting_down();
                 break;
             }

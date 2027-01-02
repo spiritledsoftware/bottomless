@@ -69,8 +69,8 @@ pub(crate) fn host_page_size() -> u32 {
     if ps > 0 { ps as u32 } else { 4096 }
 }
 
-/// Spawn `n_threads` worker threads using `spawn_one`, invoking `on_failure` and joining
-/// already-spawned workers (when `on_failure()` returns `true`) if any spawn fails or panics.
+/// Spawn `n_threads` worker threads using `spawn_one`, invoking `on_failure(has_workers)` and
+/// joining already-spawned workers (when `on_failure` returns `true`) if any spawn fails or panics.
 #[cfg(any(target_os = "linux", test))]
 pub(crate) fn spawn_workers_with_cleanup<F, C>(
     n_threads: usize,
@@ -79,17 +79,17 @@ pub(crate) fn spawn_workers_with_cleanup<F, C>(
 ) -> io::Result<Vec<std::thread::JoinHandle<()>>>
 where
     F: FnMut(usize) -> io::Result<std::thread::JoinHandle<()>>,
-    C: FnOnce() -> bool,
+    C: FnOnce(bool) -> bool,
 {
-    struct SpawnGuard<C: FnOnce() -> bool> {
+    struct SpawnGuard<C: FnOnce(bool) -> bool> {
         workers: Vec<std::thread::JoinHandle<()>>,
         on_failure: Option<C>,
     }
 
-    impl<C: FnOnce() -> bool> Drop for SpawnGuard<C> {
+    impl<C: FnOnce(bool) -> bool> Drop for SpawnGuard<C> {
         fn drop(&mut self) {
             if let Some(cleanup) = self.on_failure.take()
-                && cleanup()
+                && cleanup(!self.workers.is_empty())
             {
                 for w in self.workers.drain(..) {
                     let _ = w.join();
@@ -268,7 +268,8 @@ mod tests {
                         ex.fetch_add(1, Ordering::SeqCst);
                     })
             },
-            move || {
+            move |has_workers| {
+                assert!(has_workers, "mid-loop failure must report spawned workers");
                 cleanup_counter.fetch_add(1, Ordering::SeqCst);
                 let (lock, cv) = &*stop_for_cleanup;
                 *lock.lock().unwrap() = true;
@@ -286,15 +287,17 @@ mod tests {
             "both already-spawned workers must be unblocked and joined before returning"
         );
 
-        // Index-0 failure must still run cleanup (e.g. unmount mounted FUSE filesystem).
+        // Index-0 failure must still run cleanup (e.g. unmount mounted FUSE filesystem),
+        // passing `has_workers == false` so Linux can skip waiting to join zero workers.
         let zero_cleanup = Arc::new(AtomicBool::new(false));
         let zc = Arc::clone(&zero_cleanup);
         let err0 = spawn_workers_with_cleanup(
             2,
             |_| Err(io::Error::other("first worker failed")),
-            move || {
+            move |has_workers| {
+                assert!(!has_workers, "index-0 failure has no spawned workers");
                 zc.store(true, Ordering::SeqCst);
-                true
+                false
             },
         )
         .unwrap_err();

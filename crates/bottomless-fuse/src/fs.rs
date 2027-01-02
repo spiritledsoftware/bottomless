@@ -533,15 +533,20 @@ impl BottomlessFs {
                 },
             )?;
         }
-        self.clear_security_capability(dialect, inode)
+        self.clear_security_capability(dialect, inode).map(|_| ())
     }
 
-    fn clear_security_capability(&self, dialect: Dialect, inode: InodeId) -> Result<(), VfsError> {
+    fn clear_security_capability(
+        &self,
+        dialect: Dialect,
+        inode: InodeId,
+    ) -> Result<bool, VfsError> {
         if dialect != Dialect::Linux {
-            return Ok(());
+            return Ok(false);
         }
         match self.vfs.removexattr(inode, SECURITY_CAPABILITY_XATTR) {
-            Ok(()) | Err(VfsError::NoData) => Ok(()),
+            Ok(()) => Ok(true),
+            Err(VfsError::NoData) => Ok(false),
             Err(err) => Err(err),
         }
     }
@@ -1137,8 +1142,14 @@ impl FuseHandler for BottomlessFs {
                     if let Ok(refreshed) = self.vfs.getattr(attr.inode) {
                         attr = refreshed;
                     }
-                } else if vfs_flags.contains(VfsOpenFlags::TRUNCATE) {
-                    let _ = self.clear_security_capability(req.dialect, attr.inode);
+                } else if vfs_flags.contains(VfsOpenFlags::TRUNCATE)
+                    && matches!(
+                        self.clear_security_capability(req.dialect, attr.inode),
+                        Ok(true)
+                    )
+                    && let Ok(refreshed) = self.vfs.getattr(attr.inode)
+                {
+                    attr = refreshed;
                 }
                 self.record_parent(attr.inode, attr.kind, parent_id);
                 let mut open_flags = FopenFlags::empty();
@@ -4383,7 +4394,7 @@ mod tests {
         let sink = MockSink::new();
         let mut scratch = Vec::new();
 
-        // 1. Failed FUSE_OPEN (EISDIR) with KILL_SUIDGID + O_TRUNC must preserve suid/sgid & xattr.
+        // 1a. Failed FUSE_OPEN (EISDIR) with KILL_SUIDGID + O_TRUNC must preserve suid/sgid & xattr.
         let mut open_body = Vec::new();
         open_body.extend_from_slice(&(0x0002u32 | 0x0200u32).to_ne_bytes()); // O_RDWR | O_TRUNC
         open_body.extend_from_slice(&crate::wire::FUSE_OPEN_KILL_SUIDGID.to_ne_bytes());
@@ -4409,6 +4420,30 @@ mod tests {
                 .unwrap(),
             b"dir-cap",
             "failed open() must not remove security.capability"
+        );
+
+        // 1b. Failed FUSE_OPEN (EISDIR) with plain O_TRUNC (open_flags = 0, no KILL_SUIDGID)
+        //     must also preserve `security.capability`.
+        let mut open_trunc_only = Vec::new();
+        open_trunc_only.extend_from_slice(&(0x0002u32 | 0x0200u32).to_ne_bytes());
+        open_trunc_only.extend_from_slice(&0u32.to_ne_bytes());
+        let open_dir_trunc_msg = build_msg(Opcode::Open, 10, dir_attr.inode.0, &open_trunc_only);
+        dispatch_message(
+            &linux_state,
+            &fs,
+            ReplySink::Mock(sink.clone()),
+            &open_dir_trunc_msg,
+            None,
+            None,
+            &mut scratch,
+        );
+        assert_eq!(sink.take_all()[0].error, -(libc::EISDIR));
+        assert_eq!(
+            fs.vfs
+                .getxattr(dir_attr.inode, b"security.capability")
+                .unwrap(),
+            b"dir-cap",
+            "failed O_TRUNC open() without KILL_SUIDGID must not remove security.capability"
         );
 
         // 2. Failed FUSE_WRITE (EBADF) with FUSE_WRITE_KILL_SUIDGID must preserve suid/sgid & xattr.

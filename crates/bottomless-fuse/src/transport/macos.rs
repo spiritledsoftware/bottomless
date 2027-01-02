@@ -170,6 +170,12 @@ impl OwnedMfMessage {
         // from `self.raw` for the lifetime of `&self`.
         let iovecs = unsafe { std::slice::from_raw_parts(bufs, count as usize) };
         let b0 = self.iovec_slice(&iovecs[0]);
+        if b0.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "MFMessageGetBodyBuffers returned empty first body buffer",
+            ));
+        }
         let b1 = if iovecs.len() >= 2 {
             Some(self.iovec_slice(&iovecs[1]))
         } else {
@@ -724,12 +730,9 @@ fn macos_worker_loop<H: FuseHandler>(
         };
 
         let sink = ReplySink::MacOsChannel(Arc::clone(&channel));
-        let action = dispatch_macos_message(&state, &*handler, sink, msg, &mut scratch);
-        match action {
-            DispatchAction::Continue => {}
-            DispatchAction::InitFailed
-            | DispatchAction::Destroy
-            | DispatchAction::TransportError => {
+        match dispatch_macos_message(&state, &*handler, sink, msg, &mut scratch) {
+            Ok(DispatchAction::Continue) => {}
+            Ok(DispatchAction::InitFailed | DispatchAction::Destroy) | Err(_) => {
                 state.mark_shutting_down();
                 channel.shutdown();
                 break;
@@ -741,13 +744,17 @@ fn macos_worker_loop<H: FuseHandler>(
 /// Dispatch one `OwnedMfMessage`, moving `+1` `OwnedMfMessage` directly into `MacOsReplyBuf`
 /// for `FUSE_READ` (zero `MFRetain` calls!) by copying only the fixed 80-byte `FUSE_READ`
 /// header+args onto the stack before ending all borrows of `msg`.
+///
+/// Returns `Err(_)` on unrecoverable transport framing failure (unreadable/empty body buffers
+/// where `hdr.unique` cannot be extracted to send a FUSE reply), signalling the worker loop to
+/// shut down the `MFChannel` rather than silently dropping the request and hanging the caller.
 fn dispatch_macos_message<H: FuseHandler>(
     state: &SessionState,
     handler: &H,
     sink: ReplySink,
     msg: OwnedMfMessage,
     scratch: &mut Vec<u8>,
-) -> DispatchAction {
+) -> io::Result<DispatchAction> {
     // Inspect body buffers once; if this is a FUSE_READ with FUSE_DARWIN_REPLY_BUF negotiated,
     // copy the 80-byte header+args onto the stack so `msg` can be moved into `MacOsReplyBuf`.
     let hdr_and_read: [u8; FUSE_IN_HEADER_SIZE + 40] = {
@@ -764,7 +771,7 @@ fn dispatch_macos_message<H: FuseHandler>(
                 if !state.is_initialized() {
                     state.record_init_error(format!("MFMessageGetBodyBuffers failed: {err}"));
                 }
-                return DispatchAction::TransportError;
+                return Err(err);
             }
         };
         if b1.is_none()
@@ -776,16 +783,27 @@ fn dispatch_macos_message<H: FuseHandler>(
             copy.copy_from_slice(&b0[..FUSE_IN_HEADER_SIZE + 40]);
             copy
         } else {
-            return dispatch_message(state, handler, sink, b0, b1, None, scratch);
+            return Ok(dispatch_message(
+                state, handler, sink, b0, b1, None, scratch,
+            ));
         }
     };
 
     let rb = msg.into_reply_buf().ok().map(ReplyBufOwner::MacOs);
-    dispatch_message(state, handler, sink, &hdr_and_read, None, rb, scratch)
+    Ok(dispatch_message(
+        state,
+        handler,
+        sink,
+        &hdr_and_read,
+        None,
+        rb,
+        scratch,
+    ))
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use bottomless_core::clock::SystemClock;
@@ -802,11 +820,22 @@ mod tests {
 
     struct FakeMfState {
         next_msg_mode: AtomicUsize,
-        body_buf_mode: AtomicUsize, // 0 = -1 (EINVAL), 1 = 0 (empty)
+        body_buf_mode: AtomicUsize, // 0 = -1 (EINVAL), 1 = 0 (empty), 2 = count 1 with 0-len iovec
         releases: AtomicUsize,
         interrupts: AtomicUsize,
         closes: AtomicUsize,
     }
+
+    static TEST_MUTEX: Mutex<()> = Mutex::new(());
+
+    struct SyncIovec(libc::iovec);
+    // SAFETY: `EMPTY_IOVEC` is immutable and never dereferenced (`iov_len == 0`).
+    unsafe impl Sync for SyncIovec {}
+
+    static EMPTY_IOVEC: SyncIovec = SyncIovec(libc::iovec {
+        iov_base: std::ptr::null_mut(),
+        iov_len: 0,
+    });
 
     static FAKE_STATE: FakeMfState = FakeMfState {
         next_msg_mode: AtomicUsize::new(0),
@@ -824,16 +853,25 @@ mod tests {
         _: MFMessageRef,
         bufs: *mut *const libc::iovec,
     ) -> libc::ssize_t {
-        if FAKE_STATE.body_buf_mode.load(Ordering::SeqCst) == 0 {
-            unsafe {
-                *libc::__error() = libc::EINVAL;
+        match FAKE_STATE.body_buf_mode.load(Ordering::SeqCst) {
+            0 => {
+                unsafe {
+                    *libc::__error() = libc::EINVAL;
+                }
+                -1
             }
-            -1
-        } else {
-            unsafe {
-                *bufs = std::ptr::null();
+            1 => {
+                unsafe {
+                    *bufs = std::ptr::null();
+                }
+                0
             }
-            0
+            _ => {
+                unsafe {
+                    *bufs = &raw const EMPTY_IOVEC.0;
+                }
+                1
+            }
         }
     }
 
@@ -940,11 +978,12 @@ mod tests {
 
     #[test]
     fn dispatch_and_worker_loop_abort_channel_on_body_buffers_failure() {
+        let _guard = TEST_MUTEX.lock().unwrap();
         let (_tmp, fs) = make_test_handler();
         let sink = MockSink::new();
         let mut scratch = Vec::new();
 
-        // 1. Negative return (EINVAL) from MFMessageGetBodyBuffers returns TransportError,
+        // 1. Negative return (EINVAL) from MFMessageGetBodyBuffers returns Err,
         //    records init_error while uninitialized, and releases the MFMessageRef.
         FAKE_STATE.releases.store(0, Ordering::SeqCst);
         FAKE_STATE.body_buf_mode.store(0, Ordering::SeqCst);
@@ -953,14 +992,15 @@ mod tests {
             api: &FAKE_API,
             raw: NonNull::new(std::ptr::without_provenance_mut(0x2000)).unwrap(),
         };
-        let action = dispatch_macos_message(
+        let err = dispatch_macos_message(
             &state,
             &fs,
             ReplySink::Mock(sink.clone()),
             msg,
             &mut scratch,
-        );
-        assert_eq!(action, DispatchAction::TransportError);
+        )
+        .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EINVAL));
         assert_eq!(FAKE_STATE.releases.load(Ordering::SeqCst), 1);
         assert!(
             state
@@ -969,7 +1009,7 @@ mod tests {
             "uninitialized body_buffers failure should record startup diagnostic"
         );
 
-        // 2. Zero/null body buffers returns InvalidData -> TransportError (never stale errno).
+        // 2. Zero/null body buffers returns InvalidData -> Err (never stale errno).
         FAKE_STATE.body_buf_mode.store(1, Ordering::SeqCst);
         let msg_empty = OwnedMfMessage {
             api: &FAKE_API,
@@ -979,12 +1019,35 @@ mod tests {
             msg_empty.body_buffers().unwrap_err().kind(),
             io::ErrorKind::InvalidData
         );
-        let action_empty =
-            dispatch_macos_message(&state, &fs, ReplySink::Mock(sink), msg_empty, &mut scratch);
-        assert_eq!(action_empty, DispatchAction::TransportError);
+        let err_empty = dispatch_macos_message(
+            &state,
+            &fs,
+            ReplySink::Mock(sink.clone()),
+            msg_empty,
+            &mut scratch,
+        )
+        .unwrap_err();
+        assert_eq!(err_empty.kind(), io::ErrorKind::InvalidData);
         assert_eq!(FAKE_STATE.releases.load(Ordering::SeqCst), 2);
 
-        // 3. Full worker loop tears down the MFChannel and exits cleanly instead of continuing.
+        // 3. Zero-length first iovec also returns InvalidData -> Err instead of silent drop.
+        FAKE_STATE.body_buf_mode.store(2, Ordering::SeqCst);
+        let msg_zero_iov = OwnedMfMessage {
+            api: &FAKE_API,
+            raw: NonNull::new(std::ptr::without_provenance_mut(0x2000)).unwrap(),
+        };
+        let err_zero_iov = dispatch_macos_message(
+            &state,
+            &fs,
+            ReplySink::Mock(sink),
+            msg_zero_iov,
+            &mut scratch,
+        )
+        .unwrap_err();
+        assert_eq!(err_zero_iov.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(FAKE_STATE.releases.load(Ordering::SeqCst), 3);
+
+        // 4. Full worker loop tears down the MFChannel and exits cleanly instead of continuing.
         FAKE_STATE.releases.store(0, Ordering::SeqCst);
         FAKE_STATE.interrupts.store(0, Ordering::SeqCst);
         FAKE_STATE.closes.store(0, Ordering::SeqCst);

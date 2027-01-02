@@ -429,10 +429,6 @@ pub(crate) enum DispatchAction {
     InitFailed,
     /// `FUSE_DESTROY` completed and replied; caller should exit the worker loop cleanly.
     Destroy,
-    /// Unrecoverable transport framing failure (e.g. unreadable `MFMessage` body buffers where
-    /// `hdr.unique` cannot be recovered to reply); caller must tear down the channel/session
-    /// rather than silently dropping the request and hanging the kernel caller.
-    TransportError,
 }
 
 /// Decode and dispatch one raw FUSE message into `handler`.

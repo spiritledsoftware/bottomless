@@ -544,6 +544,22 @@ pub unsafe extern "C" fn bottomless_session_open_async(
     }));
 }
 
+fn close_from_slot(
+    slot: &parking_lot::Mutex<Option<Arc<BottomlessSession>>>,
+    empty_rc: i32,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if let Some(owned) = slot.lock().take() {
+            let rc = owned.close();
+            drop(owned);
+            rc
+        } else {
+            empty_rc
+        }
+    }))
+    .unwrap_or(libc::EIO)
+}
+
 fn close_session_with_spawner<F>(
     owned: Arc<BottomlessSession>,
     ctx_send: SendPtr,
@@ -555,32 +571,14 @@ fn close_session_with_spawner<F>(
     let slot = Arc::new(parking_lot::Mutex::new(Some(owned)));
     let slot_for_thread = Arc::clone(&slot);
     let spawn_res = spawn(Box::new(move || {
-        let rc = catch_unwind(AssertUnwindSafe(|| {
-            if let Some(owned) = slot_for_thread.lock().take() {
-                let rc = owned.close();
-                drop(owned);
-                rc
-            } else {
-                0
-            }
-        }))
-        .unwrap_or(libc::EIO);
+        let rc = close_from_slot(&slot_for_thread, 0);
         let c = ctx_send;
         cb(c.0, rc);
     }));
     if spawn_res.is_err() {
         // Fall back to synchronous close so background tasks, SQLite handles, and `VolumeLock`
         // are cleanly shut down instead of leaking/dropping an unclosed session.
-        let rc = catch_unwind(AssertUnwindSafe(|| {
-            if let Some(owned) = slot.lock().take() {
-                let rc = owned.close();
-                drop(owned);
-                rc
-            } else {
-                libc::EIO
-            }
-        }))
-        .unwrap_or(libc::EIO);
+        let rc = close_from_slot(&slot, libc::EIO);
         cb(ctx_send.0, rc);
     }
 }
@@ -2015,6 +2013,9 @@ mod tests {
         );
         assert_eq!(VolumeLock::acquire(&data_dir).err(), Some(libc::EBUSY));
 
+        // Hold an extra `Arc` clone across `close_session_with_spawner` so `VolumeLock::acquire`
+        // strictly proves `BottomlessSession::close()` ran rather than sole-`Arc` drop.
+        let _keep_alive = Arc::clone(&session);
         let (tx, rx) = mpsc::channel::<i32>();
         let ctx = SendPtr(Box::into_raw(Box::new(tx)).cast::<c_void>());
         close_session_with_spawner(session, ctx, capture_status_cb, |_| {
@@ -2025,7 +2026,8 @@ mod tests {
         });
 
         assert_eq!(rx.recv().unwrap(), 0);
-        // Synchronous fallback close must have released `VolumeLock` cleanly.
+        // Synchronous fallback close must have released `VolumeLock` while `_keep_alive` is live.
         assert!(VolumeLock::acquire(&data_dir).is_ok());
+        drop(_keep_alive);
     }
 }
