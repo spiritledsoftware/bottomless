@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.5.1](https://github.com/spiritledsoftware/bottomless/compare/v0.5.0...v0.5.1) (2027-01-02)
+
+
+### Bug Fixes
+
+* **core,cli:** fix confirmed core and CLI bugs from audit ([#171](https://github.com/spiritledsoftware/bottomless/issues/171)) ([#176](https://github.com/spiritledsoftware/bottomless/issues/176)) ([25c20a5](https://github.com/spiritledsoftware/bottomless/commit/25c20a57d32b31b0863e450ae9fbdef2f22d0d8c))
+* **fuse,fskit:** resolve FUSE transport, FFI close, and Swift Volume audit bugs ([#177](https://github.com/spiritledsoftware/bottomless/issues/177)) ([1787887](https://github.com/spiritledsoftware/bottomless/commit/1787887d3aa1443925cb88238d877ae9e4717c74))
+
+
+### Documentation
+
+* fix verified documentation drift across repo and site docs ([#168](https://github.com/spiritledsoftware/bottomless/issues/168)) ([2f8445b](https://github.com/spiritledsoftware/bottomless/commit/2f8445b8ac9ac70f382694c5ac4e0fb2b9baee16))
+* tighten AGENTS.md and extract internals to docs/agents/internals.md ([#180](https://github.com/spiritledsoftware/bottomless/issues/180)) ([2d2380e](https://github.com/spiritledsoftware/bottomless/commit/2d2380ece4a199fc3034abd3ff6ec82afe036bc9))
+
 ## [0.5.0](https://github.com/spiritledsoftware/bottomless/compare/v0.4.1...v0.5.0) (2026-12-30)
 
 
