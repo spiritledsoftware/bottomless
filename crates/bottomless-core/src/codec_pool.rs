@@ -192,28 +192,10 @@ impl CodecPool {
         if items.is_empty() {
             return Ok(Vec::new());
         }
-        if items.len() == 1 || self.worker_count <= 1 || is_codec_pool_worker() {
-            let mut out = Vec::with_capacity(items.len());
-            for item in items {
-                out.push(f(item)?);
-            }
-            return Ok(out);
+        if self.run_inline(items.len()) {
+            return items.iter().map(&f).collect();
         }
-
-        let slots: Vec<Mutex<Option<U>>> = (0..items.len()).map(|_| Mutex::new(None)).collect();
-        self.dispatch_try_indices(items.len(), |idx| {
-            let value = f(&items[idx])?;
-            *slots[idx].lock() = Some(value);
-            Ok(())
-        })?;
-
-        Ok(slots
-            .into_iter()
-            .map(|slot| {
-                slot.into_inner()
-                    .expect("every par_try_map slot populated on Ok")
-            })
-            .collect())
+        self.par_try_map_slots(items.len(), |idx| f(&items[idx]))
     }
 
     /// Fallibly consume each owned `T` in `items` and map it to `U` in parallel, preserving input
@@ -233,35 +215,20 @@ impl CodecPool {
         if items.is_empty() {
             return Ok(Vec::new());
         }
-        if items.len() == 1 || self.worker_count <= 1 || is_codec_pool_worker() {
-            let mut out = Vec::with_capacity(items.len());
-            for item in items {
-                out.push(f(item)?);
-            }
-            return Ok(out);
+        if self.run_inline(items.len()) {
+            return items.into_iter().map(f).collect();
         }
 
         let len = items.len();
         let in_slots: Vec<Mutex<Option<T>>> =
             items.into_iter().map(|v| Mutex::new(Some(v))).collect();
-        let out_slots: Vec<Mutex<Option<U>>> = (0..len).map(|_| Mutex::new(None)).collect();
-        self.dispatch_try_indices(len, |idx| {
+        self.par_try_map_slots(len, |idx| {
             let item = in_slots[idx]
                 .lock()
                 .take()
                 .expect("each index claimed by at most one worker");
-            let value = f(item)?;
-            *out_slots[idx].lock() = Some(value);
-            Ok(())
-        })?;
-
-        Ok(out_slots
-            .into_iter()
-            .map(|slot| {
-                slot.into_inner()
-                    .expect("every par_try_map_owned slot populated on Ok")
-            })
-            .collect())
+            f(item)
+        })
     }
 
     /// Fallibly consume each owned `T` in `items` in parallel (ideal for disjoint `&mut [u8]` work
@@ -275,11 +242,8 @@ impl CodecPool {
         if items.is_empty() {
             return Ok(());
         }
-        if items.len() == 1 || self.worker_count <= 1 || is_codec_pool_worker() {
-            for item in items {
-                f(item)?;
-            }
-            return Ok(());
+        if self.run_inline(items.len()) {
+            return items.into_iter().try_for_each(f);
         }
 
         let len = items.len();
@@ -291,6 +255,32 @@ impl CodecPool {
                 .expect("each index claimed by at most one worker");
             f(item)
         })
+    }
+
+    #[inline]
+    fn run_inline(&self, len: usize) -> bool {
+        len <= 1 || self.worker_count <= 1 || is_codec_pool_worker()
+    }
+
+    fn par_try_map_slots<U, E, F>(&self, len: usize, f: F) -> Result<Vec<U>, E>
+    where
+        U: Send,
+        E: Send,
+        F: Fn(usize) -> Result<U, E> + Sync,
+    {
+        let slots: Vec<Mutex<Option<U>>> = (0..len).map(|_| Mutex::new(None)).collect();
+        self.dispatch_try_indices(len, |idx| {
+            let value = f(idx)?;
+            *slots[idx].lock() = Some(value);
+            Ok(())
+        })?;
+        Ok(slots
+            .into_iter()
+            .map(|slot| {
+                slot.into_inner()
+                    .expect("every par_try_map slot populated on Ok")
+            })
+            .collect())
     }
 
     fn dispatch_try_indices<E, F>(&self, len: usize, f: F) -> Result<(), E>

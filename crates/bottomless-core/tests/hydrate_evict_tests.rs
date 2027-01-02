@@ -1,6 +1,6 @@
 use std::os::unix::fs::PermissionsExt;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use bottomless_core::circuit_breaker::BREAKER_MAX_PROBE_BACKOFF_NS;
@@ -10,7 +10,7 @@ use bottomless_core::db::{init_local_db, init_meta_db};
 use bottomless_core::local_vfs::{DEFAULT_SEAL_DEBOUNCE_NS, LocalVfs};
 use bottomless_core::packer::{Packer, PackerConfig};
 use bottomless_core::remote::{
-    BackendProfile, FaultInjectingRemoteStore, OpenDalRemoteStore, RemoteError,
+    BackendProfile, FaultInjectingRemoteStore, OpenDalRemoteStore, RemoteError, RemoteLane,
 };
 use bottomless_core::space_manager::{
     ASYNC_HOST_FLOOR_MARGIN_BYTES, ASYNC_HOST_TARGET_MARGIN_BYTES, SpaceManagerConfig,
@@ -22,6 +22,7 @@ use bottomless_core::vfs::{
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use tempfile::tempdir;
+use tokio::sync::{Notify, watch};
 use uuid::Uuid;
 
 const SEC_NS: i64 = 1_000_000_000;
@@ -48,44 +49,15 @@ fn setup_runtime_env(
     space_config: SpaceManagerConfig,
 ) -> TestEnv {
     let tmp = tempdir().unwrap();
-    let vol_id = VolumeId::from_uuid(Uuid::from_bytes([0x16; 16]));
-    let master = MasterKey::from_bytes([0x42; 32]);
-    let keys = VolumeKeys::derive(&master, &vol_id);
-    let clock = Arc::new(ManualClock::new(initial_ns));
-
-    init_meta_db(
-        &tmp.path().join("meta.db"),
-        vol_id,
-        CasePolicy::Sensitive,
-        initial_ns,
-        true,
-    )
-    .unwrap();
-    init_local_db(&tmp.path().join("local.db"), Uuid::new_v4(), initial_ns).unwrap();
-
-    let inner = Arc::new(OpenDalRemoteStore::in_memory().unwrap());
-    let remote = Arc::new(FaultInjectingRemoteStore::new(inner).with_profile(profile));
-
-    let vfs = Arc::new(
-        LocalVfs::open_with_runtime(
-            tmp.path(),
-            keys,
-            clock.clone(),
-            DEFAULT_SEAL_DEBOUNCE_NS,
-            remote.clone(),
-            space_config,
-        )
-        .unwrap(),
-    );
-
-    let packer = Arc::new(Packer::new(
-        vfs.clone(),
+    let (keys, clock, remote) = init_test_remote_env(&tmp, 0x16, 0x42, initial_ns, profile);
+    let (vfs, packer) = open_vfs_and_packer(
+        tmp.path(),
+        keys,
+        clock.clone(),
+        DEFAULT_SEAL_DEBOUNCE_NS,
         remote.clone(),
-        PackerConfig {
-            host_free_bytes_override: Some(Arc::new(|| PLENTY_HOST_FREE_BYTES)),
-            ..PackerConfig::default()
-        },
-    ));
+        space_config,
+    );
 
     TestEnv {
         _tmp: tmp,
@@ -101,6 +73,187 @@ fn default_space_config(cache_max_bytes: u64) -> SpaceManagerConfig {
         cache_max_bytes,
         host_free_floor_bytes: 5 * 1024 * 1024 * 1024,
         host_free_bytes_override: Some(Arc::new(|| PLENTY_HOST_FREE_BYTES)),
+    }
+}
+
+fn init_test_remote_env(
+    tmp: &tempfile::TempDir,
+    id_bytes: u8,
+    master_bytes: u8,
+    initial_ns: i64,
+    profile: BackendProfile,
+) -> (VolumeKeys, Arc<ManualClock>, Arc<FaultInjectingRemoteStore>) {
+    let vol_id = VolumeId::from_uuid(Uuid::from_bytes([id_bytes; 16]));
+    let master = MasterKey::from_bytes([master_bytes; 32]);
+    let keys = VolumeKeys::derive(&master, &vol_id);
+    let clock = Arc::new(ManualClock::new(initial_ns));
+
+    init_meta_db(
+        &tmp.path().join("meta.db"),
+        vol_id,
+        CasePolicy::Sensitive,
+        initial_ns,
+        true,
+    )
+    .unwrap();
+    init_local_db(&tmp.path().join("local.db"), Uuid::new_v4(), initial_ns).unwrap();
+
+    let inner = Arc::new(OpenDalRemoteStore::in_memory().unwrap());
+    let remote = Arc::new(FaultInjectingRemoteStore::new(inner).with_profile(profile));
+    (keys, clock, remote)
+}
+
+fn open_vfs_and_packer(
+    dir: &std::path::Path,
+    keys: VolumeKeys,
+    clock: Arc<ManualClock>,
+    seal_debounce_ns: i64,
+    remote: Arc<FaultInjectingRemoteStore>,
+    space_cfg: SpaceManagerConfig,
+) -> (Arc<LocalVfs>, Arc<Packer>) {
+    let vfs = Arc::new(
+        LocalVfs::open_with_runtime(
+            dir,
+            keys,
+            clock,
+            seal_debounce_ns,
+            remote.clone(),
+            space_cfg,
+        )
+        .unwrap(),
+    );
+    let packer = Arc::new(Packer::new(
+        vfs.clone(),
+        remote,
+        PackerConfig {
+            host_free_bytes_override: Some(Arc::new(|| PLENTY_HOST_FREE_BYTES)),
+            ..PackerConfig::default()
+        },
+    ));
+    (vfs, packer)
+}
+
+struct SealHydrateGate {
+    state: Arc<(Mutex<(bool, bool)>, Condvar)>,
+}
+
+impl SealHydrateGate {
+    fn new() -> Self {
+        Self {
+            state: Arc::new((Mutex::new((false, false)), Condvar::new())),
+        }
+    }
+
+    fn install(&self, remote: &FaultInjectingRemoteStore, timeout_msg: &'static str) {
+        let state = self.state.clone();
+        remote.set_get_range_fault(Some(Arc::new(move |_, _| {
+            let (lock, cvar) = &*state;
+            let mut st = lock.lock().unwrap();
+            st.0 = true;
+            cvar.notify_all();
+            let wait_res = cvar
+                .wait_timeout_while(st, Duration::from_secs(15), |s| !s.1)
+                .unwrap();
+            assert!(wait_res.0.1, "{timeout_msg}");
+            None
+        })));
+    }
+
+    fn install_oneshot(
+        &self,
+        remote: &FaultInjectingRemoteStore,
+        calls: Arc<AtomicU64>,
+        timeout_msg: &'static str,
+    ) {
+        let state = self.state.clone();
+        remote.set_get_range_fault(Some(Arc::new(move |_, _| {
+            if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                let (lock, cvar) = &*state;
+                let mut st = lock.lock().unwrap();
+                st.0 = true;
+                cvar.notify_all();
+                let wait_res = cvar
+                    .wait_timeout_while(st, Duration::from_secs(15), |s| !s.1)
+                    .unwrap();
+                assert!(wait_res.0.1, "{timeout_msg}");
+            }
+            None
+        })));
+    }
+
+    fn wait_entered(&self, msg: &'static str) {
+        let (lock, cvar) = &*self.state;
+        let state = lock.lock().unwrap();
+        let (state, _) = cvar
+            .wait_timeout_while(state, Duration::from_secs(10), |s| !s.0)
+            .unwrap();
+        assert!(state.0, "{msg}");
+    }
+
+    fn release(&self) {
+        let (lock, cvar) = &*self.state;
+        lock.lock().unwrap().1 = true;
+        cvar.notify_all();
+    }
+}
+
+struct GetRangePauseGate {
+    release_tx: watch::Sender<bool>,
+    entered: Arc<AtomicUsize>,
+    notify: Arc<Notify>,
+}
+
+impl GetRangePauseGate {
+    fn install(remote: &FaultInjectingRemoteStore, background_only: bool) -> Self {
+        let (release_tx, release_rx) = watch::channel(false);
+        let entered = Arc::new(AtomicUsize::new(0));
+        let notify = Arc::new(Notify::new());
+        let entered_cb = entered.clone();
+        let notify_cb = notify.clone();
+        remote.set_get_range_async_hook(Some(Arc::new(move |_path, _range, lane| {
+            let entered = entered_cb.clone();
+            let notify = notify_cb.clone();
+            let mut rx = release_rx.clone();
+            Box::pin(async move {
+                if !background_only || lane == RemoteLane::Background {
+                    entered.fetch_add(1, Ordering::SeqCst);
+                    notify.notify_waiters();
+                    while !*rx.borrow() {
+                        if rx.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            })
+        })));
+        Self {
+            release_tx,
+            entered,
+            notify,
+        }
+    }
+
+    fn entered(&self) -> usize {
+        self.entered.load(Ordering::SeqCst)
+    }
+
+    fn release(&self) {
+        let _ = self.release_tx.send(true);
+    }
+
+    async fn wait_until(&self, cond: impl Fn() -> bool, msg: &'static str) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !cond() {
+            let notified = self.notify.notified();
+            if cond() {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "{msg}");
+            tokio::select! {
+                _ = notified => {}
+                _ = tokio::time::sleep(Duration::from_millis(5)) => {}
+            }
+        }
     }
 }
 
@@ -384,8 +537,6 @@ async fn eviction_skips_open_chunk_refs_and_respects_lru_access_recency() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_eviction_during_inline_demotion_seal_never_fails() {
-    use std::sync::atomic::AtomicBool;
-
     let env = setup_runtime_env(
         19_000 * SEC_NS,
         BackendProfile::S3,
@@ -446,8 +597,6 @@ async fn concurrent_eviction_during_inline_demotion_seal_never_fails() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_eviction_during_fastcdc_seal_never_fails() {
-    use std::sync::atomic::AtomicBool;
-
     let env = setup_runtime_env(
         20_000 * SEC_NS,
         BackendProfile::S3,
@@ -520,24 +669,8 @@ struct ReopenableEnv {
 impl ReopenableEnv {
     fn new(id_byte: u8, initial_ns: i64) -> Self {
         let tmp = tempdir().unwrap();
-        let vol_id = VolumeId::from_uuid(Uuid::from_bytes([id_byte; 16]));
-        let master = MasterKey::from_bytes([id_byte; 32]);
-        let keys = VolumeKeys::derive(&master, &vol_id);
-        let clock = Arc::new(ManualClock::new(initial_ns));
-
-        init_meta_db(
-            &tmp.path().join("meta.db"),
-            vol_id,
-            CasePolicy::Sensitive,
-            initial_ns,
-            true,
-        )
-        .unwrap();
-        init_local_db(&tmp.path().join("local.db"), Uuid::new_v4(), initial_ns).unwrap();
-
-        let inner = Arc::new(OpenDalRemoteStore::in_memory().unwrap());
-        let remote =
-            Arc::new(FaultInjectingRemoteStore::new(inner).with_profile(BackendProfile::S3));
+        let (keys, clock, remote) =
+            init_test_remote_env(&tmp, id_byte, id_byte, initial_ns, BackendProfile::S3);
         let space_cfg = default_space_config(64 * 1024 * 1024);
 
         Self {
@@ -550,26 +683,14 @@ impl ReopenableEnv {
     }
 
     fn open(&self, seal_debounce_ns: i64) -> (Arc<LocalVfs>, Arc<Packer>) {
-        let vfs = Arc::new(
-            LocalVfs::open_with_runtime(
-                self.tmp.path(),
-                self.keys.clone(),
-                self.clock.clone(),
-                seal_debounce_ns,
-                self.remote.clone(),
-                self.space_cfg.clone(),
-            )
-            .unwrap(),
-        );
-        let packer = Arc::new(Packer::new(
-            vfs.clone(),
+        open_vfs_and_packer(
+            self.tmp.path(),
+            self.keys.clone(),
+            self.clock.clone(),
+            seal_debounce_ns,
             self.remote.clone(),
-            PackerConfig {
-                host_free_bytes_override: Some(Arc::new(|| PLENTY_HOST_FREE_BYTES)),
-                ..PackerConfig::default()
-            },
-        ));
-        (vfs, packer)
+            self.space_cfg.clone(),
+        )
     }
 
     fn set_offline(&self, offline: bool) {
@@ -1086,7 +1207,6 @@ fn seal_fastcdc_non_resync_overshoot_hydrates_via_single_chunk_fallback() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stalled_seal_hydrate_does_not_block_concurrent_stat_read_or_write() {
-    use std::sync::{Condvar, Mutex};
     use std::time::Instant;
 
     let env = setup_runtime_env(
@@ -1149,35 +1269,17 @@ async fn stalled_seal_hydrate_does_not_block_concurrent_stat_read_or_write() {
     // 3. Install a remote Range-GET barrier gate that stalls Phase 2 of `seal_inodes_batched`.
     //    Using `seal_closed_staged_now()` without advancing `clock` past `DEFAULT_SEAL_DEBOUNCE_NS`
     //    prevents the background `bottomless-sealer` thread from racing with the test gate.
-    let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
-    let gate_hook = Arc::clone(&gate);
-    env.remote.set_get_range_fault(Some(Arc::new(move |_, _| {
-        let (lock, cvar) = &*gate_hook;
-        let mut state = lock.lock().unwrap();
-        state.0 = true;
-        cvar.notify_all();
-        let wait_res = cvar
-            .wait_timeout_while(state, Duration::from_secs(15), |s| !s.1)
-            .unwrap();
-        assert!(
-            wait_res.0.1,
-            "stalled seal hydrate gate timed out without being released"
-        );
-        None
-    })));
+    let gate = SealHydrateGate::new();
+    gate.install(
+        &env.remote,
+        "stalled seal hydrate gate timed out without being released",
+    );
 
     let vfs_sealer = env.vfs.clone();
     let sealer_thread = std::thread::spawn(move || vfs_sealer.seal_closed_staged_now());
 
     // Wait until Phase 2 has entered remote base-Chunk Hydrate and stalled on the gate.
-    {
-        let (lock, cvar) = &*gate;
-        let state = lock.lock().unwrap();
-        let (state, _) = cvar
-            .wait_timeout_while(state, Duration::from_secs(10), |s| !s.0)
-            .unwrap();
-        assert!(state.0, "sealer never reached remote base-Chunk Hydrate");
-    }
+    gate.wait_entered("sealer never reached remote base-Chunk Hydrate");
 
     // 4. While remote Hydrate is stalled, verify `stat`/`getattr`, `readdirplus`, `read` on the
     //    sealing inode's dirty prefix, and `stat`/`read`/`write` on the unrelated inode ALL
@@ -1229,11 +1331,7 @@ async fn stalled_seal_hydrate_does_not_block_concurrent_stat_read_or_write() {
     );
 
     // 5. Release the Hydrate barrier and verify `sealing.bin` finishes sealing intact.
-    {
-        let (lock, cvar) = &*gate;
-        lock.lock().unwrap().1 = true;
-        cvar.notify_all();
-    }
+    gate.release();
     assert_eq!(sealer_thread.join().unwrap().unwrap(), 1);
     env.remote.set_get_range_fault(None);
 
@@ -1264,7 +1362,6 @@ async fn stalled_seal_hydrate_does_not_block_concurrent_stat_read_or_write() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_write_and_open_during_phase2_abort_raced_inodes_and_stress_deadlock_free() {
     use std::collections::HashMap;
-    use std::sync::{Condvar, Mutex};
 
     let env = setup_runtime_env(
         45_000 * SEC_NS,
@@ -1351,32 +1448,14 @@ async fn concurrent_write_and_open_during_phase2_abort_raced_inodes_and_stress_d
     // Install gate before calling `seal_closed_staged_now()` (without advancing `clock` past
     // debounce so the background `bottomless-sealer` thread cannot race with this deterministic
     // Phase-2 stall).
-    let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
-    let gate_hook = Arc::clone(&gate);
-    env.remote.set_get_range_fault(Some(Arc::new(move |_, _| {
-        let (lock, cvar) = &*gate_hook;
-        let mut state = lock.lock().unwrap();
-        state.0 = true;
-        cvar.notify_all();
-        let wait_res = cvar
-            .wait_timeout_while(state, Duration::from_secs(15), |s| !s.1)
-            .unwrap();
-        assert!(wait_res.0.1, "Phase-2 race gate timed out");
-        None
-    })));
+    let gate = SealHydrateGate::new();
+    gate.install(&env.remote, "Phase-2 race gate timed out");
 
     let vfs_sealer = env.vfs.clone();
     let sealer_thread = std::thread::spawn(move || vfs_sealer.seal_closed_staged_now());
 
     // Wait until Phase 2 is stalled in remote Hydrate.
-    {
-        let (lock, cvar) = &*gate;
-        let state = lock.lock().unwrap();
-        let (state, _) = cvar
-            .wait_timeout_while(state, Duration::from_secs(10), |s| !s.0)
-            .unwrap();
-        assert!(state.0, "sealer never reached remote Hydrate");
-    }
+    gate.wait_entered("sealer never reached remote Hydrate");
 
     // Race 1: open -> write v2 -> CLOSE on `raced_write.bin` while Phase 2 is stalled.
     // Closing before Phase 3 ensures `has_writable_handles == false` at Phase 3, proving that
@@ -1396,11 +1475,7 @@ async fn concurrent_write_and_open_during_phase2_abort_raced_inodes_and_stress_d
     let raced_open_w = env.vfs.open(raced_open_inode, OpenFlags::WRITE).unwrap();
 
     // Release the gate and wait for `seal_due_inodes` to finish Phase 2 + Phase 3.
-    {
-        let (lock, cvar) = &*gate;
-        lock.lock().unwrap().1 = true;
-        cvar.notify_all();
-    }
+    gate.release();
     let sealed_count = sealer_thread.join().unwrap().unwrap();
     env.remote.set_get_range_fault(None);
 
@@ -1694,7 +1769,6 @@ async fn concurrent_write_and_open_during_phase2_abort_raced_inodes_and_stress_d
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn raced_phase3_abort_on_dedup_packed_chunk_stays_clean_and_seal_all_now_retries() {
     use std::collections::HashSet;
-    use std::sync::{Condvar, Mutex};
 
     let env = setup_runtime_env(
         50_000 * SEC_NS,
@@ -1761,31 +1835,13 @@ async fn raced_phase3_abort_on_dedup_packed_chunk_stays_clean_and_seal_all_now_r
     // 3. Stall Phase 2 on `staller.bin`'s remote Hydrate; while stalled, append past
     //    `donor_data.len()` on `raced_dedup.bin` (bumping `seal_gen` without altering bytes
     //    `[0..donor_data.len())` that Phase 2's snapshot hashes into `donor_cids`).
-    let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
-    let gate_hook = Arc::clone(&gate);
-    env.remote.set_get_range_fault(Some(Arc::new(move |_, _| {
-        let (lock, cvar) = &*gate_hook;
-        let mut state = lock.lock().unwrap();
-        state.0 = true;
-        cvar.notify_all();
-        let wait_res = cvar
-            .wait_timeout_while(state, Duration::from_secs(15), |s| !s.1)
-            .unwrap();
-        assert!(wait_res.0.1, "dedup abort gate timed out");
-        None
-    })));
+    let gate = SealHydrateGate::new();
+    gate.install(&env.remote, "dedup abort gate timed out");
 
     let vfs_sealer = env.vfs.clone();
     let sealer_thread = std::thread::spawn(move || vfs_sealer.seal_closed_staged_now());
 
-    {
-        let (lock, cvar) = &*gate;
-        let state = lock.lock().unwrap();
-        let (state, _) = cvar
-            .wait_timeout_while(state, Duration::from_secs(10), |s| !s.0)
-            .unwrap();
-        assert!(state.0, "sealer never reached remote Hydrate");
-    }
+    gate.wait_entered("sealer never reached remote Hydrate");
 
     let appended_tail = deterministic_bytes(0xD00E, 4096);
     {
@@ -1799,11 +1855,7 @@ async fn raced_phase3_abort_on_dedup_packed_chunk_stays_clean_and_seal_all_now_r
         env.vfs.release(o.fh).unwrap();
     }
 
-    {
-        let (lock, cvar) = &*gate;
-        lock.lock().unwrap().1 = true;
-        cvar.notify_all();
-    }
+    gate.release();
     assert_eq!(sealer_thread.join().unwrap().unwrap(), 1);
     env.remote.set_get_range_fault(None);
 
@@ -1867,35 +1919,18 @@ async fn raced_phase3_abort_on_dedup_packed_chunk_stays_clean_and_seal_all_now_r
         env.vfs.release(o.fh).unwrap();
     }
 
-    let oneshot_gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+    let oneshot_gate = SealHydrateGate::new();
     let oneshot_calls = Arc::new(AtomicU64::new(0));
-    let oneshot_gate_hook = Arc::clone(&oneshot_gate);
-    let oneshot_calls_hook = Arc::clone(&oneshot_calls);
-    env.remote.set_get_range_fault(Some(Arc::new(move |_, _| {
-        if oneshot_calls_hook.fetch_add(1, Ordering::SeqCst) == 0 {
-            let (lock, cvar) = &*oneshot_gate_hook;
-            let mut state = lock.lock().unwrap();
-            state.0 = true;
-            cvar.notify_all();
-            let wait_res = cvar
-                .wait_timeout_while(state, Duration::from_secs(15), |s| !s.1)
-                .unwrap();
-            assert!(wait_res.0.1, "seal_all_now retry gate timed out");
-        }
-        None
-    })));
+    oneshot_gate.install_oneshot(
+        &env.remote,
+        oneshot_calls.clone(),
+        "seal_all_now retry gate timed out",
+    );
 
     let vfs_flush = env.vfs.clone();
     let flush_thread = std::thread::spawn(move || vfs_flush.seal_all_now());
 
-    {
-        let (lock, cvar) = &*oneshot_gate;
-        let state = lock.lock().unwrap();
-        let (state, _) = cvar
-            .wait_timeout_while(state, Duration::from_secs(10), |s| !s.0)
-            .unwrap();
-        assert!(state.0, "seal_all_now never reached remote Hydrate");
-    }
+    oneshot_gate.wait_entered("seal_all_now never reached remote Hydrate");
 
     // Race a concurrent write during Phase 2 of `seal_all_now()`.
     let retry_patch_v2 = deterministic_bytes(0x57A4, 4096);
@@ -1909,11 +1944,7 @@ async fn raced_phase3_abort_on_dedup_packed_chunk_stays_clean_and_seal_all_now_r
         env.vfs.release(o.fh).unwrap();
     }
 
-    {
-        let (lock, cvar) = &*oneshot_gate;
-        lock.lock().unwrap().1 = true;
-        cvar.notify_all();
-    }
+    oneshot_gate.release();
     assert_eq!(
         flush_thread.join().unwrap().unwrap(),
         1,
@@ -2114,10 +2145,7 @@ fn dirty_overwrite_bypasses_space_reservation_at_budget_limit() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn prefetch_uses_background_lane_respects_budget_and_yields_to_foreground() {
-    use std::sync::atomic::AtomicUsize;
-
     use bottomless_core::remote::{PriorityLimiterConfig, QuotaCostModel, RemoteLane};
-    use tokio::sync::{Notify, watch};
 
     // `max_hydrates = 8` -> prefetch cap = `max(2, 8 / 4) = 2`.
     let profile = BackendProfile {
@@ -2167,49 +2195,17 @@ async fn prefetch_uses_background_lane_respects_budget_and_yields_to_foreground(
     remote.clear_recorded_ops();
     remote.reset_counts();
 
-    let (release_tx, release_rx) = watch::channel(false);
-    let bg_entered = Arc::new(AtomicUsize::new(0));
-    let bg_notify = Arc::new(Notify::new());
-    {
-        let bg_entered = bg_entered.clone();
-        let bg_notify = bg_notify.clone();
-        remote.set_get_range_async_hook(Some(Arc::new(move |_path, _range, lane| {
-            let bg_entered = bg_entered.clone();
-            let bg_notify = bg_notify.clone();
-            let mut rx = release_rx.clone();
-            Box::pin(async move {
-                if lane == RemoteLane::Background {
-                    bg_entered.fetch_add(1, Ordering::SeqCst);
-                    bg_notify.notify_waiters();
-                    while !*rx.borrow() {
-                        if rx.changed().await.is_err() {
-                            break;
-                        }
-                    }
-                }
-            })
-        })));
-    }
+    let gate = GetRangePauseGate::install(remote, true);
 
     let submitted = hydrator.spawn_coalesced_prefetch(cids.clone());
     assert_eq!(submitted, 6);
 
     // Deterministically wait until the first 2 background prefetch runs are held at the gate.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while bg_entered.load(Ordering::SeqCst) < 2 {
-        let notified = bg_notify.notified();
-        if bg_entered.load(Ordering::SeqCst) >= 2 {
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "timed out waiting for 2 active prefetch runs"
-        );
-        tokio::select! {
-            _ = notified => {}
-            _ = tokio::time::sleep(Duration::from_millis(5)) => {}
-        }
-    }
+    gate.wait_until(
+        || gate.entered() >= 2,
+        "timed out waiting for 2 active prefetch runs",
+    )
+    .await;
 
     // Because `plan_coalesced_runs` preserves first-seen Pack order and `prefetch_sem` caps at 2,
     // `cids[0]` and `cids[1]` are held at the gate while `cids[2..6]` are queued behind `prefetch_sem`.
@@ -2235,7 +2231,7 @@ async fn prefetch_uses_background_lane_respects_budget_and_yields_to_foreground(
         tokio::spawn(async move { h.hydrate_chunk(cid).await })
     };
     tokio::task::yield_now().await;
-    let _ = release_tx.send(true);
+    gate.release();
     join_task.await.unwrap().unwrap();
 
     // Wait for all 6 chunks to finish hydrating and release in-flight singleflight/write guards.
@@ -2370,7 +2366,6 @@ async fn prefetch_uses_background_lane_respects_budget_and_yields_to_foreground(
 async fn hydrate_reuses_staged_temp_files_across_pin_gen_retries_and_cleans_up() {
     use std::collections::BTreeMap;
     use std::os::unix::fs::MetadataExt;
-    use std::sync::atomic::AtomicBool;
 
     let env = setup_runtime_env(
         1_700_000_000 * SEC_NS,
@@ -2664,11 +2659,8 @@ async fn hydrate_stale_db_row_recovers_cleanly_on_missing_disk_file() {
 /// when Chunks are already `in_flight`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sequential_incompressible_cold_hydrate_escalates_whole_pack_without_in_flight_fracture() {
-    use std::sync::atomic::AtomicUsize;
-
     use bottomless_core::remote::RemoteLane;
     use parking_lot::Mutex;
-    use tokio::sync::{Notify, watch};
 
     // S3 profile (`pack_target_bytes = 16 MiB`): a 28 MiB incompressible file spans 2 Packs
     // (~55 FastCDC Chunks averaging ~512 KiB, well above the removed 256 KiB read-around gate).
@@ -2737,29 +2729,7 @@ async fn sequential_incompressible_cold_hydrate_escalates_whole_pack_without_in_
     hydrator.read_ahead().reset(inode);
     remote.reset_counts();
 
-    let (release_tx, release_rx) = watch::channel(false);
-    let bg_entered = Arc::new(AtomicUsize::new(0));
-    let bg_notify = Arc::new(Notify::new());
-    {
-        let bg_entered = bg_entered.clone();
-        let bg_notify = bg_notify.clone();
-        remote.set_get_range_async_hook(Some(Arc::new(move |_path, _range, lane| {
-            let bg_entered = bg_entered.clone();
-            let bg_notify = bg_notify.clone();
-            let mut rx = release_rx.clone();
-            Box::pin(async move {
-                if lane == RemoteLane::Background {
-                    bg_entered.fetch_add(1, Ordering::SeqCst);
-                    bg_notify.notify_waiters();
-                    while !*rx.borrow() {
-                        if rx.changed().await.is_err() {
-                            break;
-                        }
-                    }
-                }
-            })
-        })));
-    }
+    let gate = GetRangePauseGate::install(remote, true);
 
     // Hydrate Chunk 0 first so it sits in RAM like after a cold read at offset 0.
     hydrator.hydrate_chunk(cids[0]).await.unwrap();
@@ -2775,22 +2745,12 @@ async fn sequential_incompressible_cold_hydrate_escalates_whole_pack_without_in_
     );
 
     // Deterministically wait until all submitted Tier-1 Chunks are registered `in_flight`.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while hydrator.in_flight_count() < submitted || bg_entered.load(Ordering::SeqCst) < 1 {
-        let notified = bg_notify.notified();
-        if hydrator.in_flight_count() >= submitted && bg_entered.load(Ordering::SeqCst) >= 1 {
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "timed out waiting for Tier-1 prefetch to enter get_range"
-        );
-        tokio::select! {
-            _ = notified => {}
-            _ = tokio::time::sleep(Duration::from_millis(5)) => {}
-        }
-    }
-    let bg_before = bg_entered.load(Ordering::SeqCst);
+    gate.wait_until(
+        || hydrator.in_flight_count() >= submitted && gate.entered() >= 1,
+        "timed out waiting for Tier-1 prefetch to enter get_range",
+    )
+    .await;
+    let bg_before = gate.entered();
 
     // (a) Repeated sequential reads within the active prefetch window while Chunks are held
     // `in_flight` MUST return 0 and MUST NOT spawn fractured Range-GETs past `in_flight`.
@@ -2816,12 +2776,12 @@ async fn sequential_incompressible_cold_hydrate_escalates_whole_pack_without_in_
         "fresh sequential read must count already-in_flight Chunks inside its window (zero skip/fracture)"
     );
     assert_eq!(
-        bg_entered.load(Ordering::SeqCst),
+        gate.entered(),
         bg_before,
         "no additional Range-GETs may launch while Tier-1 window is already in flight"
     );
 
-    let _ = release_tx.send(true);
+    gate.release();
     let wait_done = tokio::time::Instant::now() + Duration::from_secs(5);
     while hydrator.in_flight_count() > 0 {
         assert!(tokio::time::Instant::now() < wait_done);
@@ -3042,10 +3002,6 @@ async fn sparse_random_seeks_suppress_whole_pack_read_around_amplification() {
 /// `Pin` races while `get_range` is in flight.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn hydrate_is_pinned_passthrough_and_concurrent_pin_race_preserves_durability() {
-    use std::sync::atomic::AtomicBool;
-
-    use tokio::sync::{Notify, watch};
-
     let env = setup_runtime_env(
         1_770_000_000 * SEC_NS,
         BackendProfile::S3,
@@ -3107,27 +3063,7 @@ async fn hydrate_is_pinned_passthrough_and_concurrent_pin_race_preserves_durabil
     );
 
     // --- Part 2: Concurrent `Pin` mid-flight during `get_range` forces `pin_sync_gen` retry ---
-    let (release_tx, release_rx) = watch::channel(false);
-    let entered = Arc::new(AtomicBool::new(false));
-    let entered_notify = Arc::new(Notify::new());
-    {
-        let entered = entered.clone();
-        let entered_notify = entered_notify.clone();
-        remote.set_get_range_async_hook(Some(Arc::new(move |_path, _range, _lane| {
-            let entered = entered.clone();
-            let entered_notify = entered_notify.clone();
-            let mut rx = release_rx.clone();
-            Box::pin(async move {
-                entered.store(true, Ordering::SeqCst);
-                entered_notify.notify_waiters();
-                while !*rx.borrow() {
-                    if rx.changed().await.is_err() {
-                        break;
-                    }
-                }
-            })
-        })));
-    }
+    let gate = GetRangePauseGate::install(remote, false);
 
     // Start `hydrate_chunks` on `race_cids` while `race_ino` is still UNPINNED so initial lookup
     // observes `(is_pinned = false, old_pin_sync_gen)`.
@@ -3137,21 +3073,11 @@ async fn hydrate_is_pinned_passthrough_and_concurrent_pin_race_preserves_durabil
         tokio::spawn(async move { h.hydrate_chunks(&cids).await })
     };
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while !entered.load(Ordering::SeqCst) {
-        let notified = entered_notify.notified();
-        if entered.load(Ordering::SeqCst) {
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "timed out waiting for hydrate_chunks get_range to pause"
-        );
-        tokio::select! {
-            _ = notified => {}
-            _ = tokio::time::sleep(Duration::from_millis(5)) => {}
-        }
-    }
+    gate.wait_until(
+        || gate.entered() > 0,
+        "timed out waiting for hydrate_chunks get_range to pause",
+    )
+    .await;
 
     // Flip `race_ino` to PINNED mid-flight (bumping `local.db` `pin_sync_gen`).
     vfs.pin_propagator()
@@ -3159,7 +3085,7 @@ async fn hydrate_is_pinned_passthrough_and_concurrent_pin_race_preserves_durabil
         .unwrap();
 
     // Release `get_range` and await completion.
-    let _ = release_tx.send(true);
+    gate.release();
     hydrate_task.await.unwrap().unwrap();
     remote.set_get_range_async_hook(None);
 

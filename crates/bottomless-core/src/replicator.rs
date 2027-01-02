@@ -30,7 +30,7 @@ enum LeaseCheckMode {
 }
 use crate::local_cache::{LocalCache, LocalReplicationState};
 use crate::local_vfs::LocalVfs;
-use crate::manifest::epoch_prefix;
+use crate::manifest::{LeaseRecord, epoch_prefix};
 use crate::remote::{BackendProfile, RemoteError, RemoteLane, RemoteStore, with_remote_lane};
 use crate::vfs::VfsError;
 
@@ -119,6 +119,15 @@ pub const DEFAULT_REPLICATOR_POLL_INTERVAL: Duration = Duration::from_millis(500
 const BG_ERROR_BACKOFF_MIN: Duration = Duration::from_millis(500);
 const BG_ERROR_BACKOFF_MAX: Duration = Duration::from_secs(30);
 
+fn next_bg_error_backoff(consecutive_errors: &mut u32) -> Duration {
+    let shift = (*consecutive_errors).min(10);
+    let backoff = BG_ERROR_BACKOFF_MIN
+        .saturating_mul(1u32 << shift)
+        .min(BG_ERROR_BACKOFF_MAX);
+    *consecutive_errors = (*consecutive_errors).saturating_add(1);
+    backoff
+}
+
 /// Errors returned by WAL/snapshot parsing, encoding, and [`Replicator`] operations.
 #[derive(Debug, Error)]
 pub enum ReplicatorError {
@@ -188,42 +197,39 @@ pub fn bwal_remote_path(epoch: u64, holder_id: Uuid, snap_gen: u64, bwal_seq: u6
 }
 
 /// Parse `<snap_gen:012>.manifest.json.enc` under `snapshots_prefix(epoch, holder_id)`.
-pub fn parse_snapshot_manifest_gen(epoch: u64, holder_id: Uuid, path: &str) -> Option<u64> {
+fn parse_prefixed_u64(
+    path: &str,
+    prefix: &str,
+    suffix: &str,
+    rebuild: impl FnOnce(u64) -> String,
+) -> Option<u64> {
     let canonical = path.trim_start_matches('/');
+    let digits = canonical.strip_prefix(prefix)?.strip_suffix(suffix)?;
+    let value = digits.parse::<u64>().ok()?;
+    (rebuild(value) == canonical).then_some(value)
+}
+
+pub fn parse_snapshot_manifest_gen(epoch: u64, holder_id: Uuid, path: &str) -> Option<u64> {
     let prefix = snapshots_prefix(epoch, holder_id);
-    let file_name = canonical.strip_prefix(&prefix)?;
-    let gen_str = file_name.strip_suffix(".manifest.json.enc")?;
-    let snap_gen = gen_str.parse::<u64>().ok()?;
-    if snapshot_manifest_path(epoch, holder_id, snap_gen) != canonical {
-        return None;
-    }
-    Some(snap_gen)
+    parse_prefixed_u64(path, &prefix, ".manifest.json.enc", |g| {
+        snapshot_manifest_path(epoch, holder_id, g)
+    })
 }
 
 /// Parse `<snap_gen:012>.db.zst.enc` under `snapshots_prefix(epoch, holder_id)`.
 pub fn parse_snapshot_data_gen(epoch: u64, holder_id: Uuid, path: &str) -> Option<u64> {
-    let canonical = path.trim_start_matches('/');
     let prefix = snapshots_prefix(epoch, holder_id);
-    let file_name = canonical.strip_prefix(&prefix)?;
-    let gen_str = file_name.strip_suffix(".db.zst.enc")?;
-    let snap_gen = gen_str.parse::<u64>().ok()?;
-    if snapshot_data_path(epoch, holder_id, snap_gen) != canonical {
-        return None;
-    }
-    Some(snap_gen)
+    parse_prefixed_u64(path, &prefix, ".db.zst.enc", |g| {
+        snapshot_data_path(epoch, holder_id, g)
+    })
 }
 
 /// Parse `<bwal_seq:010>.bwal` under `bwal_dir_prefix(epoch, holder_id, snap_gen)`.
 pub fn parse_bwal_seq(epoch: u64, holder_id: Uuid, snap_gen: u64, path: &str) -> Option<u64> {
-    let canonical = path.trim_start_matches('/');
     let prefix = bwal_dir_prefix(epoch, holder_id, snap_gen);
-    let file_name = canonical.strip_prefix(&prefix)?;
-    let seq_str = file_name.strip_suffix(".bwal")?;
-    let seq = seq_str.parse::<u64>().ok()?;
-    if bwal_remote_path(epoch, holder_id, snap_gen, seq) != canonical {
-        return None;
-    }
-    Some(seq)
+    parse_prefixed_u64(path, &prefix, ".bwal", |seq| {
+        bwal_remote_path(epoch, holder_id, snap_gen, seq)
+    })
 }
 
 /// Build the 66-byte contextual AAD for `.bwal` and `.bsnap` AEAD frames (`DESIGN.md` §4):
@@ -1634,6 +1640,47 @@ fn read_exact_or_eof(file: &mut File, buf: &mut [u8]) -> Result<usize, io::Error
     Ok(filled)
 }
 
+fn empty_parsed_wal_owned(
+    header: WalHeader,
+    parsed: &ParsedWal<'_>,
+    referenced_pack_ids: Vec<PackId>,
+) -> ParsedWalOwned {
+    ParsedWalOwned {
+        header,
+        mx_committed_frame: parsed.mx_committed_frame,
+        last_commit_db_size: parsed.last_commit_db_size,
+        last_commit_checksum: parsed.last_commit_checksum,
+        new_frames_buf: Arc::new(Vec::new()),
+        new_frames: Vec::new(),
+        referenced_pack_ids,
+    }
+}
+
+fn build_wal_frame_refs(
+    frames: &[WalFrame<'_>],
+    base_offset: usize,
+    frame_stride: usize,
+    page_size: usize,
+    source: Option<&[u8]>,
+) -> Vec<ParsedWalFrameRef> {
+    frames
+        .iter()
+        .enumerate()
+        .map(|(idx, frame)| {
+            let page_offset = base_offset + idx * frame_stride + WAL_FRAME_HEADER_SIZE;
+            if let Some(src) = source {
+                debug_assert_eq!(&src[page_offset..page_offset + page_size], frame.page_data);
+            }
+            ParsedWalFrameRef {
+                frame_no: frame.frame_no,
+                pgno: frame.pgno,
+                db_size_after_commit: frame.db_size_after_commit,
+                page_offset,
+            }
+        })
+        .collect()
+}
+
 fn build_owned_from_incremental(
     header: WalHeader,
     tail_buf: Vec<u8>,
@@ -1641,44 +1688,26 @@ fn build_owned_from_incremental(
     referenced_pack_ids: Vec<PackId>,
 ) -> Option<ParsedWalOwned> {
     let parsed = parse_sqlite_wal_from_cursor(header, &tail_buf, cursor)?;
-    let mx_committed_frame = parsed.mx_committed_frame;
-    let last_commit_db_size = parsed.last_commit_db_size;
-    let last_commit_checksum = parsed.last_commit_checksum;
     let page_size = header.page_size as usize;
     let frame_stride = WAL_FRAME_HEADER_SIZE + page_size;
 
     if parsed.committed_frames.is_empty() {
-        return Some(ParsedWalOwned {
-            header,
-            mx_committed_frame,
-            last_commit_db_size,
-            last_commit_checksum,
-            new_frames_buf: Arc::new(Vec::new()),
-            new_frames: Vec::new(),
-            referenced_pack_ids,
-        });
+        return Some(empty_parsed_wal_owned(header, &parsed, referenced_pack_ids));
     }
 
-    let mut new_frames = Vec::with_capacity(parsed.committed_frames.len());
-    for (idx, frame) in parsed.committed_frames.iter().enumerate() {
-        let page_offset = idx * frame_stride + WAL_FRAME_HEADER_SIZE;
-        debug_assert_eq!(
-            &tail_buf[page_offset..page_offset + page_size],
-            frame.page_data
-        );
-        new_frames.push(ParsedWalFrameRef {
-            frame_no: frame.frame_no,
-            pgno: frame.pgno,
-            db_size_after_commit: frame.db_size_after_commit,
-            page_offset,
-        });
-    }
+    let new_frames = build_wal_frame_refs(
+        &parsed.committed_frames,
+        0,
+        frame_stride,
+        page_size,
+        Some(&tail_buf),
+    );
 
     Some(ParsedWalOwned {
         header,
-        mx_committed_frame,
-        last_commit_db_size,
-        last_commit_checksum,
+        mx_committed_frame: parsed.mx_committed_frame,
+        last_commit_db_size: parsed.last_commit_db_size,
+        last_commit_checksum: parsed.last_commit_checksum,
         new_frames_buf: Arc::new(tail_buf),
         new_frames,
         referenced_pack_ids,
@@ -1694,9 +1723,6 @@ fn build_owned_from_full(
         return Ok(None);
     };
     let header = parsed.header;
-    let mx_committed_frame = parsed.mx_committed_frame;
-    let last_commit_db_size = parsed.last_commit_db_size;
-    let last_commit_checksum = parsed.last_commit_checksum;
     let page_size = header.page_size as usize;
     let frame_stride = WAL_FRAME_HEADER_SIZE + page_size;
 
@@ -1704,16 +1730,12 @@ fn build_owned_from_full(
         && (header.salt1 != state.last_shipped_wal_salt1
             || header.salt2 != state.last_shipped_wal_salt2);
 
-    if salt_diverged || mx_committed_frame <= state.last_shipped_frame {
-        return Ok(Some(ParsedWalOwned {
+    if salt_diverged || parsed.mx_committed_frame <= state.last_shipped_frame {
+        return Ok(Some(empty_parsed_wal_owned(
             header,
-            mx_committed_frame,
-            last_commit_db_size,
-            last_commit_checksum,
-            new_frames_buf: Arc::new(Vec::new()),
-            new_frames: Vec::new(),
+            &parsed,
             referenced_pack_ids,
-        }));
+        )));
     }
 
     let start_idx = state.last_shipped_frame as usize;
@@ -1721,25 +1743,18 @@ fn build_owned_from_full(
     let new_slice = &parsed.committed_frames[start_idx..total_committed];
 
     if start_idx == 0 {
-        let mut new_frames = Vec::with_capacity(new_slice.len());
-        for (idx, frame) in new_slice.iter().enumerate() {
-            let page_offset = WAL_HEADER_SIZE + idx * frame_stride + WAL_FRAME_HEADER_SIZE;
-            debug_assert_eq!(
-                &wal_bytes[page_offset..page_offset + page_size],
-                frame.page_data
-            );
-            new_frames.push(ParsedWalFrameRef {
-                frame_no: frame.frame_no,
-                pgno: frame.pgno,
-                db_size_after_commit: frame.db_size_after_commit,
-                page_offset,
-            });
-        }
+        let new_frames = build_wal_frame_refs(
+            new_slice,
+            WAL_HEADER_SIZE,
+            frame_stride,
+            page_size,
+            Some(&wal_bytes),
+        );
         Ok(Some(ParsedWalOwned {
             header,
-            mx_committed_frame,
-            last_commit_db_size,
-            last_commit_checksum,
+            mx_committed_frame: parsed.mx_committed_frame,
+            last_commit_db_size: parsed.last_commit_db_size,
+            last_commit_checksum: parsed.last_commit_checksum,
             new_frames_buf: Arc::new(wal_bytes),
             new_frames,
             referenced_pack_ids,
@@ -1749,22 +1764,13 @@ fn build_owned_from_full(
         // so already-shipped WAL bytes are dropped immediately.
         let tail_start = WAL_HEADER_SIZE + start_idx * frame_stride;
         let tail_end = WAL_HEADER_SIZE + total_committed * frame_stride;
-        let mut new_frames = Vec::with_capacity(new_slice.len());
-        for (rel_idx, frame) in new_slice.iter().enumerate() {
-            let page_offset = rel_idx * frame_stride + WAL_FRAME_HEADER_SIZE;
-            new_frames.push(ParsedWalFrameRef {
-                frame_no: frame.frame_no,
-                pgno: frame.pgno,
-                db_size_after_commit: frame.db_size_after_commit,
-                page_offset,
-            });
-        }
+        let new_frames = build_wal_frame_refs(new_slice, 0, frame_stride, page_size, None);
         let tail_buf = wal_bytes[tail_start..tail_end].to_vec();
         Ok(Some(ParsedWalOwned {
             header,
-            mx_committed_frame,
-            last_commit_db_size,
-            last_commit_checksum,
+            mx_committed_frame: parsed.mx_committed_frame,
+            last_commit_db_size: parsed.last_commit_db_size,
+            last_commit_checksum: parsed.last_commit_checksum,
             new_frames_buf: Arc::new(tail_buf),
             new_frames,
             referenced_pack_ids,
@@ -2135,26 +2141,24 @@ impl Replicator {
     /// - Otherwise, if `5s` elapsed or WAL grew by `>= 2 MiB` -> `fdatasync(meta.db-wal)`,
     ///   parse/verify WAL, and ship deduplicated `.bwal` batch.
     pub async fn tick(&self) -> Result<ReplicatorRunSummary, ReplicatorError> {
-        let (mut summary, prune_target) = self
-            .run_pass_locked(false, LeaseCheckMode::BurstCached, true)
-            .await?;
-        if let Some((epoch, holder_id)) = prune_target {
-            self.run_prune_unlocked(epoch, holder_id, &mut summary)
-                .await?;
-        } else if self.prune_pending.load(Ordering::Acquire) {
-            let epoch = self.lease_manager.local_epoch();
-            let holder_id = self.lease_manager.local_holder_id();
-            self.run_prune_unlocked(epoch, holder_id, &mut summary)
-                .await?;
-        }
-        self.notify_wake();
-        Ok(summary)
+        self.run_pass_with_prune(false, LeaseCheckMode::BurstCached, true)
+            .await
     }
 
     /// Trigger immediate metadata replication after a `Pack` commit (`DESIGN.md` §8).
     pub async fn on_pack_commit(&self) -> Result<ReplicatorRunSummary, ReplicatorError> {
+        self.run_pass_with_prune(true, LeaseCheckMode::BurstCached, false)
+            .await
+    }
+
+    async fn run_pass_with_prune(
+        &self,
+        force_ship: bool,
+        lease_mode: LeaseCheckMode,
+        allow_offline_checkpoint: bool,
+    ) -> Result<ReplicatorRunSummary, ReplicatorError> {
         let (mut summary, prune_target) = self
-            .run_pass_locked(true, LeaseCheckMode::BurstCached, false)
+            .run_pass_locked(force_ship, lease_mode, allow_offline_checkpoint)
             .await?;
         if let Some((epoch, holder_id)) = prune_target {
             self.run_prune_unlocked(epoch, holder_id, &mut summary)
@@ -2540,11 +2544,7 @@ impl Replicator {
             Err(ReplicatorError::LeaseFenced) => true,
             Err(_) => {
                 self.lease_manager.invalidate_verify_cache();
-                let shift = (*consecutive_errors).min(10);
-                let backoff = BG_ERROR_BACKOFF_MIN
-                    .saturating_mul(1u32 << shift)
-                    .min(BG_ERROR_BACKOFF_MAX);
-                *consecutive_errors = (*consecutive_errors).saturating_add(1);
+                let backoff = next_bg_error_backoff(consecutive_errors);
                 *retry_at = Some(tokio::time::Instant::now() + backoff);
                 false
             }
@@ -2606,11 +2606,7 @@ impl Replicator {
                 None
             }
             Err(err) => {
-                let shift = (*consecutive_refresh_errors).min(10);
-                let backoff = BG_ERROR_BACKOFF_MIN
-                    .saturating_mul(1u32 << shift)
-                    .min(BG_ERROR_BACKOFF_MAX);
-                *consecutive_refresh_errors = (*consecutive_refresh_errors).saturating_add(1);
+                let backoff = next_bg_error_backoff(consecutive_refresh_errors);
                 tracing::warn!(
                     error = %err,
                     backoff_ms = backoff.as_millis() as u64,
@@ -2630,6 +2626,85 @@ impl Replicator {
             || wal_size.saturating_sub(last_shipped_wal_size) >= self.config.wal_ship_growth_bytes
     }
 
+    async fn snapshot_gens_for_lease(
+        &self,
+        epoch: u64,
+        holder_id: Uuid,
+    ) -> Result<Option<(BTreeSet<u64>, BTreeSet<u64>)>, ReplicatorError> {
+        let snap_prefix = snapshots_prefix(epoch, holder_id);
+        let paths =
+            match with_remote_lane(RemoteLane::Background, self.remote.list(&snap_prefix)).await {
+                Ok(p) => p,
+                Err(RemoteError::NotFound(_)) => return Ok(None),
+                Err(e) => return Err(ReplicatorError::Remote(e)),
+            };
+        let mut manifest_gens = BTreeSet::new();
+        let mut data_gens = BTreeSet::new();
+        for path in &paths {
+            if let Some(snap_gen) = parse_snapshot_manifest_gen(epoch, holder_id, path) {
+                manifest_gens.insert(snap_gen);
+            } else if let Some(snap_gen) = parse_snapshot_data_gen(epoch, holder_id, path) {
+                data_gens.insert(snap_gen);
+            }
+        }
+        Ok(Some((manifest_gens, data_gens)))
+    }
+
+    async fn older_lease_snapshot_gens(
+        &self,
+        epoch: u64,
+    ) -> Result<Vec<(LeaseRecord, BTreeSet<u64>, BTreeSet<u64>)>, ReplicatorError> {
+        let volume_id = self.vfs.meta_store().volume_id();
+        let older_leases = list_verified_leases(self.remote.as_ref(), volume_id, self.vfs.keys())
+            .await
+            .map_err(map_lease_error)?;
+        let mut out = Vec::new();
+        for old_lease in older_leases.into_iter().filter(|l| l.epoch < epoch) {
+            if let Some((manifest_gens, data_gens)) = self
+                .snapshot_gens_for_lease(old_lease.epoch, old_lease.holder_id)
+                .await?
+            {
+                out.push((old_lease, manifest_gens, data_gens));
+            }
+        }
+        Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn collect_snapshot_deletes(
+        &self,
+        epoch: u64,
+        holder_id: Uuid,
+        gens_to_delete: &BTreeSet<u64>,
+        manifest_gens: &BTreeSet<u64>,
+        data_gens: &BTreeSet<u64>,
+        manifest_deletes: &mut Vec<String>,
+        bwal_deletes: &mut Vec<String>,
+        data_deletes: &mut Vec<String>,
+    ) -> Result<(), ReplicatorError> {
+        for &snap_gen in gens_to_delete {
+            if manifest_gens.contains(&snap_gen) {
+                manifest_deletes.push(snapshot_manifest_path(epoch, holder_id, snap_gen));
+            }
+            let wal_prefix = bwal_dir_prefix(epoch, holder_id, snap_gen);
+            match with_remote_lane(RemoteLane::Background, self.remote.list(&wal_prefix)).await {
+                Ok(bwal_paths) => {
+                    for p in bwal_paths {
+                        if let Some(seq) = parse_bwal_seq(epoch, holder_id, snap_gen, &p) {
+                            bwal_deletes.push(bwal_remote_path(epoch, holder_id, snap_gen, seq));
+                        }
+                    }
+                }
+                Err(RemoteError::NotFound(_)) => {}
+                Err(e) => return Err(ReplicatorError::Remote(e)),
+            }
+            if data_gens.contains(&snap_gen) {
+                data_deletes.push(snapshot_data_path(epoch, holder_id, snap_gen));
+            }
+        }
+        Ok(())
+    }
+
     /// Return `true` iff any `DrainingGrace` (`packs.state = 2`) Pack in `meta.db` still requires
     /// snapshot rotation to unblock Pack GC Step 6 (`gc.rs` retained-snapshot barrier).
     ///
@@ -2646,23 +2721,11 @@ impl Replicator {
 
         let epoch = self.lease_manager.local_epoch();
         let holder_id = self.lease_manager.local_holder_id();
-        let snap_prefix = snapshots_prefix(epoch, holder_id);
-        let paths =
-            match with_remote_lane(RemoteLane::Background, self.remote.list(&snap_prefix)).await {
-                Ok(p) => p,
-                Err(RemoteError::NotFound(_)) => return Ok(true),
-                Err(e) => return Err(ReplicatorError::Remote(e)),
-            };
-
-        let mut manifest_gens: BTreeSet<u64> = BTreeSet::new();
-        let mut data_gens: BTreeSet<u64> = BTreeSet::new();
-        for p in &paths {
-            if let Some(g) = parse_snapshot_manifest_gen(epoch, holder_id, p) {
-                manifest_gens.insert(g);
-            } else if let Some(g) = parse_snapshot_data_gen(epoch, holder_id, p) {
-                data_gens.insert(g);
-            }
-        }
+        let Some((manifest_gens, data_gens)) =
+            self.snapshot_gens_for_lease(epoch, holder_id).await?
+        else {
+            return Ok(true);
+        };
 
         let complete_gens: Vec<u64> = manifest_gens.intersection(&data_gens).copied().collect();
         if complete_gens.is_empty() {
@@ -2691,32 +2754,7 @@ impl Replicator {
         }
 
         // Also ensure superseded older-epoch snapshots are rotated out if any remain.
-        let volume_id = self.vfs.meta_store().volume_id();
-        let older_leases = list_verified_leases(self.remote.as_ref(), volume_id, self.vfs.keys())
-            .await
-            .map_err(map_lease_error)?;
-        for old_lease in older_leases.into_iter().filter(|l| l.epoch < epoch) {
-            let old_prefix = snapshots_prefix(old_lease.epoch, old_lease.holder_id);
-            let old_paths =
-                match with_remote_lane(RemoteLane::Background, self.remote.list(&old_prefix)).await
-                {
-                    Ok(p) => p,
-                    Err(RemoteError::NotFound(_)) => continue,
-                    Err(e) => return Err(ReplicatorError::Remote(e)),
-                };
-            let mut old_m: BTreeSet<u64> = BTreeSet::new();
-            let mut old_d: BTreeSet<u64> = BTreeSet::new();
-            for p in &old_paths {
-                if let Some(g) =
-                    parse_snapshot_manifest_gen(old_lease.epoch, old_lease.holder_id, p)
-                {
-                    old_m.insert(g);
-                } else if let Some(g) =
-                    parse_snapshot_data_gen(old_lease.epoch, old_lease.holder_id, p)
-                {
-                    old_d.insert(g);
-                }
-            }
+        for (_, old_m, old_d) in self.older_lease_snapshot_gens(epoch).await? {
             if old_m.intersection(&old_d).next().is_some() {
                 return Ok(true);
             }
@@ -2915,19 +2953,7 @@ impl Replicator {
             Ok(p) => p,
             Err(_) if state.last_shipped_frame > 0 => {
                 // Corrupt or unexpectedly reset WAL header after shipping frames -> force full snapshot.
-                self.runtime.lock().wal_cursor = None;
-                summary.wal_divergence_detected = true;
-                self.persist_needs_full_snapshot(true).await?;
-                let mut checkpointed = false;
-                let mut completed = false;
-                let prune_target = self
-                    .run_online_checkpoint_and_snapshot(
-                        LeaseCheckMode::Uncached,
-                        &mut summary,
-                        &mut checkpointed,
-                        &mut completed,
-                    )
-                    .await?;
+                let prune_target = self.recover_wal_divergence(&mut summary).await?;
                 return Ok((summary, Some(prune_target)));
             }
             Err(e) => return Err(e),
@@ -2936,19 +2962,7 @@ impl Replicator {
         let Some(parsed) = parsed_opt else {
             if state.last_shipped_frame > 0 {
                 // WAL vanished or truncated unexpectedly while we had shipped frames -> force full snapshot.
-                self.runtime.lock().wal_cursor = None;
-                summary.wal_divergence_detected = true;
-                self.persist_needs_full_snapshot(true).await?;
-                let mut checkpointed = false;
-                let mut completed = false;
-                let prune_target = self
-                    .run_online_checkpoint_and_snapshot(
-                        LeaseCheckMode::Uncached,
-                        &mut summary,
-                        &mut checkpointed,
-                        &mut completed,
-                    )
-                    .await?;
+                let prune_target = self.recover_wal_divergence(&mut summary).await?;
                 return Ok((summary, Some(prune_target)));
             }
             let mut rt = self.runtime.lock();
@@ -2974,19 +2988,7 @@ impl Replicator {
                 || parsed.header.salt2 != state.last_shipped_wal_salt2
                 || parsed.mx_committed_frame < state.last_shipped_frame)
         {
-            self.runtime.lock().wal_cursor = None;
-            summary.wal_divergence_detected = true;
-            self.persist_needs_full_snapshot(true).await?;
-            let mut checkpointed = false;
-            let mut completed = false;
-            let prune_target = self
-                .run_online_checkpoint_and_snapshot(
-                    LeaseCheckMode::Uncached,
-                    &mut summary,
-                    &mut checkpointed,
-                    &mut completed,
-                )
-                .await?;
+            let prune_target = self.recover_wal_divergence(&mut summary).await?;
             return Ok((summary, Some(prune_target)));
         }
 
@@ -3156,6 +3158,24 @@ impl Replicator {
     ///
     /// Returns `(epoch, holder_id)` so the caller can release `run_lock` before pruning older
     /// snapshot generations under `prune_lock` via [`Self::run_prune_unlocked`].
+    async fn recover_wal_divergence(
+        &self,
+        summary: &mut ReplicatorRunSummary,
+    ) -> Result<(u64, Uuid), ReplicatorError> {
+        self.runtime.lock().wal_cursor = None;
+        summary.wal_divergence_detected = true;
+        self.persist_needs_full_snapshot(true).await?;
+        let mut checkpointed = false;
+        let mut completed = false;
+        self.run_online_checkpoint_and_snapshot(
+            LeaseCheckMode::Uncached,
+            summary,
+            &mut checkpointed,
+            &mut completed,
+        )
+        .await
+    }
+
     async fn run_online_checkpoint_and_snapshot(
         &self,
         lease_mode: LeaseCheckMode,
@@ -3321,23 +3341,11 @@ impl Replicator {
         holder_id: Uuid,
     ) -> Result<usize, ReplicatorError> {
         let retain = self.config.retain_snapshots.max(1);
-        let snap_prefix = snapshots_prefix(epoch, holder_id);
-        let paths =
-            match with_remote_lane(RemoteLane::Background, self.remote.list(&snap_prefix)).await {
-                Ok(p) => p,
-                Err(RemoteError::NotFound(_)) => return Ok(0),
-                Err(e) => return Err(ReplicatorError::Remote(e)),
-            };
-
-        let mut manifest_gens: BTreeSet<u64> = BTreeSet::new();
-        let mut all_data_gens: BTreeSet<u64> = BTreeSet::new();
-        for path in &paths {
-            if let Some(snap_gen) = parse_snapshot_manifest_gen(epoch, holder_id, path) {
-                manifest_gens.insert(snap_gen);
-            } else if let Some(snap_gen) = parse_snapshot_data_gen(epoch, holder_id, path) {
-                all_data_gens.insert(snap_gen);
-            }
-        }
+        let Some((manifest_gens, all_data_gens)) =
+            self.snapshot_gens_for_lease(epoch, holder_id).await?
+        else {
+            return Ok(0);
+        };
 
         // Only count generations that have BOTH `.manifest.json.enc` AND `.db.zst.enc` as complete.
         let complete_gens: BTreeSet<u64> = manifest_gens
@@ -3387,101 +3395,40 @@ impl Replicator {
             //   2) all `.bwal` files complete second,
             //   3) `.db.zst.enc` completes last (so interruption during phase 2 leaves `.db.zst.enc`
             //      discoverable under `snapshots/` to sweep any remaining `.bwal`s on retry).
-            for &snap_gen in &gens_to_delete {
-                if manifest_gens.contains(&snap_gen) {
-                    manifest_deletes.push(snapshot_manifest_path(epoch, holder_id, snap_gen));
-                }
-
-                let wal_prefix = bwal_dir_prefix(epoch, holder_id, snap_gen);
-                match with_remote_lane(RemoteLane::Background, self.remote.list(&wal_prefix)).await
-                {
-                    Ok(bwal_paths) => {
-                        for p in bwal_paths {
-                            if let Some(seq) = parse_bwal_seq(epoch, holder_id, snap_gen, &p) {
-                                bwal_deletes
-                                    .push(bwal_remote_path(epoch, holder_id, snap_gen, seq));
-                            }
-                        }
-                    }
-                    Err(RemoteError::NotFound(_)) => {}
-                    Err(e) => return Err(ReplicatorError::Remote(e)),
-                }
-
-                if all_data_gens.contains(&snap_gen) {
-                    data_deletes.push(snapshot_data_path(epoch, holder_id, snap_gen));
-                }
-            }
+            self.collect_snapshot_deletes(
+                epoch,
+                holder_id,
+                &gens_to_delete,
+                &manifest_gens,
+                &all_data_gens,
+                &mut manifest_deletes,
+                &mut bwal_deletes,
+                &mut data_deletes,
+            )
+            .await?;
         }
 
         // Once the current epoch has `>= retain_snapshots` complete snapshots, also prune
         // superseded older-epoch (`lease.epoch < epoch`) snapshot manifests, `.bsnap`s, and
         // `.bwal`s so Step 6 and orphan sweep do not retain pre-restore Packs forever.
-        let volume_id = self.vfs.meta_store().volume_id();
-        let older_leases = list_verified_leases(self.remote.as_ref(), volume_id, self.vfs.keys())
-            .await
-            .map_err(map_lease_error)?;
-        for old_lease in older_leases.into_iter().filter(|l| l.epoch < epoch) {
-            let old_prefix = snapshots_prefix(old_lease.epoch, old_lease.holder_id);
-            let old_paths =
-                match with_remote_lane(RemoteLane::Background, self.remote.list(&old_prefix)).await
-                {
-                    Ok(p) => p,
-                    Err(RemoteError::NotFound(_)) => continue,
-                    Err(e) => return Err(ReplicatorError::Remote(e)),
-                };
-            let mut old_manifest_gens: BTreeSet<u64> = BTreeSet::new();
-            let mut old_data_gens: BTreeSet<u64> = BTreeSet::new();
-            for p in &old_paths {
-                if let Some(g) =
-                    parse_snapshot_manifest_gen(old_lease.epoch, old_lease.holder_id, p)
-                {
-                    old_manifest_gens.insert(g);
-                } else if let Some(g) =
-                    parse_snapshot_data_gen(old_lease.epoch, old_lease.holder_id, p)
-                {
-                    old_data_gens.insert(g);
-                }
-            }
+        for (old_lease, old_manifest_gens, old_data_gens) in
+            self.older_lease_snapshot_gens(epoch).await?
+        {
             pruned_complete_count += old_manifest_gens.intersection(&old_data_gens).count();
 
             let old_all_gens: BTreeSet<u64> =
                 old_manifest_gens.union(&old_data_gens).copied().collect();
-            for snap_gen in old_all_gens {
-                if old_manifest_gens.contains(&snap_gen) {
-                    manifest_deletes.push(snapshot_manifest_path(
-                        old_lease.epoch,
-                        old_lease.holder_id,
-                        snap_gen,
-                    ));
-                }
-                let wal_prefix = bwal_dir_prefix(old_lease.epoch, old_lease.holder_id, snap_gen);
-                match with_remote_lane(RemoteLane::Background, self.remote.list(&wal_prefix)).await
-                {
-                    Ok(bwal_paths) => {
-                        for p in bwal_paths {
-                            if let Some(seq) =
-                                parse_bwal_seq(old_lease.epoch, old_lease.holder_id, snap_gen, &p)
-                            {
-                                bwal_deletes.push(bwal_remote_path(
-                                    old_lease.epoch,
-                                    old_lease.holder_id,
-                                    snap_gen,
-                                    seq,
-                                ));
-                            }
-                        }
-                    }
-                    Err(RemoteError::NotFound(_)) => {}
-                    Err(e) => return Err(ReplicatorError::Remote(e)),
-                }
-                if old_data_gens.contains(&snap_gen) {
-                    data_deletes.push(snapshot_data_path(
-                        old_lease.epoch,
-                        old_lease.holder_id,
-                        snap_gen,
-                    ));
-                }
-            }
+            self.collect_snapshot_deletes(
+                old_lease.epoch,
+                old_lease.holder_id,
+                &old_all_gens,
+                &old_manifest_gens,
+                &old_data_gens,
+                &mut manifest_deletes,
+                &mut bwal_deletes,
+                &mut data_deletes,
+            )
+            .await?;
         }
 
         if manifest_deletes.is_empty() && bwal_deletes.is_empty() && data_deletes.is_empty() {

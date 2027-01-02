@@ -34,6 +34,9 @@ use rand::{Rng, SeedableRng};
 use tempfile::tempdir;
 use uuid::Uuid;
 
+mod common;
+use common::delegate_remote_store;
+
 const SEC_NS: i64 = 1_000_000_000;
 const PLENTY_HOST_FREE_BYTES: u64 = 100 * 1024 * 1024 * 1024;
 
@@ -57,6 +60,21 @@ fn deterministic_random_bytes(seed: u64, len: usize) -> Vec<u8> {
     out
 }
 
+fn init_volume_dbs(data_dir: &std::path::Path, initial_ns: i64) -> VolumeKeys {
+    let vol_id = VolumeId::new_v4();
+    let keys = VolumeKeys::derive(&MasterKey::generate(), &vol_id);
+    init_meta_db(
+        &data_dir.join("meta.db"),
+        vol_id,
+        CasePolicy::Sensitive,
+        initial_ns,
+        true,
+    )
+    .unwrap();
+    init_local_db(&data_dir.join("local.db"), Uuid::new_v4(), initial_ns).unwrap();
+    keys
+}
+
 fn setup_volume(
     initial_ns: i64,
 ) -> (
@@ -66,21 +84,8 @@ fn setup_volume(
     Arc<LocalVfs>,
 ) {
     let tmp = tempdir().unwrap();
-    let vol_id = VolumeId::new_v4();
-    let master = MasterKey::generate();
-    let keys = VolumeKeys::derive(&master, &vol_id);
+    let keys = init_volume_dbs(tmp.path(), initial_ns);
     let clock = Arc::new(ManualClock::new(initial_ns));
-
-    init_meta_db(
-        &tmp.path().join("meta.db"),
-        vol_id,
-        CasePolicy::Sensitive,
-        initial_ns,
-        true,
-    )
-    .unwrap();
-    init_local_db(&tmp.path().join("local.db"), Uuid::new_v4(), initial_ns).unwrap();
-
     let vfs = Arc::new(LocalVfs::open_with_keys(tmp.path(), keys.clone(), clock.clone()).unwrap());
     (tmp, clock, keys, vfs)
 }
@@ -639,9 +644,7 @@ async fn packer_recreating_previously_packed_and_unlinked_chunk_marks_dirty_and_
 
 #[tokio::test]
 async fn packer_concurrent_unlink_during_in_flight_upload_reconciles_dead_bytes() {
-    use async_trait::async_trait;
     use bottomless_core::remote::RemoteError;
-    use std::ops::Range;
     use tokio::sync::Notify;
 
     struct PausingPutRemote {
@@ -650,38 +653,24 @@ async fn packer_concurrent_unlink_during_in_flight_upload_reconciles_dead_bytes(
         allow_finish: Arc<Notify>,
     }
 
-    #[async_trait]
-    impl RemoteStore for PausingPutRemote {
-        fn profile(&self) -> BackendProfile {
-            self.inner.profile()
-        }
-        async fn create_dir(&self, path: &str) -> Result<(), RemoteError> {
-            self.inner.create_dir(path).await
-        }
+    delegate_remote_store!(
+        PausingPutRemote,
+        inner,
+        [
+            create_dir,
+            put_if_not_exists,
+            get,
+            get_range,
+            exists,
+            list,
+            delete
+        ],
         async fn put(&self, path: &str, data: Vec<u8>) -> Result<(), RemoteError> {
             self.put_started.notify_one();
             self.allow_finish.notified().await;
             self.inner.put(path, data).await
-        }
-        async fn put_if_not_exists(&self, path: &str, data: Vec<u8>) -> Result<bool, RemoteError> {
-            self.inner.put_if_not_exists(path, data).await
-        }
-        async fn get(&self, path: &str) -> Result<Vec<u8>, RemoteError> {
-            self.inner.get(path).await
-        }
-        async fn get_range(&self, path: &str, range: Range<u64>) -> Result<Vec<u8>, RemoteError> {
-            self.inner.get_range(path, range).await
-        }
-        async fn exists(&self, path: &str) -> Result<bool, RemoteError> {
-            self.inner.exists(path).await
-        }
-        async fn list(&self, prefix: &str) -> Result<Vec<String>, RemoteError> {
-            self.inner.list(prefix).await
-        }
-        async fn delete(&self, path: &str) -> Result<(), RemoteError> {
-            self.inner.delete(path).await
-        }
-    }
+        },
+    );
 
     let (tmp, _clock, _keys, vfs) = setup_volume(11_000 * SEC_NS);
     let d1 = deterministic_random_bytes(911, 180 * 1024);
@@ -736,21 +725,8 @@ fn setup_runtime_volume(
     Arc<LocalVfs>,
 ) {
     let tmp = tempdir().unwrap();
-    let vol_id = VolumeId::new_v4();
-    let master = MasterKey::generate();
-    let keys = VolumeKeys::derive(&master, &vol_id);
+    let keys = init_volume_dbs(tmp.path(), initial_ns);
     let clock = Arc::new(ManualClock::new(initial_ns));
-
-    init_meta_db(
-        &tmp.path().join("meta.db"),
-        vol_id,
-        CasePolicy::Sensitive,
-        initial_ns,
-        true,
-    )
-    .unwrap();
-    init_local_db(&tmp.path().join("local.db"), Uuid::new_v4(), initial_ns).unwrap();
-
     let vfs = Arc::new(
         LocalVfs::open_with_runtime(
             tmp.path(),
@@ -1382,9 +1358,7 @@ fn bpack_streaming_encoder_roundtrip_releases_plaintext_and_verifies_digests() {
 
 #[tokio::test]
 async fn packer_bounds_concurrent_encodes_allows_concurrent_uploads_and_verifies_blake3() {
-    use async_trait::async_trait;
     use bottomless_core::remote::RemoteError;
-    use std::ops::Range;
     use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize};
     use tokio::sync::Barrier;
 
@@ -1453,14 +1427,11 @@ async fn packer_bounds_concurrent_encodes_allows_concurrent_uploads_and_verifies
         clock: Arc<EncodeTrackingClock>,
     }
 
-    #[async_trait]
-    impl RemoteStore for BarrierPutRemote {
-        fn profile(&self) -> BackendProfile {
-            self.profile
-        }
-        async fn create_dir(&self, path: &str) -> Result<(), RemoteError> {
-            self.inner.create_dir(path).await
-        }
+    delegate_remote_store!(
+        BarrierPutRemote,
+        inner,
+        [create_dir, put_if_not_exists, get, get_range, exists, list, delete],
+        profile profile,
         async fn put(&self, path: &str, data: Vec<u8>) -> Result<(), RemoteError> {
             let in_flight = self.in_flight_puts.fetch_add(1, Ordering::AcqRel) + 1;
             self.max_in_flight_puts
@@ -1478,31 +1449,11 @@ async fn packer_bounds_concurrent_encodes_allows_concurrent_uploads_and_verifies
             let res = self.inner.put(path, data).await;
             self.in_flight_puts.fetch_sub(1, Ordering::AcqRel);
             res
-        }
-        async fn put_if_not_exists(&self, path: &str, data: Vec<u8>) -> Result<bool, RemoteError> {
-            self.inner.put_if_not_exists(path, data).await
-        }
-        async fn get(&self, path: &str) -> Result<Vec<u8>, RemoteError> {
-            self.inner.get(path).await
-        }
-        async fn get_range(&self, path: &str, range: Range<u64>) -> Result<Vec<u8>, RemoteError> {
-            self.inner.get_range(path, range).await
-        }
-        async fn exists(&self, path: &str) -> Result<bool, RemoteError> {
-            self.inner.exists(path).await
-        }
-        async fn list(&self, prefix: &str) -> Result<Vec<String>, RemoteError> {
-            self.inner.list(prefix).await
-        }
-        async fn delete(&self, path: &str) -> Result<(), RemoteError> {
-            self.inner.delete(path).await
-        }
-    }
+        },
+    );
 
     let tmp = tempdir().unwrap();
-    let vol_id = VolumeId::new_v4();
-    let master = MasterKey::generate();
-    let keys = VolumeKeys::derive(&master, &vol_id);
+    let keys = init_volume_dbs(tmp.path(), 20_000 * SEC_NS);
     let clock = Arc::new(EncodeTrackingClock {
         now_ns: AtomicI64::new(20_000 * SEC_NS),
         track_encodes: AtomicBool::new(false),
@@ -1513,21 +1464,6 @@ async fn packer_bounds_concurrent_encodes_allows_concurrent_uploads_and_verifies
         }),
         cv: parking_lot::Condvar::new(),
     });
-
-    init_meta_db(
-        &tmp.path().join("meta.db"),
-        vol_id,
-        CasePolicy::Sensitive,
-        20_000 * SEC_NS,
-        true,
-    )
-    .unwrap();
-    init_local_db(
-        &tmp.path().join("local.db"),
-        Uuid::new_v4(),
-        20_000 * SEC_NS,
-    )
-    .unwrap();
 
     let vfs = Arc::new(LocalVfs::open_with_keys(tmp.path(), keys.clone(), clock.clone()).unwrap());
 

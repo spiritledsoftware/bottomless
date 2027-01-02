@@ -704,6 +704,39 @@ where
     }
 }
 
+/// Parse one pasted OAuth callback line (zeroizing it) and dispatch the outcome to `tx`.
+/// Returns `true` when the reader should keep reading (invalid pasted input was re-prompted),
+/// or `false` once a terminal success or fatal error has been sent.
+fn dispatch_oauth_callback_line<F>(
+    line: &mut String,
+    expected_state: &str,
+    tx: &tokio::sync::mpsc::Sender<Result<Zeroizing<String>, GdriveAuthError>>,
+    stop: &AtomicBool,
+    on_invalid_input: &F,
+) -> bool
+where
+    F: Fn(&str),
+{
+    let parsed = parse_oauth_callback_input(line, expected_state);
+    line.zeroize();
+    match parsed {
+        Ok(code) => {
+            let _ = tx.blocking_send(Ok(code));
+            false
+        }
+        Err(GdriveAuthError::InvalidCallbackInput(msg)) => {
+            if !stop.load(Ordering::Acquire) && !tx.is_closed() {
+                on_invalid_input(&msg);
+            }
+            true
+        }
+        Err(err) => {
+            let _ = tx.blocking_send(Err(err));
+            false
+        }
+    }
+}
+
 #[cfg(unix)]
 async fn wait_for_oauth_code_loopback_or_unix_stdin<F>(
     listener: LoopbackRedirectListener,
@@ -772,21 +805,13 @@ where
                         pending.zeroize();
                         pending.clear();
                         if !line.trim().is_empty() {
-                            let parsed = parse_oauth_callback_input(&line, &expected_for_thread);
-                            line.zeroize();
-                            match parsed {
-                                Ok(code) => {
-                                    let _ = tx.blocking_send(Ok(code));
-                                }
-                                Err(GdriveAuthError::InvalidCallbackInput(msg)) => {
-                                    if !stop_for_thread.load(Ordering::Acquire) && !tx.is_closed() {
-                                        on_invalid_input(&msg);
-                                    }
-                                }
-                                Err(err) => {
-                                    let _ = tx.blocking_send(Err(err));
-                                }
-                            }
+                            let _ = dispatch_oauth_callback_line(
+                                &mut line,
+                                &expected_for_thread,
+                                &tx,
+                                &stop_for_thread,
+                                &on_invalid_input,
+                            );
                         } else {
                             line.zeroize();
                         }
@@ -809,22 +834,14 @@ where
                         line.zeroize();
                         continue;
                     }
-                    let parsed = parse_oauth_callback_input(&line, &expected_for_thread);
-                    line.zeroize();
-                    match parsed {
-                        Ok(code) => {
-                            let _ = tx.blocking_send(Ok(code));
-                            return;
-                        }
-                        Err(GdriveAuthError::InvalidCallbackInput(msg)) => {
-                            if !stop_for_thread.load(Ordering::Acquire) && !tx.is_closed() {
-                                on_invalid_input(&msg);
-                            }
-                        }
-                        Err(err) => {
-                            let _ = tx.blocking_send(Err(err));
-                            return;
-                        }
+                    if !dispatch_oauth_callback_line(
+                        &mut line,
+                        &expected_for_thread,
+                        &tx,
+                        &stop_for_thread,
+                        &on_invalid_input,
+                    ) {
+                        return;
                     }
                 }
             }
@@ -899,22 +916,14 @@ where
                             line.zeroize();
                             continue;
                         }
-                        let parsed = parse_oauth_callback_input(&line, &expected_for_thread);
-                        line.zeroize();
-                        match parsed {
-                            Ok(code) => {
-                                let _ = tx.blocking_send(Ok(code));
-                                break;
-                            }
-                            Err(GdriveAuthError::InvalidCallbackInput(msg)) => {
-                                if !stop_for_thread.load(Ordering::Acquire) && !tx.is_closed() {
-                                    on_invalid_input(&msg);
-                                }
-                            }
-                            Err(err) => {
-                                let _ = tx.blocking_send(Err(err));
-                                break;
-                            }
+                        if !dispatch_oauth_callback_line(
+                            &mut line,
+                            &expected_for_thread,
+                            &tx,
+                            &stop_for_thread,
+                            &on_invalid_input,
+                        ) {
+                            break;
                         }
                     }
                     Err(_) => {

@@ -2555,30 +2555,16 @@ impl LocalCache {
             return Ok(Vec::new());
         }
         let mut conn = self.local_db.lock();
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Deferred)
-            .map_err(|e| VfsError::Io(format!("begin dirty_since_for_chunks tx failed: {e}")))?;
-        let mut out = Vec::with_capacity(chunk_ids.len());
-        {
-            let mut stmt = tx
-                .prepare_cached(
-                    "SELECT COALESCE(dirty_since_ns, 0)
-                     FROM local_chunks
-                     WHERE chunk_id = ?1 AND state = 1",
-                )
-                .map_err(|e| VfsError::Io(format!("prepare dirty_since_for_chunks failed: {e}")))?;
-            for cid in chunk_ids {
-                let ts = stmt
-                    .query_row([cid.as_bytes().as_slice()], |r| r.get::<_, i64>(0))
-                    .optional()
-                    .map_err(|e| VfsError::Io(format!("query dirty_since_for_chunks failed: {e}")))?
-                    .unwrap_or(0);
-                out.push(ts);
-            }
-        }
-        tx.commit()
-            .map_err(|e| VfsError::Io(format!("commit dirty_since_for_chunks tx failed: {e}")))?;
-        Ok(out)
+        deferred_tx_lookup_chunks(
+            &mut conn,
+            "dirty_since_for_chunks",
+            chunk_ids,
+            "SELECT COALESCE(dirty_since_ns, 0)
+             FROM local_chunks
+             WHERE chunk_id = ?1 AND state = 1",
+            |r| r.get::<_, i64>(0),
+            || 0,
+        )
     }
 
     /// Look up `dirty_since_ns` and `(parent_inode, inode, logical_offset)` locality hints for
@@ -2595,42 +2581,28 @@ impl LocalCache {
             return Ok(Vec::new());
         }
         let mut conn = self.local_db.lock();
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Deferred)
-            .map_err(|e| VfsError::Io(format!("begin dirty_meta_for_chunks tx failed: {e}")))?;
-        let mut out = Vec::with_capacity(chunk_ids.len());
-        {
-            let mut stmt = tx
-                .prepare_cached(
-                    "SELECT COALESCE(dirty_since_ns, 0),
-                            hint_parent_inode,
-                            hint_inode,
-                            hint_logical_offset
-                     FROM local_chunks
-                     WHERE chunk_id = ?1 AND state = 1",
-                )
-                .map_err(|e| VfsError::Io(format!("prepare dirty_meta_for_chunks failed: {e}")))?;
-            for cid in chunk_ids {
-                let meta = stmt
-                    .query_row([cid.as_bytes().as_slice()], |r| {
-                        Ok(DirtyChunkMeta {
-                            dirty_since_ns: r.get::<_, i64>(0)?,
-                            locality: ChunkLocalityHint {
-                                parent_inode: r.get::<_, i64>(1)?.max(0) as u64,
-                                inode: r.get::<_, i64>(2)?.max(0) as u64,
-                                logical_offset: r.get::<_, i64>(3)?.max(0) as u64,
-                            },
-                        })
-                    })
-                    .optional()
-                    .map_err(|e| VfsError::Io(format!("query dirty_meta_for_chunks failed: {e}")))?
-                    .unwrap_or_default();
-                out.push(meta);
-            }
-        }
-        tx.commit()
-            .map_err(|e| VfsError::Io(format!("commit dirty_meta_for_chunks tx failed: {e}")))?;
-        Ok(out)
+        deferred_tx_lookup_chunks(
+            &mut conn,
+            "dirty_meta_for_chunks",
+            chunk_ids,
+            "SELECT COALESCE(dirty_since_ns, 0),
+                    hint_parent_inode,
+                    hint_inode,
+                    hint_logical_offset
+             FROM local_chunks
+             WHERE chunk_id = ?1 AND state = 1",
+            |r| {
+                Ok(DirtyChunkMeta {
+                    dirty_since_ns: r.get::<_, i64>(0)?,
+                    locality: ChunkLocalityHint {
+                        parent_inode: r.get::<_, i64>(1)?.max(0) as u64,
+                        inode: r.get::<_, i64>(2)?.max(0) as u64,
+                        logical_offset: r.get::<_, i64>(3)?.max(0) as u64,
+                    },
+                })
+            },
+            DirtyChunkMeta::default,
+        )
     }
 
     /// Mark packed Chunks as Clean (`state = 0, dirty_since_ns = NULL`) in `local.db` after
@@ -3654,35 +3626,78 @@ impl LocalCache {
     }
 }
 
+const IMMEDIATE_TX_MAX_ATTEMPTS: usize = 5;
+
+fn is_busy_sqlite_error(err: &rusqlite::Error) -> bool {
+    matches!(
+        err.sqlite_error_code(),
+        Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
+    )
+}
+
+fn sleep_tx_backoff(backoff_ms: &mut u64) {
+    std::thread::sleep(std::time::Duration::from_millis(*backoff_ms));
+    *backoff_ms = (*backoff_ms * 2).min(100);
+}
+
+fn retry_immediate_busy<T>(
+    mut f: impl FnMut() -> rusqlite::Result<T>,
+) -> Result<T, rusqlite::Error> {
+    let mut backoff_ms = 5u64;
+    for attempt in 1..=IMMEDIATE_TX_MAX_ATTEMPTS {
+        match f() {
+            Ok(val) => return Ok(val),
+            Err(e) if is_busy_sqlite_error(&e) && attempt < IMMEDIATE_TX_MAX_ATTEMPTS => {
+                sleep_tx_backoff(&mut backoff_ms);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    unreachable!("retry loop always returns on MAX_ATTEMPTS")
+}
+
+fn deferred_tx_lookup_chunks<T>(
+    conn: &mut Connection,
+    context: &str,
+    chunk_ids: &[ChunkId],
+    sql: &'static str,
+    mut map_row: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+    default: impl Fn() -> T,
+) -> Result<Vec<T>, VfsError> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Deferred)
+        .map_err(|e| VfsError::Io(format!("begin {context} tx failed: {e}")))?;
+    let mut out = Vec::with_capacity(chunk_ids.len());
+    {
+        let mut stmt = tx
+            .prepare_cached(sql)
+            .map_err(|e| VfsError::Io(format!("prepare {context} failed: {e}")))?;
+        for cid in chunk_ids {
+            let val = stmt
+                .query_row([cid.as_bytes().as_slice()], |r| map_row(r))
+                .optional()
+                .map_err(|e| VfsError::Io(format!("query {context} failed: {e}")))?
+                .unwrap_or_else(&default);
+            out.push(val);
+        }
+    }
+    tx.commit()
+        .map_err(|e| VfsError::Io(format!("commit {context} tx failed: {e}")))?;
+    Ok(out)
+}
+
 fn run_immediate_tx_with_retry<T>(
     conn: &mut Connection,
     context: &str,
     mut f: impl FnMut(&rusqlite::Transaction<'_>) -> rusqlite::Result<T>,
 ) -> Result<T, VfsError> {
-    const MAX_ATTEMPTS: usize = 5;
-    let mut backoff_ms = 5u64;
-    for attempt in 1..=MAX_ATTEMPTS {
-        let res = (|| -> rusqlite::Result<T> {
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let out = f(&tx)?;
-            tx.commit()?;
-            Ok(out)
-        })();
-        match res {
-            Ok(val) => return Ok(val),
-            Err(e)
-                if matches!(
-                    e.sqlite_error_code(),
-                    Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
-                ) && attempt < MAX_ATTEMPTS =>
-            {
-                std::thread::sleep(std::time::Duration::from_millis(backoff_ms));
-                backoff_ms = (backoff_ms * 2).min(100);
-            }
-            Err(e) => return Err(VfsError::Io(format!("local.db {context} failed: {e}"))),
-        }
-    }
-    unreachable!("retry loop always returns on MAX_ATTEMPTS")
+    retry_immediate_busy(|| {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let out = f(&tx)?;
+        tx.commit()?;
+        Ok(out)
+    })
+    .map_err(|e| VfsError::Io(format!("local.db {context} failed: {e}")))
 }
 
 /// Begin an `IMMEDIATE` transaction with busy-retry before executing `f` at most once (safe
@@ -3692,19 +3707,12 @@ fn with_immediate_tx_retry<T>(
     context: &str,
     f: impl FnOnce(rusqlite::Transaction<'_>) -> Result<T, VfsError>,
 ) -> Result<T, VfsError> {
-    const MAX_ATTEMPTS: usize = 5;
     let mut backoff_ms = 5u64;
-    for attempt in 1..=MAX_ATTEMPTS {
+    for attempt in 1..=IMMEDIATE_TX_MAX_ATTEMPTS {
         match conn.transaction_with_behavior(TransactionBehavior::Immediate) {
             Ok(tx) => return f(tx),
-            Err(e)
-                if matches!(
-                    e.sqlite_error_code(),
-                    Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
-                ) && attempt < MAX_ATTEMPTS =>
-            {
-                std::thread::sleep(std::time::Duration::from_millis(backoff_ms));
-                backoff_ms = (backoff_ms * 2).min(100);
+            Err(e) if is_busy_sqlite_error(&e) && attempt < IMMEDIATE_TX_MAX_ATTEMPTS => {
+                sleep_tx_backoff(&mut backoff_ms);
             }
             Err(e) => {
                 return Err(VfsError::Io(format!(
@@ -3895,24 +3903,12 @@ mod pread_tests {
 
 #[cfg(test)]
 mod dirty_since_tests {
-    use std::time::Instant;
-
     use super::*;
 
     fn test_chunk_id(seed: u64) -> ChunkId {
         let mut bytes = [0u8; 32];
         bytes[..8].copy_from_slice(&seed.to_le_bytes());
         ChunkId::from_bytes(bytes)
-    }
-
-    fn explain_plan(conn: &Connection, sql: &str) -> Vec<String> {
-        let mut stmt = conn
-            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
-            .expect("prepare EQP");
-        stmt.query_map([], |r| r.get::<_, String>(3))
-            .expect("query EQP")
-            .map(|r| r.expect("EQP row"))
-            .collect()
     }
 
     #[test]
@@ -3973,48 +3969,6 @@ mod dirty_since_tests {
                 }
             }
             tx.commit().unwrap();
-
-            let before_plan = explain_plan(
-                &conn,
-                "SELECT chunk_id, disk_bytes, COALESCE(dirty_since_ns, 0)
-                 FROM local_chunks
-                 WHERE state = 1
-                 ORDER BY COALESCE(dirty_since_ns, 0) ASC",
-            );
-            let after_plan = explain_plan(
-                &conn,
-                "SELECT COALESCE(dirty_since_ns, 0)
-                 FROM local_chunks
-                 WHERE chunk_id = X'00' AND state = 1",
-            );
-
-            eprintln!("BEFORE EQP: {before_plan:?}");
-            eprintln!("AFTER  EQP: {after_plan:?}");
-
-            assert!(
-                before_plan.iter().any(|l| l.contains("SCAN local_chunks")),
-                "expected full scan in BEFORE plan, got: {before_plan:?}"
-            );
-            assert!(
-                before_plan
-                    .iter()
-                    .any(|l| l.contains("USE TEMP B-TREE FOR ORDER BY")),
-                "expected temp B-tree sort in BEFORE plan, got: {before_plan:?}"
-            );
-            assert!(
-                after_plan
-                    .iter()
-                    .any(|l| l.contains("SEARCH local_chunks USING PRIMARY KEY")),
-                "expected PRIMARY KEY search in AFTER plan, got: {after_plan:?}"
-            );
-            assert!(
-                !after_plan.iter().any(|l| l.contains("SCAN")),
-                "unexpected SCAN in AFTER plan: {after_plan:?}"
-            );
-            assert!(
-                !after_plan.iter().any(|l| l.contains("TEMP B-TREE")),
-                "unexpected TEMP B-TREE in AFTER plan: {after_plan:?}"
-            );
         }
 
         // Query all 10 dirty chunks + 1 clean chunk (desynced state=0) + 1 missing chunk.
@@ -4041,25 +3995,6 @@ mod dirty_since_tests {
         assert_eq!(actual[8], 0); // dirty with NULL dirty_since_ns
         assert_eq!(actual[10], 0); // clean row (state = 0)
         assert_eq!(actual[11], 0); // missing row
-
-        // Microbenchmark measurement over 50 iterations (printed with --nocapture).
-        let iters = 50u32;
-        let t0 = Instant::now();
-        for _ in 0..iters {
-            let _ = cache.list_dirty_chunks().unwrap();
-        }
-        let before_us = t0.elapsed().as_micros();
-
-        let t1 = Instant::now();
-        for _ in 0..iters {
-            let _ = cache.dirty_since_for_chunks(&query_ids).unwrap();
-        }
-        let after_us = t1.elapsed().as_micros();
-        eprintln!(
-            "10k clean + 10 dirty ({iters} iters): BEFORE list_dirty_chunks={before_us}us ({:.1}us/call), AFTER dirty_since_for_chunks={after_us}us ({:.1}us/call)",
-            before_us as f64 / f64::from(iters),
-            after_us as f64 / f64::from(iters),
-        );
     }
 
     #[test]

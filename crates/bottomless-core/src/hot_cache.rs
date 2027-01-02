@@ -305,42 +305,22 @@ impl HotCache {
         let symlink_cap = NonZeroUsize::new(SYMLINK_CACHE_PER_SHARD).expect("non-zero");
         let dir_cap = NonZeroUsize::new(DIR_CACHE_PER_SHARD).expect("non-zero");
 
-        let inode_shards = (0..CACHE_SHARDS)
-            .map(|_| CacheShard::new(inode_cap))
-            .collect::<Vec<_>>()
-            .into_boxed_slice();
-        let inode_epochs = (0..CACHE_SHARDS)
-            .map(|_| AtomicU64::new(0))
-            .collect::<Vec<_>>()
-            .into_boxed_slice();
-        let dentry_shards = (0..CACHE_SHARDS)
-            .map(|_| CacheShard::new(dentry_cap))
-            .collect::<Vec<_>>()
-            .into_boxed_slice();
-        let dentry_epochs = (0..CACHE_SHARDS)
-            .map(|_| AtomicU64::new(0))
-            .collect::<Vec<_>>()
-            .into_boxed_slice();
-        let extent_shards = (0..CACHE_SHARDS)
-            .map(|_| RwLock::new(LruCache::new(extent_cap)))
-            .collect::<Vec<_>>()
-            .into_boxed_slice();
-        let inline_payload_shards = (0..CACHE_SHARDS)
-            .map(|_| RwLock::new(LruCache::new(inline_cap)))
-            .collect::<Vec<_>>()
-            .into_boxed_slice();
-        let symlink_shards = (0..CACHE_SHARDS)
-            .map(|_| RwLock::new(LruCache::new(symlink_cap)))
-            .collect::<Vec<_>>()
-            .into_boxed_slice();
-        let dir_shards = (0..CACHE_SHARDS)
-            .map(|_| RwLock::new(LruCache::new(dir_cap)))
-            .collect::<Vec<_>>()
-            .into_boxed_slice();
-        let dir_epochs = (0..CACHE_SHARDS)
-            .map(|_| AtomicU64::new(0))
-            .collect::<Vec<_>>()
-            .into_boxed_slice();
+        fn make_shards<T>(mut f: impl FnMut() -> T) -> Box<[T]> {
+            (0..CACHE_SHARDS)
+                .map(|_| f())
+                .collect::<Vec<_>>()
+                .into_boxed_slice()
+        }
+
+        let inode_shards = make_shards(|| CacheShard::new(inode_cap));
+        let inode_epochs = make_shards(|| AtomicU64::new(0));
+        let dentry_shards = make_shards(|| CacheShard::new(dentry_cap));
+        let dentry_epochs = make_shards(|| AtomicU64::new(0));
+        let extent_shards = make_shards(|| RwLock::new(LruCache::new(extent_cap)));
+        let inline_payload_shards = make_shards(|| RwLock::new(LruCache::new(inline_cap)));
+        let symlink_shards = make_shards(|| RwLock::new(LruCache::new(symlink_cap)));
+        let dir_shards = make_shards(|| RwLock::new(LruCache::new(dir_cap)));
+        let dir_epochs = make_shards(|| AtomicU64::new(0));
 
         Self {
             inode_shards,

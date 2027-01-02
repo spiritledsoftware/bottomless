@@ -64,6 +64,24 @@ pub struct FsMonitorSnapshot {
     pub paths: Vec<String>,
 }
 
+impl FsMonitorSnapshot {
+    fn trivial(token: String) -> Self {
+        Self {
+            token,
+            trivial_rescan: true,
+            paths: Vec::new(),
+        }
+    }
+
+    fn unchanged(token: String) -> Self {
+        Self {
+            token,
+            trivial_rescan: false,
+            paths: Vec::new(),
+        }
+    }
+}
+
 enum FsMutationEvent {
     Path(String),
     FullRescan,
@@ -143,46 +161,22 @@ impl FsMutationRing {
     ) -> FsMonitorSnapshot {
         let token = self.current_token();
         let Some(raw_token) = since_token.map(str::trim).filter(|s| !s.is_empty()) else {
-            return FsMonitorSnapshot {
-                token,
-                trivial_rescan: true,
-                paths: Vec::new(),
-            };
+            return FsMonitorSnapshot::trivial(token);
         };
         let Some((sess, seq_str)) = raw_token.split_once(':') else {
-            return FsMonitorSnapshot {
-                token,
-                trivial_rescan: true,
-                paths: Vec::new(),
-            };
+            return FsMonitorSnapshot::trivial(token);
         };
         let Ok(since_seq) = seq_str.parse::<u64>() else {
-            return FsMonitorSnapshot {
-                token,
-                trivial_rescan: true,
-                paths: Vec::new(),
-            };
+            return FsMonitorSnapshot::trivial(token);
         };
         if sess != self.session_id || since_seq > self.next_seq {
-            return FsMonitorSnapshot {
-                token,
-                trivial_rescan: true,
-                paths: Vec::new(),
-            };
+            return FsMonitorSnapshot::trivial(token);
         }
         if since_seq == self.next_seq {
-            return FsMonitorSnapshot {
-                token,
-                trivial_rescan: false,
-                paths: Vec::new(),
-            };
+            return FsMonitorSnapshot::unchanged(token);
         }
         if since_seq < self.evicted_through_seq || since_seq < self.full_rescan_through_seq {
-            return FsMonitorSnapshot {
-                token,
-                trivial_rescan: true,
-                paths: Vec::new(),
-            };
+            return FsMonitorSnapshot::trivial(token);
         }
 
         let norm_prefix = prefix
@@ -197,11 +191,7 @@ impl FsMutationRing {
             {
                 approx_bytes = approx_bytes.saturating_add(rel.len() + 4);
                 if approx_bytes > FSMONITOR_MAX_RESPONSE_BYTES {
-                    return FsMonitorSnapshot {
-                        token,
-                        trivial_rescan: true,
-                        paths: Vec::new(),
-                    };
+                    return FsMonitorSnapshot::trivial(token);
                 }
             }
         }
@@ -635,6 +625,92 @@ pub struct SubtreeChunkInfo {
 }
 
 type ChunkLocationRow = (Vec<u8>, i64, i64, i64, i64, i64, bool);
+
+fn chunk_location_from_row(
+    chunk_id: ChunkId,
+    row: ChunkLocationRow,
+) -> Result<ChunkLocation, VfsError> {
+    let (pack_id_blob, created_epoch, pack_offset, pack_enc_len, raw_len, compression, is_pinned) =
+        row;
+    let pack_arr: [u8; 16] = pack_id_blob.try_into().map_err(|v: Vec<u8>| {
+        VfsError::Io(format!("invalid pack_id length {} in chunks", v.len()))
+    })?;
+    Ok(ChunkLocation {
+        chunk_id,
+        pack_id: PackId::from_bytes(pack_arr),
+        created_epoch: created_epoch.max(1) as u64,
+        pack_offset: pack_offset.max(0) as u64,
+        pack_enc_len: pack_enc_len.max(0) as u32,
+        raw_len: raw_len.max(0) as u32,
+        compression: compression as u8,
+        is_pinned,
+    })
+}
+
+fn query_chunk_location_row(
+    stmt: &mut rusqlite::Statement<'_>,
+    chunk_id: &ChunkId,
+) -> Result<Option<ChunkLocation>, VfsError> {
+    let row: Option<ChunkLocationRow> = stmt
+        .query_row([chunk_id.as_bytes().as_slice()], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+            ))
+        })
+        .optional()
+        .map_err(sqlite_err)?;
+    row.map(|row| chunk_location_from_row(*chunk_id, row))
+        .transpose()
+}
+
+fn query_pack_chunk_locations(
+    conn: &Connection,
+    sql: &'static str,
+    pack_id: PackId,
+    created_epoch: u64,
+    start_offset: u64,
+    end_offset: u64,
+    limit: usize,
+) -> Result<Vec<ChunkLocation>, VfsError> {
+    let mut stmt = conn.prepare_cached(sql).map_err(sqlite_err)?;
+    let mut rows = stmt
+        .query(params![
+            pack_id.as_bytes().as_slice(),
+            start_offset as i64,
+            end_offset as i64,
+            limit as i64,
+        ])
+        .map_err(sqlite_err)?;
+    let mut out = Vec::with_capacity(limit.min(64));
+    while let Some(r) = rows.next().map_err(sqlite_err)? {
+        let cid_blob: Vec<u8> = r.get(0).map_err(sqlite_err)?;
+        let Ok(arr) = <[u8; 32]>::try_from(cid_blob) else {
+            continue;
+        };
+        let pack_offset = r.get::<_, i64>(1).map_err(sqlite_err)?.max(0) as u64;
+        let pack_enc_len = r.get::<_, i64>(2).map_err(sqlite_err)?.max(0) as u32;
+        let raw_len = r.get::<_, i64>(3).map_err(sqlite_err)?.max(0) as u32;
+        let compression = r.get::<_, i64>(4).map_err(sqlite_err)? as u8;
+        let is_pinned: bool = r.get(5).map_err(sqlite_err)?;
+        out.push(ChunkLocation {
+            chunk_id: ChunkId::from_bytes(arr),
+            pack_id,
+            created_epoch,
+            pack_offset,
+            pack_enc_len,
+            raw_len,
+            compression,
+            is_pinned,
+        });
+    }
+    Ok(out)
+}
 
 /// Write operations executed serially (with opportunistic group commit) on the dedicated writer thread.
 pub enum WriteOp {
@@ -1355,47 +1431,52 @@ impl MetaStore {
             return Ok((slice[..take].to_vec(), eof));
         }
         let epoch = self.cache.dir_epoch(parent);
-        if let Some(lim) = limit {
-            let query_lim = i64::try_from(lim.saturating_add(1)).unwrap_or(i64::MAX);
-            let conn = self.read_pool.checkout();
-            let mut stmt = conn
-                .prepare_cached(
-                    "SELECT cookie, child_inode, child_kind, name
-                     FROM dentries
-                     WHERE parent_inode = ?1 AND cookie > ?2
-                     ORDER BY cookie ASC
-                     LIMIT ?3",
+        let sql = if limit.is_some() {
+            "SELECT cookie, child_inode, child_kind, name
+             FROM dentries
+             WHERE parent_inode = ?1 AND cookie > ?2
+             ORDER BY cookie ASC
+             LIMIT ?3"
+        } else {
+            "SELECT cookie, child_inode, child_kind, name
+             FROM dentries
+             WHERE parent_inode = ?1
+             ORDER BY cookie ASC"
+        };
+        let conn = self.read_pool.checkout();
+        let mut stmt = conn.prepare_cached(sql).map_err(sqlite_err)?;
+        let rows = match limit {
+            Some(lim) => {
+                let query_lim = i64::try_from(lim.saturating_add(1)).unwrap_or(i64::MAX);
+                stmt.query_map(
+                    params![parent.0 as i64, offset as i64, query_lim],
+                    map_dir_entry_row,
                 )
-                .map_err(sqlite_err)?;
-            let rows = stmt
-                .query_map(params![parent.0 as i64, offset as i64, query_lim], |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, i64>(1)?,
-                        r.get::<_, i64>(2)?,
-                        r.get::<_, String>(3)?,
-                    ))
-                })
-                .map_err(sqlite_err)?;
-
-            let mut out = Vec::with_capacity(lim.min(1024));
-            let mut eof = true;
-            for row in rows {
-                let (cookie, child_inode, child_kind, name) = row.map_err(sqlite_err)?;
-                if out.len() == lim {
-                    eof = false;
-                    break;
-                }
-                out.push(DirEntry {
-                    cookie: cookie as u64,
-                    inode: InodeId(child_inode as u64),
-                    kind: NodeKind::try_from_db_i64(child_kind)?,
-                    name,
-                });
             }
-            drop(stmt);
-            drop(conn);
+            None => stmt.query_map(params![parent.0 as i64], map_dir_entry_row),
+        }
+        .map_err(sqlite_err)?;
 
+        let cap = limit.map_or(0, |lim| lim.min(1024));
+        let mut out = Vec::with_capacity(cap);
+        let mut eof = true;
+        for row in rows {
+            if limit.is_some_and(|lim| out.len() == lim) {
+                eof = false;
+                break;
+            }
+            let (cookie, child_inode, child_kind, name) = row.map_err(sqlite_err)?;
+            out.push(DirEntry {
+                cookie: cookie as u64,
+                inode: InodeId(child_inode as u64),
+                kind: NodeKind::try_from_db_i64(child_kind)?,
+                name,
+            });
+        }
+        drop(stmt);
+        drop(conn);
+
+        if limit.is_some() {
             // When starting at offset 0 and we observed the complete directory listing (`eof`),
             // populate `dir_shards` safely guarded by the pre-query seqlock epoch.
             if offset == 0 && eof {
@@ -1407,40 +1488,7 @@ impl MetaStore {
             return Ok((out, eof));
         }
 
-        let conn = self.read_pool.checkout();
-        let mut stmt = conn
-            .prepare_cached(
-                "SELECT cookie, child_inode, child_kind, name
-                 FROM dentries
-                 WHERE parent_inode = ?1
-                 ORDER BY cookie ASC",
-            )
-            .map_err(sqlite_err)?;
-        let rows = stmt
-            .query_map(params![parent.0 as i64], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, i64>(2)?,
-                    r.get::<_, String>(3)?,
-                ))
-            })
-            .map_err(sqlite_err)?;
-
-        let mut all = Vec::new();
-        for row in rows {
-            let (cookie, child_inode, child_kind, name) = row.map_err(sqlite_err)?;
-            all.push(DirEntry {
-                cookie: cookie as u64,
-                inode: InodeId(child_inode as u64),
-                kind: NodeKind::try_from_db_i64(child_kind)?,
-                name,
-            });
-        }
-        drop(stmt);
-        drop(conn);
-
-        let arc: Arc<[DirEntry]> = all.into();
+        let arc: Arc<[DirEntry]> = out.into();
         let _ = self
             .cache
             .insert_dir_listing_if_epoch_matches(parent, arc.clone(), epoch);
@@ -1874,46 +1922,7 @@ impl MetaStore {
                  WHERE c.chunk_id = ?1 AND c.pack_id IS NOT NULL",
             )
             .map_err(sqlite_err)?;
-        let row: Option<ChunkLocationRow> = stmt
-            .query_row([chunk_id.as_bytes().as_slice()], |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                    r.get(6)?,
-                ))
-            })
-            .optional()
-            .map_err(sqlite_err)?;
-
-        let Some((
-            pack_id_blob,
-            created_epoch,
-            pack_offset,
-            pack_enc_len,
-            raw_len,
-            compression,
-            is_pinned,
-        )) = row
-        else {
-            return Ok(None);
-        };
-        let pack_arr: [u8; 16] = pack_id_blob.try_into().map_err(|v: Vec<u8>| {
-            VfsError::Io(format!("invalid pack_id length {} in chunks", v.len()))
-        })?;
-        Ok(Some(ChunkLocation {
-            chunk_id: *chunk_id,
-            pack_id: PackId::from_bytes(pack_arr),
-            created_epoch: created_epoch.max(1) as u64,
-            pack_offset: pack_offset.max(0) as u64,
-            pack_enc_len: pack_enc_len.max(0) as u32,
-            raw_len: raw_len.max(0) as u32,
-            compression: compression as u8,
-            is_pinned,
-        }))
+        query_chunk_location_row(&mut stmt, chunk_id)
     }
 
     /// Look up remote `.bpack` locations for a batch of `ChunkIds` in a single read transaction.
@@ -1940,46 +1949,8 @@ impl MetaStore {
                 if out.contains_key(&cid) {
                     continue;
                 }
-                let row: Option<ChunkLocationRow> = stmt
-                    .query_row([cid.as_bytes().as_slice()], |r| {
-                        Ok((
-                            r.get(0)?,
-                            r.get(1)?,
-                            r.get(2)?,
-                            r.get(3)?,
-                            r.get(4)?,
-                            r.get(5)?,
-                            r.get(6)?,
-                        ))
-                    })
-                    .optional()
-                    .map_err(sqlite_err)?;
-                if let Some((
-                    pack_id_blob,
-                    created_epoch,
-                    pack_offset,
-                    pack_enc_len,
-                    raw_len,
-                    compression,
-                    is_pinned,
-                )) = row
-                {
-                    let pack_arr: [u8; 16] = pack_id_blob.try_into().map_err(|v: Vec<u8>| {
-                        VfsError::Io(format!("invalid pack_id length {} in chunks", v.len()))
-                    })?;
-                    out.insert(
-                        cid,
-                        ChunkLocation {
-                            chunk_id: cid,
-                            pack_id: PackId::from_bytes(pack_arr),
-                            created_epoch: created_epoch.max(1) as u64,
-                            pack_offset: pack_offset.max(0) as u64,
-                            pack_enc_len: pack_enc_len.max(0) as u32,
-                            raw_len: raw_len.max(0) as u32,
-                            compression: compression as u8,
-                            is_pinned,
-                        },
-                    );
+                if let Some(loc) = query_chunk_location_row(&mut stmt, &cid)? {
+                    out.insert(cid, loc);
                 }
             }
             Ok(out)
@@ -2000,51 +1971,22 @@ impl MetaStore {
         if limit == 0 || start_offset >= max_end_offset {
             return Ok(Vec::new());
         }
-        let conn = self.read_pool.checkout();
-        let mut stmt = conn
-            .prepare_cached(
-                "SELECT chunk_id, pack_offset, pack_enc_len, raw_len, compression, pinned_refcount > 0
-                 FROM chunks
-                 WHERE pack_id = ?1
-                   AND pack_id IS NOT NULL
-                   AND refcount > 0
-                   AND pack_offset >= ?2
-                   AND pack_offset < ?3
-                 ORDER BY pack_offset ASC
-                 LIMIT ?4",
-            )
-            .map_err(sqlite_err)?;
-        let mut rows = stmt
-            .query(params![
-                pack_id.as_bytes().as_slice(),
-                start_offset as i64,
-                max_end_offset as i64,
-                limit as i64,
-            ])
-            .map_err(sqlite_err)?;
-        let mut out = Vec::with_capacity(limit.min(64));
-        while let Some(r) = rows.next().map_err(sqlite_err)? {
-            let cid_blob: Vec<u8> = r.get(0).map_err(sqlite_err)?;
-            let Ok(arr) = <[u8; 32]>::try_from(cid_blob) else {
-                continue;
-            };
-            let pack_offset = r.get::<_, i64>(1).map_err(sqlite_err)?.max(0) as u64;
-            let pack_enc_len = r.get::<_, i64>(2).map_err(sqlite_err)?.max(0) as u32;
-            let raw_len = r.get::<_, i64>(3).map_err(sqlite_err)?.max(0) as u32;
-            let compression = r.get::<_, i64>(4).map_err(sqlite_err)? as u8;
-            let is_pinned: bool = r.get(5).map_err(sqlite_err)?;
-            out.push(ChunkLocation {
-                chunk_id: ChunkId::from_bytes(arr),
-                pack_id,
-                created_epoch,
-                pack_offset,
-                pack_enc_len,
-                raw_len,
-                compression,
-                is_pinned,
-            });
-        }
-        Ok(out)
+        self.query_pack_chunks(
+            "SELECT chunk_id, pack_offset, pack_enc_len, raw_len, compression, pinned_refcount > 0
+             FROM chunks
+             WHERE pack_id = ?1
+               AND pack_id IS NOT NULL
+               AND refcount > 0
+               AND pack_offset >= ?2
+               AND pack_offset < ?3
+             ORDER BY pack_offset ASC
+             LIMIT ?4",
+            pack_id,
+            created_epoch,
+            start_offset,
+            max_end_offset,
+            limit,
+        )
     }
 
     /// List up to `limit` live `Chunks` residing in `pack_id` with
@@ -2061,51 +2003,44 @@ impl MetaStore {
         if limit == 0 || min_start_offset >= before_offset {
             return Ok(Vec::new());
         }
+        self.query_pack_chunks(
+            "SELECT chunk_id, pack_offset, pack_enc_len, raw_len, compression, pinned_refcount > 0
+             FROM chunks
+             WHERE pack_id = ?1
+               AND pack_id IS NOT NULL
+               AND refcount > 0
+               AND pack_offset >= ?2
+               AND pack_offset < ?3
+             ORDER BY pack_offset DESC
+             LIMIT ?4",
+            pack_id,
+            created_epoch,
+            min_start_offset,
+            before_offset,
+            limit,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn query_pack_chunks(
+        &self,
+        sql: &'static str,
+        pack_id: PackId,
+        created_epoch: u64,
+        start_offset: u64,
+        end_offset: u64,
+        limit: usize,
+    ) -> Result<Vec<ChunkLocation>, VfsError> {
         let conn = self.read_pool.checkout();
-        let mut stmt = conn
-            .prepare_cached(
-                "SELECT chunk_id, pack_offset, pack_enc_len, raw_len, compression, pinned_refcount > 0
-                 FROM chunks
-                 WHERE pack_id = ?1
-                   AND pack_id IS NOT NULL
-                   AND refcount > 0
-                   AND pack_offset >= ?2
-                   AND pack_offset < ?3
-                 ORDER BY pack_offset DESC
-                 LIMIT ?4",
-            )
-            .map_err(sqlite_err)?;
-        let mut rows = stmt
-            .query(params![
-                pack_id.as_bytes().as_slice(),
-                min_start_offset as i64,
-                before_offset as i64,
-                limit as i64,
-            ])
-            .map_err(sqlite_err)?;
-        let mut out = Vec::with_capacity(limit.min(64));
-        while let Some(r) = rows.next().map_err(sqlite_err)? {
-            let cid_blob: Vec<u8> = r.get(0).map_err(sqlite_err)?;
-            let Ok(arr) = <[u8; 32]>::try_from(cid_blob) else {
-                continue;
-            };
-            let pack_offset = r.get::<_, i64>(1).map_err(sqlite_err)?.max(0) as u64;
-            let pack_enc_len = r.get::<_, i64>(2).map_err(sqlite_err)?.max(0) as u32;
-            let raw_len = r.get::<_, i64>(3).map_err(sqlite_err)?.max(0) as u32;
-            let compression = r.get::<_, i64>(4).map_err(sqlite_err)? as u8;
-            let is_pinned: bool = r.get(5).map_err(sqlite_err)?;
-            out.push(ChunkLocation {
-                chunk_id: ChunkId::from_bytes(arr),
-                pack_id,
-                created_epoch,
-                pack_offset,
-                pack_enc_len,
-                raw_len,
-                compression,
-                is_pinned,
-            });
-        }
-        Ok(out)
+        query_pack_chunk_locations(
+            &conn,
+            sql,
+            pack_id,
+            created_epoch,
+            start_offset,
+            end_offset,
+            limit,
+        )
     }
 
     /// Look up the canonical (lowest) `parent_inode` for each inode in `inodes` via
@@ -4008,16 +3943,29 @@ struct OpSuccess {
     pending_pin_touched: bool,
 }
 
+impl OpSuccess {
+    fn empty(outcome: WriteOutcome) -> Self {
+        Self {
+            outcome,
+            mutations: Vec::new(),
+            dead_chunks: Vec::new(),
+            state_sync: None,
+            pin_sync: ChunkPinSync::default(),
+            pending_pin_touched: false,
+        }
+    }
+
+    fn count(n: usize) -> Self {
+        Self::empty(WriteOutcome::Count(n))
+    }
+}
+
 type ExecOpResult = Result<OpSuccess, VfsError>;
 
 fn no_dead(res: Result<(WriteOutcome, Vec<CacheMutation>), VfsError>) -> ExecOpResult {
     res.map(|(outcome, mutations)| OpSuccess {
-        outcome,
         mutations,
-        dead_chunks: Vec::new(),
-        state_sync: None,
-        pin_sync: ChunkPinSync::default(),
-        pending_pin_touched: false,
+        ..OpSuccess::empty(outcome)
     })
 }
 
@@ -4639,6 +4587,23 @@ fn decode_chunk_id_blob(blob: Option<Vec<u8>>) -> Result<Option<ChunkId>, VfsErr
     }
 }
 
+fn map_dir_entry_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<(i64, i64, i64, String)> {
+    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+}
+
+fn decode_file_extent_row(row: &rusqlite::Row<'_>) -> Result<FileExtent, VfsError> {
+    let logical_offset = row.get::<_, i64>(0).map_err(sqlite_err)? as u64;
+    let length = row.get::<_, i64>(1).map_err(sqlite_err)? as u64;
+    let chunk_id = decode_chunk_id_blob(row.get::<_, Option<Vec<u8>>>(2).map_err(sqlite_err)?)?;
+    let chunk_offset = row.get::<_, i64>(3).map_err(sqlite_err)? as u32;
+    Ok(FileExtent {
+        logical_offset,
+        length,
+        chunk_id,
+        chunk_offset,
+    })
+}
+
 fn query_pending_extents(
     conn: &Connection,
     inode: InodeId,
@@ -4667,16 +4632,7 @@ fn query_pending_extents(
             .map_err(sqlite_err)?
     };
     while let Some(r) = rows.next().map_err(sqlite_err)? {
-        let logical_offset = r.get::<_, i64>(0).map_err(sqlite_err)? as u64;
-        let length = r.get::<_, i64>(1).map_err(sqlite_err)? as u64;
-        let chunk_id = decode_chunk_id_blob(r.get::<_, Option<Vec<u8>>>(2).map_err(sqlite_err)?)?;
-        let chunk_offset = r.get::<_, i64>(3).map_err(sqlite_err)? as u32;
-        out.push(FileExtent {
-            logical_offset,
-            length,
-            chunk_id,
-            chunk_offset,
-        });
+        out.push(decode_file_extent_row(r)?);
     }
     Ok(out)
 }
@@ -4707,16 +4663,7 @@ fn query_committed_extents(
         stmt.query(params![inode.0 as i64]).map_err(sqlite_err)?
     };
     while let Some(r) = rows.next().map_err(sqlite_err)? {
-        let logical_offset = r.get::<_, i64>(0).map_err(sqlite_err)? as u64;
-        let length = r.get::<_, i64>(1).map_err(sqlite_err)? as u64;
-        let chunk_id = decode_chunk_id_blob(r.get::<_, Option<Vec<u8>>>(2).map_err(sqlite_err)?)?;
-        let chunk_offset = r.get::<_, i64>(3).map_err(sqlite_err)? as u32;
-        out.push(FileExtent {
-            logical_offset,
-            length,
-            chunk_id,
-            chunk_offset,
-        });
+        out.push(decode_file_extent_row(r)?);
     }
     Ok(out)
 }
@@ -5511,6 +5458,89 @@ fn apply_subtree_pin_delta(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn insert_inode_row(
+    conn: &Connection,
+    inode: InodeId,
+    kind: NodeKind,
+    mode: u32,
+    owner: PrincipalId,
+    nlink: u32,
+    size: u64,
+    now_ns: i64,
+    pin_count: i64,
+) -> Result<(), VfsError> {
+    conn.prepare_cached(
+        "INSERT INTO inodes (
+            inode, kind, mode, uid, gid, nlink, size,
+            committed_size, committed_mtime_ns, committed_storage_kind, ever_committed,
+            has_pending, pending_size, pending_mtime_ns, pending_generation, write_generation,
+            atime_ns, mtime_ns, ctime_ns, crtime_ns, flags, pin_count, generation
+        ) VALUES (
+            ?1, ?2, ?3, ?4, ?5, ?6, ?7,
+            ?7, ?8, ?9, 1,
+            0, 0, 0, 0, 0,
+            ?8, ?8, ?8, ?8, 0, ?10, 1
+        )",
+    )
+    .map_err(sqlite_err)?
+    .execute(params![
+        inode.0 as i64,
+        kind.as_db_i64(),
+        i64::from(mode),
+        i64::from(owner.uid),
+        i64::from(owner.gid),
+        i64::from(nlink),
+        size as i64,
+        now_ns,
+        STORAGE_KIND_INLINE,
+        pin_count,
+    ])
+    .map_err(sqlite_err)?;
+    Ok(())
+}
+
+fn ensure_dentry_absent(conn: &Connection, parent: InodeId, folded: &str) -> Result<(), VfsError> {
+    let exists: Option<i64> = conn
+        .prepare_cached(
+            "SELECT child_inode FROM dentries WHERE parent_inode = ?1 AND name_folded = ?2",
+        )
+        .map_err(sqlite_err)?
+        .query_row(params![parent.0 as i64, folded], |r| r.get(0))
+        .optional()
+        .map_err(sqlite_err)?;
+    if exists.is_some() {
+        return Err(VfsError::AlreadyExists);
+    }
+    Ok(())
+}
+
+fn insert_dentry_row(
+    conn: &Connection,
+    cookie: u64,
+    parent: InodeId,
+    name: &str,
+    folded: &str,
+    inode: InodeId,
+    kind: NodeKind,
+) -> Result<(), VfsError> {
+    conn.prepare_cached(
+        "INSERT INTO dentries (cookie, parent_inode, name, name_folded, child_inode, child_kind)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+    )
+    .map_err(sqlite_err)?
+    .execute(params![
+        cookie as i64,
+        parent.0 as i64,
+        name,
+        folded,
+        inode.0 as i64,
+        kind.as_db_i64(),
+    ])
+    .map_err(sqlite_err)?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn op_create(
     conn: &Connection,
     case_policy: CasePolicy,
@@ -5574,51 +5604,32 @@ fn op_create(
     let (inode, cookie) = alloc_inode_and_cookie(conn)?;
     let parent_pin_count = query_pin_count(conn, parent)?;
     let clean_mode = mode & 0o7777;
-    conn.prepare_cached(
-        "INSERT INTO inodes (
-            inode, kind, mode, uid, gid, nlink, size,
-            committed_size, committed_mtime_ns, committed_storage_kind, ever_committed,
-            has_pending, pending_size, pending_mtime_ns, pending_generation, write_generation,
-            atime_ns, mtime_ns, ctime_ns, crtime_ns, flags, pin_count, generation
-        ) VALUES (
-            ?1, ?2, ?3, ?4, ?5, 1, 0,
-            0, ?6, ?7, 1,
-            0, 0, 0, 0, 0,
-            ?6, ?6, ?6, ?6, 0, ?8, 1
-        )",
-    )
-    .map_err(sqlite_err)?
-    .execute(params![
-        inode.0 as i64,
-        NodeKind::RegularFile.as_db_i64(),
-        i64::from(clean_mode),
-        i64::from(owner.uid),
-        i64::from(owner.gid),
+    insert_inode_row(
+        conn,
+        inode,
+        NodeKind::RegularFile,
+        clean_mode,
+        owner,
+        1,
+        0,
         now_ns,
-        STORAGE_KIND_INLINE,
         parent_pin_count,
-    ])
-    .map_err(sqlite_err)?;
+    )?;
 
     conn.prepare_cached("INSERT INTO inline_payloads (inode, data) VALUES (?1, ?2)")
         .map_err(sqlite_err)?
         .execute(params![inode.0 as i64, &[] as &[u8]])
         .map_err(sqlite_err)?;
 
-    conn.prepare_cached(
-        "INSERT INTO dentries (cookie, parent_inode, name, name_folded, child_inode, child_kind)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-    )
-    .map_err(sqlite_err)?
-    .execute(params![
-        cookie as i64,
-        parent.0 as i64,
+    insert_dentry_row(
+        conn,
+        cookie,
+        parent,
         name,
         folded.as_ref(),
-        inode.0 as i64,
-        NodeKind::RegularFile.as_db_i64(),
-    ])
-    .map_err(sqlite_err)?;
+        inode,
+        NodeKind::RegularFile,
+    )?;
 
     conn.prepare_cached("UPDATE inodes SET mtime_ns = ?1, ctime_ns = ?1 WHERE inode = ?2")
         .map_err(sqlite_err)?
@@ -5675,61 +5686,31 @@ fn op_mkdir(
     let mut parent_entry = require_dir(conn, parent)?;
     let folded = fold_filename_cow(name, case_policy);
 
-    let exists: Option<i64> = conn
-        .prepare_cached(
-            "SELECT child_inode FROM dentries WHERE parent_inode = ?1 AND name_folded = ?2",
-        )
-        .map_err(sqlite_err)?
-        .query_row(params![parent.0 as i64, folded.as_ref()], |r| r.get(0))
-        .optional()
-        .map_err(sqlite_err)?;
-    if exists.is_some() {
-        return Err(VfsError::AlreadyExists);
-    }
+    ensure_dentry_absent(conn, parent, folded.as_ref())?;
 
     let (inode, cookie) = alloc_inode_and_cookie(conn)?;
     let parent_pin_count = query_pin_count(conn, parent)?;
     let clean_mode = mode & 0o7777;
-    conn.prepare_cached(
-        "INSERT INTO inodes (
-            inode, kind, mode, uid, gid, nlink, size,
-            committed_size, committed_mtime_ns, committed_storage_kind, ever_committed,
-            has_pending, pending_size, pending_mtime_ns, pending_generation, write_generation,
-            atime_ns, mtime_ns, ctime_ns, crtime_ns, flags, pin_count, generation
-        ) VALUES (
-            ?1, ?2, ?3, ?4, ?5, 2, 0,
-            0, ?6, ?7, 1,
-            0, 0, 0, 0, 0,
-            ?6, ?6, ?6, ?6, 0, ?8, 1
-        )",
-    )
-    .map_err(sqlite_err)?
-    .execute(params![
-        inode.0 as i64,
-        NodeKind::Directory.as_db_i64(),
-        i64::from(clean_mode),
-        i64::from(owner.uid),
-        i64::from(owner.gid),
+    insert_inode_row(
+        conn,
+        inode,
+        NodeKind::Directory,
+        clean_mode,
+        owner,
+        2,
+        0,
         now_ns,
-        STORAGE_KIND_INLINE,
         parent_pin_count,
-    ])
-    .map_err(sqlite_err)?;
-
-    conn.prepare_cached(
-        "INSERT INTO dentries (cookie, parent_inode, name, name_folded, child_inode, child_kind)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-    )
-    .map_err(sqlite_err)?
-    .execute(params![
-        cookie as i64,
-        parent.0 as i64,
+    )?;
+    insert_dentry_row(
+        conn,
+        cookie,
+        parent,
         name,
         folded.as_ref(),
-        inode.0 as i64,
-        NodeKind::Directory.as_db_i64(),
-    ])
-    .map_err(sqlite_err)?;
+        inode,
+        NodeKind::Directory,
+    )?;
 
     conn.prepare_cached(
         "UPDATE inodes SET nlink = nlink + 1, mtime_ns = ?1, ctime_ns = ?1 WHERE inode = ?2",
@@ -6067,6 +6048,120 @@ fn op_write_inline(
     ))
 }
 
+fn query_dentry_child(
+    conn: &Connection,
+    parent: InodeId,
+    folded: &str,
+) -> Result<Option<(i64, i64, i64)>, VfsError> {
+    conn.prepare_cached(
+        "SELECT cookie, child_inode, child_kind FROM dentries WHERE parent_inode = ?1 AND name_folded = ?2",
+    )
+    .map_err(sqlite_err)?
+    .query_row(params![parent.0 as i64, folded], |r| {
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+    })
+    .optional()
+    .map_err(sqlite_err)
+}
+
+fn delete_dentry_by_name(conn: &Connection, parent: InodeId, folded: &str) -> Result<(), VfsError> {
+    conn.prepare_cached("DELETE FROM dentries WHERE parent_inode = ?1 AND name_folded = ?2")
+        .map_err(sqlite_err)?
+        .execute(params![parent.0 as i64, folded])
+        .map_err(sqlite_err)?;
+    Ok(())
+}
+
+fn ensure_dir_empty(conn: &Connection, inode: InodeId) -> Result<(), VfsError> {
+    let has_child: Option<i64> = conn
+        .prepare_cached("SELECT 1 FROM dentries WHERE parent_inode = ?1 LIMIT 1")
+        .map_err(sqlite_err)?
+        .query_row([inode.0 as i64], |r| r.get(0))
+        .optional()
+        .map_err(sqlite_err)?;
+    if has_child.is_some() {
+        return Err(VfsError::NotEmpty);
+    }
+    Ok(())
+}
+
+fn remove_dir_inode(
+    conn: &Connection,
+    inode: InodeId,
+    inherited_pin: i64,
+    retain_if_open: &mut impl FnMut(InodeId) -> bool,
+    pin_sync: &mut ChunkPinSync,
+    now_ns: i64,
+    mutations: &mut Vec<CacheMutation>,
+) -> Result<(bool, Vec<ChunkId>, bool), VfsError> {
+    if retain_if_open(inode) {
+        conn.prepare_cached(
+            "UPDATE inodes SET nlink = 0, pin_count = MAX(0, pin_count - ?1), ctime_ns = ?2 WHERE inode = ?3",
+        )
+        .map_err(sqlite_err)?
+        .execute(params![inherited_pin, now_ns, inode.0 as i64])
+        .map_err(sqlite_err)?;
+        mutations.push(CacheMutation::InvalidateInode(inode));
+        Ok((false, Vec::new(), false))
+    } else {
+        let (dead, touched) = delete_inode_completely(conn, inode, pin_sync)?;
+        mutations.push(CacheMutation::DeleteInode(inode));
+        Ok((true, dead, touched))
+    }
+}
+
+struct UnlinkNonDirOutcome {
+    deleted: bool,
+    dead_chunks: Vec<ChunkId>,
+    pending_pin_touched: bool,
+    retained_entry: Option<CachedInode>,
+}
+
+fn unlink_non_dir_inode(
+    conn: &Connection,
+    inode: InodeId,
+    inherited_pin: i64,
+    retain_if_open: &mut impl FnMut(InodeId) -> bool,
+    pin_sync: &mut ChunkPinSync,
+    now_ns: i64,
+) -> Result<UnlinkNonDirOutcome, VfsError> {
+    let Some(mut child) = query_inode_row(conn, inode)? else {
+        return Ok(UnlinkNonDirOutcome {
+            deleted: false,
+            dead_chunks: Vec::new(),
+            pending_pin_touched: false,
+            retained_entry: None,
+        });
+    };
+    let new_nlink = child.attr.nlink.saturating_sub(1);
+    child.attr.nlink = new_nlink;
+    child.attr.ctime_ns = now_ns;
+
+    if new_nlink == 0 && !retain_if_open(inode) {
+        let (dead, touched) = delete_inode_completely(conn, inode, pin_sync)?;
+        return Ok(UnlinkNonDirOutcome {
+            deleted: true,
+            dead_chunks: dead,
+            pending_pin_touched: touched,
+            retained_entry: None,
+        });
+    }
+
+    conn.prepare_cached("UPDATE inodes SET nlink = ?1, ctime_ns = ?2 WHERE inode = ?3")
+        .map_err(sqlite_err)?
+        .execute(params![i64::from(new_nlink), now_ns, inode.0 as i64])
+        .map_err(sqlite_err)?;
+    if inherited_pin != 0 {
+        adjust_inode_pin_count(conn, inode, -inherited_pin, pin_sync)?;
+    }
+    Ok(UnlinkNonDirOutcome {
+        deleted: false,
+        dead_chunks: Vec::new(),
+        pending_pin_touched: false,
+        retained_entry: Some(child),
+    })
+}
+
 fn op_unlink(
     conn: &Connection,
     case_policy: CasePolicy,
@@ -6078,18 +6173,8 @@ fn op_unlink(
     let mut parent_entry = require_dir(conn, parent)?;
     let parent_pin_count = query_pin_count(conn, parent)?;
     let folded = fold_filename_cow(name, case_policy);
-
-    let (child_cookie, child_id, child_kind): (i64, i64, i64) = conn
-        .prepare_cached(
-            "SELECT cookie, child_inode, child_kind FROM dentries WHERE parent_inode = ?1 AND name_folded = ?2",
-        )
-        .map_err(sqlite_err)?
-        .query_row(params![parent.0 as i64, folded.as_ref()], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-        })
-        .optional()
-        .map_err(sqlite_err)?
-        .ok_or(VfsError::NotFound)?;
+    let (child_cookie, child_id, child_kind) =
+        query_dentry_child(conn, parent, folded.as_ref())?.ok_or(VfsError::NotFound)?;
 
     if NodeKind::try_from_db_i64(child_kind)? == NodeKind::Directory {
         return Err(VfsError::IsDirectory);
@@ -6098,10 +6183,7 @@ fn op_unlink(
     let inherited_pin =
         parent_pin_count - pending_delta_for_edge(conn, parent, child_cookie.max(0) as u64)?;
     let child_inode = InodeId(child_id as u64);
-    conn.prepare_cached("DELETE FROM dentries WHERE parent_inode = ?1 AND name_folded = ?2")
-        .map_err(sqlite_err)?
-        .execute(params![parent.0 as i64, folded.as_ref()])
-        .map_err(sqlite_err)?;
+    delete_dentry_by_name(conn, parent, folded.as_ref())?;
 
     conn.prepare_cached("UPDATE inodes SET mtime_ns = ?1, ctime_ns = ?1 WHERE inode = ?2")
         .map_err(sqlite_err)?
@@ -6114,32 +6196,22 @@ fn op_unlink(
         CacheMutation::UpdateInodeAttrOnly(parent_entry),
         CacheMutation::UpdateDentry(parent, folded.into_owned(), None),
     ];
-    let mut dead_chunks = Vec::new();
     let mut pin_sync = ChunkPinSync::default();
-    let mut pending_pin_touched = false;
-
-    let mut deleted_inode = None;
-    if let Some(mut child) = query_inode_row(conn, child_inode)? {
-        let new_nlink = child.attr.nlink.saturating_sub(1);
-        child.attr.nlink = new_nlink;
-        child.attr.ctime_ns = now_ns;
-
-        if new_nlink == 0 && !retain_if_open(child_inode) {
-            let (dead, touched) = delete_inode_completely(conn, child_inode, &mut pin_sync)?;
-            dead_chunks = dead;
-            pending_pin_touched = touched;
-            deleted_inode = Some(child_inode);
-            mutations.push(CacheMutation::DeleteInode(child_inode));
-        } else {
-            conn.prepare_cached("UPDATE inodes SET nlink = ?1, ctime_ns = ?2 WHERE inode = ?3")
-                .map_err(sqlite_err)?
-                .execute(params![i64::from(new_nlink), now_ns, child_inode.0 as i64])
-                .map_err(sqlite_err)?;
-            if inherited_pin != 0 {
-                adjust_inode_pin_count(conn, child_inode, -inherited_pin, &mut pin_sync)?;
-            }
-            mutations.push(CacheMutation::UpdateInodeAttrOnly(child));
-        }
+    let outcome = unlink_non_dir_inode(
+        conn,
+        child_inode,
+        inherited_pin,
+        retain_if_open,
+        &mut pin_sync,
+        now_ns,
+    )?;
+    let dead_chunks = outcome.dead_chunks;
+    let pending_pin_touched = outcome.pending_pin_touched;
+    let deleted_inode = outcome.deleted.then_some(child_inode);
+    if outcome.deleted {
+        mutations.push(CacheMutation::DeleteInode(child_inode));
+    } else if let Some(child) = outcome.retained_entry {
+        mutations.push(CacheMutation::UpdateInodeAttrOnly(child));
     }
 
     Ok(OpSuccess {
@@ -6163,41 +6235,19 @@ fn op_rmdir(
     let mut parent_entry = require_dir(conn, parent)?;
     let parent_pin_count = query_pin_count(conn, parent)?;
     let folded = fold_filename_cow(name, case_policy);
-
-    let (child_cookie, child_id, child_kind): (i64, i64, i64) = conn
-        .prepare_cached(
-            "SELECT cookie, child_inode, child_kind FROM dentries WHERE parent_inode = ?1 AND name_folded = ?2",
-        )
-        .map_err(sqlite_err)?
-        .query_row(params![parent.0 as i64, folded.as_ref()], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-        })
-        .optional()
-        .map_err(sqlite_err)?
-        .ok_or(VfsError::NotFound)?;
+    let (child_cookie, child_id, child_kind) =
+        query_dentry_child(conn, parent, folded.as_ref())?.ok_or(VfsError::NotFound)?;
 
     if NodeKind::try_from_db_i64(child_kind)? != NodeKind::Directory {
         return Err(VfsError::NotDirectory);
     }
 
     let child_inode = InodeId(child_id as u64);
-    let has_child: Option<i64> = conn
-        .prepare_cached("SELECT 1 FROM dentries WHERE parent_inode = ?1 LIMIT 1")
-        .map_err(sqlite_err)?
-        .query_row([child_inode.0 as i64], |r| r.get(0))
-        .optional()
-        .map_err(sqlite_err)?;
-    if has_child.is_some() {
-        return Err(VfsError::NotEmpty);
-    }
+    ensure_dir_empty(conn, child_inode)?;
 
     let inherited_pin =
         parent_pin_count - pending_delta_for_edge(conn, parent, child_cookie.max(0) as u64)?;
-
-    conn.prepare_cached("DELETE FROM dentries WHERE parent_inode = ?1 AND name_folded = ?2")
-        .map_err(sqlite_err)?
-        .execute(params![parent.0 as i64, folded.as_ref()])
-        .map_err(sqlite_err)?;
+    delete_dentry_by_name(conn, parent, folded.as_ref())?;
 
     parent_entry.attr.nlink = parent_entry.attr.nlink.saturating_sub(1);
     parent_entry.attr.mtime_ns = now_ns;
@@ -6217,24 +6267,16 @@ fn op_rmdir(
         CacheMutation::UpdateInode(parent_entry),
         CacheMutation::UpdateDentry(parent, folded.into_owned(), None),
     ];
-    let mut dead_chunks = Vec::new();
     let mut pin_sync = ChunkPinSync::default();
-    let mut pending_pin_touched = false;
-
-    if retain_if_open(child_inode) {
-        conn.prepare_cached(
-            "UPDATE inodes SET nlink = 0, pin_count = MAX(0, pin_count - ?1), ctime_ns = ?2 WHERE inode = ?3",
-        )
-        .map_err(sqlite_err)?
-        .execute(params![inherited_pin, now_ns, child_inode.0 as i64])
-        .map_err(sqlite_err)?;
-        mutations.push(CacheMutation::InvalidateInode(child_inode));
-    } else {
-        let (dead, touched) = delete_inode_completely(conn, child_inode, &mut pin_sync)?;
-        dead_chunks = dead;
-        pending_pin_touched = touched;
-        mutations.push(CacheMutation::DeleteInode(child_inode));
-    }
+    let (_deleted, dead_chunks, pending_pin_touched) = remove_dir_inode(
+        conn,
+        child_inode,
+        inherited_pin,
+        retain_if_open,
+        &mut pin_sync,
+        now_ns,
+        &mut mutations,
+    )?;
 
     Ok(OpSuccess {
         outcome: WriteOutcome::Unit,
@@ -6322,14 +6364,7 @@ fn op_rename(
             return Err(VfsError::AlreadyExists);
         }
         if src_stored_name == new_name {
-            return Ok(OpSuccess {
-                outcome: WriteOutcome::Unit,
-                mutations: Vec::new(),
-                dead_chunks: Vec::new(),
-                state_sync: None,
-                pin_sync: ChunkPinSync::default(),
-                pending_pin_touched: false,
-            });
+            return Ok(OpSuccess::empty(WriteOutcome::Unit));
         }
         conn.prepare_cached("UPDATE dentries SET name = ?1 WHERE cookie = ?2")
             .map_err(sqlite_err)?
@@ -6373,16 +6408,7 @@ fn op_rename(
     let mut pending_pin_touched = false;
 
     // Check destination conflict
-    let dst_existing: Option<(i64, i64, i64)> = conn
-        .prepare_cached(
-            "SELECT cookie, child_inode, child_kind FROM dentries WHERE parent_inode = ?1 AND name_folded = ?2",
-        )
-        .map_err(sqlite_err)?
-        .query_row(params![new_parent.0 as i64, dst_folded.as_ref()], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-        })
-        .optional()
-        .map_err(sqlite_err)?;
+    let dst_existing = query_dentry_child(conn, new_parent, dst_folded.as_ref())?;
 
     let mut deleted_inode = None;
     if let Some((dst_cookie, dst_id, dst_kind_raw)) = dst_existing {
@@ -6394,14 +6420,7 @@ fn op_rename(
 
         // POSIX: renaming a hardlink onto another hardlink of the same inode is a no-op
         if dst_inode == src_inode {
-            return Ok(OpSuccess {
-                outcome: WriteOutcome::DeletedInode(None),
-                mutations: Vec::new(),
-                dead_chunks: Vec::new(),
-                state_sync: None,
-                pin_sync: ChunkPinSync::default(),
-                pending_pin_touched: false,
-            });
+            return Ok(OpSuccess::empty(WriteOutcome::DeletedInode(None)));
         }
 
         let dst_inherited =
@@ -6409,73 +6428,46 @@ fn op_rename(
 
         match (src_kind, dst_kind) {
             (NodeKind::Directory, NodeKind::Directory) => {
-                let has_child: Option<i64> = conn
-                    .prepare_cached("SELECT 1 FROM dentries WHERE parent_inode = ?1 LIMIT 1")
-                    .map_err(sqlite_err)?
-                    .query_row([dst_inode.0 as i64], |r| r.get(0))
-                    .optional()
-                    .map_err(sqlite_err)?;
-                if has_child.is_some() {
-                    return Err(VfsError::NotEmpty);
-                }
-                conn.prepare_cached(
-                    "DELETE FROM dentries WHERE parent_inode = ?1 AND name_folded = ?2",
-                )
-                .map_err(sqlite_err)?
-                .execute(params![new_parent.0 as i64, dst_folded.as_ref()])
-                .map_err(sqlite_err)?;
+                ensure_dir_empty(conn, dst_inode)?;
+                delete_dentry_by_name(conn, new_parent, dst_folded.as_ref())?;
                 dst_parent_entry.attr.nlink = dst_parent_entry.attr.nlink.saturating_sub(1);
                 if new_parent == parent {
                     src_parent_entry.attr.nlink = dst_parent_entry.attr.nlink;
                 }
-                if retain_if_open(dst_inode) {
-                    conn.prepare_cached(
-                        "UPDATE inodes SET nlink = 0, pin_count = MAX(0, pin_count - ?1), ctime_ns = ?2 WHERE inode = ?3",
-                    )
-                    .map_err(sqlite_err)?
-                    .execute(params![dst_inherited, now_ns, dst_inode.0 as i64])
-                    .map_err(sqlite_err)?;
-                    mutations.push(CacheMutation::InvalidateInode(dst_inode));
-                } else {
-                    let (dead, touched) = delete_inode_completely(conn, dst_inode, &mut pin_sync)?;
-                    dead_chunks.extend(dead);
-                    pending_pin_touched |= touched;
+                let (deleted, dead, touched) = remove_dir_inode(
+                    conn,
+                    dst_inode,
+                    dst_inherited,
+                    retain_if_open,
+                    &mut pin_sync,
+                    now_ns,
+                    &mut mutations,
+                )?;
+                dead_chunks.extend(dead);
+                pending_pin_touched |= touched;
+                if deleted {
                     deleted_inode = Some(dst_inode);
-                    mutations.push(CacheMutation::DeleteInode(dst_inode));
                 }
             }
             (NodeKind::Directory, _) => return Err(VfsError::NotDirectory),
             (_, NodeKind::Directory) => return Err(VfsError::IsDirectory),
             (_, _) => {
-                conn.prepare_cached(
-                    "DELETE FROM dentries WHERE parent_inode = ?1 AND name_folded = ?2",
-                )
-                .map_err(sqlite_err)?
-                .execute(params![new_parent.0 as i64, dst_folded.as_ref()])
-                .map_err(sqlite_err)?;
-                if let Some(mut dst_entry) = query_inode_row(conn, dst_inode)? {
-                    let new_nlink = dst_entry.attr.nlink.saturating_sub(1);
-                    dst_entry.attr.nlink = new_nlink;
-                    dst_entry.attr.ctime_ns = now_ns;
-                    if new_nlink == 0 && !retain_if_open(dst_inode) {
-                        let (dead, touched) =
-                            delete_inode_completely(conn, dst_inode, &mut pin_sync)?;
-                        dead_chunks.extend(dead);
-                        pending_pin_touched |= touched;
-                        deleted_inode = Some(dst_inode);
-                        mutations.push(CacheMutation::DeleteInode(dst_inode));
-                    } else {
-                        conn.prepare_cached(
-                            "UPDATE inodes SET nlink = ?1, ctime_ns = ?2 WHERE inode = ?3",
-                        )
-                        .map_err(sqlite_err)?
-                        .execute(params![i64::from(new_nlink), now_ns, dst_inode.0 as i64])
-                        .map_err(sqlite_err)?;
-                        if dst_inherited != 0 {
-                            adjust_inode_pin_count(conn, dst_inode, -dst_inherited, &mut pin_sync)?;
-                        }
-                        mutations.push(CacheMutation::UpdateInode(dst_entry));
-                    }
+                delete_dentry_by_name(conn, new_parent, dst_folded.as_ref())?;
+                let outcome = unlink_non_dir_inode(
+                    conn,
+                    dst_inode,
+                    dst_inherited,
+                    retain_if_open,
+                    &mut pin_sync,
+                    now_ns,
+                )?;
+                dead_chunks.extend(outcome.dead_chunks);
+                pending_pin_touched |= outcome.pending_pin_touched;
+                if outcome.deleted {
+                    deleted_inode = Some(dst_inode);
+                    mutations.push(CacheMutation::DeleteInode(dst_inode));
+                } else if let Some(dst_entry) = outcome.retained_entry {
+                    mutations.push(CacheMutation::UpdateInode(dst_entry));
                 }
             }
         }
@@ -6695,67 +6687,35 @@ fn op_symlink(
     let mut parent_entry = require_dir(conn, parent)?;
     let folded = fold_filename_cow(name, case_policy);
 
-    let exists: Option<i64> = conn
-        .prepare_cached(
-            "SELECT child_inode FROM dentries WHERE parent_inode = ?1 AND name_folded = ?2",
-        )
-        .map_err(sqlite_err)?
-        .query_row(params![parent.0 as i64, folded.as_ref()], |r| r.get(0))
-        .optional()
-        .map_err(sqlite_err)?;
-    if exists.is_some() {
-        return Err(VfsError::AlreadyExists);
-    }
+    ensure_dentry_absent(conn, parent, folded.as_ref())?;
 
     let (inode, cookie) = alloc_inode_and_cookie(conn)?;
     let parent_pin_count = query_pin_count(conn, parent)?;
     let size = target.len() as u64;
-    conn.prepare_cached(
-        "INSERT INTO inodes (
-            inode, kind, mode, uid, gid, nlink, size,
-            committed_size, committed_mtime_ns, committed_storage_kind, ever_committed,
-            has_pending, pending_size, pending_mtime_ns, pending_generation, write_generation,
-            atime_ns, mtime_ns, ctime_ns, crtime_ns, flags, pin_count, generation
-        ) VALUES (
-            ?1, ?2, ?3, ?4, ?5, 1, ?6,
-            ?6, ?7, ?8, 1,
-            0, 0, 0, 0, 0,
-            ?7, ?7, ?7, ?7, 0, ?9, 1
-        )",
-    )
-    .map_err(sqlite_err)?
-    .execute(params![
-        inode.0 as i64,
-        NodeKind::Symlink.as_db_i64(),
-        0o777i64,
-        i64::from(owner.uid),
-        i64::from(owner.gid),
-        size as i64,
+    insert_inode_row(
+        conn,
+        inode,
+        NodeKind::Symlink,
+        0o777,
+        owner,
+        1,
+        size,
         now_ns,
-        STORAGE_KIND_INLINE,
         parent_pin_count,
-    ])
-    .map_err(sqlite_err)?;
-
+    )?;
     conn.prepare_cached("INSERT INTO symlinks (inode, target) VALUES (?1, ?2)")
         .map_err(sqlite_err)?
         .execute(params![inode.0 as i64, target])
         .map_err(sqlite_err)?;
-
-    conn.prepare_cached(
-        "INSERT INTO dentries (cookie, parent_inode, name, name_folded, child_inode, child_kind)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-    )
-    .map_err(sqlite_err)?
-    .execute(params![
-        cookie as i64,
-        parent.0 as i64,
+    insert_dentry_row(
+        conn,
+        cookie,
+        parent,
         name,
         folded.as_ref(),
-        inode.0 as i64,
-        NodeKind::Symlink.as_db_i64(),
-    ])
-    .map_err(sqlite_err)?;
+        inode,
+        NodeKind::Symlink,
+    )?;
 
     parent_entry.attr.mtime_ns = now_ns;
     parent_entry.attr.ctime_ns = now_ns;
@@ -6872,24 +6832,10 @@ fn op_sweep_if_unlinked(
     inode: InodeId,
 ) -> ExecOpResult {
     if retain_if_open(inode) {
-        return Ok(OpSuccess {
-            outcome: WriteOutcome::Unit,
-            mutations: Vec::new(),
-            dead_chunks: Vec::new(),
-            state_sync: None,
-            pin_sync: ChunkPinSync::default(),
-            pending_pin_touched: false,
-        });
+        return Ok(OpSuccess::empty(WriteOutcome::Unit));
     }
     let Some(entry) = query_inode_row(conn, inode)? else {
-        return Ok(OpSuccess {
-            outcome: WriteOutcome::Unit,
-            mutations: Vec::new(),
-            dead_chunks: Vec::new(),
-            state_sync: None,
-            pin_sync: ChunkPinSync::default(),
-            pending_pin_touched: false,
-        });
+        return Ok(OpSuccess::empty(WriteOutcome::Unit));
     };
     if entry.attr.nlink == 0 {
         let mut pin_sync = ChunkPinSync::default();
@@ -6904,14 +6850,7 @@ fn op_sweep_if_unlinked(
             pending_pin_touched,
         });
     }
-    Ok(OpSuccess {
-        outcome: WriteOutcome::Unit,
-        mutations: Vec::new(),
-        dead_chunks: Vec::new(),
-        state_sync: None,
-        pin_sync: ChunkPinSync::default(),
-        pending_pin_touched: false,
-    })
+    Ok(OpSuccess::empty(WriteOutcome::Unit))
 }
 
 fn op_sync_staged_attr(
@@ -6946,6 +6885,24 @@ fn op_sync_staged_attr(
         WriteOutcome::Attr(entry.clone()),
         vec![CacheMutation::UpdateInode(entry)],
     ))
+}
+
+fn record_sealed_chunk_state(
+    chunk_id: ChunkId,
+    is_dirty: bool,
+    chunk_is_pinned: bool,
+    dirty_ids: &mut Vec<ChunkId>,
+    clean_ids: &mut Vec<ChunkId>,
+    pin_sync: &mut ChunkPinSync,
+) {
+    if is_dirty {
+        dirty_ids.push(chunk_id);
+    } else {
+        clean_ids.push(chunk_id);
+    }
+    if chunk_is_pinned {
+        pin_sync.mark_pinned(chunk_id);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7002,25 +6959,11 @@ fn op_seal_chunks(
         ever_committed,
     }) = row
     else {
-        return Ok(OpSuccess {
-            outcome: WriteOutcome::SkippedUnlinked,
-            mutations: Vec::new(),
-            dead_chunks: Vec::new(),
-            state_sync: None,
-            pin_sync: ChunkPinSync::default(),
-            pending_pin_touched: false,
-        });
+        return Ok(OpSuccess::empty(WriteOutcome::SkippedUnlinked));
     };
     // DESIGN.md §5: NEVER seal nlink == 0 open-unlinked inodes!
     if nlink == 0 {
-        return Ok(OpSuccess {
-            outcome: WriteOutcome::SkippedUnlinked,
-            mutations: Vec::new(),
-            dead_chunks: Vec::new(),
-            state_sync: None,
-            pin_sync: ChunkPinSync::default(),
-            pending_pin_touched: false,
-        });
+        return Ok(OpSuccess::empty(WriteOutcome::SkippedUnlinked));
     }
 
     let is_pinned = pin_count > 0;
@@ -7088,14 +7031,14 @@ fn op_seal_chunks(
             )
             .map_err(sqlite_err)?;
         if !will_truncate {
-            if is_dirty {
-                dirty_ids.push(u.chunk_id);
-            } else {
-                clean_ids.push(u.chunk_id);
-            }
-            if chunk_is_pinned {
-                pin_sync.mark_pinned(u.chunk_id);
-            }
+            record_sealed_chunk_state(
+                u.chunk_id,
+                is_dirty,
+                chunk_is_pinned,
+                &mut dirty_ids,
+                &mut clean_ids,
+                &mut pin_sync,
+            );
         }
     } else if upserts.len() > 1 {
         for batch in upserts.chunks((SQLITE_MAX_BATCH_PARAMS - 1) / 3) {
@@ -7145,14 +7088,14 @@ fn op_seal_chunks(
                 {
                     let is_dirty: bool = r.get(1).map_err(sqlite_err)?;
                     let chunk_is_pinned: bool = r.get(2).map_err(sqlite_err)?;
-                    if is_dirty {
-                        dirty_ids.push(cid);
-                    } else {
-                        clean_ids.push(cid);
-                    }
-                    if chunk_is_pinned {
-                        pin_sync.mark_pinned(cid);
-                    }
+                    record_sealed_chunk_state(
+                        cid,
+                        is_dirty,
+                        chunk_is_pinned,
+                        &mut dirty_ids,
+                        &mut clean_ids,
+                        &mut pin_sync,
+                    );
                 }
             }
         }
@@ -7268,14 +7211,14 @@ fn op_seal_chunks(
                 {
                     let is_dirty: bool = r.get(1).map_err(sqlite_err)?;
                     let chunk_is_pinned: bool = r.get(2).map_err(sqlite_err)?;
-                    if is_dirty {
-                        dirty_ids.push(cid);
-                    } else {
-                        clean_ids.push(cid);
-                    }
-                    if chunk_is_pinned {
-                        pin_sync.mark_pinned(cid);
-                    }
+                    record_sealed_chunk_state(
+                        cid,
+                        is_dirty,
+                        chunk_is_pinned,
+                        &mut dirty_ids,
+                        &mut clean_ids,
+                        &mut pin_sync,
+                    );
                 }
             }
         }
@@ -7337,24 +7280,10 @@ fn op_seal_inline(
         .map_err(sqlite_err)?;
 
     let Some((nlink, pin_count, write_gen)) = row else {
-        return Ok(OpSuccess {
-            outcome: WriteOutcome::SkippedUnlinked,
-            mutations: Vec::new(),
-            dead_chunks: Vec::new(),
-            state_sync: None,
-            pin_sync: ChunkPinSync::default(),
-            pending_pin_touched: false,
-        });
+        return Ok(OpSuccess::empty(WriteOutcome::SkippedUnlinked));
     };
     if nlink == 0 {
-        return Ok(OpSuccess {
-            outcome: WriteOutcome::SkippedUnlinked,
-            mutations: Vec::new(),
-            dead_chunks: Vec::new(),
-            state_sync: None,
-            pin_sync: ChunkPinSync::default(),
-            pending_pin_touched: false,
-        });
+        return Ok(OpSuccess::empty(WriteOutcome::SkippedUnlinked));
     }
 
     let old_refs = collect_inode_chunk_refs(conn, inode, true, true)?;
@@ -7639,14 +7568,7 @@ fn op_mark_packs_compacting(conn: &Connection, pack_ids: &[PackId]) -> ExecOpRes
             ])
             .map_err(sqlite_err)?;
     }
-    Ok(OpSuccess {
-        outcome: WriteOutcome::Count(updated),
-        mutations: Vec::new(),
-        dead_chunks: Vec::new(),
-        state_sync: None,
-        pin_sync: ChunkPinSync::default(),
-        pending_pin_touched: false,
-    })
+    Ok(OpSuccess::count(updated))
 }
 
 fn op_reset_compacting_packs(conn: &Connection, pack_ids: Option<&[PackId]>) -> ExecOpResult {
@@ -7678,14 +7600,7 @@ fn op_reset_compacting_packs(conn: &Connection, pack_ids: Option<&[PackId]>) -> 
             count
         }
     };
-    Ok(OpSuccess {
-        outcome: WriteOutcome::Count(updated),
-        mutations: Vec::new(),
-        dead_chunks: Vec::new(),
-        state_sync: None,
-        pin_sync: ChunkPinSync::default(),
-        pending_pin_touched: false,
-    })
+    Ok(OpSuccess::count(updated))
 }
 
 fn op_cutover_gc_pack(
@@ -7886,14 +7801,7 @@ fn op_stamp_packs_grace(
             ])
             .map_err(sqlite_err)?;
     }
-    Ok(OpSuccess {
-        outcome: WriteOutcome::Count(updated),
-        mutations: Vec::new(),
-        dead_chunks: Vec::new(),
-        state_sync: None,
-        pin_sync: ChunkPinSync::default(),
-        pending_pin_touched: false,
-    })
+    Ok(OpSuccess::count(updated))
 }
 
 fn op_delete_drained_packs(conn: &Connection, pack_ids: &[PackId]) -> ExecOpResult {
@@ -7915,13 +7823,57 @@ fn op_delete_drained_packs(conn: &Connection, pack_ids: &[PackId]) -> ExecOpResu
             ])
             .map_err(sqlite_err)?;
     }
+    Ok(OpSuccess::count(deleted))
+}
+
+fn pin_noop_success(inode: InodeId) -> OpSuccess {
+    OpSuccess::empty(WriteOutcome::PinOp(PinOpOutcome {
+        inode,
+        changed: false,
+        propagated_inline: true,
+        pending_propagation: false,
+        newly_pinned_chunks: Vec::new(),
+        newly_unpinned_chunks: Vec::new(),
+    }))
+}
+
+fn apply_pin_delta_outcome(
+    conn: &Connection,
+    entry: &CachedInode,
+    inode: InodeId,
+    delta: i64,
+) -> ExecOpResult {
+    let mut pin_sync = ChunkPinSync::default();
+    let mut pending_pin_touched = false;
+    adjust_inode_pin_count(conn, inode, delta, &mut pin_sync)?;
+
+    let propagated_inline = if entry.attr.kind == NodeKind::Directory {
+        let inline = apply_subtree_pin_delta(conn, inode, delta, &mut pin_sync)?;
+        if !inline {
+            pending_pin_touched = true;
+        }
+        inline
+    } else {
+        true
+    };
+
+    let (newly_pinned_chunks, newly_unpinned_chunks) = pin_sync.to_vecs();
+    let outcome = PinOpOutcome {
+        inode,
+        changed: true,
+        propagated_inline,
+        pending_propagation: !propagated_inline,
+        newly_pinned_chunks,
+        newly_unpinned_chunks,
+    };
+
     Ok(OpSuccess {
-        outcome: WriteOutcome::Count(deleted),
+        outcome: WriteOutcome::PinOp(outcome),
         mutations: Vec::new(),
         dead_chunks: Vec::new(),
         state_sync: None,
-        pin_sync: ChunkPinSync::default(),
-        pending_pin_touched: false,
+        pin_sync,
+        pending_pin_touched,
     })
 }
 
@@ -7946,21 +7898,7 @@ fn op_pin_inode(
         .map_err(sqlite_err)?;
 
     if already_pinned.is_some() {
-        return Ok(OpSuccess {
-            outcome: WriteOutcome::PinOp(PinOpOutcome {
-                inode,
-                changed: false,
-                propagated_inline: true,
-                pending_propagation: false,
-                newly_pinned_chunks: Vec::new(),
-                newly_unpinned_chunks: Vec::new(),
-            }),
-            mutations: Vec::new(),
-            dead_chunks: Vec::new(),
-            state_sync: None,
-            pin_sync: ChunkPinSync::default(),
-            pending_pin_touched: false,
-        });
+        return Ok(pin_noop_success(inode));
     }
 
     conn.execute(
@@ -7969,38 +7907,7 @@ fn op_pin_inode(
     )
     .map_err(sqlite_err)?;
 
-    let mut pin_sync = ChunkPinSync::default();
-    let mut pending_pin_touched = false;
-    adjust_inode_pin_count(conn, inode, 1, &mut pin_sync)?;
-
-    let propagated_inline = if entry.attr.kind == NodeKind::Directory {
-        let inline = apply_subtree_pin_delta(conn, inode, 1, &mut pin_sync)?;
-        if !inline {
-            pending_pin_touched = true;
-        }
-        inline
-    } else {
-        true
-    };
-
-    let (newly_pinned_chunks, newly_unpinned_chunks) = pin_sync.to_vecs();
-    let outcome = PinOpOutcome {
-        inode,
-        changed: true,
-        propagated_inline,
-        pending_propagation: !propagated_inline,
-        newly_pinned_chunks,
-        newly_unpinned_chunks,
-    };
-
-    Ok(OpSuccess {
-        outcome: WriteOutcome::PinOp(outcome),
-        mutations: Vec::new(),
-        dead_chunks: Vec::new(),
-        state_sync: None,
-        pin_sync,
-        pending_pin_touched,
-    })
+    apply_pin_delta_outcome(conn, &entry, inode, 1)
 }
 
 fn op_unpin_inode(conn: &Connection, inode: InodeId) -> ExecOpResult {
@@ -8010,55 +7917,10 @@ fn op_unpin_inode(conn: &Connection, inode: InodeId) -> ExecOpResult {
         .map_err(sqlite_err)?;
 
     if deleted == 0 {
-        return Ok(OpSuccess {
-            outcome: WriteOutcome::PinOp(PinOpOutcome {
-                inode,
-                changed: false,
-                propagated_inline: true,
-                pending_propagation: false,
-                newly_pinned_chunks: Vec::new(),
-                newly_unpinned_chunks: Vec::new(),
-            }),
-            mutations: Vec::new(),
-            dead_chunks: Vec::new(),
-            state_sync: None,
-            pin_sync: ChunkPinSync::default(),
-            pending_pin_touched: false,
-        });
+        return Ok(pin_noop_success(inode));
     }
 
-    let mut pin_sync = ChunkPinSync::default();
-    let mut pending_pin_touched = false;
-    adjust_inode_pin_count(conn, inode, -1, &mut pin_sync)?;
-
-    let propagated_inline = if entry.attr.kind == NodeKind::Directory {
-        let inline = apply_subtree_pin_delta(conn, inode, -1, &mut pin_sync)?;
-        if !inline {
-            pending_pin_touched = true;
-        }
-        inline
-    } else {
-        true
-    };
-
-    let (newly_pinned_chunks, newly_unpinned_chunks) = pin_sync.to_vecs();
-    let outcome = PinOpOutcome {
-        inode,
-        changed: true,
-        propagated_inline,
-        pending_propagation: !propagated_inline,
-        newly_pinned_chunks,
-        newly_unpinned_chunks,
-    };
-
-    Ok(OpSuccess {
-        outcome: WriteOutcome::PinOp(outcome),
-        mutations: Vec::new(),
-        dead_chunks: Vec::new(),
-        state_sync: None,
-        pin_sync,
-        pending_pin_touched,
-    })
+    apply_pin_delta_outcome(conn, &entry, inode, -1)
 }
 
 fn op_drain_pin_propagation_batch(conn: &Connection, max_inodes: usize) -> ExecOpResult {
@@ -8188,6 +8050,200 @@ fn op_drain_pin_propagation_batch(conn: &Connection, max_inodes: usize) -> ExecO
 }
 
 type PromoteResult = Result<(Vec<InodeId>, Vec<CacheMutation>, Vec<ChunkId>), VfsError>;
+
+fn record_best_pending_gen(
+    best_gen: &mut HashMap<InodeId, (i64, i64, i64)>,
+    inode_raw: i64,
+    g: i64,
+    ext_count: i64,
+    g_size: i64,
+) {
+    best_gen
+        .entry(InodeId(inode_raw as u64))
+        .and_modify(|cur| {
+            if g > cur.0 {
+                *cur = (g, ext_count, g_size);
+            }
+        })
+        .or_insert((g, ext_count, g_size));
+}
+
+fn push_release_chunk(
+    id: i64,
+    blob: Option<Vec<u8>>,
+    is_pinned_by_id: &HashMap<i64, bool>,
+    pinned_to_release: &mut Vec<ChunkId>,
+    unpinned_to_release: &mut Vec<ChunkId>,
+) -> Result<(), VfsError> {
+    if let Some(cid) = decode_chunk_id_blob(blob)? {
+        if is_pinned_by_id.get(&id).copied().unwrap_or(false) {
+            pinned_to_release.push(cid);
+        } else {
+            unpinned_to_release.push(cid);
+        }
+    }
+    Ok(())
+}
+
+fn push_inode_gen_values_sql(sql: &mut String, count: usize) {
+    sql.push_str("WITH v(inode, g) AS (VALUES ");
+    for i in 0..count {
+        if i > 0 {
+            sql.push(',');
+        }
+        sql.push_str("(?,?)");
+    }
+    sql.push(')');
+}
+
+fn inode_gen_bind_params(pairs: &[(i64, i64)]) -> Vec<i64> {
+    let mut out = Vec::with_capacity(pairs.len() * 2);
+    for &(id, g) in pairs {
+        out.push(id);
+        out.push(g);
+    }
+    out
+}
+
+fn delete_inodes_in_batches(
+    conn: &Connection,
+    table: &str,
+    inodes: &[i64],
+) -> Result<(), VfsError> {
+    for batch in inodes.chunks(SQLITE_MAX_BATCH_PARAMS) {
+        let mut sql = String::with_capacity(table.len() + 48 + batch.len() * 2);
+        let _ = write!(sql, "DELETE FROM {table} WHERE inode IN (");
+        push_placeholders(&mut sql, batch.len());
+        sql.push(')');
+        conn.prepare(&sql)
+            .map_err(sqlite_err)?
+            .execute(params_from_iter(batch.iter().copied()))
+            .map_err(sqlite_err)?;
+    }
+    Ok(())
+}
+
+fn insert_file_extents_from_pairs(conn: &Connection, pairs: &[(i64, i64)]) -> Result<(), VfsError> {
+    for batch in pairs.chunks(SQLITE_MAX_BATCH_PARAMS / 2) {
+        let mut sql = String::with_capacity(240 + batch.len() * 6);
+        push_inode_gen_values_sql(&mut sql, batch.len());
+        sql.push_str(
+            " INSERT INTO file_extents (inode, logical_offset, length, chunk_id, chunk_offset) \
+             SELECT p.inode, p.logical_offset, p.length, p.chunk_id, p.chunk_offset \
+             FROM pending_file_extents p \
+             JOIN v ON p.inode = v.inode AND p.pending_generation = v.g",
+        );
+        let bind = inode_gen_bind_params(batch);
+        conn.prepare(&sql)
+            .map_err(sqlite_err)?
+            .execute(params_from_iter(bind))
+            .map_err(sqlite_err)?;
+    }
+    Ok(())
+}
+
+fn delete_pending_generations_le(conn: &Connection, pairs: &[(i64, i64)]) -> Result<(), VfsError> {
+    if pairs.len() == 1 {
+        let (id, g) = pairs[0];
+        conn.prepare_cached(
+            "DELETE FROM pending_file_extents WHERE inode = ?1 AND pending_generation <= ?2",
+        )
+        .map_err(sqlite_err)?
+        .execute(params![id, g])
+        .map_err(sqlite_err)?;
+    } else if pairs.len() > 1 {
+        for batch in pairs.chunks(SQLITE_MAX_BATCH_PARAMS / 2) {
+            let mut sql = String::with_capacity(210 + batch.len() * 6);
+            push_inode_gen_values_sql(&mut sql, batch.len());
+            sql.push_str(
+                " DELETE FROM pending_file_extents \
+                 WHERE inode IN (SELECT inode FROM v) \
+                   AND pending_generation <= (SELECT g FROM v WHERE v.inode = pending_file_extents.inode)",
+            );
+            let bind = inode_gen_bind_params(batch);
+            conn.prepare(&sql)
+                .map_err(sqlite_err)?
+                .execute(params_from_iter(bind))
+                .map_err(sqlite_err)?;
+        }
+    }
+    Ok(())
+}
+
+fn collect_pending_chunk_refs_batched(
+    conn: &Connection,
+    pairs: &[(i64, i64)],
+    is_pinned_by_id: &HashMap<i64, bool>,
+    pinned_to_release: &mut Vec<ChunkId>,
+    unpinned_to_release: &mut Vec<ChunkId>,
+) -> Result<(), VfsError> {
+    for batch in pairs.chunks(SQLITE_MAX_BATCH_PARAMS / 2) {
+        let mut sql = String::with_capacity(180 + batch.len() * 6);
+        push_inode_gen_values_sql(&mut sql, batch.len());
+        sql.push_str(
+            " SELECT p.inode, p.chunk_id \
+             FROM pending_file_extents p \
+             JOIN v ON p.inode = v.inode \
+             WHERE p.pending_generation < v.g AND p.chunk_id IS NOT NULL",
+        );
+        let bind = inode_gen_bind_params(batch);
+        let mut stmt = conn.prepare(&sql).map_err(sqlite_err)?;
+        let mut rows = stmt.query(params_from_iter(bind)).map_err(sqlite_err)?;
+        while let Some(r) = rows.next().map_err(sqlite_err)? {
+            push_release_chunk(
+                r.get(0).map_err(sqlite_err)?,
+                r.get::<_, Option<Vec<u8>>>(1).map_err(sqlite_err)?,
+                is_pinned_by_id,
+                pinned_to_release,
+                unpinned_to_release,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn update_promoted_inodes_batched(
+    conn: &Connection,
+    rows: &[(i64, i64, i64)],
+    full: bool,
+) -> Result<(), VfsError> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let alias = if full { "psize" } else { "gsize" };
+    let clear_pending = if full {
+        ", has_pending = 0, pending_size = 0, pending_mtime_ns = 0"
+    } else {
+        ""
+    };
+    for batch in rows.chunks((SQLITE_MAX_BATCH_PARAMS - 1) / 3) {
+        let mut sql = String::with_capacity(260 + batch.len() * 16);
+        let _ = write!(sql, "WITH v(inode, {alias}, pmtime) AS (VALUES ");
+        for i in 0..batch.len() {
+            if i > 0 {
+                sql.push(',');
+            }
+            let b = 2 + i * 3;
+            let _ = write!(sql, "(?{b},?{},?{})", b + 1, b + 2);
+        }
+        let _ = write!(
+            sql,
+            ") UPDATE inodes SET committed_storage_kind = ?1, ever_committed = 1, \
+             committed_size = v.{alias}, committed_mtime_ns = v.pmtime{clear_pending} \
+             FROM v WHERE inodes.inode = v.inode"
+        );
+        let mut bind = Vec::with_capacity(1 + batch.len() * 3);
+        bind.push(STORAGE_KIND_CHUNKS);
+        for &(id, size, pmtime) in batch {
+            bind.extend([id, size, pmtime]);
+        }
+        conn.prepare(&sql)
+            .map_err(sqlite_err)?
+            .execute(params_from_iter(bind))
+            .map_err(sqlite_err)?;
+    }
+    Ok(())
+}
 
 fn promote_ready_pending_inodes(
     conn: &Connection,
@@ -8339,18 +8395,13 @@ fn promote_ready_pending_inodes(
             .query([pending_inodes[0].inode.0 as i64])
             .map_err(sqlite_err)?;
         while let Some(r) = rows.next().map_err(sqlite_err)? {
-            let ino = InodeId(r.get::<_, i64>(0).map_err(sqlite_err)? as u64);
-            let g: i64 = r.get(1).map_err(sqlite_err)?;
-            let ext_count: i64 = r.get(2).map_err(sqlite_err)?;
-            let g_size: i64 = r.get(3).map_err(sqlite_err)?;
-            best_gen
-                .entry(ino)
-                .and_modify(|cur| {
-                    if g > cur.0 {
-                        *cur = (g, ext_count, g_size);
-                    }
-                })
-                .or_insert((g, ext_count, g_size));
+            record_best_pending_gen(
+                &mut best_gen,
+                r.get::<_, i64>(0).map_err(sqlite_err)?,
+                r.get(1).map_err(sqlite_err)?,
+                r.get(2).map_err(sqlite_err)?,
+                r.get(3).map_err(sqlite_err)?,
+            );
         }
     } else {
         for batch in pending_inodes.chunks(SQLITE_MAX_BATCH_PARAMS) {
@@ -8371,18 +8422,13 @@ fn promote_ready_pending_inodes(
                 .query(params_from_iter(batch.iter().map(|m| m.inode.0 as i64)))
                 .map_err(sqlite_err)?;
             while let Some(r) = rows.next().map_err(sqlite_err)? {
-                let ino = InodeId(r.get::<_, i64>(0).map_err(sqlite_err)? as u64);
-                let g: i64 = r.get(1).map_err(sqlite_err)?;
-                let ext_count: i64 = r.get(2).map_err(sqlite_err)?;
-                let g_size: i64 = r.get(3).map_err(sqlite_err)?;
-                best_gen
-                    .entry(ino)
-                    .and_modify(|cur| {
-                        if g > cur.0 {
-                            *cur = (g, ext_count, g_size);
-                        }
-                    })
-                    .or_insert((g, ext_count, g_size));
+                record_best_pending_gen(
+                    &mut best_gen,
+                    r.get::<_, i64>(0).map_err(sqlite_err)?,
+                    r.get(1).map_err(sqlite_err)?,
+                    r.get(2).map_err(sqlite_err)?,
+                    r.get(3).map_err(sqlite_err)?,
+                );
             }
         }
     }
@@ -8465,58 +8511,24 @@ fn promote_ready_pending_inodes(
                 .query(params_from_iter(batch.iter().map(|p| p.inode.0 as i64)))
                 .map_err(sqlite_err)?;
             while let Some(r) = rows.next().map_err(sqlite_err)? {
-                let id: i64 = r.get(0).map_err(sqlite_err)?;
-                if let Some(cid) =
-                    decode_chunk_id_blob(r.get::<_, Option<Vec<u8>>>(1).map_err(sqlite_err)?)?
-                {
-                    if is_pinned_by_id.get(&id).copied().unwrap_or(false) {
-                        pinned_to_release.push(cid);
-                    } else {
-                        unpinned_to_release.push(cid);
-                    }
-                }
+                push_release_chunk(
+                    r.get(0).map_err(sqlite_err)?,
+                    r.get::<_, Option<Vec<u8>>>(1).map_err(sqlite_err)?,
+                    &is_pinned_by_id,
+                    &mut pinned_to_release,
+                    &mut unpinned_to_release,
+                )?;
             }
         }
 
-        for batch in promotable.chunks(SQLITE_MAX_BATCH_PARAMS / 2) {
-            let mut sql = String::with_capacity(180 + batch.len() * 6);
-            sql.push_str("WITH v(inode, g) AS (VALUES ");
-            for i in 0..batch.len() {
-                if i > 0 {
-                    sql.push(',');
-                }
-                sql.push_str("(?,?)");
-            }
-            sql.push_str(
-                ") SELECT p.inode, p.chunk_id \
-                 FROM pending_file_extents p \
-                 JOIN v ON p.inode = v.inode \
-                 WHERE p.pending_generation < v.g AND p.chunk_id IS NOT NULL",
-            );
-            let mut vals: Vec<(i64, i64)> = Vec::with_capacity(batch.len());
-            for p in batch {
-                vals.push((p.inode.0 as i64, p.g));
-            }
-            let mut bind_params: Vec<&dyn ToSql> = Vec::with_capacity(vals.len() * 2);
-            for (id, g) in &vals {
-                bind_params.push(id);
-                bind_params.push(g);
-            }
-            let mut stmt = conn.prepare(&sql).map_err(sqlite_err)?;
-            let mut rows = stmt.query(bind_params.as_slice()).map_err(sqlite_err)?;
-            while let Some(r) = rows.next().map_err(sqlite_err)? {
-                let id: i64 = r.get(0).map_err(sqlite_err)?;
-                if let Some(cid) =
-                    decode_chunk_id_blob(r.get::<_, Option<Vec<u8>>>(1).map_err(sqlite_err)?)?
-                {
-                    if is_pinned_by_id.get(&id).copied().unwrap_or(false) {
-                        pinned_to_release.push(cid);
-                    } else {
-                        unpinned_to_release.push(cid);
-                    }
-                }
-            }
-        }
+        let pairs: Vec<(i64, i64)> = promotable.iter().map(|p| (p.inode.0 as i64, p.g)).collect();
+        collect_pending_chunk_refs_batched(
+            conn,
+            &pairs,
+            &is_pinned_by_id,
+            &mut pinned_to_release,
+            &mut unpinned_to_release,
+        )?;
     }
 
     // 5. Promote extents server-side (`INSERT ... SELECT`) and clean up old inline/pending rows.
@@ -8547,57 +8559,11 @@ fn promote_ready_pending_inodes(
         .execute(params![id, p.g])
         .map_err(sqlite_err)?;
     } else {
-        for batch in promotable.chunks(SQLITE_MAX_BATCH_PARAMS) {
-            let mut sql = String::with_capacity(48 + batch.len() * 2);
-            sql.push_str("DELETE FROM file_extents WHERE inode IN (");
-            push_placeholders(&mut sql, batch.len());
-            sql.push(')');
-            conn.prepare(&sql)
-                .map_err(sqlite_err)?
-                .execute(params_from_iter(batch.iter().map(|p| p.inode.0 as i64)))
-                .map_err(sqlite_err)?;
-        }
-
-        for batch in promotable.chunks(SQLITE_MAX_BATCH_PARAMS / 2) {
-            let mut sql = String::with_capacity(240 + batch.len() * 6);
-            sql.push_str("WITH v(inode, g) AS (VALUES ");
-            for i in 0..batch.len() {
-                if i > 0 {
-                    sql.push(',');
-                }
-                sql.push_str("(?,?)");
-            }
-            sql.push_str(
-                ") INSERT INTO file_extents (inode, logical_offset, length, chunk_id, chunk_offset) \
-                 SELECT p.inode, p.logical_offset, p.length, p.chunk_id, p.chunk_offset \
-                 FROM pending_file_extents p \
-                 JOIN v ON p.inode = v.inode AND p.pending_generation = v.g",
-            );
-            let mut vals: Vec<(i64, i64)> = Vec::with_capacity(batch.len());
-            for p in batch {
-                vals.push((p.inode.0 as i64, p.g));
-            }
-            let mut bind_params: Vec<&dyn ToSql> = Vec::with_capacity(vals.len() * 2);
-            for (id, g) in &vals {
-                bind_params.push(id);
-                bind_params.push(g);
-            }
-            conn.prepare(&sql)
-                .map_err(sqlite_err)?
-                .execute(bind_params.as_slice())
-                .map_err(sqlite_err)?;
-        }
-
-        for batch in promotable.chunks(SQLITE_MAX_BATCH_PARAMS) {
-            let mut sql = String::with_capacity(56 + batch.len() * 2);
-            sql.push_str("DELETE FROM inline_payloads WHERE inode IN (");
-            push_placeholders(&mut sql, batch.len());
-            sql.push(')');
-            conn.prepare(&sql)
-                .map_err(sqlite_err)?
-                .execute(params_from_iter(batch.iter().map(|p| p.inode.0 as i64)))
-                .map_err(sqlite_err)?;
-        }
+        let promotable_ids: Vec<i64> = promotable.iter().map(|p| p.inode.0 as i64).collect();
+        let pairs: Vec<(i64, i64)> = promotable.iter().map(|p| (p.inode.0 as i64, p.g)).collect();
+        delete_inodes_in_batches(conn, "file_extents", &promotable_ids)?;
+        insert_file_extents_from_pairs(conn, &pairs)?;
+        delete_inodes_in_batches(conn, "inline_payloads", &promotable_ids)?;
 
         let mut full_ids: Vec<i64> = Vec::new();
         let mut partial_pairs: Vec<(i64, i64)> = Vec::new();
@@ -8608,50 +8574,8 @@ fn promote_ready_pending_inodes(
                 partial_pairs.push((p.inode.0 as i64, p.g));
             }
         }
-        for batch in full_ids.chunks(SQLITE_MAX_BATCH_PARAMS) {
-            let mut sql = String::with_capacity(60 + batch.len() * 2);
-            sql.push_str("DELETE FROM pending_file_extents WHERE inode IN (");
-            push_placeholders(&mut sql, batch.len());
-            sql.push(')');
-            conn.prepare(&sql)
-                .map_err(sqlite_err)?
-                .execute(params_from_iter(batch.iter().copied()))
-                .map_err(sqlite_err)?;
-        }
-        if partial_pairs.len() == 1 {
-            let (id, g) = partial_pairs[0];
-            conn.prepare_cached(
-                "DELETE FROM pending_file_extents WHERE inode = ?1 AND pending_generation <= ?2",
-            )
-            .map_err(sqlite_err)?
-            .execute(params![id, g])
-            .map_err(sqlite_err)?;
-        } else if partial_pairs.len() > 1 {
-            for batch in partial_pairs.chunks(SQLITE_MAX_BATCH_PARAMS / 2) {
-                let mut sql = String::with_capacity(210 + batch.len() * 6);
-                sql.push_str("WITH v(inode, g) AS (VALUES ");
-                for i in 0..batch.len() {
-                    if i > 0 {
-                        sql.push(',');
-                    }
-                    sql.push_str("(?,?)");
-                }
-                sql.push_str(
-                    ") DELETE FROM pending_file_extents \
-                     WHERE inode IN (SELECT inode FROM v) \
-                       AND pending_generation <= (SELECT g FROM v WHERE v.inode = pending_file_extents.inode)",
-                );
-                let mut bind_params: Vec<&dyn ToSql> = Vec::with_capacity(batch.len() * 2);
-                for (id, g) in batch {
-                    bind_params.push(id);
-                    bind_params.push(g);
-                }
-                conn.prepare(&sql)
-                    .map_err(sqlite_err)?
-                    .execute(bind_params.as_slice())
-                    .map_err(sqlite_err)?;
-            }
-        }
+        delete_inodes_in_batches(conn, "pending_file_extents", &full_ids)?;
+        delete_pending_generations_le(conn, &partial_pairs)?;
     }
 
     // 6. Release superseded chunk refs (pinned first so unpin transitions fire before deletion).
@@ -8706,44 +8630,11 @@ fn promote_ready_pending_inodes(
         ])
         .map_err(sqlite_err)?;
     } else if full_promoted.len() > 1 {
-        for batch in full_promoted.chunks((SQLITE_MAX_BATCH_PARAMS - 1) / 3) {
-            let mut sql = String::with_capacity(260 + batch.len() * 16);
-            sql.push_str("WITH v(inode, psize, pmtime) AS (VALUES ");
-            for i in 0..batch.len() {
-                if i > 0 {
-                    sql.push(',');
-                }
-                let b = 2 + i * 3;
-                let _ = write!(sql, "(?{b},?{},?{})", b + 1, b + 2);
-            }
-            sql.push_str(
-                ") UPDATE inodes \
-                 SET committed_storage_kind = ?1, \
-                     ever_committed = 1, \
-                     committed_size = v.psize, \
-                     committed_mtime_ns = v.pmtime, \
-                     has_pending = 0, \
-                     pending_size = 0, \
-                     pending_mtime_ns = 0 \
-                 FROM v \
-                 WHERE inodes.inode = v.inode",
-            );
-            let mut vals: Vec<(i64, i64, i64)> = Vec::with_capacity(batch.len());
-            for p in batch {
-                vals.push((p.inode.0 as i64, p.pending_size, p.pending_mtime_ns));
-            }
-            let mut bind_params: Vec<&dyn ToSql> = Vec::with_capacity(1 + vals.len() * 3);
-            bind_params.push(&STORAGE_KIND_CHUNKS);
-            for (id, psize, pmtime) in &vals {
-                bind_params.push(id);
-                bind_params.push(psize);
-                bind_params.push(pmtime);
-            }
-            conn.prepare(&sql)
-                .map_err(sqlite_err)?
-                .execute(bind_params.as_slice())
-                .map_err(sqlite_err)?;
-        }
+        let rows: Vec<(i64, i64, i64)> = full_promoted
+            .iter()
+            .map(|p| (p.inode.0 as i64, p.pending_size, p.pending_mtime_ns))
+            .collect();
+        update_promoted_inodes_batched(conn, &rows, true)?;
     }
 
     if partial_promoted.len() == 1 {
@@ -8765,41 +8656,11 @@ fn promote_ready_pending_inodes(
         ])
         .map_err(sqlite_err)?;
     } else if partial_promoted.len() > 1 {
-        for batch in partial_promoted.chunks((SQLITE_MAX_BATCH_PARAMS - 1) / 3) {
-            let mut sql = String::with_capacity(220 + batch.len() * 16);
-            sql.push_str("WITH v(inode, gsize, pmtime) AS (VALUES ");
-            for i in 0..batch.len() {
-                if i > 0 {
-                    sql.push(',');
-                }
-                let b = 2 + i * 3;
-                let _ = write!(sql, "(?{b},?{},?{})", b + 1, b + 2);
-            }
-            sql.push_str(
-                ") UPDATE inodes \
-                 SET committed_storage_kind = ?1, \
-                     ever_committed = 1, \
-                     committed_size = v.gsize, \
-                     committed_mtime_ns = v.pmtime \
-                 FROM v \
-                 WHERE inodes.inode = v.inode",
-            );
-            let mut vals: Vec<(i64, i64, i64)> = Vec::with_capacity(batch.len());
-            for p in batch {
-                vals.push((p.inode.0 as i64, p.g_size, p.pending_mtime_ns));
-            }
-            let mut bind_params: Vec<&dyn ToSql> = Vec::with_capacity(1 + vals.len() * 3);
-            bind_params.push(&STORAGE_KIND_CHUNKS);
-            for (id, gsize, pmtime) in &vals {
-                bind_params.push(id);
-                bind_params.push(gsize);
-                bind_params.push(pmtime);
-            }
-            conn.prepare(&sql)
-                .map_err(sqlite_err)?
-                .execute(bind_params.as_slice())
-                .map_err(sqlite_err)?;
-        }
+        let rows: Vec<(i64, i64, i64)> = partial_promoted
+            .iter()
+            .map(|p| (p.inode.0 as i64, p.g_size, p.pending_mtime_ns))
+            .collect();
+        update_promoted_inodes_batched(conn, &rows, false)?;
     }
 
     // 8. Refresh `HotCache` entries for all promoted inodes in batches.

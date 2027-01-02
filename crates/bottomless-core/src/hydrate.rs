@@ -419,6 +419,47 @@ impl ReadAheadTracker {
                 && offset.abs_diff(last_end) <= SEQUENTIAL_REORDER_TOLERANCE_BYTES)
     }
 
+    fn next_window_chunks(&self, current: usize) -> usize {
+        if current == 0 {
+            1
+        } else {
+            current.saturating_mul(2).min(self.max_window)
+        }
+    }
+
+    fn reset_for_seek(state: &mut InodeReadAheadState, end: u64) {
+        state.last_end = end;
+        state.window_chunks = 0;
+        state.span_tier = 0;
+        state.active_prefetch_end = 0;
+        state.active_prefetch_trigger = 0;
+        state.prefetch_gen = state.prefetch_gen.wrapping_add(1);
+        state.active_prefetch_tasks = 0;
+    }
+
+    fn insert_fresh_state(
+        map: &mut HashMap<InodeId, InodeReadAheadState>,
+        inode: InodeId,
+        end: u64,
+    ) {
+        // Keep tracker memory bounded if many inodes are read transiently.
+        if map.len() >= 16_384 {
+            map.clear();
+        }
+        map.insert(
+            inode,
+            InodeReadAheadState {
+                last_end: end,
+                window_chunks: 0,
+                span_tier: 0,
+                active_prefetch_end: 0,
+                active_prefetch_trigger: 0,
+                prefetch_gen: 0,
+                active_prefetch_tasks: 0,
+            },
+        );
+    }
+
     /// Record a read of `[offset, offset + len)` on `inode` and return the number of upcoming
     /// Chunks to prefetch (`0` on initial or non-sequential reads, escalating `1 -> 2 -> 4 [-> 8]`).
     pub fn record_read(&self, inode: InodeId, offset: u64, len: u64) -> usize {
@@ -429,40 +470,15 @@ impl ReadAheadTracker {
         let mut map = self.inodes.lock();
         if let Some(state) = map.get_mut(&inode) {
             if Self::is_sequential_advance(state.last_end, offset, end) {
-                let next_window = if state.window_chunks == 0 {
-                    1
-                } else {
-                    state.window_chunks.saturating_mul(2).min(self.max_window)
-                };
+                let next_window = self.next_window_chunks(state.window_chunks);
                 state.last_end = state.last_end.max(end);
                 state.window_chunks = next_window;
                 return next_window;
             }
-            state.last_end = end;
-            state.window_chunks = 0;
-            state.span_tier = 0;
-            state.active_prefetch_end = 0;
-            state.active_prefetch_trigger = 0;
-            state.prefetch_gen = state.prefetch_gen.wrapping_add(1);
-            state.active_prefetch_tasks = 0;
+            Self::reset_for_seek(state, end);
             0
         } else {
-            // Keep tracker memory bounded if many inodes are read transiently.
-            if map.len() >= 16_384 {
-                map.clear();
-            }
-            map.insert(
-                inode,
-                InodeReadAheadState {
-                    last_end: end,
-                    window_chunks: 0,
-                    span_tier: 0,
-                    active_prefetch_end: 0,
-                    active_prefetch_trigger: 0,
-                    prefetch_gen: 0,
-                    active_prefetch_tasks: 0,
-                },
-            );
+            Self::insert_fresh_state(&mut map, inode, end);
             0
         }
     }
@@ -478,11 +494,7 @@ impl ReadAheadTracker {
         if let Some(state) = map.get_mut(&inode) {
             if Self::is_sequential_advance(state.last_end, offset, end) {
                 state.last_end = state.last_end.max(end);
-                let next_window = if state.window_chunks == 0 {
-                    1
-                } else {
-                    state.window_chunks.saturating_mul(2).min(self.max_window)
-                };
+                let next_window = self.next_window_chunks(state.window_chunks);
                 let next_tier = state.span_tier.saturating_add(1).min(3);
                 let target_span_bytes = adaptive_span_for_tier(next_tier, self.pack_target_bytes);
 
@@ -507,30 +519,10 @@ impl ReadAheadTracker {
             }
 
             // Random/backward seek: reset sequential streak and invalidate any prior cursor.
-            state.last_end = end;
-            state.window_chunks = 0;
-            state.span_tier = 0;
-            state.active_prefetch_end = 0;
-            state.active_prefetch_trigger = 0;
-            state.prefetch_gen = state.prefetch_gen.wrapping_add(1);
-            state.active_prefetch_tasks = 0;
+            Self::reset_for_seek(state, end);
             PrefetchPlan::None
         } else {
-            if map.len() >= 16_384 {
-                map.clear();
-            }
-            map.insert(
-                inode,
-                InodeReadAheadState {
-                    last_end: end,
-                    window_chunks: 0,
-                    span_tier: 0,
-                    active_prefetch_end: 0,
-                    active_prefetch_trigger: 0,
-                    prefetch_gen: 0,
-                    active_prefetch_tasks: 0,
-                },
-            );
+            Self::insert_fresh_state(&mut map, inode, end);
             PrefetchPlan::None
         }
     }
@@ -914,6 +906,21 @@ pub fn plan_faa_coalesced_runs(
     runs
 }
 
+#[derive(Clone)]
+struct HydratorDeps {
+    meta: Arc<MetaStore>,
+    local_cache: Arc<LocalCache>,
+    remote: Arc<dyn RemoteStore>,
+    keys: Arc<VolumeKeys>,
+    clock: Arc<dyn Clock>,
+    space_manager: Arc<SpaceManager>,
+    evictor: Arc<Evictor>,
+    circuit_breaker: Arc<CircuitBreaker>,
+    hydrate_sem: Arc<Semaphore>,
+    auth_error: Arc<RwLock<Option<String>>>,
+    pack_read_around: Arc<PackReadAroundTracker>,
+}
+
 /// Detached `singleflight` Range-GET `Hydrator` with concurrency semaphore, dual-guard eviction
 /// enforcement, transport-only [`CircuitBreaker`], and sequential coalesced prefetch.
 pub struct Hydrator {
@@ -957,6 +964,22 @@ impl std::fmt::Debug for Hydrator {
 }
 
 impl Hydrator {
+    fn job_deps(&self) -> HydratorDeps {
+        HydratorDeps {
+            meta: self.meta.clone(),
+            local_cache: self.local_cache.clone(),
+            remote: self.remote.clone(),
+            keys: self.keys.clone(),
+            clock: self.clock.clone(),
+            space_manager: self.space_manager.clone(),
+            evictor: self.evictor.clone(),
+            circuit_breaker: self.circuit_breaker.clone(),
+            hydrate_sem: self.hydrate_sem.clone(),
+            auth_error: self.auth_error.clone(),
+            pack_read_around: self.pack_read_around.clone(),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         meta: Arc<MetaStore>,
@@ -1090,6 +1113,33 @@ impl Hydrator {
             .await
     }
 
+    fn sibling_prefetch_context(
+        &self,
+        inode: InodeId,
+        spawn_handle: tokio::runtime::Handle,
+    ) -> SiblingPrefetchContext {
+        SiblingPrefetchContext {
+            inode,
+            spawn_handle,
+            prefetch_sem: self.prefetch_sem.clone(),
+            bg_decode_sem: self.bg_decode_sem.clone(),
+            in_flight: self.in_flight.clone(),
+            active_sibling_prefetches: self.active_sibling_prefetches.clone(),
+            pack_read_around: self.pack_read_around.clone(),
+            meta: self.meta.clone(),
+            local_cache: self.local_cache.clone(),
+            remote: self.remote.clone(),
+            keys: self.keys.clone(),
+            clock: self.clock.clone(),
+            space_manager: self.space_manager.clone(),
+            evictor: self.evictor.clone(),
+            circuit_breaker: self.circuit_breaker.clone(),
+            hydrate_sem: self.hydrate_sem.clone(),
+            auth_error: self.auth_error.clone(),
+            settings: self.settings,
+        }
+    }
+
     async fn hydrate_chunk_with_budget_and_inode(
         &self,
         chunk_id: ChunkId,
@@ -1145,40 +1195,11 @@ impl Hydrator {
                     let cleanup = InFlightCleanup::new(self.in_flight.clone(), vec![chunk_id]);
                     drop(map);
 
-                    let meta = self.meta.clone();
-                    let local_cache = self.local_cache.clone();
-                    let remote = self.remote.clone();
-                    let keys = self.keys.clone();
-                    let clock = self.clock.clone();
-                    let space_manager = self.space_manager.clone();
-                    let evictor = self.evictor.clone();
-                    let circuit_breaker = self.circuit_breaker.clone();
-                    let sem = self.hydrate_sem.clone();
-                    let auth_error = self.auth_error.clone();
+                    let deps = self.job_deps();
                     let in_flight = self.in_flight.clone();
-                    let pack_read_around = self.pack_read_around.clone();
                     let sibling_ctx = cold_read_inode
                         .filter(|_| self.settings.sibling_prefetch)
-                        .map(|inode| SiblingPrefetchContext {
-                            inode,
-                            spawn_handle: spawn_handle.clone(),
-                            prefetch_sem: self.prefetch_sem.clone(),
-                            bg_decode_sem: self.bg_decode_sem.clone(),
-                            in_flight: self.in_flight.clone(),
-                            active_sibling_prefetches: self.active_sibling_prefetches.clone(),
-                            pack_read_around: self.pack_read_around.clone(),
-                            meta: self.meta.clone(),
-                            local_cache: self.local_cache.clone(),
-                            remote: self.remote.clone(),
-                            keys: self.keys.clone(),
-                            clock: self.clock.clone(),
-                            space_manager: self.space_manager.clone(),
-                            evictor: self.evictor.clone(),
-                            circuit_breaker: self.circuit_breaker.clone(),
-                            hydrate_sem: self.hydrate_sem.clone(),
-                            auth_error: self.auth_error.clone(),
-                            settings: self.settings,
-                        });
+                        .map(|inode| self.sibling_prefetch_context(inode, spawn_handle.clone()));
                     let settings = self.settings;
 
                     spawn_handle.spawn(with_remote_lane(RemoteLane::Foreground, async move {
@@ -1187,19 +1208,9 @@ impl Hydrator {
                             tx,
                             cleanup,
                             in_flight,
-                            pack_read_around,
                             sibling_ctx,
-                            meta,
-                            local_cache,
-                            remote,
-                            keys,
-                            clock,
-                            space_manager,
-                            evictor,
-                            circuit_breaker,
-                            sem,
+                            deps,
                             permit,
-                            auth_error,
                             budget_mode,
                             settings,
                         )
@@ -1476,38 +1487,11 @@ impl Hydrator {
                                 self.settings.sibling_prefetch
                                     && triggered_sibling_packs.insert(run.pack_id)
                             })
-                            .map(|inode| SiblingPrefetchContext {
-                                inode,
-                                spawn_handle: spawn_handle.clone(),
-                                prefetch_sem: self.prefetch_sem.clone(),
-                                bg_decode_sem: self.bg_decode_sem.clone(),
-                                in_flight: self.in_flight.clone(),
-                                active_sibling_prefetches: self.active_sibling_prefetches.clone(),
-                                pack_read_around: self.pack_read_around.clone(),
-                                meta: self.meta.clone(),
-                                local_cache: self.local_cache.clone(),
-                                remote: self.remote.clone(),
-                                keys: self.keys.clone(),
-                                clock: self.clock.clone(),
-                                space_manager: self.space_manager.clone(),
-                                evictor: self.evictor.clone(),
-                                circuit_breaker: self.circuit_breaker.clone(),
-                                hydrate_sem: self.hydrate_sem.clone(),
-                                auth_error: self.auth_error.clone(),
-                                settings: self.settings,
+                            .map(|inode| {
+                                self.sibling_prefetch_context(inode, spawn_handle.clone())
                             });
 
-                        let meta = self.meta.clone();
-                        let local_cache = self.local_cache.clone();
-                        let remote = self.remote.clone();
-                        let keys = self.keys.clone();
-                        let clock = self.clock.clone();
-                        let space_manager = self.space_manager.clone();
-                        let evictor = self.evictor.clone();
-                        let circuit_breaker = self.circuit_breaker.clone();
-                        let sem = self.hydrate_sem.clone();
-                        let auth_error = self.auth_error.clone();
-                        let pack_read_around = self.pack_read_around.clone();
+                        let deps = self.job_deps();
                         let pack_id = run.pack_id;
                         let created_epoch = run.created_epoch;
                         let is_probe = permit.is_probe();
@@ -1527,18 +1511,8 @@ impl Hydrator {
                                     None,
                                     None,
                                     sibling_ctx,
-                                    pack_read_around,
-                                    meta,
-                                    local_cache,
-                                    remote,
-                                    keys,
-                                    clock,
-                                    space_manager,
-                                    evictor,
-                                    circuit_breaker,
-                                    sem,
+                                    deps,
                                     permit,
-                                    auth_error,
                                     budget_mode,
                                 )
                                 .await;
@@ -2049,18 +2023,8 @@ impl Hydrator {
             // Construct cleanup guard BEFORE spawn!
             let cleanup = InFlightCleanup::new(self.in_flight.clone(), claimed_ids);
 
-            let meta = self.meta.clone();
-            let local_cache = self.local_cache.clone();
-            let remote = self.remote.clone();
-            let keys = self.keys.clone();
-            let clock = self.clock.clone();
-            let space_manager = self.space_manager.clone();
-            let evictor = self.evictor.clone();
-            let circuit_breaker = self.circuit_breaker.clone();
-            let sem = self.hydrate_sem.clone();
+            let deps = self.job_deps();
             let bg_decode_sem = self.bg_decode_sem.clone();
-            let auth_error = self.auth_error.clone();
-            let pack_read_around = self.pack_read_around.clone();
             let pack_id = run.pack_id;
             let created_epoch = run.created_epoch;
 
@@ -2077,18 +2041,8 @@ impl Hydrator {
                     Some(prefetch_permit),
                     Some(bg_decode_sem),
                     None,
-                    pack_read_around,
-                    meta,
-                    local_cache,
-                    remote,
-                    keys,
-                    clock,
-                    space_manager,
-                    evictor,
-                    circuit_breaker,
-                    sem,
+                    deps,
                     permit,
-                    auth_error,
                     HydrateBudgetMode::Standard,
                 )
                 .await;
@@ -2296,15 +2250,16 @@ fn write_hydrated_chunks_batch_pin_safe(
         byte_chunks.push((cid, Bytes::from(plain)));
     }
     let all_ids: Vec<ChunkId> = byte_chunks.iter().map(|(cid, _)| *cid).collect();
+    let all_err = |err: &VfsError| -> Vec<(ChunkId, Result<(), VfsError>)> {
+        all_ids.iter().map(|&cid| (cid, Err(err.clone()))).collect()
+    };
+    let all_ok = || -> Vec<(ChunkId, Result<(), VfsError>)> {
+        all_ids.iter().map(|&cid| (cid, Ok(()))).collect()
+    };
 
     let mut staged = match local_cache.stage_clean_chunks_batch_bytes(&byte_chunks) {
         Ok(s) => s,
-        Err(e) => {
-            return all_ids
-                .into_iter()
-                .map(|cid| (cid, Err(e.clone())))
-                .collect();
-        }
+        Err(e) => return all_err(&e),
     };
 
     for attempt in 0..PIN_SYNC_GEN_MAX_RETRIES {
@@ -2317,36 +2272,19 @@ fn write_hydrated_chunks_batch_pin_safe(
                 Some(initial_gen),
                 now_ns,
             ) {
-                Ok(Some(_)) => {
-                    return all_ids.into_iter().map(|cid| (cid, Ok(()))).collect();
-                }
+                Ok(Some(_)) => return all_ok(),
                 Ok(None) => continue,
-                Err(e) => {
-                    return all_ids
-                        .into_iter()
-                        .map(|cid| (cid, Err(e.clone())))
-                        .collect();
-                }
+                Err(e) => return all_err(&e),
             }
         }
 
         let gen_before = match local_cache.pin_sync_gen() {
             Ok(g) => g,
-            Err(e) => {
-                return all_ids
-                    .into_iter()
-                    .map(|cid| (cid, Err(e.clone())))
-                    .collect();
-            }
+            Err(e) => return all_err(&e),
         };
         let loc_map = match meta.get_chunk_locations_batch(&all_ids) {
             Ok(m) => m,
-            Err(e) => {
-                return all_ids
-                    .into_iter()
-                    .map(|cid| (cid, Err(e.clone())))
-                    .collect();
-            }
+            Err(e) => return all_err(&e),
         };
 
         match local_cache.commit_staged_clean_chunks_if_pin_gen_matches(
@@ -2357,8 +2295,8 @@ fn write_hydrated_chunks_batch_pin_safe(
         ) {
             Ok(Some(_)) => {
                 return all_ids
-                    .into_iter()
-                    .map(|cid| {
+                    .iter()
+                    .map(|&cid| {
                         if loc_map.contains_key(&cid) {
                             (cid, Ok(()))
                         } else {
@@ -2368,19 +2306,11 @@ fn write_hydrated_chunks_batch_pin_safe(
                     .collect();
             }
             Ok(None) => continue,
-            Err(e) => {
-                return all_ids
-                    .into_iter()
-                    .map(|cid| (cid, Err(e.clone())))
-                    .collect();
-            }
+            Err(e) => return all_err(&e),
         }
     }
 
-    all_ids
-        .into_iter()
-        .map(|cid| (cid, Err(VfsError::WouldBlock)))
-        .collect()
+    all_err(&VfsError::WouldBlock)
 }
 
 /// Partition `locs` into bounded streaming-decode batches (`2 MiB` first batch so leading
@@ -2559,10 +2489,31 @@ impl SiblingPrefetchContext {
     /// Dispatch a non-blocking `RemoteLane::Background` prefetch for same-`(parent_inode, pack_id)`
     /// sibling regular-file `Chunks` strictly on cold data read misses when the breaker is
     /// `Closed` and `should_allow_prefetch()` permits.
-    fn spawn_for_pack(self, pack_id: PackId, created_epoch: u64) {
-        if !matches!(self.circuit_breaker.state(), BreakerState::Closed)
-            || !self.space_manager.should_allow_prefetch()
+    fn prefetch_allowed(&self) -> bool {
+        matches!(self.circuit_breaker.state(), BreakerState::Closed)
+            && self.space_manager.should_allow_prefetch()
+    }
+
+    fn claim_active_prefetch(
+        &self,
+        parent_inode: InodeId,
+        pack_id: PackId,
+    ) -> Option<ActiveSiblingPrefetchGuard> {
+        let key = (parent_inode, pack_id);
         {
+            let mut active = self.active_sibling_prefetches.lock();
+            if !active.insert(key) {
+                return None;
+            }
+        }
+        Some(ActiveSiblingPrefetchGuard {
+            active: self.active_sibling_prefetches.clone(),
+            key,
+        })
+    }
+
+    fn spawn_for_pack(self, pack_id: PackId, created_epoch: u64) {
+        if !self.prefetch_allowed() {
             return;
         }
         let handle = self.spawn_handle.clone();
@@ -2572,9 +2523,7 @@ impl SiblingPrefetchContext {
     }
 
     async fn run_for_pack(self, pack_id: PackId, created_epoch: u64) {
-        if !matches!(self.circuit_breaker.state(), BreakerState::Closed)
-            || !self.space_manager.should_allow_prefetch()
-        {
+        if !self.prefetch_allowed() {
             return;
         }
 
@@ -2602,16 +2551,8 @@ impl SiblingPrefetchContext {
         };
 
         // Deduplicate concurrent sibling prefetch tasks for the same `(parent_inode, pack_id)`.
-        let key = (parent_inode, pack_id);
-        {
-            let mut active = self.active_sibling_prefetches.lock();
-            if !active.insert(key) {
-                return;
-            }
-        }
-        let active_guard = ActiveSiblingPrefetchGuard {
-            active: self.active_sibling_prefetches.clone(),
-            key,
+        let Some(active_guard) = self.claim_active_prefetch(parent_inode, pack_id) else {
+            return;
         };
 
         let Some(runs) = self.plan_uncached_sibling_runs(sibling_locs) else {
@@ -2662,25 +2603,15 @@ impl SiblingPrefetchContext {
         parent_opt: Option<InodeId>,
         sibling_locs: Vec<ChunkLocation>,
     ) {
-        if !matches!(self.circuit_breaker.state(), BreakerState::Closed)
-            || !self.space_manager.should_allow_prefetch()
-        {
+        if !self.prefetch_allowed() {
             return;
         }
         let (Some(parent_inode), false) = (parent_opt, sibling_locs.is_empty()) else {
             return;
         };
 
-        let key = (parent_inode, pack_id);
-        {
-            let mut active = self.active_sibling_prefetches.lock();
-            if !active.insert(key) {
-                return;
-            }
-        }
-        let active_guard = ActiveSiblingPrefetchGuard {
-            active: self.active_sibling_prefetches.clone(),
-            key,
+        let Some(active_guard) = self.claim_active_prefetch(parent_inode, pack_id) else {
+            return;
         };
 
         let Some(runs) = self.plan_uncached_sibling_runs(sibling_locs) else {
@@ -2780,18 +2711,20 @@ impl SiblingPrefetchContext {
         let claimed_ids: Vec<ChunkId> = claimed_locs.iter().map(|l| l.chunk_id).collect();
         let cleanup = InFlightCleanup::new(self.in_flight.clone(), claimed_ids);
 
-        let meta = self.meta.clone();
-        let local_cache = self.local_cache.clone();
-        let remote = self.remote.clone();
-        let keys = self.keys.clone();
-        let clock = self.clock.clone();
-        let space_manager = self.space_manager.clone();
-        let evictor = self.evictor.clone();
-        let circuit_breaker = self.circuit_breaker.clone();
-        let sem = self.hydrate_sem.clone();
+        let deps = HydratorDeps {
+            meta: self.meta.clone(),
+            local_cache: self.local_cache.clone(),
+            remote: self.remote.clone(),
+            keys: self.keys.clone(),
+            clock: self.clock.clone(),
+            space_manager: self.space_manager.clone(),
+            evictor: self.evictor.clone(),
+            circuit_breaker: self.circuit_breaker.clone(),
+            hydrate_sem: self.hydrate_sem.clone(),
+            auth_error: self.auth_error.clone(),
+            pack_read_around: self.pack_read_around.clone(),
+        };
         let bg_decode_sem = self.bg_decode_sem.clone();
-        let auth_error = self.auth_error.clone();
-        let pack_read_around = self.pack_read_around.clone();
 
         self.spawn_handle
             .spawn(with_remote_lane(RemoteLane::Background, async move {
@@ -2807,18 +2740,8 @@ impl SiblingPrefetchContext {
                     Some(prefetch_permit),
                     Some(bg_decode_sem),
                     None,
-                    pack_read_around,
-                    meta,
-                    local_cache,
-                    remote,
-                    keys,
-                    clock,
-                    space_manager,
-                    evictor,
-                    circuit_breaker,
-                    sem,
+                    deps,
                     permit,
-                    auth_error,
                     HydrateBudgetMode::Standard,
                 )
                 .await;
@@ -2946,22 +2869,25 @@ async fn execute_single_hydrate(
     primary_tx: OutcomeSender,
     mut cleanup: InFlightCleanup,
     in_flight: Arc<Mutex<InFlightMap>>,
-    pack_read_around: Arc<PackReadAroundTracker>,
     sibling_ctx: Option<SiblingPrefetchContext>,
-    meta: Arc<MetaStore>,
-    local_cache: Arc<LocalCache>,
-    remote: Arc<dyn RemoteStore>,
-    keys: Arc<VolumeKeys>,
-    clock: Arc<dyn Clock>,
-    space_manager: Arc<SpaceManager>,
-    evictor: Arc<Evictor>,
-    circuit_breaker: Arc<CircuitBreaker>,
-    sem: Arc<Semaphore>,
+    deps: HydratorDeps,
     permit: BreakerPermit,
-    auth_error: Arc<RwLock<Option<String>>>,
     budget_mode: HydrateBudgetMode,
     settings: HydrateSettings,
 ) {
+    let HydratorDeps {
+        meta,
+        local_cache,
+        remote,
+        keys,
+        clock,
+        space_manager,
+        evictor,
+        circuit_breaker,
+        hydrate_sem: sem,
+        auth_error,
+        pack_read_around,
+    } = deps;
     let sem_permit = match sem.acquire_owned().await {
         Ok(p) => p,
         Err(_) => {
@@ -3515,6 +3441,17 @@ fn decode_and_write_coalesced_run(
     (outcomes, any_ok, any_integrity_err)
 }
 
+fn fail_coalesced_run(
+    cleanup: &mut InFlightCleanup,
+    senders: Vec<(ChunkId, OutcomeSender)>,
+    outcome: SharedOutcome,
+) {
+    cleanup.remove_now();
+    for (_, tx) in senders {
+        let _ = tx.send(Some(outcome.clone()));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_coalesced_run(
     pack_id: PackId,
@@ -3528,36 +3465,37 @@ async fn execute_coalesced_run(
     prefetch_permit: Option<OwnedSemaphorePermit>,
     bg_decode_sem: Option<Arc<Semaphore>>,
     sibling_ctx: Option<SiblingPrefetchContext>,
-    pack_read_around: Arc<PackReadAroundTracker>,
-    meta: Arc<MetaStore>,
-    local_cache: Arc<LocalCache>,
-    remote: Arc<dyn RemoteStore>,
-    keys: Arc<VolumeKeys>,
-    clock: Arc<dyn Clock>,
-    space_manager: Arc<SpaceManager>,
-    evictor: Arc<Evictor>,
-    circuit_breaker: Arc<CircuitBreaker>,
-    sem: Arc<Semaphore>,
+    deps: HydratorDeps,
     permit: BreakerPermit,
-    auth_error: Arc<RwLock<Option<String>>>,
     budget_mode: HydrateBudgetMode,
 ) {
+    let HydratorDeps {
+        meta,
+        local_cache,
+        remote,
+        keys,
+        clock,
+        space_manager,
+        evictor,
+        circuit_breaker,
+        hydrate_sem: sem,
+        auth_error,
+        pack_read_around,
+    } = deps;
     let sem_permit = match sem.acquire_owned().await {
         Ok(p) => p,
         Err(_) => {
-            cleanup.remove_now();
-            for (_, tx) in senders {
-                let _ = tx.send(Some(SharedOutcome::vfs_io("hydrate semaphore closed")));
-            }
+            fail_coalesced_run(
+                &mut cleanup,
+                senders,
+                SharedOutcome::vfs_io("hydrate semaphore closed"),
+            );
             return;
         }
     };
 
     if !permit.is_probe() && circuit_breaker.is_open_now() {
-        cleanup.remove_now();
-        for (_, tx) in senders {
-            let _ = tx.send(Some(SharedOutcome::Offline));
-        }
+        fail_coalesced_run(&mut cleanup, senders, SharedOutcome::Offline);
         return;
     }
 
@@ -3576,10 +3514,7 @@ async fn execute_coalesced_run(
             b
         }
         Err(HydrateRangeError::Offline) => {
-            cleanup.remove_now();
-            for (_, tx) in senders {
-                let _ = tx.send(Some(SharedOutcome::Offline));
-            }
+            fail_coalesced_run(&mut cleanup, senders, SharedOutcome::Offline);
             return;
         }
         Err(HydrateRangeError::Remote(err)) => {
@@ -3588,10 +3523,7 @@ async fn execute_coalesced_run(
             }
             permit.record_remote_error(&err);
             let outcome = SharedOutcome::from_remote_error(&err);
-            cleanup.remove_now();
-            for (_, tx) in senders {
-                let _ = tx.send(Some(outcome.clone()));
-            }
+            fail_coalesced_run(&mut cleanup, senders, outcome);
             return;
         }
     };
@@ -3626,10 +3558,11 @@ async fn execute_coalesced_run(
         match decode_sem.acquire_owned().await {
             Ok(p) => Some(p),
             Err(_) => {
-                cleanup.remove_now();
-                for (_, tx) in senders {
-                    let _ = tx.send(Some(SharedOutcome::vfs_io("decode semaphore closed")));
-                }
+                fail_coalesced_run(
+                    &mut cleanup,
+                    senders,
+                    SharedOutcome::vfs_io("decode semaphore closed"),
+                );
                 return;
             }
         }

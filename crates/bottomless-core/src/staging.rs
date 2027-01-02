@@ -1275,26 +1275,33 @@ pub(crate) fn snapshot_needs_hydration(snapshot: &SealSnapshot, local_cache: &Lo
     seal_input_needs_hydration(stage, local_cache)
 }
 
-fn seal_input_needs_hydration(stage: SealInput<'_>, local_cache: &LocalCache) -> bool {
-    if stage.staged_size <= INLINE_MAX_BYTES as u64 {
-        let clip_len = stage.valid_base_len.min(stage.staged_size);
-        for ext in stage.base_extents {
-            if ext.logical_offset >= clip_len {
-                break;
-            }
-            let overlap_end = ext.end().min(clip_len);
-            if uncovered_dirty_bytes(stage.dirty_ranges, ext.logical_offset, overlap_end) == 0 {
-                continue;
-            }
-            if let Some(cid) = ext.chunk_id
-                && !local_cache.is_chunk_cached(&cid)
-            {
-                return true;
-            }
-        }
-        return false;
-    }
+struct ClippedSealRanges {
+    clipped_base: Vec<FileExtent>,
+    dirty_ranges: Vec<(u64, u64)>,
+    rechunk_ranges: Vec<(u64, u64)>,
+}
 
+fn push_clipped_extent(out_extents: &mut Vec<FileExtent>, ext: &FileExtent, cursor: &mut u64) {
+    let start_in_ext = *cursor - ext.logical_offset;
+    let len = ext.length - start_in_ext;
+    let chunk_offset = if ext.chunk_id.is_some() {
+        ext.chunk_offset + start_in_ext as u32
+    } else {
+        0
+    };
+    push_extent(
+        out_extents,
+        FileExtent {
+            logical_offset: *cursor,
+            length: len,
+            chunk_id: ext.chunk_id,
+            chunk_offset,
+        },
+    );
+    *cursor += len;
+}
+
+fn clip_seal_ranges(stage: &SealInput<'_>) -> ClippedSealRanges {
     let staged_size = stage.staged_size;
     let clip_len = stage.valid_base_len.min(staged_size);
     let mut clipped_base: Vec<FileExtent> = Vec::new();
@@ -1325,6 +1332,38 @@ fn seal_input_needs_hydration(stage: SealInput<'_>, local_cache: &LocalCache) ->
     if let Some(tail_start) = truncated_tail_start {
         insert_dirty_range(&mut rechunk_ranges, tail_start, clip_len);
     }
+    ClippedSealRanges {
+        clipped_base,
+        dirty_ranges,
+        rechunk_ranges,
+    }
+}
+
+fn seal_input_needs_hydration(stage: SealInput<'_>, local_cache: &LocalCache) -> bool {
+    if stage.staged_size <= INLINE_MAX_BYTES as u64 {
+        let clip_len = stage.valid_base_len.min(stage.staged_size);
+        for ext in stage.base_extents {
+            if ext.logical_offset >= clip_len {
+                break;
+            }
+            let overlap_end = ext.end().min(clip_len);
+            if uncovered_dirty_bytes(stage.dirty_ranges, ext.logical_offset, overlap_end) == 0 {
+                continue;
+            }
+            if let Some(cid) = ext.chunk_id
+                && !local_cache.is_chunk_cached(&cid)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    let ClippedSealRanges {
+        clipped_base,
+        dirty_ranges,
+        rechunk_ranges,
+    } = clip_seal_ranges(&stage);
     let mut pre_guards: Vec<ChunkReadGuard<'_>> = Vec::new();
     let mut missing_base: Vec<ChunkId> = Vec::new();
     collect_rechunk_base_chunks(
@@ -1394,43 +1433,14 @@ where
     }
 
     let staged_size = stage.staged_size;
-    let clip_len = stage.valid_base_len.min(staged_size);
-
-    // Clip base_extents to `clip_len`. Track if the final data chunk was truncated mid-chunk
-    // (in which case it must be re-hashed as a smaller tail chunk).
-    let mut clipped_base: Vec<FileExtent> = Vec::new();
-    let mut truncated_tail_start: Option<u64> = None;
-    for ext in stage.base_extents {
-        if ext.logical_offset >= clip_len {
-            break;
-        }
-        if ext.end() <= clip_len {
-            clipped_base.push(*ext);
-        } else {
-            let new_len = clip_len - ext.logical_offset;
-            if ext.chunk_id.is_some() {
-                truncated_tail_start = Some(ext.logical_offset);
-            }
-            clipped_base.push(FileExtent {
-                logical_offset: ext.logical_offset,
-                length: new_len,
-                chunk_id: ext.chunk_id,
-                chunk_offset: ext.chunk_offset,
-            });
-            break;
-        }
-    }
-
-    // Separate `dirty_ranges` (ONLY bytes actually written into `work/<inode>.dat`) from
-    // `rechunk_ranges` (ranges that must be re-chunked on seal, including any mid-chunk
-    // truncated tail whose unwritten bytes MUST still be read from `base_extents`).
-    let mut dirty_ranges = stage.dirty_ranges.to_vec();
-    clip_dirty_ranges(&mut dirty_ranges, staged_size);
-
-    let mut rechunk_ranges = dirty_ranges.clone();
-    if let Some(tail_start) = truncated_tail_start {
-        insert_dirty_range(&mut rechunk_ranges, tail_start, clip_len);
-    }
+    // Clip base_extents to `valid_base_len.min(staged_size)` and separate `dirty_ranges`
+    // (ONLY bytes actually written into `work/<inode>.dat`) from `rechunk_ranges` (ranges that
+    // must be re-chunked on seal, including any mid-chunk truncated tail).
+    let ClippedSealRanges {
+        clipped_base,
+        dirty_ranges,
+        rechunk_ranges,
+    } = clip_seal_ranges(&stage);
 
     // Pre-collect all evicted base `Chunk`s overlapping `rechunk_ranges` (plus any pure-append
     // tail `Chunk`) that have at least one uncovered byte, and hydrate them in ONE batched/coalesced
@@ -1504,23 +1514,7 @@ where
                         );
                         cursor = ext.logical_offset;
                     }
-                    let start_in_ext = cursor - ext.logical_offset;
-                    let len = ext.length - start_in_ext;
-                    let chunk_offset = if ext.chunk_id.is_some() {
-                        ext.chunk_offset + start_in_ext as u32
-                    } else {
-                        0
-                    };
-                    push_extent(
-                        &mut out_extents,
-                        FileExtent {
-                            logical_offset: cursor,
-                            length: len,
-                            chunk_id: ext.chunk_id,
-                            chunk_offset,
-                        },
-                    );
-                    cursor += len;
+                    push_clipped_extent(&mut out_extents, &ext, &mut cursor);
                 }
                 if cursor < staged_size {
                     push_extent(
@@ -1563,23 +1557,7 @@ where
                         }
                         if ext.end() < d_start {
                             // Completely before the rechunk range: splice untouched!
-                            let start_in_ext = cursor - ext.logical_offset;
-                            let len = ext.length - start_in_ext;
-                            let chunk_offset = if ext.chunk_id.is_some() {
-                                ext.chunk_offset + start_in_ext as u32
-                            } else {
-                                0
-                            };
-                            push_extent(
-                                &mut out_extents,
-                                FileExtent {
-                                    logical_offset: cursor,
-                                    length: len,
-                                    chunk_id: ext.chunk_id,
-                                    chunk_offset,
-                                },
-                            );
-                            cursor += len;
+                            push_clipped_extent(&mut out_extents, &ext, &mut cursor);
                             base_idx += 1;
                             spliced_any = true;
                         } else if ext.end() == d_start {
@@ -1593,23 +1571,7 @@ where
                             if is_append_tail {
                                 break;
                             }
-                            let start_in_ext = cursor - ext.logical_offset;
-                            let len = ext.length - start_in_ext;
-                            let chunk_offset = if ext.chunk_id.is_some() {
-                                ext.chunk_offset + start_in_ext as u32
-                            } else {
-                                0
-                            };
-                            push_extent(
-                                &mut out_extents,
-                                FileExtent {
-                                    logical_offset: cursor,
-                                    length: len,
-                                    chunk_id: ext.chunk_id,
-                                    chunk_offset,
-                                },
-                            );
-                            cursor += len;
+                            push_clipped_extent(&mut out_extents, &ext, &mut cursor);
                             base_idx += 1;
                             spliced_any = true;
                         } else {

@@ -1071,25 +1071,38 @@ impl LocalVfs {
                     self.flush_inline_pending(&mut guard, inode, false)?;
                 }
                 if let Some(stage) = guard.stage_mut() {
-                    stage.sync_work_file()?;
-                    stage.persist_stage_meta_if_dirty(&self.local_cache)?;
-                    let size = stage.staged_size;
-                    let mtime_ns = stage.mtime_ns;
-                    let ctime_ns = stage.ctime_ns;
-                    let mark_uncommitted = size > INLINE_MAX_BYTES as u64
-                        && self.handles.read().is_freshly_created(inode);
-                    self.meta.submit(WriteOp::SyncStagedAttr {
-                        inode,
-                        size,
-                        mtime_ns,
-                        ctime_ns,
-                        mark_uncommitted,
-                        fdatasync_wal: false,
-                    })?;
+                    self.sync_stage_work_file_and_attr(inode, stage, false)?;
                 }
             }
         }
         let _ = self.meta.fsync_wal()?;
+        Ok(())
+    }
+
+    /// Sync a staged working file to disk, persist dirty `stage_meta`, and submit
+    /// `SyncStagedAttr` (DESIGN.md §5 / ADR-0007: updates `size`/`mtime_ns`/`ctime_ns` without
+    /// mutating `committed_*`).
+    fn sync_stage_work_file_and_attr(
+        &self,
+        inode: InodeId,
+        stage: &mut StagedFile,
+        fdatasync_wal: bool,
+    ) -> Result<(), VfsError> {
+        stage.sync_work_file()?;
+        stage.persist_stage_meta_if_dirty(&self.local_cache)?;
+        let size = stage.staged_size;
+        let mtime_ns = stage.mtime_ns;
+        let ctime_ns = stage.ctime_ns;
+        let mark_uncommitted =
+            size > INLINE_MAX_BYTES as u64 && self.handles.read().is_freshly_created(inode);
+        self.meta.submit(WriteOp::SyncStagedAttr {
+            inode,
+            size,
+            mtime_ns,
+            ctime_ns,
+            mark_uncommitted,
+            fdatasync_wal,
+        })?;
         Ok(())
     }
 
@@ -1769,29 +1782,19 @@ fn seal_inodes_batched(
                             let inode = candidates[*idx].inode;
                             let parent_inode =
                                 parent_by_inode.get(&inode).map(|p| p.0).unwrap_or(0);
-                            let mut first_offset_by_cid: HashMap<ChunkId, u64> =
-                                HashMap::with_capacity(extents.len());
-                            for ext in extents {
-                                if let Some(cid) = ext.chunk_id {
-                                    first_offset_by_cid
-                                        .entry(cid)
-                                        .and_modify(|off| *off = (*off).min(ext.logical_offset))
-                                        .or_insert(ext.logical_offset);
-                                }
-                            }
+                            let first_offset_by_cid = first_chunk_offsets(extents);
                             for (cid, bytes) in new_chunks {
-                                let logical_offset =
-                                    first_offset_by_cid.get(cid).copied().unwrap_or(0);
                                 all_chunk_ids.push(*cid);
                                 all_slices.push((
                                     *cid,
                                     bytes.as_slice(),
                                     inode_sync,
-                                    ChunkLocalityHint {
+                                    chunk_locality_hint(
                                         parent_inode,
-                                        inode: inode.0,
-                                        logical_offset,
-                                    },
+                                        inode,
+                                        &first_offset_by_cid,
+                                        cid,
+                                    ),
                                 ));
                             }
                         }
@@ -1946,10 +1949,7 @@ fn seal_inodes_batched(
                                 extents,
                                 new_chunks,
                             } => {
-                                let chunk_raw_lens: Vec<_> = new_chunks
-                                    .iter()
-                                    .map(|(cid, bytes)| (*cid, bytes.len() as u64))
-                                    .collect();
+                                let chunk_raw_lens = chunk_raw_lens(&new_chunks);
                                 WriteOp::SealChunks {
                                     inode: cand.inode,
                                     size: snap.staged_size,
@@ -2093,6 +2093,47 @@ fn seal_failure_retry_deadline(shared: &SealerShared, now_ns: i64) -> i64 {
     now_ns.saturating_add(shared.seal_debounce_ns.max(SEAL_RETRY_MIN_BACKOFF_NS))
 }
 
+fn first_chunk_offsets(extents: &[FileExtent]) -> HashMap<ChunkId, u64> {
+    let mut first_offset_by_cid: HashMap<ChunkId, u64> = HashMap::with_capacity(extents.len());
+    for ext in extents {
+        if let Some(cid) = ext.chunk_id {
+            first_offset_by_cid
+                .entry(cid)
+                .and_modify(|off| *off = (*off).min(ext.logical_offset))
+                .or_insert(ext.logical_offset);
+        }
+    }
+    first_offset_by_cid
+}
+
+fn chunk_locality_hint(
+    parent_inode: u64,
+    inode: InodeId,
+    first_offset_by_cid: &HashMap<ChunkId, u64>,
+    chunk_id: &ChunkId,
+) -> ChunkLocalityHint {
+    ChunkLocalityHint {
+        parent_inode,
+        inode: inode.0,
+        logical_offset: first_offset_by_cid.get(chunk_id).copied().unwrap_or(0),
+    }
+}
+
+fn chunk_raw_lens(new_chunks: &[(ChunkId, Vec<u8>)]) -> Vec<(ChunkId, u64)> {
+    new_chunks
+        .iter()
+        .map(|(cid, bytes)| (*cid, bytes.len() as u64))
+        .collect()
+}
+
+fn inode_parent_id(meta: &MetaStore, inode: InodeId) -> u64 {
+    meta.get_parent_inodes_batch(&[inode])
+        .ok()
+        .and_then(|m| m.get(&inode).copied())
+        .map(|p| p.0)
+        .unwrap_or(0)
+}
+
 fn compute_seal_plan_for_snapshot(
     shared: &SealerShared,
     snapshot: &SealSnapshot,
@@ -2164,22 +2205,9 @@ fn commit_seal_plan(
             let parent_inode = if new_chunks.is_empty() {
                 0
             } else {
-                meta.get_parent_inodes_batch(&[inode])
-                    .ok()
-                    .and_then(|m| m.get(&inode).copied())
-                    .map(|p| p.0)
-                    .unwrap_or(0)
+                inode_parent_id(meta, inode)
             };
-            let mut first_offset_by_cid: HashMap<ChunkId, u64> =
-                HashMap::with_capacity(extents.len());
-            for ext in &extents {
-                if let Some(cid) = ext.chunk_id {
-                    first_offset_by_cid
-                        .entry(cid)
-                        .and_modify(|off| *off = (*off).min(ext.logical_offset))
-                        .or_insert(ext.logical_offset);
-                }
-            }
+            let first_offset_by_cid = first_chunk_offsets(&extents);
 
             let batch_slices: Vec<_> = new_chunks
                 .iter()
@@ -2187,11 +2215,7 @@ fn commit_seal_plan(
                     (
                         *cid,
                         bytes.as_slice(),
-                        ChunkLocalityHint {
-                            parent_inode,
-                            inode: inode.0,
-                            logical_offset: first_offset_by_cid.get(cid).copied().unwrap_or(0),
-                        },
+                        chunk_locality_hint(parent_inode, inode, &first_offset_by_cid, cid),
                     )
                 })
                 .collect();
@@ -2202,10 +2226,7 @@ fn commit_seal_plan(
                 return Err(err);
             }
 
-            let chunk_raw_lens: Vec<_> = new_chunks
-                .iter()
-                .map(|(cid, bytes)| (*cid, bytes.len() as u64))
-                .collect();
+            let chunk_raw_lens = chunk_raw_lens(&new_chunks);
             let submit_res = meta.submit(WriteOp::SealChunks {
                 inode,
                 size: stage.staged_size,
@@ -2494,6 +2515,47 @@ impl LocalVfs {
     }
 }
 
+impl LocalVfs {
+    /// Resolve `(parent, name)` through the dentry cache fast path or SQLite miss path,
+    /// returning only the child inode when `want_canonical_name` is false (preserving the
+    /// zero-allocation `get_dentry_id` lookup for `lookup`).
+    fn resolve_dentry(
+        &self,
+        parent: InodeId,
+        name: &[u8],
+        want_canonical_name: bool,
+    ) -> Result<(InodeId, Option<String>), VfsError> {
+        let name_str = validate_filename_bytes(name)?;
+        let folded = fold_filename_cow(name_str, self.meta.case_policy());
+        // CS-05: Dentry cache entries are only populated under verified Directory parents (inodes
+        // are never reused and kind is immutable), so warm positive/negative hits can skip the
+        // redundant `get_inode(parent)` fetch while misses still enforce `ENOTDIR`/`ENOENT`.
+        if want_canonical_name {
+            if let Some(hit) = self.meta.cache().get_dentry(parent, &folded) {
+                let entry = hit.ok_or(VfsError::NotFound)?;
+                return Ok((
+                    entry.inode,
+                    Some(entry.canonical_name_or(&folded).to_owned()),
+                ));
+            }
+        } else if let Some(hit) = self.meta.cache().get_dentry_id(parent, &folded) {
+            let (child_inode, _) = hit.ok_or(VfsError::NotFound)?;
+            return Ok((child_inode, None));
+        }
+
+        let parent_entry = self.meta.get_inode(parent)?;
+        if parent_entry.attr.kind != NodeKind::Directory {
+            return Err(VfsError::NotDirectory);
+        }
+
+        let (child_inode, _, canonical_name) = self
+            .meta
+            .lookup_dentry_miss(parent, &folded)?
+            .ok_or(VfsError::NotFound)?;
+        Ok((child_inode, want_canonical_name.then_some(canonical_name)))
+    }
+}
+
 impl Vfs for LocalVfs {
     fn case_policy(&self) -> CasePolicy {
         self.meta.case_policy()
@@ -2517,25 +2579,7 @@ impl Vfs for LocalVfs {
     }
 
     fn lookup(&self, parent: InodeId, name: &[u8]) -> Result<FileAttr, VfsError> {
-        let name_str = validate_filename_bytes(name)?;
-        let folded = fold_filename_cow(name_str, self.meta.case_policy());
-        // CS-05: Dentry cache entries are only populated under verified Directory parents (inodes
-        // are never reused and kind is immutable), so warm positive/negative hits can skip the
-        // redundant `get_inode(parent)` fetch while misses still enforce `ENOTDIR`/`ENOENT`.
-        if let Some(hit) = self.meta.cache().get_dentry_id(parent, &folded) {
-            let (child_inode, _) = hit.ok_or(VfsError::NotFound)?;
-            return self.getattr(child_inode);
-        }
-
-        let parent_entry = self.meta.get_inode(parent)?;
-        if parent_entry.attr.kind != NodeKind::Directory {
-            return Err(VfsError::NotDirectory);
-        }
-
-        let (child_inode, _, _) = self
-            .meta
-            .lookup_dentry_miss(parent, &folded)?
-            .ok_or(VfsError::NotFound)?;
+        let (child_inode, _) = self.resolve_dentry(parent, name, false)?;
         self.getattr(child_inode)
     }
 
@@ -2544,27 +2588,12 @@ impl Vfs for LocalVfs {
         parent: InodeId,
         name: &[u8],
     ) -> Result<(FileAttr, String), VfsError> {
-        let name_str = validate_filename_bytes(name)?;
-        let folded = fold_filename_cow(name_str, self.meta.case_policy());
-        // CS-05: Skip redundant `get_inode(parent)` on warm dentry hits.
-        if let Some(hit) = self.meta.cache().get_dentry(parent, &folded) {
-            let entry = hit.ok_or(VfsError::NotFound)?;
-            let canonical_name = entry.canonical_name_or(&folded).to_owned();
-            let attr = self.getattr(entry.inode)?;
-            return Ok((attr, canonical_name));
-        }
-
-        let parent_entry = self.meta.get_inode(parent)?;
-        if parent_entry.attr.kind != NodeKind::Directory {
-            return Err(VfsError::NotDirectory);
-        }
-
-        let (child_inode, _, canonical_name) = self
-            .meta
-            .lookup_dentry_miss(parent, &folded)?
-            .ok_or(VfsError::NotFound)?;
+        let (child_inode, canonical_name) = self.resolve_dentry(parent, name, true)?;
         let attr = self.getattr(child_inode)?;
-        Ok((attr, canonical_name))
+        Ok((
+            attr,
+            canonical_name.expect("want_canonical_name=true returns the canonical name"),
+        ))
     }
 
     fn getattr(&self, inode: InodeId) -> Result<FileAttr, VfsError> {
@@ -3339,25 +3368,9 @@ impl Vfs for LocalVfs {
                 self.flush_inline_pending(&mut guard, inode, true)?;
                 wal_synced = true;
             } else if let Some(stage) = guard.stage_mut() {
-                // DESIGN.md §5 / ADR-0007: fsync() syncs work/<inode>.dat, persists dirty
-                // active_write_files stage_meta, updates inodes (size, mtime_ns, ctime_ns —
-                // never mutating committed_*), and calls fdatasync(meta.db-wal) in a single
-                // writer-thread round-trip.
-                stage.sync_work_file()?;
-                stage.persist_stage_meta_if_dirty(&self.local_cache)?;
-                let size = stage.staged_size;
-                let mtime_ns = stage.mtime_ns;
-                let ctime_ns = stage.ctime_ns;
-                let mark_uncommitted =
-                    size > INLINE_MAX_BYTES as u64 && self.handles.read().is_freshly_created(inode);
-                self.meta.submit(WriteOp::SyncStagedAttr {
-                    inode,
-                    size,
-                    mtime_ns,
-                    ctime_ns,
-                    mark_uncommitted,
-                    fdatasync_wal: true,
-                })?;
+                // fsync() syncs work/<inode>.dat, persists stage_meta, updates inode attrs,
+                // and calls fdatasync(meta.db-wal) in one writer-thread round-trip.
+                self.sync_stage_work_file_and_attr(inode, stage, true)?;
                 wal_synced = true;
             }
         }
@@ -3825,6 +3838,13 @@ type InlineReadDetailed = (
     Option<FileAttr>,
 );
 
+type InlineReadIntoDetailed = (
+    ReadIntoOutcome,
+    InodeId,
+    Option<ReadExtents>,
+    Option<FileAttr>,
+);
+
 #[allow(clippy::too_many_arguments)]
 fn try_read_inline_detailed_parts(
     handles: &RwLock<HandleTable>,
@@ -3954,172 +3974,6 @@ fn try_read_inline_detailed_parts(
     ))
 }
 
-fn find_extent_containing(extents: &[FileExtent], pos: u64) -> Option<&FileExtent> {
-    let idx = extents.partition_point(|e| e.end() <= pos);
-    let ext = extents.get(idx)?;
-    if ext.logical_offset <= pos && pos < ext.end() {
-        Some(ext)
-    } else {
-        None
-    }
-}
-
-fn find_dirty_containing(ranges: &[(u64, u64)], pos: u64) -> Option<(u64, u64)> {
-    let idx = ranges.partition_point(|&(_, end)| end <= pos);
-    let &(start, end) = ranges.get(idx)?;
-    if start <= pos && pos < end {
-        Some((start, end))
-    } else {
-        None
-    }
-}
-
-fn next_dirty_after(ranges: &[(u64, u64)], pos: u64) -> Option<u64> {
-    let idx = ranges.partition_point(|&(start, _)| start <= pos);
-    ranges.get(idx).map(|&(start, _)| start)
-}
-
-fn try_read_from_extents_inline(
-    extents: &[FileExtent],
-    file_size: u64,
-    offset: u64,
-    size: usize,
-    local_cache: &LocalCache,
-    now_ns: i64,
-) -> Result<InlineReadResult, VfsError> {
-    if offset >= file_size || size == 0 {
-        return Ok(InlineReadResult::Ready(Vec::new()));
-    }
-    let to_read = (file_size - offset).min(size as u64) as usize;
-    let mut out = vec![0u8; to_read];
-    let mut missing: Vec<ChunkId> = Vec::new();
-    let mut missing_seen: HashSet<ChunkId> = HashSet::new();
-
-    let mut pos = offset;
-    let end = offset + to_read as u64;
-    while pos < end {
-        let out_idx = (pos - offset) as usize;
-        let remaining = end - pos;
-        if let Some(ext) = find_extent_containing(extents, pos) {
-            let take = (ext.end() - pos).min(remaining) as usize;
-            if let Some(chunk_id) = ext.chunk_id {
-                let chunk_off = ext.chunk_offset as u64 + (pos - ext.logical_offset);
-                let hit = local_cache.pread_chunk_with_ref_guard(
-                    &chunk_id,
-                    chunk_off,
-                    &mut out[out_idx..out_idx + take],
-                    now_ns,
-                )?;
-                if !hit && missing_seen.insert(chunk_id) {
-                    missing.push(chunk_id);
-                }
-            }
-            pos += take as u64;
-        } else {
-            let next_start = extents
-                .iter()
-                .find(|e| e.logical_offset > pos)
-                .map_or(end, |e| e.logical_offset.min(end));
-            pos = next_start.max(pos + 1);
-        }
-    }
-
-    if missing.is_empty() {
-        Ok(InlineReadResult::Ready(out))
-    } else {
-        Ok(InlineReadResult::MissingChunks(missing))
-    }
-}
-fn try_read_staged_inline(
-    stage: &StagedFile,
-    offset: u64,
-    size: usize,
-    local_cache: &LocalCache,
-    now_ns: i64,
-) -> Result<InlineReadResult, VfsError> {
-    if offset >= stage.staged_size || size == 0 {
-        return Ok(InlineReadResult::Ready(Vec::new()));
-    }
-    let to_read = (stage.staged_size - offset).min(size as u64) as usize;
-    let mut out = vec![0u8; to_read];
-    let mut missing: Vec<ChunkId> = Vec::new();
-    let mut missing_seen: HashSet<ChunkId> = HashSet::new();
-
-    let mut pos = offset;
-    let end = offset + to_read as u64;
-    while pos < end {
-        let out_idx = (pos - offset) as usize;
-        let remaining = (end - pos) as usize;
-
-        if let Some((_, d_end)) = find_dirty_containing(&stage.dirty_ranges, pos) {
-            let take = (d_end - pos).min(remaining as u64) as usize;
-            stage
-                .file
-                .read_exact_at(&mut out[out_idx..out_idx + take], pos)
-                .map_err(|e| VfsError::Io(format!("pread work file failed: {e}")))?;
-            pos += take as u64;
-            continue;
-        }
-
-        let next_dirty_start = next_dirty_after(&stage.dirty_ranges, pos).unwrap_or(end);
-        let seg_end = end.min(next_dirty_start);
-
-        if pos < stage.valid_base_len {
-            let base_limit = seg_end.min(stage.valid_base_len);
-            if let Some(ext) = find_extent_containing(&stage.base_extents, pos) {
-                let ext_take = (ext.end().min(base_limit) - pos) as usize;
-                if let Some(chunk_id) = ext.chunk_id {
-                    let chunk_off = ext.chunk_offset as u64 + (pos - ext.logical_offset);
-                    let hit = local_cache.pread_chunk_with_ref_guard(
-                        &chunk_id,
-                        chunk_off,
-                        &mut out[out_idx..out_idx + ext_take],
-                        now_ns,
-                    )?;
-                    if !hit && missing_seen.insert(chunk_id) {
-                        missing.push(chunk_id);
-                    }
-                }
-                pos += ext_take as u64;
-                continue;
-            }
-            // Sparse gap before the next base extent: advance only to the next base extent's
-            // logical_offset (clamped to `base_limit`), NOT all the way to `seg_end`!
-            let next_base = stage
-                .base_extents
-                .iter()
-                .find(|e| e.logical_offset > pos)
-                .map_or(base_limit, |e| e.logical_offset.min(base_limit));
-            pos = next_base.max(pos + 1);
-            continue;
-        }
-
-        pos = seg_end;
-    }
-
-    if missing.is_empty() {
-        Ok(InlineReadResult::Ready(out))
-    } else {
-        Ok(InlineReadResult::MissingChunks(missing))
-    }
-}
-
-type InlineReadIntoDetailed = (
-    ReadIntoOutcome,
-    InodeId,
-    Option<ReadExtents>,
-    Option<FileAttr>,
-);
-
-fn put_zeros_read_buf(buf: &mut ReadBuf<'_>, mut n: usize) {
-    const ZEROS: [u8; 4096] = [0u8; 4096];
-    while n > 0 {
-        let take = n.min(ZEROS.len());
-        buf.put_slice(&ZEROS[..take]);
-        n -= take;
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn try_read_inline_into_parts(
     handles: &RwLock<HandleTable>,
@@ -4244,6 +4098,350 @@ fn try_read_inline_into_parts(
     Ok((ReadIntoOutcome::Ready(n), inode, None, attr))
 }
 
+fn put_zeros_read_buf(buf: &mut ReadBuf<'_>, mut n: usize) {
+    const ZEROS: [u8; 4096] = [0u8; 4096];
+    while n > 0 {
+        let take = n.min(ZEROS.len());
+        buf.put_slice(&ZEROS[..take]);
+        n -= take;
+    }
+}
+
+enum InlineReadOutcome {
+    Vec(InlineReadResult),
+    Into(ReadIntoOutcome),
+}
+
+fn find_extent_containing(extents: &[FileExtent], pos: u64) -> Option<&FileExtent> {
+    let idx = extents.partition_point(|e| e.end() <= pos);
+    let ext = extents.get(idx)?;
+    if ext.logical_offset <= pos && pos < ext.end() {
+        Some(ext)
+    } else {
+        None
+    }
+}
+
+fn find_dirty_containing(ranges: &[(u64, u64)], pos: u64) -> Option<(u64, u64)> {
+    let idx = ranges.partition_point(|&(_, end)| end <= pos);
+    let &(start, end) = ranges.get(idx)?;
+    if start <= pos && pos < end {
+        Some((start, end))
+    } else {
+        None
+    }
+}
+
+fn next_dirty_after(ranges: &[(u64, u64)], pos: u64) -> Option<u64> {
+    let idx = ranges.partition_point(|&(start, _)| start <= pos);
+    ranges.get(idx).map(|&(start, _)| start)
+}
+
+/// Output sink for inline extent/staged reads: either a pre-zeroed `Vec<u8>` (blocking
+/// `read`/`try_read_inline`) or the caller's zero-copy [`ReadBuf`] (`try_read_inline_into`).
+enum InlineReadSink<'a, 'b> {
+    Vec(Vec<u8>),
+    Buf(&'a mut ReadBuf<'b>),
+}
+
+impl InlineReadSink<'_, '_> {
+    fn read_chunk_into(
+        &mut self,
+        local_cache: &LocalCache,
+        chunk_id: &ChunkId,
+        chunk_off: u64,
+        out_idx: usize,
+        len: usize,
+        now_ns: i64,
+    ) -> Result<bool, VfsError> {
+        match self {
+            Self::Vec(out) => local_cache.pread_chunk_with_ref_guard(
+                chunk_id,
+                chunk_off,
+                &mut out[out_idx..out_idx + len],
+                now_ns,
+            ),
+            Self::Buf(buf) => {
+                local_cache.pread_chunk_with_ref_guard_into(chunk_id, chunk_off, buf, len, now_ns)
+            }
+        }
+    }
+
+    fn read_dirty_into(
+        &mut self,
+        file: &fs::File,
+        file_pos: u64,
+        out_idx: usize,
+        len: usize,
+    ) -> std::io::Result<()> {
+        match self {
+            Self::Vec(out) => file.read_exact_at(&mut out[out_idx..out_idx + len], file_pos),
+            Self::Buf(buf) => pread_exact_into_read_buf(file, file_pos, buf, len),
+        }
+    }
+
+    /// Write `len` zero bytes at `out_idx` (a no-op for pre-zeroed `Vec` sinks).
+    fn write_zeros(&mut self, _out_idx: usize, len: usize) {
+        if let Self::Buf(buf) = self {
+            put_zeros_read_buf(buf, len);
+        }
+    }
+
+    /// Whether reads continue past the first missing Chunk (`Vec` collects every missing Chunk;
+    /// `ReadBuf` short-circuits and tracks extra uncached candidates instead).
+    fn continue_after_missing(&self) -> bool {
+        matches!(self, Self::Vec(_))
+    }
+
+    fn finish(
+        self,
+        to_read: usize,
+        mut missing: Vec<ChunkId>,
+        extra_candidates: Vec<ChunkId>,
+        local_cache: &LocalCache,
+    ) -> Result<InlineReadOutcome, VfsError> {
+        match self {
+            Self::Vec(out) => {
+                if missing.is_empty() {
+                    Ok(InlineReadOutcome::Vec(InlineReadResult::Ready(out)))
+                } else {
+                    Ok(InlineReadOutcome::Vec(InlineReadResult::MissingChunks(
+                        missing,
+                    )))
+                }
+            }
+            Self::Buf(_) => {
+                if missing.is_empty() {
+                    return Ok(InlineReadOutcome::Into(ReadIntoOutcome::Ready(to_read)));
+                }
+                if !extra_candidates.is_empty() {
+                    let uncached_db: HashSet<ChunkId> = local_cache
+                        .filter_uncached_chunks_db(&extra_candidates)?
+                        .into_iter()
+                        .collect();
+                    for cid in extra_candidates {
+                        if uncached_db.contains(&cid) || !local_cache.is_chunk_cached(&cid) {
+                            missing.push(cid);
+                        }
+                    }
+                }
+                Ok(InlineReadOutcome::Into(ReadIntoOutcome::NeedsHydrate(
+                    missing,
+                )))
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_extent_chunk_into(
+    sink: &mut InlineReadSink<'_, '_>,
+    ext: &FileExtent,
+    pos: u64,
+    out_idx: usize,
+    take: usize,
+    missing: &mut Vec<ChunkId>,
+    missing_seen: &mut HashSet<ChunkId>,
+    extra_candidates: &mut Vec<ChunkId>,
+    local_cache: &LocalCache,
+    now_ns: i64,
+) -> Result<(), VfsError> {
+    let continues = sink.continue_after_missing();
+    if let Some(chunk_id) = ext.chunk_id {
+        if continues || missing.is_empty() {
+            let chunk_off = ext.chunk_offset as u64 + (pos - ext.logical_offset);
+            let hit =
+                sink.read_chunk_into(local_cache, &chunk_id, chunk_off, out_idx, take, now_ns)?;
+            if !hit && missing_seen.insert(chunk_id) {
+                missing.push(chunk_id);
+            }
+        } else if !missing_seen.contains(&chunk_id) && !local_cache.has_chunk_in_ram(&chunk_id) {
+            missing_seen.insert(chunk_id);
+            extra_candidates.push(chunk_id);
+        }
+    } else if continues || missing.is_empty() {
+        sink.write_zeros(out_idx, take);
+    }
+    Ok(())
+}
+
+fn try_read_extents_common(
+    mut sink: InlineReadSink<'_, '_>,
+    to_read: usize,
+    extents: &[FileExtent],
+    offset: u64,
+    local_cache: &LocalCache,
+    now_ns: i64,
+) -> Result<InlineReadOutcome, VfsError> {
+    let mut missing: Vec<ChunkId> = Vec::new();
+    let mut missing_seen: HashSet<ChunkId> = HashSet::new();
+    let mut extra_candidates: Vec<ChunkId> = Vec::new();
+
+    let mut pos = offset;
+    let end = offset + to_read as u64;
+    while pos < end {
+        let out_idx = (pos - offset) as usize;
+        let remaining = end - pos;
+        if let Some(ext) = find_extent_containing(extents, pos) {
+            let take = (ext.end() - pos).min(remaining) as usize;
+            read_extent_chunk_into(
+                &mut sink,
+                ext,
+                pos,
+                out_idx,
+                take,
+                &mut missing,
+                &mut missing_seen,
+                &mut extra_candidates,
+                local_cache,
+                now_ns,
+            )?;
+            pos += take as u64;
+        } else {
+            let next_start = extents
+                .iter()
+                .find(|e| e.logical_offset > pos)
+                .map_or(end, |e| e.logical_offset.min(end));
+            let gap = (next_start.max(pos + 1) - pos) as usize;
+            let fill_len = gap.min(to_read - out_idx);
+            if sink.continue_after_missing() || missing.is_empty() {
+                sink.write_zeros(out_idx, fill_len);
+            }
+            pos += fill_len as u64;
+        }
+    }
+
+    sink.finish(to_read, missing, extra_candidates, local_cache)
+}
+
+fn try_read_staged_common(
+    mut sink: InlineReadSink<'_, '_>,
+    to_read: usize,
+    stage: &StagedFile,
+    offset: u64,
+    local_cache: &LocalCache,
+    now_ns: i64,
+) -> Result<InlineReadOutcome, VfsError> {
+    let mut missing: Vec<ChunkId> = Vec::new();
+    let mut missing_seen: HashSet<ChunkId> = HashSet::new();
+    let mut extra_candidates: Vec<ChunkId> = Vec::new();
+
+    let mut pos = offset;
+    let end = offset + to_read as u64;
+    while pos < end {
+        let out_idx = (pos - offset) as usize;
+        let remaining = (end - pos) as usize;
+        let active = |sink: &InlineReadSink<'_, '_>, missing: &Vec<ChunkId>| {
+            sink.continue_after_missing() || missing.is_empty()
+        };
+
+        if let Some((_, d_end)) = find_dirty_containing(&stage.dirty_ranges, pos) {
+            let take = (d_end - pos).min(remaining as u64) as usize;
+            if active(&sink, &missing) {
+                sink.read_dirty_into(&stage.file, pos, out_idx, take)
+                    .map_err(|e| VfsError::Io(format!("pread work file failed: {e}")))?;
+            }
+            pos += take as u64;
+            continue;
+        }
+
+        let next_dirty_start = next_dirty_after(&stage.dirty_ranges, pos).unwrap_or(end);
+        let seg_end = end.min(next_dirty_start);
+
+        if pos < stage.valid_base_len {
+            let base_limit = seg_end.min(stage.valid_base_len);
+            if let Some(ext) = find_extent_containing(&stage.base_extents, pos) {
+                let ext_take = (ext.end().min(base_limit) - pos) as usize;
+                read_extent_chunk_into(
+                    &mut sink,
+                    ext,
+                    pos,
+                    out_idx,
+                    ext_take,
+                    &mut missing,
+                    &mut missing_seen,
+                    &mut extra_candidates,
+                    local_cache,
+                    now_ns,
+                )?;
+                pos += ext_take as u64;
+                continue;
+            }
+            // Sparse gap before the next base extent: advance only to the next base extent's
+            // logical_offset (clamped to `base_limit`), NOT all the way to `seg_end`!
+            let next_base = stage
+                .base_extents
+                .iter()
+                .find(|e| e.logical_offset > pos)
+                .map_or(base_limit, |e| e.logical_offset.min(base_limit));
+            let gap = (next_base.max(pos + 1) - pos) as usize;
+            let fill_len = gap.min(to_read - out_idx);
+            if active(&sink, &missing) {
+                sink.write_zeros(out_idx, fill_len);
+            }
+            pos += fill_len as u64;
+            continue;
+        }
+
+        let zero_len = (seg_end - pos) as usize;
+        if active(&sink, &missing) {
+            sink.write_zeros(out_idx, zero_len);
+        }
+        pos = seg_end;
+    }
+
+    sink.finish(to_read, missing, extra_candidates, local_cache)
+}
+
+fn try_read_from_extents_inline(
+    extents: &[FileExtent],
+    file_size: u64,
+    offset: u64,
+    size: usize,
+    local_cache: &LocalCache,
+    now_ns: i64,
+) -> Result<InlineReadResult, VfsError> {
+    if offset >= file_size || size == 0 {
+        return Ok(InlineReadResult::Ready(Vec::new()));
+    }
+    let to_read = (file_size - offset).min(size as u64) as usize;
+    match try_read_extents_common(
+        InlineReadSink::Vec(vec![0u8; to_read]),
+        to_read,
+        extents,
+        offset,
+        local_cache,
+        now_ns,
+    )? {
+        InlineReadOutcome::Vec(outcome) => Ok(outcome),
+        InlineReadOutcome::Into(_) => unreachable!("Vec sink returns Vec outcome"),
+    }
+}
+
+fn try_read_staged_inline(
+    stage: &StagedFile,
+    offset: u64,
+    size: usize,
+    local_cache: &LocalCache,
+    now_ns: i64,
+) -> Result<InlineReadResult, VfsError> {
+    if offset >= stage.staged_size || size == 0 {
+        return Ok(InlineReadResult::Ready(Vec::new()));
+    }
+    let to_read = (stage.staged_size - offset).min(size as u64) as usize;
+    match try_read_staged_common(
+        InlineReadSink::Vec(vec![0u8; to_read]),
+        to_read,
+        stage,
+        offset,
+        local_cache,
+        now_ns,
+    )? {
+        InlineReadOutcome::Vec(outcome) => Ok(outcome),
+        InlineReadOutcome::Into(_) => unreachable!("Vec sink returns Vec outcome"),
+    }
+}
+
 fn try_read_from_extents_inline_into(
     extents: &[FileExtent],
     file_size: u64,
@@ -4256,64 +4454,16 @@ fn try_read_from_extents_inline_into(
         return Ok(ReadIntoOutcome::Ready(0));
     }
     let to_read = (file_size - offset).min(buf.remaining() as u64) as usize;
-    let mut missing: Vec<ChunkId> = Vec::new();
-    let mut missing_seen: HashSet<ChunkId> = HashSet::new();
-    let mut extra_candidates: Vec<ChunkId> = Vec::new();
-
-    let mut pos = offset;
-    let end = offset + to_read as u64;
-    while pos < end {
-        let out_idx = (pos - offset) as usize;
-        let remaining = end - pos;
-        if let Some(ext) = find_extent_containing(extents, pos) {
-            let take = (ext.end() - pos).min(remaining) as usize;
-            if let Some(chunk_id) = ext.chunk_id {
-                if missing.is_empty() {
-                    let chunk_off = ext.chunk_offset as u64 + (pos - ext.logical_offset);
-                    let hit = local_cache
-                        .pread_chunk_with_ref_guard_into(&chunk_id, chunk_off, buf, take, now_ns)?;
-                    if !hit && missing_seen.insert(chunk_id) {
-                        missing.push(chunk_id);
-                    }
-                } else if !missing_seen.contains(&chunk_id)
-                    && !local_cache.has_chunk_in_ram(&chunk_id)
-                {
-                    missing_seen.insert(chunk_id);
-                    extra_candidates.push(chunk_id);
-                }
-            } else if missing.is_empty() {
-                put_zeros_read_buf(buf, take);
-            }
-            pos += take as u64;
-        } else {
-            let next_start = extents
-                .iter()
-                .find(|e| e.logical_offset > pos)
-                .map_or(end, |e| e.logical_offset.min(end));
-            let gap = (next_start.max(pos + 1) - pos) as usize;
-            let fill_len = gap.min(to_read - out_idx);
-            if missing.is_empty() {
-                put_zeros_read_buf(buf, fill_len);
-            }
-            pos += fill_len as u64;
-        }
-    }
-
-    if missing.is_empty() {
-        Ok(ReadIntoOutcome::Ready(to_read))
-    } else {
-        if !extra_candidates.is_empty() {
-            let uncached_db: HashSet<ChunkId> = local_cache
-                .filter_uncached_chunks_db(&extra_candidates)?
-                .into_iter()
-                .collect();
-            for cid in extra_candidates {
-                if uncached_db.contains(&cid) || !local_cache.is_chunk_cached(&cid) {
-                    missing.push(cid);
-                }
-            }
-        }
-        Ok(ReadIntoOutcome::NeedsHydrate(missing))
+    match try_read_extents_common(
+        InlineReadSink::Buf(buf),
+        to_read,
+        extents,
+        offset,
+        local_cache,
+        now_ns,
+    )? {
+        InlineReadOutcome::Into(outcome) => Ok(outcome),
+        InlineReadOutcome::Vec(_) => unreachable!("Buf sink returns Into outcome"),
     }
 }
 
@@ -4328,90 +4478,16 @@ fn try_read_staged_inline_into(
         return Ok(ReadIntoOutcome::Ready(0));
     }
     let to_read = (stage.staged_size - offset).min(buf.remaining() as u64) as usize;
-    let mut missing: Vec<ChunkId> = Vec::new();
-    let mut missing_seen: HashSet<ChunkId> = HashSet::new();
-    let mut extra_candidates: Vec<ChunkId> = Vec::new();
-
-    let mut pos = offset;
-    let end = offset + to_read as u64;
-    while pos < end {
-        let out_idx = (pos - offset) as usize;
-        let remaining = (end - pos) as usize;
-
-        if let Some((_, d_end)) = find_dirty_containing(&stage.dirty_ranges, pos) {
-            let take = (d_end - pos).min(remaining as u64) as usize;
-            if missing.is_empty() {
-                pread_exact_into_read_buf(&stage.file, pos, buf, take)
-                    .map_err(|e| VfsError::Io(format!("pread work file failed: {e}")))?;
-            }
-            pos += take as u64;
-            continue;
-        }
-
-        let next_dirty_start = next_dirty_after(&stage.dirty_ranges, pos).unwrap_or(end);
-        let seg_end = end.min(next_dirty_start);
-
-        if pos < stage.valid_base_len {
-            let base_limit = seg_end.min(stage.valid_base_len);
-            if let Some(ext) = find_extent_containing(&stage.base_extents, pos) {
-                let ext_take = (ext.end().min(base_limit) - pos) as usize;
-                if let Some(chunk_id) = ext.chunk_id {
-                    if missing.is_empty() {
-                        let chunk_off = ext.chunk_offset as u64 + (pos - ext.logical_offset);
-                        let hit = local_cache.pread_chunk_with_ref_guard_into(
-                            &chunk_id, chunk_off, buf, ext_take, now_ns,
-                        )?;
-                        if !hit && missing_seen.insert(chunk_id) {
-                            missing.push(chunk_id);
-                        }
-                    } else if !missing_seen.contains(&chunk_id)
-                        && !local_cache.has_chunk_in_ram(&chunk_id)
-                    {
-                        missing_seen.insert(chunk_id);
-                        extra_candidates.push(chunk_id);
-                    }
-                } else if missing.is_empty() {
-                    put_zeros_read_buf(buf, ext_take);
-                }
-                pos += ext_take as u64;
-                continue;
-            }
-            let next_base = stage
-                .base_extents
-                .iter()
-                .find(|e| e.logical_offset > pos)
-                .map_or(base_limit, |e| e.logical_offset.min(base_limit));
-            let gap = (next_base.max(pos + 1) - pos) as usize;
-            let fill_len = gap.min(to_read - out_idx);
-            if missing.is_empty() {
-                put_zeros_read_buf(buf, fill_len);
-            }
-            pos += fill_len as u64;
-            continue;
-        }
-
-        let zero_len = (seg_end - pos) as usize;
-        if missing.is_empty() {
-            put_zeros_read_buf(buf, zero_len);
-        }
-        pos = seg_end;
-    }
-
-    if missing.is_empty() {
-        Ok(ReadIntoOutcome::Ready(to_read))
-    } else {
-        if !extra_candidates.is_empty() {
-            let uncached_db: HashSet<ChunkId> = local_cache
-                .filter_uncached_chunks_db(&extra_candidates)?
-                .into_iter()
-                .collect();
-            for cid in extra_candidates {
-                if uncached_db.contains(&cid) || !local_cache.is_chunk_cached(&cid) {
-                    missing.push(cid);
-                }
-            }
-        }
-        Ok(ReadIntoOutcome::NeedsHydrate(missing))
+    match try_read_staged_common(
+        InlineReadSink::Buf(buf),
+        to_read,
+        stage,
+        offset,
+        local_cache,
+        now_ns,
+    )? {
+        InlineReadOutcome::Into(outcome) => Ok(outcome),
+        InlineReadOutcome::Vec(_) => unreachable!("Buf sink returns Into outcome"),
     }
 }
 

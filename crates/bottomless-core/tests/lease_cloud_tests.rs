@@ -1,3 +1,6 @@
+mod common;
+use common::delegate_remote_store;
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -395,6 +398,33 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+fn init_opts(
+    name: &str,
+    remote_uri: impl Into<String>,
+    config_dir: std::path::PathBuf,
+    data_dir: std::path::PathBuf,
+    key_store_config: KeyStoreConfig,
+) -> InitOptions {
+    InitOptions {
+        name: name.to_string(),
+        remote_uri: remote_uri.into(),
+        config_dir: Some(config_dir),
+        data_dir: Some(data_dir),
+        case_policy: CasePolicy::Sensitive,
+        allow_spotlight: true,
+        key_store_config,
+        s3_endpoint: None,
+        s3_region: None,
+        gdrive_account: None,
+        tls_policy: None,
+    }
+}
+
+fn load_volume_keys(keystore: &InMemoryKeyStore, volume_id: VolumeId) -> VolumeKeys {
+    let master_key = keystore.load_master_key(&volume_id).unwrap();
+    VolumeKeys::derive(&master_key, &volume_id)
+}
+
 // ---------------------------------------------------------------------------
 // Universal Lease fencing tests
 // ---------------------------------------------------------------------------
@@ -405,33 +435,18 @@ struct SyncedFirstListStore {
     synced_once: AtomicBool,
 }
 
-#[async_trait::async_trait]
-impl RemoteStore for SyncedFirstListStore {
-    fn profile(&self) -> BackendProfile {
-        self.inner.profile()
-    }
-    async fn create_dir(&self, path: &str) -> Result<(), RemoteError> {
-        self.inner.create_dir(path).await
-    }
-    async fn put(&self, path: &str, data: Vec<u8>) -> Result<(), RemoteError> {
-        self.inner.put(path, data).await
-    }
-    async fn put_if_not_exists(&self, path: &str, data: Vec<u8>) -> Result<bool, RemoteError> {
-        self.inner.put_if_not_exists(path, data).await
-    }
-    async fn get(&self, path: &str) -> Result<Vec<u8>, RemoteError> {
-        self.inner.get(path).await
-    }
-    async fn get_range(
-        &self,
-        path: &str,
-        range: std::ops::Range<u64>,
-    ) -> Result<Vec<u8>, RemoteError> {
-        self.inner.get_range(path, range).await
-    }
-    async fn exists(&self, path: &str) -> Result<bool, RemoteError> {
-        self.inner.exists(path).await
-    }
+delegate_remote_store!(
+    SyncedFirstListStore,
+    inner,
+    [
+        create_dir,
+        put,
+        put_if_not_exists,
+        get,
+        get_range,
+        exists,
+        delete
+    ],
     async fn list(&self, prefix: &str) -> Result<Vec<String>, RemoteError> {
         let res = self.inner.list(prefix).await;
         if !self.synced_once.load(Ordering::SeqCst) {
@@ -442,10 +457,7 @@ impl RemoteStore for SyncedFirstListStore {
         }
         res
     }
-    async fn delete(&self, path: &str) -> Result<(), RemoteError> {
-        self.inner.delete(path).await
-    }
-}
+);
 
 #[tokio::test]
 async fn lease_concurrent_same_epoch_race_on_b2_settle_window_deterministic_winner() {
@@ -576,19 +588,13 @@ async fn lease_offline_takeover_fences_original_host_and_persists_local_db() {
     let clock = Arc::new(ManualClock::new(10_000_000_000));
 
     let init = init_volume(
-        InitOptions {
-            name: "work".to_string(),
-            remote_uri: "memory://".to_string(),
-            config_dir: Some(tmp.path().join("cfg")),
-            data_dir: Some(tmp.path().join("data")),
-            case_policy: CasePolicy::Sensitive,
-            allow_spotlight: true,
-            key_store_config: KeyStoreConfig::Keychain,
-            s3_endpoint: None,
-            s3_region: None,
-            gdrive_account: None,
-            tls_policy: None,
-        },
+        init_opts(
+            "work",
+            "memory://",
+            tmp.path().join("cfg"),
+            tmp.path().join("data"),
+            KeyStoreConfig::Keychain,
+        ),
         remote.as_ref(),
         Some(&keystore),
         clock.as_ref(),
@@ -596,8 +602,7 @@ async fn lease_offline_takeover_fences_original_host_and_persists_local_db() {
     .await
     .unwrap();
 
-    let master_key = keystore.load_master_key(&init.volume_id).unwrap();
-    let keys = VolumeKeys::derive(&master_key, &init.volume_id);
+    let keys = load_volume_keys(&keystore, init.volume_id);
 
     // Host A opens LeaseManager (epoch 1) and verifies while online.
     let manager_a = LeaseManager::open(
@@ -701,19 +706,13 @@ async fn offline_vfs_packer_fenced_on_reconnect_zero_cross_epoch_puts_and_edits_
     let clock = Arc::new(ManualClock::new(20_000_000_000));
 
     let init = init_volume(
-        InitOptions {
-            name: "offline-vol".to_string(),
-            remote_uri: "memory://".to_string(),
-            config_dir: Some(tmp.path().join("cfg")),
-            data_dir: Some(tmp.path().join("data")),
-            case_policy: CasePolicy::Sensitive,
-            allow_spotlight: true,
-            key_store_config: KeyStoreConfig::Keychain,
-            s3_endpoint: None,
-            s3_region: None,
-            gdrive_account: None,
-            tls_policy: None,
-        },
+        init_opts(
+            "offline-vol",
+            "memory://",
+            tmp.path().join("cfg"),
+            tmp.path().join("data"),
+            KeyStoreConfig::Keychain,
+        ),
         remote.as_ref(),
         Some(&keystore),
         clock.as_ref(),
@@ -721,8 +720,7 @@ async fn offline_vfs_packer_fenced_on_reconnect_zero_cross_epoch_puts_and_edits_
     .await
     .unwrap();
 
-    let master_key = keystore.load_master_key(&init.volume_id).unwrap();
-    let keys = VolumeKeys::derive(&master_key, &init.volume_id);
+    let keys = load_volume_keys(&keystore, init.volume_id);
 
     // Host A opens LocalVfs and writes a > 4 KiB offline file.
     let vfs =
@@ -850,8 +848,6 @@ async fn lease_recovers_from_orphaned_claim_and_handles_s3_409_conflict() {
 
 #[tokio::test]
 async fn lease_verify_singleflight_coalescing_invalidation_generation_debounce_and_fencing() {
-    use async_trait::async_trait;
-    use std::ops::Range;
     use std::sync::atomic::AtomicUsize;
     use tokio::sync::Notify;
 
@@ -865,29 +861,18 @@ async fn lease_verify_singleflight_coalescing_invalidation_generation_debounce_a
         list_release: Arc<Notify>,
     }
 
-    #[async_trait]
-    impl RemoteStore for BarrierListRemote {
-        fn profile(&self) -> BackendProfile {
-            self.inner.profile()
-        }
-        async fn create_dir(&self, path: &str) -> Result<(), RemoteError> {
-            self.inner.create_dir(path).await
-        }
-        async fn put(&self, path: &str, data: Vec<u8>) -> Result<(), RemoteError> {
-            self.inner.put(path, data).await
-        }
-        async fn put_if_not_exists(&self, path: &str, data: Vec<u8>) -> Result<bool, RemoteError> {
-            self.inner.put_if_not_exists(path, data).await
-        }
-        async fn get(&self, path: &str) -> Result<Vec<u8>, RemoteError> {
-            self.inner.get(path).await
-        }
-        async fn get_range(&self, path: &str, range: Range<u64>) -> Result<Vec<u8>, RemoteError> {
-            self.inner.get_range(path, range).await
-        }
-        async fn exists(&self, path: &str) -> Result<bool, RemoteError> {
-            self.inner.exists(path).await
-        }
+    delegate_remote_store!(
+        BarrierListRemote,
+        inner,
+        [
+            create_dir,
+            put,
+            put_if_not_exists,
+            get,
+            get_range,
+            exists,
+            delete
+        ],
         async fn list(&self, prefix: &str) -> Result<Vec<String>, RemoteError> {
             let call_num = self.list_calls.fetch_add(1, Ordering::SeqCst) + 1;
             let entries = self.inner.list(prefix).await?;
@@ -897,10 +882,7 @@ async fn lease_verify_singleflight_coalescing_invalidation_generation_debounce_a
             }
             Ok(entries)
         }
-        async fn delete(&self, path: &str) -> Result<(), RemoteError> {
-            self.inner.delete(path).await
-        }
-    }
+    );
 
     let tmp = TempDir::new().unwrap();
     let mem = Arc::new(OpenDalRemoteStore::in_memory().unwrap());
@@ -918,19 +900,13 @@ async fn lease_verify_singleflight_coalescing_invalidation_generation_debounce_a
     let clock = Arc::new(ManualClock::new(initial_ns));
 
     let init = init_volume(
-        InitOptions {
-            name: "singleflight-vol".to_string(),
-            remote_uri: "memory://".to_string(),
-            config_dir: Some(tmp.path().join("cfg")),
-            data_dir: Some(tmp.path().join("data")),
-            case_policy: CasePolicy::Sensitive,
-            allow_spotlight: true,
-            key_store_config: KeyStoreConfig::Keychain,
-            s3_endpoint: None,
-            s3_region: None,
-            gdrive_account: None,
-            tls_policy: None,
-        },
+        init_opts(
+            "singleflight-vol",
+            "memory://",
+            tmp.path().join("cfg"),
+            tmp.path().join("data"),
+            KeyStoreConfig::Keychain,
+        ),
         remote.as_ref(),
         Some(&keystore),
         clock.as_ref(),
@@ -938,8 +914,7 @@ async fn lease_verify_singleflight_coalescing_invalidation_generation_debounce_a
     .await
     .unwrap();
 
-    let master_key = keystore.load_master_key(&init.volume_id).unwrap();
-    let keys = VolumeKeys::derive(&master_key, &init.volume_id);
+    let keys = load_volume_keys(&keystore, init.volume_id);
     let manager = Arc::new(
         LeaseManager::open(
             &init.data_dir,
@@ -1092,33 +1067,10 @@ async fn delete_batch_checked_runs_bounded_concurrently_and_halts_between_chunks
         delete_delay: Duration,
     }
 
-    #[async_trait::async_trait]
-    impl RemoteStore for MidBatchFenceRemote {
-        fn profile(&self) -> BackendProfile {
-            self.inner.profile()
-        }
-        async fn create_dir(&self, path: &str) -> Result<(), RemoteError> {
-            self.inner.create_dir(path).await
-        }
-        async fn put(&self, path: &str, data: Vec<u8>) -> Result<(), RemoteError> {
-            self.inner.put(path, data).await
-        }
-        async fn put_if_not_exists(&self, path: &str, data: Vec<u8>) -> Result<bool, RemoteError> {
-            self.inner.put_if_not_exists(path, data).await
-        }
-        async fn get(&self, path: &str) -> Result<Vec<u8>, RemoteError> {
-            self.inner.get(path).await
-        }
-        async fn get_range(
-            &self,
-            path: &str,
-            range: std::ops::Range<u64>,
-        ) -> Result<Vec<u8>, RemoteError> {
-            self.inner.get_range(path, range).await
-        }
-        async fn exists(&self, path: &str) -> Result<bool, RemoteError> {
-            self.inner.exists(path).await
-        }
+    delegate_remote_store!(
+        MidBatchFenceRemote,
+        inner,
+        [create_dir, put, put_if_not_exists, get, get_range, exists],
         async fn list(&self, prefix: &str) -> Result<Vec<String>, RemoteError> {
             if prefix.starts_with("meta/leases") {
                 let n = self.lease_list_calls.fetch_add(1, Ordering::SeqCst) + 1;
@@ -1131,7 +1083,7 @@ async fn delete_batch_checked_runs_bounded_concurrently_and_halts_between_chunks
                 }
             }
             self.inner.list(prefix).await
-        }
+        },
         async fn delete(&self, path: &str) -> Result<(), RemoteError> {
             let cur = self.in_flight_deletes.fetch_add(1, Ordering::SeqCst) + 1;
             self.max_in_flight_deletes.fetch_max(cur, Ordering::SeqCst);
@@ -1148,36 +1100,27 @@ async fn delete_batch_checked_runs_bounded_concurrently_and_halts_between_chunks
             self.in_flight_deletes.fetch_sub(1, Ordering::SeqCst);
             res
         }
-    }
+    );
 
     let tmp = TempDir::new().unwrap();
     let clock = Arc::new(ManualClock::new(1_700_000_000_000_000_000));
     let inner = Arc::new(OpenDalRemoteStore::in_memory().unwrap());
     let ks = InMemoryKeyStore::new();
     let init = init_volume(
-        InitOptions {
-            name: "batch-del-fence".to_string(),
-            remote_uri: "memory://".to_string(),
-            config_dir: Some(tmp.path().join("cfg")),
-            data_dir: Some(tmp.path().join("data")),
-            case_policy: CasePolicy::Sensitive,
-            allow_spotlight: true,
-            key_store_config: KeyStoreConfig::Env,
-            s3_endpoint: None,
-            s3_region: None,
-            gdrive_account: None,
-            tls_policy: None,
-        },
+        init_opts(
+            "batch-del-fence",
+            "memory://",
+            tmp.path().join("cfg"),
+            tmp.path().join("data"),
+            KeyStoreConfig::Env,
+        ),
         inner.as_ref(),
         Some(&ks),
         clock.as_ref(),
     )
     .await
     .unwrap();
-    let keys = VolumeKeys::derive(
-        &ks.load_master_key(&init.volume_id).unwrap(),
-        &init.volume_id,
-    );
+    let keys = load_volume_keys(&ks, init.volume_id);
 
     // Part A: Happy path across 2 chunks (70 paths = 68 existing + 2 NotFound) runs concurrently
     // (bounded <= 8) and verifies Lease strictly before each 64-item chunk (2 listings total).
@@ -1331,29 +1274,20 @@ async fn delete_batch_checked_runs_bounded_concurrently_and_halts_between_chunks
     let inner_mid = Arc::new(OpenDalRemoteStore::in_memory().unwrap());
     let ks_mid = InMemoryKeyStore::new();
     let init_mid = init_volume(
-        InitOptions {
-            name: "mid-stride-fence".to_string(),
-            remote_uri: "memory://".to_string(),
-            config_dir: Some(tmp_mid.path().join("cfg")),
-            data_dir: Some(tmp_mid.path().join("data")),
-            case_policy: CasePolicy::Sensitive,
-            allow_spotlight: true,
-            key_store_config: KeyStoreConfig::Env,
-            s3_endpoint: None,
-            s3_region: None,
-            gdrive_account: None,
-            tls_policy: None,
-        },
+        init_opts(
+            "mid-stride-fence",
+            "memory://",
+            tmp_mid.path().join("cfg"),
+            tmp_mid.path().join("data"),
+            KeyStoreConfig::Env,
+        ),
         inner_mid.as_ref(),
         Some(&ks_mid),
         clock.as_ref(),
     )
     .await
     .unwrap();
-    let keys_mid = VolumeKeys::derive(
-        &ks_mid.load_master_key(&init_mid.volume_id).unwrap(),
-        &init_mid.volume_id,
-    );
+    let keys_mid = load_volume_keys(&ks_mid, init_mid.volume_id);
 
     struct SlotFenceRemote {
         inner: Arc<OpenDalRemoteStore>,
@@ -1361,36 +1295,18 @@ async fn delete_batch_checked_runs_bounded_concurrently_and_halts_between_chunks
         flipped: AtomicBool,
         deletes_started: AtomicUsize,
     }
-    #[async_trait::async_trait]
-    impl RemoteStore for SlotFenceRemote {
-        fn profile(&self) -> BackendProfile {
-            self.inner.profile()
-        }
-        async fn create_dir(&self, path: &str) -> Result<(), RemoteError> {
-            self.inner.create_dir(path).await
-        }
-        async fn put(&self, path: &str, data: Vec<u8>) -> Result<(), RemoteError> {
-            self.inner.put(path, data).await
-        }
-        async fn put_if_not_exists(&self, path: &str, data: Vec<u8>) -> Result<bool, RemoteError> {
-            self.inner.put_if_not_exists(path, data).await
-        }
-        async fn get(&self, path: &str) -> Result<Vec<u8>, RemoteError> {
-            self.inner.get(path).await
-        }
-        async fn get_range(
-            &self,
-            path: &str,
-            range: std::ops::Range<u64>,
-        ) -> Result<Vec<u8>, RemoteError> {
-            self.inner.get_range(path, range).await
-        }
-        async fn exists(&self, path: &str) -> Result<bool, RemoteError> {
-            self.inner.exists(path).await
-        }
-        async fn list(&self, prefix: &str) -> Result<Vec<String>, RemoteError> {
-            self.inner.list(prefix).await
-        }
+    delegate_remote_store!(
+        SlotFenceRemote,
+        inner,
+        [
+            create_dir,
+            put,
+            put_if_not_exists,
+            get,
+            get_range,
+            exists,
+            list
+        ],
         async fn delete(&self, path: &str) -> Result<(), RemoteError> {
             self.deletes_started.fetch_add(1, Ordering::SeqCst);
             if !self.flipped.swap(true, Ordering::SeqCst) {
@@ -1402,7 +1318,7 @@ async fn delete_batch_checked_runs_bounded_concurrently_and_halts_between_chunks
             tokio::time::sleep(Duration::from_millis(5)).await;
             self.inner.delete(path).await
         }
-    }
+    );
 
     // Part C: 32 paths inside a single 64-path stride -> halts with <= 8 deletes launched!
     let mut sub_paths = Vec::new();
@@ -1477,19 +1393,13 @@ async fn parallel_cold_start_success_and_deferred_verified_at_flush() {
     let clock = Arc::new(ManualClock::new(initial_ns));
 
     let init = init_volume(
-        InitOptions {
-            name: "parallel-ok".into(),
-            remote_uri: format!("file://{}", tmp.path().join("remote").display()),
-            config_dir: Some(tmp.path().join("cfg")),
-            data_dir: Some(tmp.path().join("data")),
-            case_policy: CasePolicy::Sensitive,
-            allow_spotlight: true,
-            key_store_config: KeyStoreConfig::Keychain,
-            s3_endpoint: None,
-            s3_region: None,
-            gdrive_account: None,
-            tls_policy: None,
-        },
+        init_opts(
+            "parallel-ok",
+            format!("file://{}", tmp.path().join("remote").display()),
+            tmp.path().join("cfg"),
+            tmp.path().join("data"),
+            KeyStoreConfig::Keychain,
+        ),
         remote.as_ref(),
         Some(&keystore),
         clock.as_ref(),
@@ -1497,8 +1407,7 @@ async fn parallel_cold_start_success_and_deferred_verified_at_flush() {
     .await
     .unwrap();
 
-    let master_key = keystore.load_master_key(&init.volume_id).unwrap();
-    let keys = VolumeKeys::derive(&master_key, &init.volume_id);
+    let keys = load_volume_keys(&keystore, init.volume_id);
 
     // 1. Parallel cold-start: prime_auth once, then overlap manifest verify, live Lease scan,
     //    and LocalVfs::open_with_runtime via tokio::join! with zero throwaway local.db opens.
@@ -1598,19 +1507,13 @@ async fn parallel_cold_start_fencing_persists_durably_immediately() {
     let clock = Arc::new(ManualClock::new(1_700_200_000_000_000_000));
 
     let init = init_volume(
-        InitOptions {
-            name: "parallel-fence".into(),
-            remote_uri: format!("file://{}", tmp.path().join("remote").display()),
-            config_dir: Some(tmp.path().join("cfg")),
-            data_dir: Some(tmp.path().join("data")),
-            case_policy: CasePolicy::Sensitive,
-            allow_spotlight: true,
-            key_store_config: KeyStoreConfig::Keychain,
-            s3_endpoint: None,
-            s3_region: None,
-            gdrive_account: None,
-            tls_policy: None,
-        },
+        init_opts(
+            "parallel-fence",
+            format!("file://{}", tmp.path().join("remote").display()),
+            tmp.path().join("cfg"),
+            tmp.path().join("data"),
+            KeyStoreConfig::Keychain,
+        ),
         remote.as_ref(),
         Some(&keystore),
         clock.as_ref(),
@@ -1618,8 +1521,7 @@ async fn parallel_cold_start_fencing_persists_durably_immediately() {
     .await
     .unwrap();
 
-    let master_key = keystore.load_master_key(&init.volume_id).unwrap();
-    let keys = VolumeKeys::derive(&master_key, &init.volume_id);
+    let keys = load_volume_keys(&keystore, init.volume_id);
 
     // Host B supersedes epoch 1 with epoch 2.
     let holder_b = Uuid::new_v4();
@@ -1667,19 +1569,13 @@ async fn parallel_cold_start_fencing_persists_durably_immediately() {
     // Case B: Parallel cold-start with LocalVfs::open_with_runtime + apply_live_verify_winner
     //         on a second Volume dir (simulating Host A mounting after Host B took over).
     let init2 = init_volume(
-        InitOptions {
-            name: "parallel-fence-2".into(),
-            remote_uri: format!("file://{}", tmp.path().join("remote2").display()),
-            config_dir: Some(tmp.path().join("cfg2")),
-            data_dir: Some(tmp.path().join("data2")),
-            case_policy: CasePolicy::Sensitive,
-            allow_spotlight: true,
-            key_store_config: KeyStoreConfig::Keychain,
-            s3_endpoint: None,
-            s3_region: None,
-            gdrive_account: None,
-            tls_policy: None,
-        },
+        init_opts(
+            "parallel-fence-2",
+            format!("file://{}", tmp.path().join("remote2").display()),
+            tmp.path().join("cfg2"),
+            tmp.path().join("data2"),
+            KeyStoreConfig::Keychain,
+        ),
         &OpenDalRemoteStore::from_fs(&tmp.path().join("remote2")).unwrap(),
         Some(&keystore),
         clock.as_ref(),
@@ -1687,8 +1583,7 @@ async fn parallel_cold_start_fencing_persists_durably_immediately() {
     .await
     .unwrap();
     let remote2 = Arc::new(OpenDalRemoteStore::from_fs(&tmp.path().join("remote2")).unwrap());
-    let mk2 = keystore.load_master_key(&init2.volume_id).unwrap();
-    let keys2 = VolumeKeys::derive(&mk2, &init2.volume_id);
+    let keys2 = load_volume_keys(&keystore, init2.volume_id);
     let holder_b2 = Uuid::new_v4();
     acquire_next_epoch(
         remote2.as_ref(),
@@ -1750,19 +1645,13 @@ async fn parallel_cold_start_fencing_persists_durably_immediately() {
     // Case C: Fallback persist_fence_if_superseded (when LocalVfs::open_with_runtime fails
     //         while fetch_winning_lease observed a superseded epoch).
     let init3 = init_volume(
-        InitOptions {
-            name: "parallel-fence-3".into(),
-            remote_uri: format!("file://{}", tmp.path().join("remote3").display()),
-            config_dir: Some(tmp.path().join("cfg3")),
-            data_dir: Some(tmp.path().join("data3")),
-            case_policy: CasePolicy::Sensitive,
-            allow_spotlight: true,
-            key_store_config: KeyStoreConfig::Keychain,
-            s3_endpoint: None,
-            s3_region: None,
-            gdrive_account: None,
-            tls_policy: None,
-        },
+        init_opts(
+            "parallel-fence-3",
+            format!("file://{}", tmp.path().join("remote3").display()),
+            tmp.path().join("cfg3"),
+            tmp.path().join("data3"),
+            KeyStoreConfig::Keychain,
+        ),
         &OpenDalRemoteStore::from_fs(&tmp.path().join("remote3")).unwrap(),
         Some(&keystore),
         clock.as_ref(),
@@ -1816,19 +1705,13 @@ async fn parallel_cold_start_wrong_key_leaves_surviving_work_file_intact() {
     let clock = Arc::new(ManualClock::new(1_700_300_000_000_000_000));
 
     let init = init_volume(
-        InitOptions {
-            name: "wrong-key-work".into(),
-            remote_uri: format!("file://{}", remote_dir.display()),
-            config_dir: Some(tmp.path().join("cfg")),
-            data_dir: Some(tmp.path().join("data")),
-            case_policy: CasePolicy::Sensitive,
-            allow_spotlight: true,
-            key_store_config: KeyStoreConfig::Keychain,
-            s3_endpoint: None,
-            s3_region: None,
-            gdrive_account: None,
-            tls_policy: None,
-        },
+        init_opts(
+            "wrong-key-work",
+            format!("file://{}", remote_dir.display()),
+            tmp.path().join("cfg"),
+            tmp.path().join("data"),
+            KeyStoreConfig::Keychain,
+        ),
         remote.as_ref(),
         Some(&keystore),
         clock.as_ref(),
@@ -1836,8 +1719,7 @@ async fn parallel_cold_start_wrong_key_leaves_surviving_work_file_intact() {
     .await
     .unwrap();
 
-    let right_master = keystore.load_master_key(&init.volume_id).unwrap();
-    let right_keys = VolumeKeys::derive(&right_master, &init.volume_id);
+    let right_keys = load_volume_keys(&keystore, init.volume_id);
     let wrong_keys = VolumeKeys::derive(&MasterKey::from_bytes([0xAB; 32]), &init.volume_id);
 
     // 1. Write a >4 KiB staged file and drop LocalVfs while handle is still open to simulate a

@@ -941,6 +941,45 @@ impl PriorityHttpTransport {
     fn request_cost(&self, req: &Request<Buffer>) -> u32 {
         classify_request_quota_cost(req, self.config.cost_model)
     }
+
+    async fn sleep_backoff(delay: Duration) {
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+    }
+
+    #[inline]
+    fn apply_backoff_cooldown(&self, retry_after: Option<Duration>, attempt: usize) {
+        let delay = self.compute_backoff(retry_after, attempt);
+        self.scheduler.on_rate_limit(delay);
+    }
+
+    async fn handle_rate_limit_response(
+        &self,
+        parts: http::response::Parts,
+        bytes: Bytes,
+        status: StatusCode,
+        retry_after: Option<Duration>,
+        bypass_retries: bool,
+        attempt: &mut usize,
+    ) -> HttpRetryAction {
+        self.metrics.record_rate_limit_429();
+        if bypass_retries {
+            self.apply_backoff_cooldown(retry_after, *attempt);
+            return HttpRetryAction::Replay(replay_response(parts, bytes));
+        }
+        if let Some(delay) = self.try_consume_retry(attempt, retry_after, true) {
+            Self::sleep_backoff(delay).await;
+            return HttpRetryAction::Continue;
+        }
+        HttpRetryAction::Fail(rate_limited_opendal_error(status, retry_after))
+    }
+}
+
+enum HttpRetryAction {
+    Continue,
+    Replay(Response<HttpBody>),
+    Fail(opendal::Error),
 }
 
 /// Parse an HTTP `Retry-After` header value as either integer delta-seconds or an RFC 7231
@@ -1130,9 +1169,7 @@ impl HttpTransport for PriorityHttpTransport {
                         && is_retryable_transport_error(&err)
                         && let Some(delay) = self.try_consume_retry(&mut attempt, None, false)
                     {
-                        if !delay.is_zero() {
-                            tokio::time::sleep(delay).await;
-                        }
+                        Self::sleep_backoff(delay).await;
                         continue;
                     }
                     return Err(err);
@@ -1149,15 +1186,12 @@ impl HttpTransport for PriorityHttpTransport {
                     Err(err) => {
                         self.metrics.record_rate_limit_429();
                         if bypass_retries {
-                            let delay = self.compute_backoff(retry_after, attempt);
-                            self.scheduler.on_rate_limit(delay);
+                            self.apply_backoff_cooldown(retry_after, attempt);
                             return Err(err);
                         }
                         if let Some(delay) = self.try_consume_retry(&mut attempt, retry_after, true)
                         {
-                            if !delay.is_zero() {
-                                tokio::time::sleep(delay).await;
-                            }
+                            Self::sleep_backoff(delay).await;
                             continue;
                         }
                         return Err(err);
@@ -1169,19 +1203,21 @@ impl HttpTransport for PriorityHttpTransport {
                 ) {
                     return Ok(replay_response(parts, bytes));
                 }
-                self.metrics.record_rate_limit_429();
-                if bypass_retries {
-                    let delay = self.compute_backoff(retry_after, attempt);
-                    self.scheduler.on_rate_limit(delay);
-                    return Ok(replay_response(parts, bytes));
+                match self
+                    .handle_rate_limit_response(
+                        parts,
+                        bytes,
+                        status,
+                        retry_after,
+                        bypass_retries,
+                        &mut attempt,
+                    )
+                    .await
+                {
+                    HttpRetryAction::Continue => continue,
+                    HttpRetryAction::Replay(resp) => return Ok(resp),
+                    HttpRetryAction::Fail(err) => return Err(err),
                 }
-                if let Some(delay) = self.try_consume_retry(&mut attempt, retry_after, true) {
-                    if !delay.is_zero() {
-                        tokio::time::sleep(delay).await;
-                    }
-                    continue;
-                }
-                return Err(rate_limited_opendal_error(status, retry_after));
             }
 
             if status == StatusCode::FORBIDDEN {
@@ -1195,9 +1231,7 @@ impl HttpTransport for PriorityHttpTransport {
                             && let Some(delay) =
                                 self.try_consume_retry(&mut attempt, retry_after, false)
                         {
-                            if !delay.is_zero() {
-                                tokio::time::sleep(delay).await;
-                            }
+                            Self::sleep_backoff(delay).await;
                             continue;
                         }
                         return Err(err);
@@ -1205,20 +1239,21 @@ impl HttpTransport for PriorityHttpTransport {
                 };
                 match classify_gdrive_error_body(&bytes) {
                     GdriveErrorClass::RateLimit(_) => {
-                        self.metrics.record_rate_limit_429();
-                        if bypass_retries {
-                            let delay = self.compute_backoff(retry_after, attempt);
-                            self.scheduler.on_rate_limit(delay);
-                            return Ok(replay_response(parts, bytes));
-                        }
-                        if let Some(delay) = self.try_consume_retry(&mut attempt, retry_after, true)
+                        match self
+                            .handle_rate_limit_response(
+                                parts,
+                                bytes,
+                                status,
+                                retry_after,
+                                bypass_retries,
+                                &mut attempt,
+                            )
+                            .await
                         {
-                            if !delay.is_zero() {
-                                tokio::time::sleep(delay).await;
-                            }
-                            continue;
+                            HttpRetryAction::Continue => continue,
+                            HttpRetryAction::Replay(resp) => return Ok(resp),
+                            HttpRetryAction::Fail(err) => return Err(err),
                         }
-                        return Err(rate_limited_opendal_error(status, retry_after));
                     }
                     GdriveErrorClass::BackendError => {
                         if is_idempotent {
@@ -1226,22 +1261,15 @@ impl HttpTransport for PriorityHttpTransport {
                                 self.try_consume_retry(&mut attempt, retry_after, true)
                             {
                                 self.metrics.record_retry_5xx();
-                                if !delay.is_zero() {
-                                    tokio::time::sleep(delay).await;
-                                }
+                                Self::sleep_backoff(delay).await;
                                 continue;
                             }
                         } else {
-                            let delay = self.compute_backoff(retry_after, attempt);
-                            self.scheduler.on_rate_limit(delay);
+                            self.apply_backoff_cooldown(retry_after, attempt);
                         }
                         return Ok(replay_response(parts, bytes));
                     }
-                    GdriveErrorClass::PermanentQuota(_)
-                    | GdriveErrorClass::InvalidGrant
-                    | GdriveErrorClass::Other => {
-                        return Ok(replay_response(parts, bytes));
-                    }
+                    _ => return Ok(replay_response(parts, bytes)),
                 }
             }
 
@@ -1258,9 +1286,7 @@ impl HttpTransport for PriorityHttpTransport {
                                 self.try_consume_retry(&mut attempt, retry_after, apply_aimd)
                         {
                             self.metrics.record_retry_5xx();
-                            if !delay.is_zero() {
-                                tokio::time::sleep(delay).await;
-                            }
+                            Self::sleep_backoff(delay).await;
                             continue;
                         }
                         return Err(err);
@@ -1283,14 +1309,11 @@ impl HttpTransport for PriorityHttpTransport {
                         self.try_consume_retry(&mut attempt, retry_after, apply_aimd)
                     {
                         self.metrics.record_retry_5xx();
-                        if !delay.is_zero() {
-                            tokio::time::sleep(delay).await;
-                        }
+                        Self::sleep_backoff(delay).await;
                         continue;
                     }
                 } else if apply_aimd {
-                    let delay = self.compute_backoff(retry_after, attempt);
-                    self.scheduler.on_rate_limit(delay);
+                    self.apply_backoff_cooldown(retry_after, attempt);
                 }
                 return Ok(replay_response(parts, bytes));
             }
@@ -1575,28 +1598,44 @@ impl DirectFsBackend {
         Ok(file)
     }
 
-    fn put_sync(&self, rel: &str, data: &[u8]) -> Result<(), RemoteError> {
-        let full = self.resolve_path(rel)?;
+    fn ensure_parent_dir(&self, full: &Path) -> Result<(), RemoteError> {
         if let Some(parent) = full.parent() {
             fs::create_dir_all(parent).map_err(|e| {
                 RemoteError::Backend(format!("create_dir_all {} failed: {e}", parent.display()))
             })?;
         }
+        Ok(())
+    }
+
+    fn write_temp_remote_file(
+        &self,
+        full: &Path,
+        kind: &str,
+        label: &str,
+        data: &[u8],
+    ) -> Result<std::path::PathBuf, RemoteError> {
         let seq = self.tmp_seq.fetch_add(1, Ordering::Relaxed);
-        let tmp = full.with_extension(format!("tmp.{}.{seq}", std::process::id()));
+        let tmp = full.with_extension(format!("{kind}.{}.{seq}", std::process::id()));
         let mut f = OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&tmp)
-            .map_err(|e| RemoteError::Backend(format!("create temp remote file failed: {e}")))?;
+            .map_err(|e| RemoteError::Backend(format!("create temp {label} file failed: {e}")))?;
         if let Err(e) = f.write_all(data) {
             drop(f);
             let _ = fs::remove_file(&tmp);
             return Err(RemoteError::Backend(format!(
-                "write temp remote file failed: {e}"
+                "write temp {label} file failed: {e}"
             )));
         }
         drop(f);
+        Ok(tmp)
+    }
+
+    fn put_sync(&self, rel: &str, data: &[u8]) -> Result<(), RemoteError> {
+        let full = self.resolve_path(rel)?;
+        self.ensure_parent_dir(&full)?;
+        let tmp = self.write_temp_remote_file(&full, "tmp", "remote", data)?;
         self.evict_fd(rel);
         fs::rename(&tmp, &full).map_err(|e| {
             let _ = fs::remove_file(&tmp);
@@ -1608,26 +1647,8 @@ impl DirectFsBackend {
 
     fn put_if_not_exists_sync(&self, rel: &str, data: &[u8]) -> Result<bool, RemoteError> {
         let full = self.resolve_path(rel)?;
-        if let Some(parent) = full.parent() {
-            fs::create_dir_all(parent).map_err(|e| {
-                RemoteError::Backend(format!("create_dir_all {} failed: {e}", parent.display()))
-            })?;
-        }
-        let seq = self.tmp_seq.fetch_add(1, Ordering::Relaxed);
-        let tmp = full.with_extension(format!("excl.{}.{seq}", std::process::id()));
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)
-            .map_err(|e| RemoteError::Backend(format!("create temp excl file failed: {e}")))?;
-        if let Err(e) = f.write_all(data) {
-            drop(f);
-            let _ = fs::remove_file(&tmp);
-            return Err(RemoteError::Backend(format!(
-                "write temp excl file failed: {e}"
-            )));
-        }
-        drop(f);
+        self.ensure_parent_dir(&full)?;
+        let tmp = self.write_temp_remote_file(&full, "excl", "excl", data)?;
         match fs::hard_link(&tmp, &full) {
             Ok(()) => {
                 let _ = fs::remove_file(&tmp);

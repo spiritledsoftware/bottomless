@@ -132,16 +132,17 @@ pub async fn init_volume(
     })();
 
     if let Err(err) = local_init_res {
-        rollback_init(
+        InitRollback {
             remote,
             keystore,
-            &volume_id,
-            &data_dir,
+            volume_id: &volume_id,
+            data_dir: &data_dir,
             data_dir_preexisted,
-            None,
-            false,
-            &[],
-        )
+            lease_path: None,
+            delete_manifest: false,
+            created_prefixes: &[],
+        }
+        .run()
         .await;
         return Err(err);
     }
@@ -176,16 +177,17 @@ pub async fn init_volume(
     .await;
 
     if let Err(err) = remote_init_res {
-        rollback_init(
+        InitRollback {
             remote,
             keystore,
-            &volume_id,
-            &data_dir,
+            volume_id: &volume_id,
+            data_dir: &data_dir,
             data_dir_preexisted,
-            lease_written_path.as_deref(),
-            manifest_written,
-            &created_prefixes,
-        )
+            lease_path: lease_written_path.as_deref(),
+            delete_manifest: manifest_written,
+            created_prefixes: &created_prefixes,
+        }
+        .run()
         .await;
         return Err(err);
     }
@@ -209,16 +211,17 @@ pub async fn init_volume(
         },
     );
     if let Err(err) = app_config.save(&config_path) {
-        rollback_init(
+        InitRollback {
             remote,
             keystore,
-            &volume_id,
-            &data_dir,
+            volume_id: &volume_id,
+            data_dir: &data_dir,
             data_dir_preexisted,
-            lease_written_path.as_deref(),
-            manifest_written,
-            &created_prefixes,
-        )
+            lease_path: lease_written_path.as_deref(),
+            delete_manifest: manifest_written,
+            created_prefixes: &created_prefixes,
+        }
+        .run()
         .await;
         return Err(err.into());
     }
@@ -234,30 +237,33 @@ pub async fn init_volume(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn rollback_init(
-    remote: &dyn RemoteStore,
-    keystore: Option<&dyn KeyStore>,
-    volume_id: &VolumeId,
-    data_dir: &Path,
+struct InitRollback<'a> {
+    remote: &'a dyn RemoteStore,
+    keystore: Option<&'a dyn KeyStore>,
+    volume_id: &'a VolumeId,
+    data_dir: &'a Path,
     data_dir_preexisted: bool,
-    lease_path: Option<&str>,
+    lease_path: Option<&'a str>,
     delete_manifest: bool,
-    created_prefixes: &[&str],
-) {
-    if let Some(path) = lease_path {
-        let _ = remote.delete(path).await;
-    }
-    if delete_manifest {
-        let _ = remote.delete(MANIFEST_REMOTE_PATH).await;
-    }
-    for prefix in created_prefixes.iter().rev() {
-        let _ = remote.delete(prefix).await;
-    }
-    if let Some(ks) = keystore {
-        let _ = ks.delete_master_key(volume_id);
-    }
-    if !data_dir_preexisted {
-        let _ = fs::remove_dir_all(data_dir);
+    created_prefixes: &'a [&'a str],
+}
+
+impl InitRollback<'_> {
+    async fn run(self) {
+        if let Some(path) = self.lease_path {
+            let _ = self.remote.delete(path).await;
+        }
+        if self.delete_manifest {
+            let _ = self.remote.delete(MANIFEST_REMOTE_PATH).await;
+        }
+        for prefix in self.created_prefixes.iter().rev() {
+            let _ = self.remote.delete(prefix).await;
+        }
+        if let Some(ks) = self.keystore {
+            let _ = ks.delete_master_key(self.volume_id);
+        }
+        if !self.data_dir_preexisted {
+            let _ = fs::remove_dir_all(self.data_dir);
+        }
     }
 }
