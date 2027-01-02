@@ -128,7 +128,7 @@ struct PreparedOAuthSession {
     client_id: String,
     client_secret: Zeroizing<String>,
     is_default_client: bool,
-    listener: LoopbackRedirectListener,
+    listener: Option<LoopbackRedirectListener>,
     redirect_uri: String,
     pkce: PkceChallenge,
     state: String,
@@ -159,7 +159,7 @@ async fn prepare_auth_gdrive_session(
         client_id: resolved.client_id.clone(),
         client_secret: Zeroizing::new(resolved.client_secret.clone()),
         is_default_client: resolved.is_default_client,
-        listener,
+        listener: Some(listener),
         redirect_uri,
         pkce,
         state,
@@ -174,7 +174,8 @@ pub async fn run_auth_gdrive_flow(
     opts: AuthGdriveFlowOptions,
     keystore: &dyn KeyStore,
 ) -> Result<AuthGdriveFlowResult, String> {
-    let session = prepare_auth_gdrive_session(&opts).await?;
+    let mut session = prepare_auth_gdrive_session(&opts).await?;
+    let listener = session.listener.take().expect("prepared listener");
 
     println!("Authorize Bottomless for Google Drive by opening this URL in your browser:");
     println!("  {}", session.auth_url);
@@ -188,7 +189,7 @@ pub async fn run_auth_gdrive_flow(
     println!("Or paste the redirected callback URL (or query string) here and press Enter:");
 
     let code = wait_for_oauth_code_loopback_or_stdin(
-        session.listener,
+        listener,
         &session.state,
         opts.timeout,
         |msg| {
@@ -200,17 +201,7 @@ pub async fn run_auth_gdrive_flow(
     .await
     .map_err(|e| e.to_string())?;
 
-    finish_auth_gdrive_exchange(
-        &opts,
-        keystore,
-        &session.client_id,
-        &session.client_secret,
-        session.is_default_client,
-        &code,
-        &session.redirect_uri,
-        session.pkce.verifier(),
-    )
-    .await
+    finish_auth_gdrive_exchange(&opts, keystore, &session, &code).await
 }
 
 /// Testable variant of [`run_auth_gdrive_flow`] accepting an injectable `BufRead` for stdin paste
@@ -225,11 +216,12 @@ where
     R: BufRead + Send + 'static,
     F: FnOnce(&str, &str),
 {
-    let session = prepare_auth_gdrive_session(&opts).await?;
+    let mut session = prepare_auth_gdrive_session(&opts).await?;
+    let listener = session.listener.take().expect("prepared listener");
     on_auth_url(&session.auth_url, &session.redirect_uri);
 
     let code = wait_for_oauth_code_loopback_or_reader(
-        session.listener,
+        listener,
         &session.state,
         opts.timeout,
         reader,
@@ -240,37 +232,22 @@ where
     .await
     .map_err(|e| e.to_string())?;
 
-    finish_auth_gdrive_exchange(
-        &opts,
-        keystore,
-        &session.client_id,
-        &session.client_secret,
-        session.is_default_client,
-        &code,
-        &session.redirect_uri,
-        session.pkce.verifier(),
-    )
-    .await
+    finish_auth_gdrive_exchange(&opts, keystore, &session, &code).await
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn finish_auth_gdrive_exchange(
     opts: &AuthGdriveFlowOptions,
     keystore: &dyn KeyStore,
-    client_id: &str,
-    client_secret: &str,
-    used_default_client: bool,
+    session: &PreparedOAuthSession,
     code: &str,
-    redirect_uri: &str,
-    code_verifier: &str,
 ) -> Result<AuthGdriveFlowResult, String> {
     let tokens = exchange_authorization_code_with_tls_policy(
         &opts.token_endpoint,
-        client_id,
-        client_secret,
+        &session.client_id,
+        &session.client_secret,
         code,
-        redirect_uri,
-        code_verifier,
+        &session.redirect_uri,
+        session.pkce.verifier(),
         opts.tls_policy,
     )
     .await
@@ -278,10 +255,11 @@ async fn finish_auth_gdrive_exchange(
 
     let account = canonical_gdrive_account(&opts.account);
     let creds = GdriveCredentials {
-        client_id: client_id.to_owned(),
-        client_secret: client_secret.to_owned(),
+        client_id: session.client_id.clone(),
+        client_secret: session.client_secret.as_str().to_owned(),
         refresh_token: tokens.refresh_token.clone(),
     };
+    let used_default_client = session.is_default_client;
     store_gdrive_credentials(keystore, &account, &creds).map_err(|e| e.to_string())?;
 
     #[cfg(target_os = "macos")]

@@ -426,55 +426,39 @@ struct CacheControlReentrancyTests {
 
 // MARK: - 4. PackedDirEntryDecoder, DirectoryEnumerator & DirectoryParentMap Tests
 
-private func packTestDirEntries(_ items: [(cookie: UInt64, inode: UInt64, kind: UInt8, name: String)]) -> Data {
+private typealias TestDirItem = (cookie: UInt64, inode: UInt64, kind: UInt8, name: String)
+
+private func packDirEntries<Header>(
+    _ items: [TestDirItem],
+    headerSize: Int,
+    makeHeader: (TestDirItem, _ nameLen: Int, _ stride: Int) -> Header
+) -> Data {
     var bytes = Data()
-    let headerSize = MemoryLayout<BottomlessDirEntryHeader>.size
     for item in items {
         let nameData = Data(item.name.utf8)
         let unaligned = headerSize + nameData.count
         let stride = (unaligned + 7) & ~7
-        var attr = BottomlessFileAttr()
-        attr.inode = item.inode
-        attr.kind = item.kind
-        var hdr = BottomlessDirEntryHeader(
-            cookie: item.cookie,
-            attr: attr,
-            name_len: UInt32(nameData.count),
-            entry_stride: UInt32(stride)
-        )
+        var hdr = makeHeader(item, nameData.count, stride)
         withUnsafeBytes(of: &hdr) { bytes.append(contentsOf: $0) }
         bytes.append(nameData)
-        let pad = stride - unaligned
-        if pad > 0 {
-            bytes.append(Data(repeating: 0, count: pad))
-        }
+        if stride > unaligned { bytes.append(Data(repeating: 0, count: stride - unaligned)) }
     }
     return bytes
 }
 
-private func packTestLiteDirEntries(_ items: [(cookie: UInt64, inode: UInt64, kind: UInt8, name: String)]) -> Data {
-    var bytes = Data()
-    let headerSize = MemoryLayout<BottomlessDirEntryLiteHeader>.size
-    for item in items {
-        let nameData = Data(item.name.utf8)
-        let unaligned = headerSize + nameData.count
-        let stride = (unaligned + 7) & ~7
-        var hdr = BottomlessDirEntryLiteHeader(
-            cookie: item.cookie,
-            inode: item.inode,
-            name_len: UInt32(nameData.count),
-            entry_stride: UInt32(stride),
-            kind: item.kind,
-            _pad: (0, 0, 0, 0, 0, 0, 0)
-        )
-        withUnsafeBytes(of: &hdr) { bytes.append(contentsOf: $0) }
-        bytes.append(nameData)
-        let pad = stride - unaligned
-        if pad > 0 {
-            bytes.append(Data(repeating: 0, count: pad))
-        }
+private func packTestDirEntries(_ items: [TestDirItem]) -> Data {
+    packDirEntries(items, headerSize: MemoryLayout<BottomlessDirEntryHeader>.size) { item, nameLen, stride in
+        var attr = BottomlessFileAttr()
+        attr.inode = item.inode
+        attr.kind = item.kind
+        return BottomlessDirEntryHeader(cookie: item.cookie, attr: attr, name_len: UInt32(nameLen), entry_stride: UInt32(stride))
     }
-    return bytes
+}
+
+private func packTestLiteDirEntries(_ items: [TestDirItem]) -> Data {
+    packDirEntries(items, headerSize: MemoryLayout<BottomlessDirEntryLiteHeader>.size) { item, nameLen, stride in
+        BottomlessDirEntryLiteHeader(cookie: item.cookie, inode: item.inode, name_len: UInt32(nameLen), entry_stride: UInt32(stride), kind: item.kind, _pad: (0, 0, 0, 0, 0, 0, 0))
+    }
 }
 
 @Suite("PackedDirEntryDecoder and streaming DirectoryEnumerator")

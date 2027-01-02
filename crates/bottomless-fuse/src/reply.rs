@@ -162,6 +162,15 @@ impl Drop for ReplyRaw {
     }
 }
 
+/// Payload for completing a [`ReplyRead`], distinguishing zero-copy direct transport buffers
+/// from ordinary inline slices.
+enum ReadPayload<'a> {
+    /// Zero-copy `FUSE_DARWIN_REPLY_BUF` path: data already lives in `ReplyBufOwner`; carries `n`.
+    Direct(usize),
+    /// Inline payload slice to copy into a reply buffer or send directly.
+    Slice(&'a [u8]),
+}
+
 /// Reply handle for `FUSE_READ`, supporting zero-copy writes directly into macOS
 /// `MFMessageGetReplyBuffer` (`FUSE_DARWIN_REPLY_BUF`) or a worker-reused scratch buffer.
 pub(crate) struct ReplyRead {
@@ -220,48 +229,47 @@ impl ReplyRead {
 
     /// Complete an inline read that wrote `n` bytes into the [`ReadBuf`] returned by
     /// [`Self::inline_buf`].
-    pub(crate) fn finish_inline(mut self, n: usize, scratch: &[u8]) {
-        let Some(inner) = self.raw.inner.take() else {
-            return;
-        };
-        let rb_opt = self.reply_buf.take();
-        if let Some(mut rb) = rb_opt {
-            if !self.used_direct_reply_buf {
-                if rb.copy_from_slice(&scratch[..n]).is_err() {
-                    send_error_inner(&inner, FuseErrno::EIO);
-                    rb.release();
-                    return;
-                }
-            } else if n > rb.capacity() {
-                send_error_inner(&inner, FuseErrno::EIO);
-                rb.release();
-                return;
-            }
-            send_reply_buf_out(&inner, n);
-            // Release `rb` (`MFRelease`) strictly AFTER `send_iov` returns.
-            rb.release();
+    pub(crate) fn finish_inline(self, n: usize, scratch: &[u8]) {
+        if self.used_direct_reply_buf {
+            // Zero-copy path: bytes live in `reply_buf` already and `scratch` may be untouched
+            // (including empty on fresh worker threads), so never index into it.
+            self.complete(ReadPayload::Direct(n));
         } else {
-            send_inline_data(&inner, &scratch[..n]);
+            self.complete(ReadPayload::Slice(&scratch[..n]));
         }
     }
 
     /// Complete a read (typically a cold async `Hydrate` read on `remote_rt`) with `bytes`.
-    pub(crate) fn data(mut self, bytes: &[u8]) {
+    pub(crate) fn data(self, bytes: &[u8]) {
+        self.complete(ReadPayload::Slice(bytes));
+    }
+
+    fn complete(mut self, payload: ReadPayload<'_>) {
         let Some(inner) = self.raw.inner.take() else {
             return;
         };
-        let rb_opt = self.reply_buf.take();
-        if let Some(mut rb) = rb_opt {
-            if rb.copy_from_slice(bytes).is_err() {
-                send_error_inner(&inner, FuseErrno::EIO);
-                rb.release();
-                return;
+        let len = match &payload {
+            ReadPayload::Direct(n) => *n,
+            ReadPayload::Slice(bytes) => bytes.len(),
+        };
+        let Some(mut rb) = self.reply_buf.take() else {
+            match payload {
+                ReadPayload::Slice(bytes) => send_inline_data(&inner, bytes),
+                ReadPayload::Direct(_) => send_error_inner(&inner, FuseErrno::EIO),
             }
-            send_reply_buf_out(&inner, bytes.len());
-            rb.release();
+            return;
+        };
+        let ok = match payload {
+            ReadPayload::Direct(n) => n <= rb.capacity(),
+            ReadPayload::Slice(bytes) => rb.copy_from_slice(bytes).is_ok(),
+        };
+        if !ok {
+            send_error_inner(&inner, FuseErrno::EIO);
         } else {
-            send_inline_data(&inner, bytes);
+            send_reply_buf_out(&inner, len);
         }
+        // Release `rb` (`MFRelease`) strictly AFTER `send_iov` returns.
+        rb.release();
     }
 
     /// Complete a read with an error (`-errno`), sending a 1-iovec header without `fuse_reply_buf_out`.
@@ -768,5 +776,41 @@ pub(crate) mod mock {
         assert_eq!(r.len(), 1);
         assert_eq!(r[0].unique, 12);
         assert_eq!(r[0].payload, b"zero-copy");
+    }
+
+    #[test]
+    fn finish_inline_direct_reply_buf_does_not_slice_empty_scratch() {
+        let sink = MockSink::new();
+        let shared_buf = Arc::new(Mutex::new(vec![0u8; 16]));
+        let mut reply = ReplyRead::new(
+            21,
+            Dialect::Darwin,
+            ReplySink::Mock(sink.clone()),
+            Some(ReplyBufOwner::Mock(shared_buf.clone())),
+        );
+        // Simulate the macOS zero-copy `inline_buf` path where `scratch` remains empty.
+        reply.used_direct_reply_buf = true;
+        reply.finish_inline(5, &[]);
+        let r = sink.take_all();
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].unique, 21);
+        assert_eq!(r[0].len, 24);
+        assert_eq!(r[0].error, 0);
+        assert_eq!(r[0].payload, encode_reply_buf_out(5));
+
+        // Direct path with `n` exceeding reply-buffer capacity replies -EIO without panicking.
+        let mut reply = ReplyRead::new(
+            22,
+            Dialect::Darwin,
+            ReplySink::Mock(sink.clone()),
+            Some(ReplyBufOwner::Mock(shared_buf)),
+        );
+        reply.used_direct_reply_buf = true;
+        reply.finish_inline(32, &[]);
+        let r = sink.take_all();
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].unique, 22);
+        assert_eq!(r[0].len, 16);
+        assert_eq!(r[0].error, -FuseErrno::EIO.to_wire(Dialect::Darwin));
     }
 }

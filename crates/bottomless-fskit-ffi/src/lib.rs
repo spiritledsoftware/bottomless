@@ -790,147 +790,111 @@ fn node_kind_to_u8(kind: NodeKind) -> u8 {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn pack_readdir_lite(
-    s: &BottomlessSession,
-    dir_inode: u64,
-    offset: u64,
-    limit: Option<usize>,
-    packed_out: &mut BottomlessByteBuf,
-    cnt_out: Option<&mut usize>,
-    verifier_out: Option<&mut u64>,
-    eof_out: Option<&mut bool>,
-) -> i32 {
-    *packed_out = BottomlessByteBuf::empty();
-    let mut cnt_out = cnt_out;
-    if let Some(cnt) = cnt_out.as_deref_mut() {
-        *cnt = 0;
-    }
-    let mut verifier_out = verifier_out;
-    if let Some(v) = verifier_out.as_deref_mut() {
-        *v = 0;
-    }
-    let mut eof_out = eof_out;
-    if let Some(e) = eof_out.as_deref_mut() {
-        *e = false;
-    }
-    let page = match s.vfs.readdir_page(InodeId(dir_inode), offset, limit) {
-        Ok(p) => p,
-        Err(e) => return vfs_err_to_errno(&e),
-    };
-    let header_size = std::mem::size_of::<BottomlessDirEntryLiteHeader>();
-    let mut total_bytes = 0usize;
-    for entry in &page.entries {
-        let unaligned = header_size + entry.name.len();
-        let stride = (unaligned + 7) & !7;
-        total_bytes = total_bytes.saturating_add(stride);
-    }
-    let mut buf = Vec::with_capacity(total_bytes);
-    for entry in &page.entries {
-        let name_bytes = entry.name.as_bytes();
-        let unaligned = header_size + name_bytes.len();
-        let stride = (unaligned + 7) & !7;
-        let header = BottomlessDirEntryLiteHeader {
-            cookie: entry.cookie,
-            inode: entry.inode.0,
-            name_len: name_bytes.len() as u32,
-            entry_stride: stride as u32,
-            kind: node_kind_to_u8(entry.kind),
-            _pad: [0; 7],
-        };
-        // SAFETY: `BottomlessDirEntryLiteHeader` is `#[repr(C)]` with no uninitialized padding.
-        let hdr_bytes =
-            unsafe { std::slice::from_raw_parts((&raw const header).cast::<u8>(), header_size) };
-        buf.extend_from_slice(hdr_bytes);
-        buf.extend_from_slice(name_bytes);
-        let pad = stride - unaligned;
-        if pad > 0 {
-            buf.resize(buf.len() + pad, 0);
-        }
-    }
-    let count = page.entries.len();
-    *packed_out = BottomlessByteBuf::from_vec(buf);
-    if let Some(cnt) = cnt_out {
-        *cnt = count;
-    }
-    if let Some(v) = verifier_out {
-        *v = page.verifier;
-    }
-    if let Some(e) = eof_out {
-        *e = page.eof;
-    }
-    0
+fn readdir_entry_name(entry: &bottomless_core::vfs::DirEntry) -> &[u8] {
+    entry.name.as_bytes()
 }
 
-#[allow(clippy::too_many_arguments)]
-fn pack_readdirplus(
-    s: &BottomlessSession,
-    dir_inode: u64,
-    offset: u64,
-    limit: Option<usize>,
-    packed_out: &mut BottomlessByteBuf,
-    cnt_out: Option<&mut usize>,
-    verifier_out: Option<&mut u64>,
-    eof_out: Option<&mut bool>,
-) -> i32 {
-    *packed_out = BottomlessByteBuf::empty();
-    let mut cnt_out = cnt_out;
-    if let Some(cnt) = cnt_out.as_deref_mut() {
-        *cnt = 0;
-    }
-    let mut verifier_out = verifier_out;
-    if let Some(v) = verifier_out.as_deref_mut() {
-        *v = 0;
-    }
-    let mut eof_out = eof_out;
-    if let Some(e) = eof_out.as_deref_mut() {
-        *e = false;
-    }
-    let page = match s.vfs.readdirplus_page(InodeId(dir_inode), offset, limit) {
-        Ok(p) => p,
-        Err(e) => return vfs_err_to_errno(&e),
+fn readdirplus_entry_name(item: &bottomless_core::local_vfs::ReaddirPlusItem) -> &[u8] {
+    item.entry.name.as_bytes()
+}
+
+macro_rules! define_pack_readdir {
+    ($fn_name:ident, $fetch_page:ident, $header_ty:ty, $name_of:expr, $make_header:expr) => {
+        #[allow(clippy::too_many_arguments)]
+        fn $fn_name(
+            s: &BottomlessSession,
+            dir_inode: u64,
+            offset: u64,
+            limit: Option<usize>,
+            packed_out: &mut BottomlessByteBuf,
+            cnt_out: Option<&mut usize>,
+            verifier_out: Option<&mut u64>,
+            eof_out: Option<&mut bool>,
+        ) -> i32 {
+            *packed_out = BottomlessByteBuf::empty();
+            let mut cnt_out = cnt_out;
+            if let Some(cnt) = cnt_out.as_deref_mut() {
+                *cnt = 0;
+            }
+            let mut verifier_out = verifier_out;
+            if let Some(v) = verifier_out.as_deref_mut() {
+                *v = 0;
+            }
+            let mut eof_out = eof_out;
+            if let Some(e) = eof_out.as_deref_mut() {
+                *e = false;
+            }
+            let page = match s.vfs.$fetch_page(InodeId(dir_inode), offset, limit) {
+                Ok(p) => p,
+                Err(e) => return vfs_err_to_errno(&e),
+            };
+            let header_size = std::mem::size_of::<$header_ty>();
+            let mut total_bytes = 0usize;
+            for entry in &page.entries {
+                let unaligned = header_size + ($name_of)(entry).len();
+                total_bytes = total_bytes.saturating_add((unaligned + 7) & !7);
+            }
+            let mut buf = Vec::with_capacity(total_bytes);
+            for entry in &page.entries {
+                let name_bytes = ($name_of)(entry);
+                let unaligned = header_size + name_bytes.len();
+                let stride = (unaligned + 7) & !7;
+                let header = ($make_header)(entry, name_bytes.len(), stride);
+                // SAFETY: `$header_ty` is `#[repr(C)]` with no uninitialized padding.
+                let hdr_bytes = unsafe {
+                    std::slice::from_raw_parts((&raw const header).cast::<u8>(), header_size)
+                };
+                buf.extend_from_slice(hdr_bytes);
+                buf.extend_from_slice(name_bytes);
+                let pad = stride - unaligned;
+                if pad > 0 {
+                    buf.resize(buf.len() + pad, 0);
+                }
+            }
+            *packed_out = BottomlessByteBuf::from_vec(buf);
+            if let Some(cnt) = cnt_out {
+                *cnt = page.entries.len();
+            }
+            if let Some(v) = verifier_out {
+                *v = page.verifier;
+            }
+            if let Some(e) = eof_out {
+                *e = page.eof;
+            }
+            0
+        }
     };
-    let header_size = std::mem::size_of::<BottomlessDirEntryHeader>();
-    let mut total_bytes = 0usize;
-    for item in &page.entries {
-        let unaligned = header_size + item.entry.name.len();
-        let stride = (unaligned + 7) & !7;
-        total_bytes = total_bytes.saturating_add(stride);
+}
+
+define_pack_readdir!(
+    pack_readdir_lite,
+    readdir_page,
+    BottomlessDirEntryLiteHeader,
+    readdir_entry_name,
+    |entry: &bottomless_core::vfs::DirEntry, name_len, stride| BottomlessDirEntryLiteHeader {
+        cookie: entry.cookie,
+        inode: entry.inode.0,
+        name_len: name_len as u32,
+        entry_stride: stride as u32,
+        kind: node_kind_to_u8(entry.kind),
+        _pad: [0; 7],
     }
-    let mut buf = Vec::with_capacity(total_bytes);
-    for item in &page.entries {
-        let name_bytes = item.entry.name.as_bytes();
-        let unaligned = header_size + name_bytes.len();
-        let stride = (unaligned + 7) & !7;
-        let header = BottomlessDirEntryHeader {
+);
+
+define_pack_readdir!(
+    pack_readdirplus,
+    readdirplus_page,
+    BottomlessDirEntryHeader,
+    readdirplus_entry_name,
+    |item: &bottomless_core::local_vfs::ReaddirPlusItem, name_len, stride| {
+        BottomlessDirEntryHeader {
             cookie: item.entry.cookie,
             attr: BottomlessFileAttr::from_attr(&item.attr, item.has_xattrs),
-            name_len: name_bytes.len() as u32,
+            name_len: name_len as u32,
             entry_stride: stride as u32,
-        };
-        // SAFETY: `BottomlessDirEntryHeader` is `#[repr(C)]` with no uninitialized padding.
-        let hdr_bytes =
-            unsafe { std::slice::from_raw_parts((&raw const header).cast::<u8>(), header_size) };
-        buf.extend_from_slice(hdr_bytes);
-        buf.extend_from_slice(name_bytes);
-        let pad = stride - unaligned;
-        if pad > 0 {
-            buf.resize(buf.len() + pad, 0);
         }
     }
-    let count = page.entries.len();
-    *packed_out = BottomlessByteBuf::from_vec(buf);
-    if let Some(cnt) = cnt_out {
-        *cnt = count;
-    }
-    if let Some(v) = verifier_out {
-        *v = page.verifier;
-    }
-    if let Some(e) = eof_out {
-        *e = page.eof;
-    }
-    0
-}
+);
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bottomless_vfs_readdir_limited(

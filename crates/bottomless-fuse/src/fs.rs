@@ -1713,6 +1713,55 @@ mod tests {
     use crate::types::SessionAcl;
     use crate::wire::{FUSE_IN_HEADER_SIZE, Opcode};
 
+    macro_rules! forward_vfs_methods {
+        (
+            $inner:ident;
+            $(
+                fn $name:ident($($arg:ident: $ty:ty),*) $(-> $ret:ty)?;
+            )*
+        ) => {
+            $(
+                fn $name(&self $(, $arg: $ty)*) $(-> $ret)? {
+                    self.$inner.$name($($arg),*)
+                }
+            )*
+        };
+    }
+
+    macro_rules! stub_vfs_methods {
+        (
+            $(
+                fn $name:ident($($ty:ty),*) $(-> $ret:ty)? { $body:expr }
+            )*
+        ) => {
+            $(
+                fn $name(&self $(, _: $ty)*) $(-> $ret)? {
+                    $body
+                }
+            )*
+        };
+    }
+
+    type DecodedDirEntries = Vec<(u64, u64, String)>;
+
+    fn dispatch(
+        state: &SessionState,
+        fs: &BottomlessFs,
+        sink: &Arc<MockSink>,
+        scratch: &mut Vec<u8>,
+        msg: &[u8],
+    ) {
+        dispatch_message(
+            state,
+            fs,
+            ReplySink::Mock(Arc::clone(sink)),
+            msg,
+            None,
+            None,
+            scratch,
+        );
+    }
+
     fn build_msg(opcode: Opcode, unique: u64, nodeid: u64, body: &[u8]) -> Vec<u8> {
         let mut buf = Vec::with_capacity(FUSE_IN_HEADER_SIZE + body.len());
         buf.extend_from_slice(&((FUSE_IN_HEADER_SIZE + body.len()) as u32).to_ne_bytes());
@@ -1728,12 +1777,15 @@ mod tests {
         buf
     }
 
-    fn make_test_fs() -> (tempfile::TempDir, BottomlessFs) {
-        let tmp = tempfile::tempdir().unwrap();
+    fn make_local_vfs(
+        tmp: &tempfile::TempDir,
+        name: &str,
+        case_policy: CasePolicy,
+        clock: Arc<dyn Clock>,
+    ) -> Arc<LocalVfs> {
         let config_dir = tmp.path().join("cfg");
         let data_dir = tmp.path().join("data");
         let remote = OpenDalRemoteStore::from_uri("memory://").unwrap();
-        let clock = Arc::new(SystemClock::new());
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -1741,11 +1793,11 @@ mod tests {
         rt.block_on(async {
             init_volume(
                 InitOptions {
-                    name: "disp".into(),
+                    name: name.into(),
                     remote_uri: "memory://".into(),
                     config_dir: Some(config_dir),
                     data_dir: Some(data_dir.clone()),
-                    case_policy: CasePolicy::Sensitive,
+                    case_policy,
                     allow_spotlight: true,
                     key_store_config: KeyStoreConfig::Env,
                     s3_endpoint: None,
@@ -1760,51 +1812,25 @@ mod tests {
             .await
             .unwrap();
         });
-        let vfs: Arc<dyn Vfs> = Arc::new(LocalVfs::open(&data_dir, clock.clone()).unwrap());
-        let fs = BottomlessFs::new(vfs, clock, MountConfig::new("disp")).unwrap();
+        Arc::new(LocalVfs::open(&data_dir, clock).unwrap())
+    }
+
+    fn make_fs_with_config(config: MountConfig) -> (tempfile::TempDir, BottomlessFs) {
+        let tmp = tempfile::tempdir().unwrap();
+        let clock: Arc<dyn Clock> = Arc::new(SystemClock::new());
+        let vfs: Arc<dyn Vfs> = make_local_vfs(&tmp, "disp", CasePolicy::Sensitive, clock.clone());
+        let fs = BottomlessFs::new(vfs, clock, config).unwrap();
         (tmp, fs)
+    }
+
+    fn make_test_fs() -> (tempfile::TempDir, BottomlessFs) {
+        make_fs_with_config(MountConfig::new("disp"))
     }
 
     #[test]
     fn cold_hydrate_read_cancelled_by_fuse_interrupt_replies_eintr() {
         struct SlowColdVfs;
         impl Vfs for SlowColdVfs {
-            fn statfs(&self) -> Result<StatFs, VfsError> {
-                Err(VfsError::Io("unused".into()))
-            }
-            fn lookup(&self, _: InodeId, _: &[u8]) -> Result<VfsFileAttr, VfsError> {
-                Err(VfsError::NotFound)
-            }
-            fn getattr(&self, _: InodeId) -> Result<VfsFileAttr, VfsError> {
-                Err(VfsError::NotFound)
-            }
-            fn setattr(&self, _: InodeId, _: SetAttr) -> Result<VfsFileAttr, VfsError> {
-                Err(VfsError::NotFound)
-            }
-            fn readdir(
-                &self,
-                _: InodeId,
-                _: u64,
-            ) -> Result<Vec<bottomless_core::vfs::DirEntry>, VfsError> {
-                Ok(vec![])
-            }
-            fn readdirplus(
-                &self,
-                _: InodeId,
-                _: u64,
-            ) -> Result<Vec<bottomless_core::vfs::DirEntryPlus>, VfsError> {
-                Ok(vec![])
-            }
-            fn open(
-                &self,
-                _: InodeId,
-                _: VfsOpenFlags,
-            ) -> Result<bottomless_core::vfs::OpenResult, VfsError> {
-                Err(VfsError::NotFound)
-            }
-            fn read(&self, _: VfsFileHandle, _: u64, _: u32) -> Result<Vec<u8>, VfsError> {
-                Ok(vec![])
-            }
             fn try_read_inline(
                 &self,
                 _: VfsFileHandle,
@@ -1843,102 +1869,36 @@ mod tests {
                     Ok(b"late".to_vec())
                 })
             }
-            fn write(&self, _: VfsFileHandle, _: u64, _: &[u8]) -> Result<u32, VfsError> {
-                Ok(0)
-            }
-            fn create(
-                &self,
-                _: InodeId,
-                _: &[u8],
-                _: u32,
-                _: VfsOpenFlags,
-                _: PrincipalId,
-            ) -> Result<(VfsFileAttr, bottomless_core::vfs::OpenResult), VfsError> {
-                Err(VfsError::NotFound)
-            }
-            fn mkdir(
-                &self,
-                _: InodeId,
-                _: &[u8],
-                _: u32,
-                _: PrincipalId,
-            ) -> Result<VfsFileAttr, VfsError> {
-                Err(VfsError::NotFound)
-            }
-            fn unlink(&self, _: InodeId, _: &[u8]) -> Result<(), VfsError> {
-                Ok(())
-            }
-            fn rmdir(&self, _: InodeId, _: &[u8]) -> Result<(), VfsError> {
-                Ok(())
-            }
-            fn rename(&self, _: InodeId, _: &[u8], _: InodeId, _: &[u8]) -> Result<(), VfsError> {
-                Ok(())
-            }
-            fn link(&self, _: InodeId, _: InodeId, _: &[u8]) -> Result<VfsFileAttr, VfsError> {
-                Err(VfsError::NotFound)
-            }
-            fn symlink(
-                &self,
-                _: InodeId,
-                _: &[u8],
-                _: &[u8],
-                _: PrincipalId,
-            ) -> Result<VfsFileAttr, VfsError> {
-                Err(VfsError::NotFound)
-            }
-            fn readlink(&self, _: InodeId) -> Result<Vec<u8>, VfsError> {
-                Ok(vec![])
-            }
-            fn setxattr(
-                &self,
-                _: InodeId,
-                _: &[u8],
-                _: &[u8],
-                _: bottomless_core::vfs::XattrFlags,
-            ) -> Result<(), VfsError> {
-                Ok(())
-            }
-            fn getxattr(&self, _: InodeId, _: &[u8]) -> Result<Vec<u8>, VfsError> {
-                Err(VfsError::NoData)
-            }
-            fn listxattr(&self, _: InodeId) -> Result<Vec<String>, VfsError> {
-                Ok(vec![])
-            }
-            fn removexattr(&self, _: InodeId, _: &[u8]) -> Result<(), VfsError> {
-                Ok(())
-            }
-            fn flock(&self, _: VfsFileHandle, _: FlockOp) -> Result<(), VfsError> {
-                Ok(())
-            }
-            fn getlk(
-                &self,
-                _: InodeId,
-                _: VfsLockOwner,
-                _: ByteRangeLock,
-            ) -> Result<Option<ByteRangeLock>, VfsError> {
-                Ok(None)
-            }
-            fn setlk(
-                &self,
-                _: InodeId,
-                _: VfsLockOwner,
-                _: ByteRangeLock,
-                _: bool,
-            ) -> Result<(), VfsError> {
-                Ok(())
-            }
-            fn release_posix_locks(&self, _: InodeId, _: VfsLockOwner) -> Result<(), VfsError> {
-                Ok(())
-            }
-            fn fsync(&self, _: VfsFileHandle, _: bool) -> Result<(), VfsError> {
-                Ok(())
-            }
-            fn fsyncdir(&self, _: InodeId, _: bool) -> Result<(), VfsError> {
-                Ok(())
-            }
-            fn release(&self, _: VfsFileHandle) -> Result<(), VfsError> {
-                Ok(())
-            }
+            stub_vfs_methods!(
+                fn statfs() -> Result<StatFs, VfsError> { Err(VfsError::Io("unused".into())) }
+                fn lookup(InodeId, &[u8]) -> Result<VfsFileAttr, VfsError> { Err(VfsError::NotFound) }
+                fn getattr(InodeId) -> Result<VfsFileAttr, VfsError> { Err(VfsError::NotFound) }
+                fn setattr(InodeId, SetAttr) -> Result<VfsFileAttr, VfsError> { Err(VfsError::NotFound) }
+                fn readdir(InodeId, u64) -> Result<Vec<bottomless_core::vfs::DirEntry>, VfsError> { Ok(vec![]) }
+                fn readdirplus(InodeId, u64) -> Result<Vec<bottomless_core::vfs::DirEntryPlus>, VfsError> { Ok(vec![]) }
+                fn open(InodeId, VfsOpenFlags) -> Result<bottomless_core::vfs::OpenResult, VfsError> { Err(VfsError::NotFound) }
+                fn read(VfsFileHandle, u64, u32) -> Result<Vec<u8>, VfsError> { Ok(vec![]) }
+                fn write(VfsFileHandle, u64, &[u8]) -> Result<u32, VfsError> { Ok(0) }
+                fn create(InodeId, &[u8], u32, VfsOpenFlags, PrincipalId) -> Result<(VfsFileAttr, bottomless_core::vfs::OpenResult), VfsError> { Err(VfsError::NotFound) }
+                fn mkdir(InodeId, &[u8], u32, PrincipalId) -> Result<VfsFileAttr, VfsError> { Err(VfsError::NotFound) }
+                fn unlink(InodeId, &[u8]) -> Result<(), VfsError> { Ok(()) }
+                fn rmdir(InodeId, &[u8]) -> Result<(), VfsError> { Ok(()) }
+                fn rename(InodeId, &[u8], InodeId, &[u8]) -> Result<(), VfsError> { Ok(()) }
+                fn link(InodeId, InodeId, &[u8]) -> Result<VfsFileAttr, VfsError> { Err(VfsError::NotFound) }
+                fn symlink(InodeId, &[u8], &[u8], PrincipalId) -> Result<VfsFileAttr, VfsError> { Err(VfsError::NotFound) }
+                fn readlink(InodeId) -> Result<Vec<u8>, VfsError> { Ok(vec![]) }
+                fn setxattr(InodeId, &[u8], &[u8], bottomless_core::vfs::XattrFlags) -> Result<(), VfsError> { Ok(()) }
+                fn getxattr(InodeId, &[u8]) -> Result<Vec<u8>, VfsError> { Err(VfsError::NoData) }
+                fn listxattr(InodeId) -> Result<Vec<String>, VfsError> { Ok(vec![]) }
+                fn removexattr(InodeId, &[u8]) -> Result<(), VfsError> { Ok(()) }
+                fn flock(VfsFileHandle, FlockOp) -> Result<(), VfsError> { Ok(()) }
+                fn getlk(InodeId, VfsLockOwner, ByteRangeLock) -> Result<Option<ByteRangeLock>, VfsError> { Ok(None) }
+                fn setlk(InodeId, VfsLockOwner, ByteRangeLock, bool) -> Result<(), VfsError> { Ok(()) }
+                fn release_posix_locks(InodeId, VfsLockOwner) -> Result<(), VfsError> { Ok(()) }
+                fn fsync(VfsFileHandle, bool) -> Result<(), VfsError> { Ok(()) }
+                fn fsyncdir(InodeId, bool) -> Result<(), VfsError> { Ok(()) }
+                fn release(VfsFileHandle) -> Result<(), VfsError> { Ok(()) }
+            );
         }
 
         let fs = BottomlessFs::new(
@@ -1952,36 +1912,12 @@ mod tests {
         let mut scratch = Vec::new();
 
         // Dispatch cold FUSE_READ (unique = 77)
-        let mut r_body = Vec::new();
-        r_body.extend_from_slice(&1u64.to_ne_bytes()); // fh
-        r_body.extend_from_slice(&0u64.to_ne_bytes()); // offset
-        r_body.extend_from_slice(&4096u32.to_ne_bytes()); // size
-        r_body.extend_from_slice(&0u32.to_ne_bytes());
-        r_body.extend_from_slice(&0u64.to_ne_bytes());
-        r_body.extend_from_slice(&0u32.to_ne_bytes());
-        r_body.extend_from_slice(&0u32.to_ne_bytes());
-        let r_msg = build_msg(Opcode::Read, 77, 2, &r_body);
-        dispatch_message(
-            &state,
-            &fs,
-            ReplySink::Mock(sink.clone()),
-            &r_msg,
-            None,
-            None,
-            &mut scratch,
-        );
+        let r_msg = make_read_msg(77, 2, 1, 0, 4096);
+        dispatch(&state, &fs, &sink, &mut scratch, &r_msg);
 
         // Send FUSE_INTERRUPT targeting unique = 77
         let int_msg = build_msg(Opcode::Interrupt, 78, 0, &77u64.to_ne_bytes());
-        dispatch_message(
-            &state,
-            &fs,
-            ReplySink::Mock(sink.clone()),
-            &int_msg,
-            None,
-            None,
-            &mut scratch,
-        );
+        dispatch(&state, &fs, &sink, &mut scratch, &int_msg);
 
         let replies = sink.wait_for_count(1, Duration::from_secs(2));
         assert_eq!(replies.len(), 1);
@@ -1990,24 +1926,8 @@ mod tests {
 
         // Verify ReadBuf initialization watermark enforcement across safe `dyn Vfs`:
         // fh == 99 writes only 2 bytes into ReadBuf but reports Ready(16) -> must reply -EIO.
-        let mut over_body = Vec::new();
-        over_body.extend_from_slice(&99u64.to_ne_bytes()); // fh
-        over_body.extend_from_slice(&0u64.to_ne_bytes()); // offset
-        over_body.extend_from_slice(&64u32.to_ne_bytes()); // size
-        over_body.extend_from_slice(&0u32.to_ne_bytes());
-        over_body.extend_from_slice(&0u64.to_ne_bytes());
-        over_body.extend_from_slice(&0u32.to_ne_bytes());
-        over_body.extend_from_slice(&0u32.to_ne_bytes());
-        let over_msg = build_msg(Opcode::Read, 79, 2, &over_body);
-        dispatch_message(
-            &state,
-            &fs,
-            ReplySink::Mock(sink.clone()),
-            &over_msg,
-            None,
-            None,
-            &mut scratch,
-        );
+        let over_msg = make_read_msg(79, 2, 99, 0, 64);
+        dispatch(&state, &fs, &sink, &mut scratch, &over_msg);
         let over_replies = sink.take_all();
         assert_eq!(over_replies.len(), 1);
         assert_eq!(over_replies[0].unique, 79);
@@ -2025,16 +1945,8 @@ mod tests {
             timeout_cfg,
         )
         .unwrap();
-        let timed_msg = build_msg(Opcode::Read, 80, 2, &r_body);
-        dispatch_message(
-            &state,
-            &timeout_fs,
-            ReplySink::Mock(sink.clone()),
-            &timed_msg,
-            None,
-            None,
-            &mut scratch,
-        );
+        let timed_msg = make_read_msg(80, 2, 1, 0, 4096);
+        dispatch(&state, &timeout_fs, &sink, &mut scratch, &timed_msg);
         let timed_replies = sink.wait_for_count(1, Duration::from_secs(2));
         assert_eq!(timed_replies.len(), 1);
         assert_eq!(timed_replies[0].unique, 80);
@@ -2059,15 +1971,7 @@ mod tests {
         sx.extend_from_slice(&0u32.to_ne_bytes()); // setxattr_flags
         sx.extend_from_slice(b"com.test\0abc");
         let sx_msg = build_msg(Opcode::Setxattr, 10, ROOT_INODE.0, &sx);
-        dispatch_message(
-            &state,
-            &fs,
-            ReplySink::Mock(sink.clone()),
-            &sx_msg,
-            None,
-            None,
-            &mut scratch,
-        );
+        dispatch(&state, &fs, &sink, &mut scratch, &sx_msg);
         assert_eq!(
             sink.take_all()[0].error,
             -FuseErrno::EINVAL.to_wire(Dialect::Darwin)
@@ -2080,15 +1984,7 @@ mod tests {
         gx.extend_from_slice(&0u32.to_ne_bytes()); // padding2
         gx.extend_from_slice(b"com.test\0");
         let gx_msg = build_msg(Opcode::Getxattr, 11, ROOT_INODE.0, &gx);
-        dispatch_message(
-            &state,
-            &fs,
-            ReplySink::Mock(sink.clone()),
-            &gx_msg,
-            None,
-            None,
-            &mut scratch,
-        );
+        dispatch(&state, &fs, &sink, &mut scratch, &gx_msg);
         assert_eq!(
             sink.take_all()[0].error,
             -FuseErrno::EINVAL.to_wire(Dialect::Darwin)
@@ -2131,15 +2027,7 @@ mod tests {
             attr.inode.0,
             &make_lk(open1.fh.0, 1, 1, 1),
         );
-        dispatch_message(
-            &linux_state,
-            &fs,
-            ReplySink::Mock(sink.clone()),
-            &lk1,
-            None,
-            None,
-            &mut scratch,
-        );
+        dispatch(&linux_state, &fs, &sink, &mut scratch, &lk1);
         assert_eq!(sink.take_all()[0].error, 0);
 
         // Blocking SETLKW on open2 must return immediately (offloaded to remote_rt) while waiting!
@@ -2149,15 +2037,7 @@ mod tests {
             attr.inode.0,
             &make_lk(open2.fh.0, 2, 1, 1),
         );
-        dispatch_message(
-            &linux_state,
-            &fs,
-            ReplySink::Mock(sink.clone()),
-            &lk2,
-            None,
-            None,
-            &mut scratch,
-        );
+        dispatch(&linux_state, &fs, &sink, &mut scratch, &lk2);
         assert!(
             sink.take_all().is_empty(),
             "contended blocking flock must offload rather than block the worker thread"
@@ -2170,15 +2050,7 @@ mod tests {
             attr.inode.0,
             &make_lk(open1.fh.0, 1, 2, 1),
         );
-        dispatch_message(
-            &linux_state,
-            &fs,
-            ReplySink::Mock(sink.clone()),
-            &unlk1,
-            None,
-            None,
-            &mut scratch,
-        );
+        dispatch(&linux_state, &fs, &sink, &mut scratch, &unlk1);
         let replies = sink.wait_for_count(2, Duration::from_secs(2));
         assert_eq!(replies.len(), 2);
         assert!(replies.iter().any(|r| r.unique == 21 && r.error == 0));
@@ -2198,165 +2070,56 @@ mod tests {
         }
 
         impl Vfs for SpyVfs {
-            fn case_policy(&self) -> CasePolicy {
-                self.inner.case_policy()
-            }
-            fn statfs(&self) -> Result<StatFs, VfsError> {
-                self.inner.statfs()
-            }
-            fn lookup(&self, p: InodeId, n: &[u8]) -> Result<VfsFileAttr, VfsError> {
-                self.inner.lookup(p, n)
-            }
-            fn getattr(&self, i: InodeId) -> Result<VfsFileAttr, VfsError> {
-                self.inner.getattr(i)
-            }
-            fn setattr(&self, i: InodeId, a: SetAttr) -> Result<VfsFileAttr, VfsError> {
-                self.inner.setattr(i, a)
-            }
-            fn readdir(
-                &self,
-                i: InodeId,
-                o: u64,
-            ) -> Result<Vec<bottomless_core::vfs::DirEntry>, VfsError> {
-                self.inner.readdir(i, o)
-            }
             fn readdir_limited(
                 &self,
-                i: InodeId,
-                o: u64,
+                inode: InodeId,
+                offset: u64,
                 limit: Option<usize>,
             ) -> Result<Vec<bottomless_core::vfs::DirEntry>, VfsError> {
                 self.recorded_limits.lock().unwrap().push(limit);
-                self.inner.readdir_limited(i, o, limit)
-            }
-            fn readdirplus(
-                &self,
-                i: InodeId,
-                o: u64,
-            ) -> Result<Vec<bottomless_core::vfs::DirEntryPlus>, VfsError> {
-                self.inner.readdirplus(i, o)
+                self.inner.readdir_limited(inode, offset, limit)
             }
             fn readdirplus_limited(
                 &self,
-                i: InodeId,
-                o: u64,
+                inode: InodeId,
+                offset: u64,
                 limit: Option<usize>,
             ) -> Result<Vec<bottomless_core::vfs::DirEntryPlus>, VfsError> {
                 self.recorded_limits.lock().unwrap().push(limit);
-                self.inner.readdirplus_limited(i, o, limit)
+                self.inner.readdirplus_limited(inode, offset, limit)
             }
-            fn open(
-                &self,
-                i: InodeId,
-                f: VfsOpenFlags,
-            ) -> Result<bottomless_core::vfs::OpenResult, VfsError> {
-                self.inner.open(i, f)
-            }
-            fn read(&self, fh: VfsFileHandle, o: u64, s: u32) -> Result<Vec<u8>, VfsError> {
-                self.inner.read(fh, o, s)
-            }
-            fn write(&self, fh: VfsFileHandle, o: u64, d: &[u8]) -> Result<u32, VfsError> {
-                self.inner.write(fh, o, d)
-            }
-            fn fsync(&self, fh: VfsFileHandle, ds: bool) -> Result<(), VfsError> {
-                self.inner.fsync(fh, ds)
-            }
-            fn release(&self, fh: VfsFileHandle) -> Result<(), VfsError> {
-                self.inner.release(fh)
-            }
-            fn create(
-                &self,
-                p: InodeId,
-                n: &[u8],
-                m: u32,
-                f: VfsOpenFlags,
-                o: PrincipalId,
-            ) -> Result<(VfsFileAttr, bottomless_core::vfs::OpenResult), VfsError> {
-                self.inner.create(p, n, m, f, o)
-            }
-            fn mkdir(
-                &self,
-                p: InodeId,
-                n: &[u8],
-                m: u32,
-                o: PrincipalId,
-            ) -> Result<VfsFileAttr, VfsError> {
-                self.inner.mkdir(p, n, m, o)
-            }
-            fn unlink(&self, p: InodeId, n: &[u8]) -> Result<(), VfsError> {
-                self.inner.unlink(p, n)
-            }
-            fn rmdir(&self, p: InodeId, n: &[u8]) -> Result<(), VfsError> {
-                self.inner.rmdir(p, n)
-            }
-            fn rename(
-                &self,
-                op: InodeId,
-                on: &[u8],
-                np: InodeId,
-                nn: &[u8],
-            ) -> Result<(), VfsError> {
-                self.inner.rename(op, on, np, nn)
-            }
-            fn link(&self, i: InodeId, np: InodeId, nn: &[u8]) -> Result<VfsFileAttr, VfsError> {
-                self.inner.link(i, np, nn)
-            }
-            fn symlink(
-                &self,
-                p: InodeId,
-                n: &[u8],
-                t: &[u8],
-                o: PrincipalId,
-            ) -> Result<VfsFileAttr, VfsError> {
-                self.inner.symlink(p, n, t, o)
-            }
-            fn readlink(&self, i: InodeId) -> Result<Vec<u8>, VfsError> {
-                self.inner.readlink(i)
-            }
-            fn setxattr(
-                &self,
-                i: InodeId,
-                n: &[u8],
-                v: &[u8],
-                f: bottomless_core::vfs::XattrFlags,
-            ) -> Result<(), VfsError> {
-                self.inner.setxattr(i, n, v, f)
-            }
-            fn getxattr(&self, i: InodeId, n: &[u8]) -> Result<Vec<u8>, VfsError> {
-                self.inner.getxattr(i, n)
-            }
-            fn listxattr(&self, i: InodeId) -> Result<Vec<String>, VfsError> {
-                self.inner.listxattr(i)
-            }
-            fn removexattr(&self, i: InodeId, n: &[u8]) -> Result<(), VfsError> {
-                self.inner.removexattr(i, n)
-            }
-            fn flock(&self, fh: VfsFileHandle, op: FlockOp) -> Result<(), VfsError> {
-                self.inner.flock(fh, op)
-            }
-            fn getlk(
-                &self,
-                i: InodeId,
-                o: VfsLockOwner,
-                l: ByteRangeLock,
-            ) -> Result<Option<ByteRangeLock>, VfsError> {
-                self.inner.getlk(i, o, l)
-            }
-            fn setlk(
-                &self,
-                i: InodeId,
-                o: VfsLockOwner,
-                l: ByteRangeLock,
-                b: bool,
-            ) -> Result<(), VfsError> {
-                self.inner.setlk(i, o, l, b)
-            }
-            fn release_posix_locks(&self, i: InodeId, o: VfsLockOwner) -> Result<(), VfsError> {
-                self.inner.release_posix_locks(i, o)
-            }
-            fn fsyncdir(&self, i: InodeId, ds: bool) -> Result<(), VfsError> {
-                self.inner.fsyncdir(i, ds)
-            }
+            forward_vfs_methods!(
+                inner;
+                fn case_policy() -> CasePolicy;
+                fn statfs() -> Result<StatFs, VfsError>;
+                fn lookup(p: InodeId, n: &[u8]) -> Result<VfsFileAttr, VfsError>;
+                fn getattr(i: InodeId) -> Result<VfsFileAttr, VfsError>;
+                fn setattr(i: InodeId, a: SetAttr) -> Result<VfsFileAttr, VfsError>;
+                fn readdir(i: InodeId, o: u64) -> Result<Vec<bottomless_core::vfs::DirEntry>, VfsError>;
+                fn readdirplus(i: InodeId, o: u64) -> Result<Vec<bottomless_core::vfs::DirEntryPlus>, VfsError>;
+                fn open(i: InodeId, f: VfsOpenFlags) -> Result<bottomless_core::vfs::OpenResult, VfsError>;
+                fn read(fh: VfsFileHandle, o: u64, s: u32) -> Result<Vec<u8>, VfsError>;
+                fn write(fh: VfsFileHandle, o: u64, d: &[u8]) -> Result<u32, VfsError>;
+                fn fsync(fh: VfsFileHandle, ds: bool) -> Result<(), VfsError>;
+                fn release(fh: VfsFileHandle) -> Result<(), VfsError>;
+                fn create(p: InodeId, n: &[u8], m: u32, f: VfsOpenFlags, o: PrincipalId) -> Result<(VfsFileAttr, bottomless_core::vfs::OpenResult), VfsError>;
+                fn mkdir(p: InodeId, n: &[u8], m: u32, o: PrincipalId) -> Result<VfsFileAttr, VfsError>;
+                fn unlink(p: InodeId, n: &[u8]) -> Result<(), VfsError>;
+                fn rmdir(p: InodeId, n: &[u8]) -> Result<(), VfsError>;
+                fn rename(op: InodeId, on: &[u8], np: InodeId, nn: &[u8]) -> Result<(), VfsError>;
+                fn link(i: InodeId, np: InodeId, nn: &[u8]) -> Result<VfsFileAttr, VfsError>;
+                fn symlink(p: InodeId, n: &[u8], t: &[u8], o: PrincipalId) -> Result<VfsFileAttr, VfsError>;
+                fn readlink(i: InodeId) -> Result<Vec<u8>, VfsError>;
+                fn setxattr(i: InodeId, n: &[u8], v: &[u8], f: bottomless_core::vfs::XattrFlags) -> Result<(), VfsError>;
+                fn getxattr(i: InodeId, n: &[u8]) -> Result<Vec<u8>, VfsError>;
+                fn listxattr(i: InodeId) -> Result<Vec<String>, VfsError>;
+                fn removexattr(i: InodeId, n: &[u8]) -> Result<(), VfsError>;
+                fn flock(fh: VfsFileHandle, op: FlockOp) -> Result<(), VfsError>;
+                fn getlk(i: InodeId, o: VfsLockOwner, l: ByteRangeLock) -> Result<Option<ByteRangeLock>, VfsError>;
+                fn setlk(i: InodeId, o: VfsLockOwner, l: ByteRangeLock, b: bool) -> Result<(), VfsError>;
+                fn release_posix_locks(i: InodeId, o: VfsLockOwner) -> Result<(), VfsError>;
+                fn fsyncdir(i: InodeId, ds: bool) -> Result<(), VfsError>;
+            );
         }
 
         let (_tmp, base_fs) = make_test_fs();
@@ -2429,84 +2192,6 @@ mod tests {
             out
         };
 
-        for buf_size in [200u32, 512, 1024, 4096, 65536] {
-            spy.recorded_limits.lock().unwrap().clear();
-            let mut offset = 0u64;
-            let mut walked = Vec::new();
-            let mut unique = 100u64;
-            loop {
-                let msg = build_msg(
-                    Opcode::Readdirplus,
-                    unique,
-                    ROOT_INODE.0,
-                    &make_readdirplus_body(offset, buf_size),
-                );
-                unique += 1;
-                dispatch_message(
-                    &state,
-                    &fs,
-                    ReplySink::Mock(sink.clone()),
-                    &msg,
-                    None,
-                    None,
-                    &mut scratch,
-                );
-                let reply = sink.take_all().pop().unwrap();
-                assert_eq!(reply.error, 0);
-                if reply.payload.is_empty() {
-                    break;
-                }
-                let page = decode_entries(&reply.payload);
-                assert!(!page.is_empty());
-                offset = page.last().unwrap().1;
-                walked.extend(page);
-            }
-
-            assert_eq!(walked[0], (ROOT_INODE.0, 1, ".".to_string()));
-            assert_eq!(walked[1], (ROOT_INODE.0, 2, "..".to_string()));
-            let children: Vec<(u64, u64, String)> = walked[2..].to_vec();
-            let expected_tuples: Vec<(u64, u64, String)> = expected
-                .iter()
-                .map(|e| (e.entry.inode.0, e.entry.cookie + 2, e.entry.name.clone()))
-                .collect();
-            assert_eq!(
-                children, expected_tuples,
-                "mismatch for buf_size={buf_size}"
-            );
-
-            let max_possible = ((buf_size as usize) / (entry_out_size + 24)).max(1);
-            let limits = spy.recorded_limits.lock().unwrap();
-            assert!(!limits.is_empty());
-            for lim in limits.iter() {
-                let lim = lim.expect("FUSE readdirplus must pass a bounded Some(limit)");
-                assert!(
-                    (1..=max_possible).contains(&lim),
-                    "buf_size={buf_size}: expected limit in 1..={max_possible}, got {lim}"
-                );
-            }
-        }
-
-        // Tiny buffer (< min_entry_bytes) on missing inode still propagates -ENOENT.
-        let missing_msg = build_msg(
-            Opcode::Readdirplus,
-            999,
-            999_999,
-            &make_readdirplus_body(2, 64),
-        );
-        dispatch_message(
-            &state,
-            &fs,
-            ReplySink::Mock(sink.clone()),
-            &missing_msg,
-            None,
-            None,
-            &mut scratch,
-        );
-        assert_eq!(
-            sink.take_all()[0].error,
-            -FuseErrno::ENOENT.to_wire(Dialect::Linux)
-        );
-
         // Now verify `FUSE_READDIR` also passes bounded `readdir_limited` limits across pages.
         let decode_dirents = |payload: &[u8]| -> Vec<(u64, u64, String)> {
             let mut out = Vec::new();
@@ -2525,62 +2210,101 @@ mod tests {
             out
         };
 
-        for buf_size in [64u32, 128, 256, 1024, 4096] {
-            spy.recorded_limits.lock().unwrap().clear();
-            let mut offset = 0u64;
-            let mut walked = Vec::new();
-            let mut unique = 500u64;
-            loop {
-                let msg = build_msg(
-                    Opcode::Readdir,
-                    unique,
-                    ROOT_INODE.0,
-                    &make_readdirplus_body(offset, buf_size),
-                );
-                unique += 1;
-                dispatch_message(
-                    &state,
-                    &fs,
-                    ReplySink::Mock(sink.clone()),
-                    &msg,
-                    None,
-                    None,
-                    &mut scratch,
-                );
-                let reply = sink.take_all().pop().unwrap();
-                assert_eq!(reply.error, 0);
-                if reply.payload.is_empty() {
-                    break;
+        let walk_pages = |state: &SessionState,
+                          fs: &BottomlessFs,
+                          sink: &Arc<MockSink>,
+                          scratch: &mut Vec<u8>,
+                          opcode: Opcode,
+                          buf_sizes: &[u32],
+                          fixed_overhead: usize,
+                          op_name: &str,
+                          decode: &dyn Fn(&[u8]) -> DecodedDirEntries| {
+            for &buf_size in buf_sizes {
+                spy.recorded_limits.lock().unwrap().clear();
+                let mut offset = 0u64;
+                let mut walked = Vec::new();
+                let mut unique = 100u64;
+                loop {
+                    let msg = build_msg(
+                        opcode,
+                        unique,
+                        ROOT_INODE.0,
+                        &make_readdirplus_body(offset, buf_size),
+                    );
+                    unique += 1;
+                    dispatch(state, fs, sink, scratch, &msg);
+                    let reply = sink.take_all().pop().unwrap();
+                    assert_eq!(reply.error, 0);
+                    if reply.payload.is_empty() {
+                        break;
+                    }
+                    let page = decode(&reply.payload);
+                    assert!(!page.is_empty());
+                    offset = page.last().unwrap().1;
+                    walked.extend(page);
                 }
-                let page = decode_dirents(&reply.payload);
-                assert!(!page.is_empty());
-                offset = page.last().unwrap().1;
-                walked.extend(page);
-            }
 
-            assert_eq!(walked[0], (ROOT_INODE.0, 1, ".".to_string()));
-            assert_eq!(walked[1], (ROOT_INODE.0, 2, "..".to_string()));
-            let children: Vec<(u64, u64, String)> = walked[2..].to_vec();
-            let expected_tuples: Vec<(u64, u64, String)> = expected
-                .iter()
-                .map(|e| (e.entry.inode.0, e.entry.cookie + 2, e.entry.name.clone()))
-                .collect();
-            assert_eq!(
-                children, expected_tuples,
-                "readdir mismatch for buf_size={buf_size}"
-            );
-
-            let max_possible = ((buf_size as usize) / 24).max(1);
-            let limits = spy.recorded_limits.lock().unwrap();
-            assert!(!limits.is_empty());
-            for lim in limits.iter() {
-                let lim = lim.expect("FUSE readdir must pass a bounded Some(limit)");
-                assert!(
-                    (1..=max_possible).contains(&lim),
-                    "readdir buf_size={buf_size}: expected limit in 1..={max_possible}, got {lim}"
+                assert_eq!(walked[0], (ROOT_INODE.0, 1, ".".to_string()));
+                assert_eq!(walked[1], (ROOT_INODE.0, 2, "..".to_string()));
+                let children: Vec<(u64, u64, String)> = walked[2..].to_vec();
+                let expected_tuples: Vec<(u64, u64, String)> = expected
+                    .iter()
+                    .map(|e| (e.entry.inode.0, e.entry.cookie + 2, e.entry.name.clone()))
+                    .collect();
+                assert_eq!(
+                    children, expected_tuples,
+                    "{op_name} mismatch for buf_size={buf_size}"
                 );
+
+                let max_possible = ((buf_size as usize) / fixed_overhead).max(1);
+                let limits = spy.recorded_limits.lock().unwrap();
+                assert!(!limits.is_empty());
+                for lim in limits.iter() {
+                    let lim = lim.expect("FUSE readdir must pass a bounded Some(limit)");
+                    assert!(
+                        (1..=max_possible).contains(&lim),
+                        "{op_name} buf_size={buf_size}: expected limit in 1..={max_possible}, got {lim}"
+                    );
+                }
             }
-        }
+        };
+
+        walk_pages(
+            &state,
+            &fs,
+            &sink,
+            &mut scratch,
+            Opcode::Readdirplus,
+            &[200, 512, 1024, 4096, 65536],
+            entry_out_size + 24,
+            "readdirplus",
+            &decode_entries,
+        );
+
+        // Tiny buffer (< min_entry_bytes) on missing inode still propagates -ENOENT.
+        let missing_msg = build_msg(
+            Opcode::Readdirplus,
+            999,
+            999_999,
+            &make_readdirplus_body(2, 64),
+        );
+        dispatch(&state, &fs, &sink, &mut scratch, &missing_msg);
+        assert_eq!(
+            sink.take_all()[0].error,
+            -FuseErrno::ENOENT.to_wire(Dialect::Linux)
+        );
+
+        walk_pages(
+            &state,
+            &fs,
+            &sink,
+            &mut scratch,
+            Opcode::Readdir,
+            &[64, 128, 256, 1024, 4096],
+            24,
+            "readdir",
+            &decode_dirents,
+        );
     }
 
     struct CountingVfs {
@@ -2616,157 +2340,63 @@ mod tests {
     }
 
     impl Vfs for CountingVfs {
-        fn case_policy(&self) -> CasePolicy {
-            self.inner.case_policy()
-        }
-        fn statfs(&self) -> Result<StatFs, VfsError> {
-            self.inner.statfs()
-        }
-        fn lookup(&self, p: InodeId, n: &[u8]) -> Result<VfsFileAttr, VfsError> {
-            self.inner.lookup(p, n)
-        }
-        fn getattr(&self, i: InodeId) -> Result<VfsFileAttr, VfsError> {
+        fn getattr(&self, inode: InodeId) -> Result<VfsFileAttr, VfsError> {
             self.getattr_calls.fetch_add(1, Ordering::SeqCst);
-            self.inner.getattr(i)
+            self.inner.getattr(inode)
         }
-        fn setattr(&self, i: InodeId, a: SetAttr) -> Result<VfsFileAttr, VfsError> {
+        fn setattr(&self, inode: InodeId, attr: SetAttr) -> Result<VfsFileAttr, VfsError> {
             self.setattr_calls.fetch_add(1, Ordering::SeqCst);
-            self.inner.setattr(i, a)
+            self.inner.setattr(inode, attr)
         }
-        fn readdir(
-            &self,
-            i: InodeId,
-            o: u64,
-        ) -> Result<Vec<bottomless_core::vfs::DirEntry>, VfsError> {
-            self.inner.readdir(i, o)
-        }
-        fn readdirplus(
-            &self,
-            i: InodeId,
-            o: u64,
-        ) -> Result<Vec<bottomless_core::vfs::DirEntryPlus>, VfsError> {
-            self.inner.readdirplus(i, o)
-        }
-        fn open(
-            &self,
-            i: InodeId,
-            f: VfsOpenFlags,
-        ) -> Result<bottomless_core::vfs::OpenResult, VfsError> {
-            self.inner.open(i, f)
-        }
-        fn read(&self, fh: VfsFileHandle, o: u64, s: u32) -> Result<Vec<u8>, VfsError> {
-            self.inner.read(fh, o, s)
-        }
-        fn write(&self, fh: VfsFileHandle, o: u64, d: &[u8]) -> Result<u32, VfsError> {
+        fn write(&self, fh: VfsFileHandle, offset: u64, data: &[u8]) -> Result<u32, VfsError> {
             self.write_calls.fetch_add(1, Ordering::SeqCst);
-            self.inner.write(fh, o, d)
+            self.inner.write(fh, offset, data)
         }
         fn write_with_options(
             &self,
             fh: VfsFileHandle,
-            o: u64,
-            d: &[u8],
+            offset: u64,
+            data: &[u8],
             preserve_mtime: bool,
         ) -> Result<u32, VfsError> {
             self.write_with_options_calls.fetch_add(1, Ordering::SeqCst);
             self.last_preserve_mtime
                 .store(preserve_mtime, Ordering::SeqCst);
-            self.inner.write_with_options(fh, o, d, preserve_mtime)
+            self.inner
+                .write_with_options(fh, offset, data, preserve_mtime)
         }
-        fn create(
-            &self,
-            p: InodeId,
-            n: &[u8],
-            m: u32,
-            f: VfsOpenFlags,
-            o: PrincipalId,
-        ) -> Result<(VfsFileAttr, bottomless_core::vfs::OpenResult), VfsError> {
-            self.inner.create(p, n, m, f, o)
-        }
-        fn mkdir(
-            &self,
-            p: InodeId,
-            n: &[u8],
-            m: u32,
-            o: PrincipalId,
-        ) -> Result<VfsFileAttr, VfsError> {
-            self.inner.mkdir(p, n, m, o)
-        }
-        fn unlink(&self, p: InodeId, n: &[u8]) -> Result<(), VfsError> {
-            self.inner.unlink(p, n)
-        }
-        fn rmdir(&self, p: InodeId, n: &[u8]) -> Result<(), VfsError> {
-            self.inner.rmdir(p, n)
-        }
-        fn rename(&self, op: InodeId, on: &[u8], np: InodeId, nn: &[u8]) -> Result<(), VfsError> {
-            self.inner.rename(op, on, np, nn)
-        }
-        fn link(&self, i: InodeId, np: InodeId, nn: &[u8]) -> Result<VfsFileAttr, VfsError> {
-            self.inner.link(i, np, nn)
-        }
-        fn symlink(
-            &self,
-            p: InodeId,
-            n: &[u8],
-            t: &[u8],
-            o: PrincipalId,
-        ) -> Result<VfsFileAttr, VfsError> {
-            self.inner.symlink(p, n, t, o)
-        }
-        fn readlink(&self, i: InodeId) -> Result<Vec<u8>, VfsError> {
-            self.inner.readlink(i)
-        }
-        fn setxattr(
-            &self,
-            i: InodeId,
-            n: &[u8],
-            v: &[u8],
-            f: bottomless_core::vfs::XattrFlags,
-        ) -> Result<(), VfsError> {
-            self.inner.setxattr(i, n, v, f)
-        }
-        fn getxattr(&self, i: InodeId, n: &[u8]) -> Result<Vec<u8>, VfsError> {
-            self.inner.getxattr(i, n)
-        }
-        fn listxattr(&self, i: InodeId) -> Result<Vec<String>, VfsError> {
-            self.inner.listxattr(i)
-        }
-        fn removexattr(&self, i: InodeId, n: &[u8]) -> Result<(), VfsError> {
+        fn removexattr(&self, inode: InodeId, name: &[u8]) -> Result<(), VfsError> {
             self.removexattr_calls.fetch_add(1, Ordering::SeqCst);
-            self.inner.removexattr(i, n)
+            self.inner.removexattr(inode, name)
         }
-        fn flock(&self, fh: VfsFileHandle, op: FlockOp) -> Result<(), VfsError> {
-            self.inner.flock(fh, op)
-        }
-        fn getlk(
-            &self,
-            i: InodeId,
-            o: VfsLockOwner,
-            l: ByteRangeLock,
-        ) -> Result<Option<ByteRangeLock>, VfsError> {
-            self.inner.getlk(i, o, l)
-        }
-        fn setlk(
-            &self,
-            i: InodeId,
-            o: VfsLockOwner,
-            l: ByteRangeLock,
-            b: bool,
-        ) -> Result<(), VfsError> {
-            self.inner.setlk(i, o, l, b)
-        }
-        fn release_posix_locks(&self, i: InodeId, o: VfsLockOwner) -> Result<(), VfsError> {
-            self.inner.release_posix_locks(i, o)
-        }
-        fn fsync(&self, fh: VfsFileHandle, ds: bool) -> Result<(), VfsError> {
-            self.inner.fsync(fh, ds)
-        }
-        fn fsyncdir(&self, i: InodeId, ds: bool) -> Result<(), VfsError> {
-            self.inner.fsyncdir(i, ds)
-        }
-        fn release(&self, fh: VfsFileHandle) -> Result<(), VfsError> {
-            self.inner.release(fh)
-        }
+        forward_vfs_methods!(
+            inner;
+            fn case_policy() -> CasePolicy;
+            fn statfs() -> Result<StatFs, VfsError>;
+            fn lookup(p: InodeId, n: &[u8]) -> Result<VfsFileAttr, VfsError>;
+            fn readdir(i: InodeId, o: u64) -> Result<Vec<bottomless_core::vfs::DirEntry>, VfsError>;
+            fn readdirplus(i: InodeId, o: u64) -> Result<Vec<bottomless_core::vfs::DirEntryPlus>, VfsError>;
+            fn open(i: InodeId, f: VfsOpenFlags) -> Result<bottomless_core::vfs::OpenResult, VfsError>;
+            fn read(fh: VfsFileHandle, o: u64, s: u32) -> Result<Vec<u8>, VfsError>;
+            fn create(p: InodeId, n: &[u8], m: u32, f: VfsOpenFlags, o: PrincipalId) -> Result<(VfsFileAttr, bottomless_core::vfs::OpenResult), VfsError>;
+            fn mkdir(p: InodeId, n: &[u8], m: u32, o: PrincipalId) -> Result<VfsFileAttr, VfsError>;
+            fn unlink(p: InodeId, n: &[u8]) -> Result<(), VfsError>;
+            fn rmdir(p: InodeId, n: &[u8]) -> Result<(), VfsError>;
+            fn rename(op: InodeId, on: &[u8], np: InodeId, nn: &[u8]) -> Result<(), VfsError>;
+            fn link(i: InodeId, np: InodeId, nn: &[u8]) -> Result<VfsFileAttr, VfsError>;
+            fn symlink(p: InodeId, n: &[u8], t: &[u8], o: PrincipalId) -> Result<VfsFileAttr, VfsError>;
+            fn readlink(i: InodeId) -> Result<Vec<u8>, VfsError>;
+            fn setxattr(i: InodeId, n: &[u8], v: &[u8], f: bottomless_core::vfs::XattrFlags) -> Result<(), VfsError>;
+            fn getxattr(i: InodeId, n: &[u8]) -> Result<Vec<u8>, VfsError>;
+            fn listxattr(i: InodeId) -> Result<Vec<String>, VfsError>;
+            fn flock(fh: VfsFileHandle, op: FlockOp) -> Result<(), VfsError>;
+            fn getlk(i: InodeId, o: VfsLockOwner, l: ByteRangeLock) -> Result<Option<ByteRangeLock>, VfsError>;
+            fn setlk(i: InodeId, o: VfsLockOwner, l: ByteRangeLock, b: bool) -> Result<(), VfsError>;
+            fn release_posix_locks(i: InodeId, o: VfsLockOwner) -> Result<(), VfsError>;
+            fn fsync(fh: VfsFileHandle, ds: bool) -> Result<(), VfsError>;
+            fn fsyncdir(i: InodeId, ds: bool) -> Result<(), VfsError>;
+            fn release(fh: VfsFileHandle) -> Result<(), VfsError>;
+        );
     }
 
     fn make_setattr_body(
@@ -2832,38 +2462,9 @@ mod tests {
         use bottomless_core::clock::ManualClock;
 
         let tmp = tempfile::tempdir().unwrap();
-        let config_dir = tmp.path().join("cfg");
-        let data_dir = tmp.path().join("data");
-        let remote = OpenDalRemoteStore::from_uri("memory://").unwrap();
         let clock = Arc::new(ManualClock::new(1_000_000_000));
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        rt.block_on(async {
-            init_volume(
-                InitOptions {
-                    name: "wb-atomic".into(),
-                    remote_uri: "memory://".into(),
-                    config_dir: Some(config_dir),
-                    data_dir: Some(data_dir.clone()),
-                    case_policy: CasePolicy::Sensitive,
-                    allow_spotlight: true,
-                    key_store_config: KeyStoreConfig::Env,
-                    s3_endpoint: None,
-                    s3_region: None,
-                    gdrive_account: None,
-                    tls_policy: None,
-                },
-                &remote,
-                None,
-                clock.as_ref(),
-            )
-            .await
-            .unwrap();
-        });
-
-        let raw_vfs: Arc<dyn Vfs> = Arc::new(LocalVfs::open(&data_dir, clock.clone()).unwrap());
+        let raw_vfs: Arc<dyn Vfs> =
+            make_local_vfs(&tmp, "wb-atomic", CasePolicy::Sensitive, clock.clone());
         let spy = Arc::new(CountingVfs::new(raw_vfs.clone()));
         let fs = Arc::new(
             BottomlessFs::new(spy.clone(), clock.clone(), MountConfig::new("wb-atomic")).unwrap(),
@@ -2892,15 +2493,7 @@ mod tests {
             attr.inode.0,
             &make_setattr_body(Dialect::Linux, fattr::MTIME, 0, Some(kernel_mtime_ns), 0, 0),
         );
-        dispatch_message(
-            &state,
-            fs.as_ref(),
-            ReplySink::Mock(sink.clone()),
-            &sa_msg,
-            None,
-            None,
-            &mut scratch,
-        );
+        dispatch(&state, fs.as_ref(), &sink, &mut scratch, &sa_msg);
         assert_eq!(sink.take_all()[0].error, 0);
 
         // Advance clock, then send an inline FUSE_WRITE_CACHE flush: must invoke
@@ -2918,15 +2511,7 @@ mod tests {
                 b"inline-wb",
             ),
         );
-        dispatch_message(
-            &state,
-            fs.as_ref(),
-            ReplySink::Mock(sink.clone()),
-            &w_inline,
-            None,
-            None,
-            &mut scratch,
-        );
+        dispatch(&state, fs.as_ref(), &sink, &mut scratch, &w_inline);
         assert_eq!(sink.take_all()[0].error, 0);
         assert_eq!(spy.write_with_options_calls.load(Ordering::SeqCst), 1);
         assert!(spy.last_preserve_mtime.load(Ordering::SeqCst));
@@ -2947,15 +2532,7 @@ mod tests {
             attr.inode.0,
             &make_write_body(opened.fh.0, 0, WriteFlags::FUSE_WRITE_CACHE.bits(), &big),
         );
-        dispatch_message(
-            &state,
-            fs.as_ref(),
-            ReplySink::Mock(sink.clone()),
-            &w_staged,
-            None,
-            None,
-            &mut scratch,
-        );
+        dispatch(&state, fs.as_ref(), &sink, &mut scratch, &w_staged);
         assert_eq!(sink.take_all()[0].error, 0);
         assert_eq!(spy.write_with_options_calls.load(Ordering::SeqCst), 1);
         assert_eq!(spy.getattr_calls.load(Ordering::SeqCst), 0);
@@ -2986,15 +2563,7 @@ mod tests {
                 ino.0,
                 &make_setattr_body(Dialect::Linux, fattr::MTIME, 0, Some(mtime), 0, 0),
             );
-            dispatch_message(
-                &state,
-                fs.as_ref(),
-                ReplySink::Mock(sink.clone()),
-                &sa,
-                None,
-                None,
-                &mut scratch,
-            );
+            dispatch(&state, fs.as_ref(), &sink, &mut scratch, &sa);
             assert_eq!(sink.take_all()[0].error, 0);
         }
         writer_handle.join().unwrap();
@@ -3054,15 +2623,7 @@ mod tests {
         open_darwin.extend_from_slice(&(0x0002u32 | 0x0400u32).to_ne_bytes()); // O_RDWR | O_TRUNC (Darwin)
         open_darwin.extend_from_slice(&0u32.to_ne_bytes());
         let open_msg = build_msg(Opcode::Open, 1, attr.inode.0, &open_darwin);
-        dispatch_message(
-            &darwin_state,
-            &fs,
-            ReplySink::Mock(sink.clone()),
-            &open_msg,
-            None,
-            None,
-            &mut scratch,
-        );
+        dispatch(&darwin_state, &fs, &sink, &mut scratch, &open_msg);
         let open_reply = sink.take_all().pop().unwrap();
         assert_eq!(open_reply.error, 0);
         let darwin_fh = u64::from_ne_bytes(open_reply.payload[0..8].try_into().unwrap());
@@ -3074,15 +2635,7 @@ mod tests {
             attr.inode.0,
             &make_setattr_body(Dialect::Darwin, fattr::SIZE, 0, None, 0, 0),
         );
-        dispatch_message(
-            &darwin_state,
-            &fs,
-            ReplySink::Mock(sink.clone()),
-            &sa_size_darwin,
-            None,
-            None,
-            &mut scratch,
-        );
+        dispatch(&darwin_state, &fs, &sink, &mut scratch, &sa_size_darwin);
         assert_eq!(sink.take_all()[0].error, 0);
 
         let sa_uid_darwin = build_msg(
@@ -3091,15 +2644,7 @@ mod tests {
             attr.inode.0,
             &make_setattr_body(Dialect::Darwin, fattr::UID, 0, None, 501, 20),
         );
-        dispatch_message(
-            &darwin_state,
-            &fs,
-            ReplySink::Mock(sink.clone()),
-            &sa_uid_darwin,
-            None,
-            None,
-            &mut scratch,
-        );
+        dispatch(&darwin_state, &fs, &sink, &mut scratch, &sa_uid_darwin);
         assert_eq!(sink.take_all()[0].error, 0);
 
         let w_killpriv_darwin = build_msg(
@@ -3113,15 +2658,7 @@ mod tests {
                 b"hi",
             ),
         );
-        dispatch_message(
-            &darwin_state,
-            &fs,
-            ReplySink::Mock(sink.clone()),
-            &w_killpriv_darwin,
-            None,
-            None,
-            &mut scratch,
-        );
+        dispatch(&darwin_state, &fs, &sink, &mut scratch, &w_killpriv_darwin);
         assert_eq!(sink.take_all()[0].error, 0);
 
         assert_eq!(
@@ -3147,15 +2684,7 @@ mod tests {
         open_linux.extend_from_slice(&(0x0002u32 | 0x0200u32).to_ne_bytes()); // O_RDWR | O_TRUNC (Linux)
         open_linux.extend_from_slice(&0u32.to_ne_bytes());
         let open_linux_msg = build_msg(Opcode::Open, 10, attr.inode.0, &open_linux);
-        dispatch_message(
-            &linux_state,
-            &fs,
-            ReplySink::Mock(sink.clone()),
-            &open_linux_msg,
-            None,
-            None,
-            &mut scratch,
-        );
+        dispatch(&linux_state, &fs, &sink, &mut scratch, &open_linux_msg);
         let open_linux_reply = sink.take_all().pop().unwrap();
         assert_eq!(open_linux_reply.error, 0);
         let linux_fh = u64::from_ne_bytes(open_linux_reply.payload[0..8].try_into().unwrap());
@@ -3181,15 +2710,7 @@ mod tests {
             attr.inode.0,
             &make_setattr_body(Dialect::Linux, fattr::SIZE, 0, None, 0, 0),
         );
-        dispatch_message(
-            &linux_state,
-            &fs,
-            ReplySink::Mock(sink.clone()),
-            &sa_size_linux,
-            None,
-            None,
-            &mut scratch,
-        );
+        dispatch(&linux_state, &fs, &sink, &mut scratch, &sa_size_linux);
         assert_eq!(sink.take_all()[0].error, 0);
         assert!(matches!(
             base_fs.vfs.getxattr(attr.inode, b"security.capability"),
@@ -3217,15 +2738,7 @@ mod tests {
                 b"ok",
             ),
         );
-        dispatch_message(
-            &linux_state,
-            &fs,
-            ReplySink::Mock(sink.clone()),
-            &w_killpriv_linux,
-            None,
-            None,
-            &mut scratch,
-        );
+        dispatch(&linux_state, &fs, &sink, &mut scratch, &w_killpriv_linux);
         assert_eq!(sink.take_all()[0].error, 0);
         assert!(matches!(
             base_fs.vfs.getxattr(attr.inode, b"security.capability"),
@@ -3238,38 +2751,8 @@ mod tests {
     #[test]
     fn open_trunc_without_xattrs_submits_zero_meta_ops_on_linux_and_darwin() {
         let tmp = tempfile::tempdir().unwrap();
-        let config_dir = tmp.path().join("cfg");
-        let data_dir = tmp.path().join("data");
-        let remote = OpenDalRemoteStore::from_uri("memory://").unwrap();
-        let clock = Arc::new(SystemClock::new());
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        rt.block_on(async {
-            init_volume(
-                InitOptions {
-                    name: "otrunc-zero".into(),
-                    remote_uri: "memory://".into(),
-                    config_dir: Some(config_dir),
-                    data_dir: Some(data_dir.clone()),
-                    case_policy: CasePolicy::Sensitive,
-                    allow_spotlight: true,
-                    key_store_config: KeyStoreConfig::Env,
-                    s3_endpoint: None,
-                    s3_region: None,
-                    gdrive_account: None,
-                    tls_policy: None,
-                },
-                &remote,
-                None,
-                clock.as_ref(),
-            )
-            .await
-            .unwrap();
-        });
-
-        let local_vfs = Arc::new(LocalVfs::open(&data_dir, clock.clone()).unwrap());
+        let clock: Arc<dyn Clock> = Arc::new(SystemClock::new());
+        let local_vfs = make_local_vfs(&tmp, "otrunc-zero", CasePolicy::Sensitive, clock.clone());
         let vfs: Arc<dyn Vfs> = local_vfs.clone();
         let fs = BottomlessFs::new(vfs.clone(), clock, MountConfig::new("otrunc-zero")).unwrap();
 
@@ -3300,15 +2783,7 @@ mod tests {
             body.extend_from_slice(&(0x0002u32 | o_trunc).to_ne_bytes()); // O_RDWR | O_TRUNC
             body.extend_from_slice(&0u32.to_ne_bytes());
             let msg = build_msg(Opcode::Open, unique, attr.inode.0, &body);
-            dispatch_message(
-                &state,
-                &fs,
-                ReplySink::Mock(sink.clone()),
-                &msg,
-                None,
-                None,
-                &mut scratch,
-            );
+            dispatch(&state, &fs, &sink, &mut scratch, &msg);
             let reply = sink.take_all().pop().unwrap();
             assert_eq!(reply.error, 0);
             assert_eq!(
@@ -3361,15 +2836,7 @@ mod tests {
         // 1. Linux FUSE_LOOKUP on missing entry emits 128 B negative fuse_entry_out (`nodeid = 0`)
         //    with bounded `entry_valid = DEFAULT_NEGATIVE_ENTRY_TTL` (5s) and zeroed `fuse_attr`.
         let miss = make_lookup_msg(1, ROOT_INODE.0, b"absent.txt");
-        dispatch_message(
-            &linux_state,
-            &fs,
-            ReplySink::Mock(sink.clone()),
-            &miss,
-            None,
-            None,
-            &mut scratch,
-        );
+        dispatch(&linux_state, &fs, &sink, &mut scratch, &miss);
         let rep = sink.take_all().pop().unwrap();
         assert_eq!(rep.error, 0);
         assert_eq!(
@@ -3391,15 +2858,7 @@ mod tests {
         assert!(rep.payload[40..].iter().all(|&b| b == 0));
 
         // 2. Darwin FUSE_LOOKUP on missing entry replies -ENOENT (never nodeid = 0).
-        dispatch_message(
-            &darwin_state,
-            &fs,
-            ReplySink::Mock(sink.clone()),
-            &miss,
-            None,
-            None,
-            &mut scratch,
-        );
+        dispatch(&darwin_state, &fs, &sink, &mut scratch, &miss);
         let darwin_rep = sink.take_all().pop().unwrap();
         assert_eq!(
             darwin_rep.error,
@@ -3419,14 +2878,12 @@ mod tests {
             )
             .unwrap();
         fs.vfs.release(opened.fh).unwrap();
-        dispatch_message(
+        dispatch(
             &linux_state,
             &fs,
-            ReplySink::Mock(sink.clone()),
-            &make_lookup_msg(2, ROOT_INODE.0, b"absent.txt"),
-            None,
-            None,
+            &sink,
             &mut scratch,
+            &make_lookup_msg(2, ROOT_INODE.0, b"absent.txt"),
         );
         let pos = sink.take_all().pop().unwrap();
         assert_eq!(pos.error, 0);
@@ -3436,14 +2893,12 @@ mod tests {
         );
 
         // 4. Negative lookup on target name -> rename into that name -> lookup returns positive.
-        dispatch_message(
+        dispatch(
             &linux_state,
             &fs,
-            ReplySink::Mock(sink.clone()),
-            &make_lookup_msg(3, ROOT_INODE.0, b"renamed.txt"),
-            None,
-            None,
+            &sink,
             &mut scratch,
+            &make_lookup_msg(3, ROOT_INODE.0, b"renamed.txt"),
         );
         let neg2 = sink.take_all().pop().unwrap();
         assert_eq!(neg2.error, 0);
@@ -3452,10 +2907,11 @@ mod tests {
             0
         );
 
-        dispatch_message(
+        dispatch(
             &linux_state,
             &fs,
-            ReplySink::Mock(sink.clone()),
+            &sink,
+            &mut scratch,
             &make_rename2_msg(
                 4,
                 ROOT_INODE.0,
@@ -3464,20 +2920,15 @@ mod tests {
                 b"renamed.txt",
                 0,
             ),
-            None,
-            None,
-            &mut scratch,
         );
         assert_eq!(sink.take_all().pop().unwrap().error, 0);
 
-        dispatch_message(
+        dispatch(
             &linux_state,
             &fs,
-            ReplySink::Mock(sink.clone()),
-            &make_lookup_msg(5, ROOT_INODE.0, b"renamed.txt"),
-            None,
-            None,
+            &sink,
             &mut scratch,
+            &make_lookup_msg(5, ROOT_INODE.0, b"renamed.txt"),
         );
         let pos_after_rename = sink.take_all().pop().unwrap();
         assert_eq!(pos_after_rename.error, 0);
@@ -3487,14 +2938,12 @@ mod tests {
         );
 
         // 5. Negative lookup on link target -> link -> lookup returns positive.
-        dispatch_message(
+        dispatch(
             &linux_state,
             &fs,
-            ReplySink::Mock(sink.clone()),
-            &make_lookup_msg(6, ROOT_INODE.0, b"linked.txt"),
-            None,
-            None,
+            &sink,
             &mut scratch,
+            &make_lookup_msg(6, ROOT_INODE.0, b"linked.txt"),
         );
         assert_eq!(
             u64::from_ne_bytes(
@@ -3507,24 +2956,20 @@ mod tests {
         let mut link_body = Vec::new();
         link_body.extend_from_slice(&created_attr.inode.0.to_ne_bytes());
         link_body.extend_from_slice(b"linked.txt\0");
-        dispatch_message(
+        dispatch(
             &linux_state,
             &fs,
-            ReplySink::Mock(sink.clone()),
-            &build_msg(Opcode::Link, 7, ROOT_INODE.0, &link_body),
-            None,
-            None,
+            &sink,
             &mut scratch,
+            &build_msg(Opcode::Link, 7, ROOT_INODE.0, &link_body),
         );
         assert_eq!(sink.take_all().pop().unwrap().error, 0);
-        dispatch_message(
+        dispatch(
             &linux_state,
             &fs,
-            ReplySink::Mock(sink.clone()),
-            &make_lookup_msg(8, ROOT_INODE.0, b"linked.txt"),
-            None,
-            None,
+            &sink,
             &mut scratch,
+            &make_lookup_msg(8, ROOT_INODE.0, b"linked.txt"),
         );
         let pos_after_link = sink.take_all().pop().unwrap();
         assert_eq!(pos_after_link.error, 0);
@@ -3536,45 +2981,16 @@ mod tests {
         // 6. Case-insensitive Volume on Linux MUST return -ENOENT (never negative entry) so
         //    creating `"foo"` cannot be shadowed by a cached negative dentry for `"Foo"`.
         let tmp_ci = tempfile::tempdir().unwrap();
-        let remote_ci = OpenDalRemoteStore::from_uri("memory://").unwrap();
-        let clock_ci = Arc::new(SystemClock::new());
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        rt.block_on(async {
-            init_volume(
-                InitOptions {
-                    name: "ci".into(),
-                    remote_uri: "memory://".into(),
-                    config_dir: Some(tmp_ci.path().join("cfg")),
-                    data_dir: Some(tmp_ci.path().join("data")),
-                    case_policy: CasePolicy::Insensitive,
-                    allow_spotlight: true,
-                    key_store_config: KeyStoreConfig::Env,
-                    s3_endpoint: None,
-                    s3_region: None,
-                    gdrive_account: None,
-                    tls_policy: None,
-                },
-                &remote_ci,
-                None,
-                clock_ci.as_ref(),
-            )
-            .await
-            .unwrap();
-        });
+        let clock_ci: Arc<dyn Clock> = Arc::new(SystemClock::new());
         let vfs_ci: Arc<dyn Vfs> =
-            Arc::new(LocalVfs::open(&tmp_ci.path().join("data"), clock_ci.clone()).unwrap());
+            make_local_vfs(&tmp_ci, "ci", CasePolicy::Insensitive, clock_ci.clone());
         let fs_ci = BottomlessFs::new(vfs_ci, clock_ci, MountConfig::new("ci")).unwrap();
-        dispatch_message(
+        dispatch(
             &linux_state,
             &fs_ci,
-            ReplySink::Mock(sink.clone()),
-            &make_lookup_msg(9, ROOT_INODE.0, b"Missing.TXT"),
-            None,
-            None,
+            &sink,
             &mut scratch,
+            &make_lookup_msg(9, ROOT_INODE.0, b"Missing.TXT"),
         );
         let ci_rep = sink.take_all().pop().unwrap();
         assert_eq!(ci_rep.error, -FuseErrno::ENOENT.to_wire(Dialect::Linux));
@@ -3609,14 +3025,12 @@ mod tests {
             .unwrap();
 
         // 1. Same-directory rename overwriting existing target succeeds and replaces contents.
-        dispatch_message(
+        dispatch(
             &linux_state,
             &fs,
-            ReplySink::Mock(sink.clone()),
-            &make_rename2_msg(1, ROOT_INODE.0, b"src.txt", ROOT_INODE.0, b"dst.txt", 0),
-            None,
-            None,
+            &sink,
             &mut scratch,
+            &make_rename2_msg(1, ROOT_INODE.0, b"src.txt", ROOT_INODE.0, b"dst.txt", 0),
         );
         assert_eq!(sink.take_all().pop().unwrap().error, 0);
         assert!(matches!(
@@ -3629,10 +3043,11 @@ mod tests {
         fs.vfs.release(ro.fh).unwrap();
 
         // 2. Cross-directory rename updates `..` as observed through real FUSE `Opcode::Readdir`.
-        dispatch_message(
+        dispatch(
             &linux_state,
             &fs,
-            ReplySink::Mock(sink.clone()),
+            &sink,
+            &mut scratch,
             &make_rename2_msg(
                 2,
                 dir_a.inode.0,
@@ -3641,29 +3056,12 @@ mod tests {
                 b"moved_dir",
                 0,
             ),
-            None,
-            None,
-            &mut scratch,
         );
         assert_eq!(sink.take_all().pop().unwrap().error, 0);
 
-        let mut readdir_body = Vec::with_capacity(40);
-        readdir_body.extend_from_slice(&0u64.to_ne_bytes()); // fh
-        readdir_body.extend_from_slice(&0u64.to_ne_bytes()); // offset
-        readdir_body.extend_from_slice(&4096u32.to_ne_bytes()); // size
-        readdir_body.extend_from_slice(&0u32.to_ne_bytes()); // read_flags
-        readdir_body.extend_from_slice(&0u64.to_ne_bytes()); // lock_owner
-        readdir_body.extend_from_slice(&0u32.to_ne_bytes()); // flags
-        readdir_body.extend_from_slice(&0u32.to_ne_bytes()); // padding
-        dispatch_message(
-            &linux_state,
-            &fs,
-            ReplySink::Mock(sink.clone()),
-            &build_msg(Opcode::Readdir, 3, child_dir.inode.0, &readdir_body),
-            None,
-            None,
-            &mut scratch,
-        );
+        let readdir_msg =
+            make_read_msg_with_opcode(Opcode::Readdir, 3, child_dir.inode.0, 0, 0, 4096);
+        dispatch(&linux_state, &fs, &sink, &mut scratch, &readdir_msg);
         let dir_reply = sink.take_all().pop().unwrap();
         assert_eq!(dir_reply.error, 0);
 
@@ -3745,7 +3143,7 @@ mod tests {
         build_msg(Opcode::Init, unique, 0, &body)
     }
 
-    fn make_read_msg(unique: u64, ino: u64, fh: u64, offset: u64, size: u32) -> Vec<u8> {
+    fn make_read_body(fh: u64, offset: u64, size: u32) -> Vec<u8> {
         let mut body = Vec::with_capacity(40);
         body.extend_from_slice(&fh.to_ne_bytes());
         body.extend_from_slice(&offset.to_ne_bytes());
@@ -3754,7 +3152,22 @@ mod tests {
         body.extend_from_slice(&0u64.to_ne_bytes());
         body.extend_from_slice(&0u32.to_ne_bytes());
         body.extend_from_slice(&0u32.to_ne_bytes());
-        build_msg(Opcode::Read, unique, ino, &body)
+        body
+    }
+
+    fn make_read_msg_with_opcode(
+        opcode: Opcode,
+        unique: u64,
+        ino: u64,
+        fh: u64,
+        offset: u64,
+        size: u32,
+    ) -> Vec<u8> {
+        build_msg(opcode, unique, ino, &make_read_body(fh, offset, size))
+    }
+
+    fn make_read_msg(unique: u64, ino: u64, fh: u64, offset: u64, size: u32) -> Vec<u8> {
+        make_read_msg_with_opcode(Opcode::Read, unique, ino, fh, offset, size)
     }
 
     fn make_open_msg(opcode: Opcode, unique: u64, ino: u64, raw_flags: i32) -> Vec<u8> {
@@ -3764,40 +3177,27 @@ mod tests {
         build_msg(opcode, unique, ino, &body)
     }
 
-    fn make_fs_with_config(config: MountConfig) -> (tempfile::TempDir, BottomlessFs) {
-        let tmp = tempfile::tempdir().unwrap();
-        let data_dir = tmp.path().join("data");
-        let clock: Arc<dyn Clock> = Arc::new(SystemClock::new());
-        let remote = OpenDalRemoteStore::from_uri("memory://").unwrap();
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        rt.block_on(async {
-            init_volume(
-                InitOptions {
-                    name: "disp".into(),
-                    remote_uri: "memory://".into(),
-                    config_dir: Some(tmp.path().join("cfg")),
-                    data_dir: Some(data_dir.clone()),
-                    case_policy: CasePolicy::Sensitive,
-                    allow_spotlight: true,
-                    key_store_config: KeyStoreConfig::Env,
-                    s3_endpoint: None,
-                    s3_region: None,
-                    gdrive_account: None,
-                    tls_policy: None,
-                },
-                &remote,
-                None,
-                clock.as_ref(),
-            )
-            .await
-            .unwrap();
-        });
-        let vfs: Arc<dyn Vfs> = Arc::new(LocalVfs::open(&data_dir, clock.clone()).unwrap());
-        let fs = BottomlessFs::new(vfs, clock, config).unwrap();
-        (tmp, fs)
+    fn dispatch_open(
+        state: &SessionState,
+        fs: &BottomlessFs,
+        sink: &Arc<MockSink>,
+        scratch: &mut Vec<u8>,
+        unique: u64,
+        ino: u64,
+        raw_flags: i32,
+    ) -> (u64, u32) {
+        dispatch(
+            state,
+            fs,
+            sink,
+            scratch,
+            &make_open_msg(Opcode::Open, unique, ino, raw_flags),
+        );
+        let reply = sink.take_all().pop().unwrap();
+        assert_eq!(reply.error, 0);
+        let fh = u64::from_ne_bytes(reply.payload[0..8].try_into().unwrap());
+        let flags = u32::from_ne_bytes(reply.payload[8..12].try_into().unwrap());
+        (fh, flags)
     }
 
     #[test]
@@ -3843,15 +3243,7 @@ mod tests {
         let flush_msg = build_msg(Opcode::Flush, 1, attr.inode.0, &flush_body);
 
         // Darwin flush returns -ENOSYS (latches _isFlushInhibited) and does NOT drop the lock.
-        dispatch_message(
-            &darwin_state,
-            &fs,
-            ReplySink::Mock(sink.clone()),
-            &flush_msg,
-            None,
-            None,
-            &mut scratch,
-        );
+        dispatch(&darwin_state, &fs, &sink, &mut scratch, &flush_msg);
         let d_rep = sink.take_all().pop().unwrap();
         assert_eq!(d_rep.error, -FuseErrno::ENOSYS.to_wire(Dialect::Darwin));
         assert!(
@@ -3871,15 +3263,7 @@ mod tests {
         );
 
         // Linux flush returns 0 and releases the POSIX lock.
-        dispatch_message(
-            &linux_state,
-            &fs,
-            ReplySink::Mock(sink.clone()),
-            &flush_msg,
-            None,
-            None,
-            &mut scratch,
-        );
+        dispatch(&linux_state, &fs, &sink, &mut scratch, &flush_msg);
         let l_rep = sink.take_all().pop().unwrap();
         assert_eq!(l_rep.error, 0);
         assert!(
@@ -3922,26 +3306,22 @@ mod tests {
         // 1. Darwin init with bit 24 (DARWIN_FUSE_THREAD_SAFE) must NEVER enable no_opendir_support.
         let darwin_state =
             SessionState::new(Dialect::Darwin, SessionAcl::All, 501, 4 * 1024 * 1024);
-        dispatch_message(
+        dispatch(
             &darwin_state,
             &fs,
-            ReplySink::Mock(sink.clone()),
-            &make_init_msg(1, 19, 4 * 1024 * 1024, init_flags::DARWIN_FUSE_THREAD_SAFE),
-            None,
-            None,
+            &sink,
             &mut scratch,
+            &make_init_msg(1, 19, 4 * 1024 * 1024, init_flags::DARWIN_FUSE_THREAD_SAFE),
         );
         assert_eq!(sink.take_all().pop().unwrap().error, 0);
         assert!(!fs.is_no_opendir_support());
 
-        dispatch_message(
+        dispatch(
             &darwin_state,
             &fs,
-            ReplySink::Mock(sink.clone()),
-            &make_open_msg(Opcode::Opendir, 2, ROOT_INODE.0, 0),
-            None,
-            None,
+            &sink,
             &mut scratch,
+            &make_open_msg(Opcode::Opendir, 2, ROOT_INODE.0, 0),
         );
         let darwin_opendir = sink.take_all().pop().unwrap();
         assert_eq!(darwin_opendir.error, 0);
@@ -3953,31 +3333,27 @@ mod tests {
         //    returns -ENOSYS from opendir, and enforces -ENOTDIR on readdir/readdirplus (even with
         //    a tiny buffer that would otherwise stop after emitting ".").
         let linux_state = SessionState::new(Dialect::Linux, SessionAcl::All, 501, 1024 * 1024);
-        dispatch_message(
+        dispatch(
             &linux_state,
             &fs,
-            ReplySink::Mock(sink.clone()),
+            &sink,
+            &mut scratch,
             &make_init_msg(
                 3,
                 36,
                 1024 * 1024,
                 init_flags::LINUX_FUSE_NO_OPENDIR_SUPPORT,
             ),
-            None,
-            None,
-            &mut scratch,
         );
         assert_eq!(sink.take_all().pop().unwrap().error, 0);
         assert!(fs.is_no_opendir_support());
 
-        dispatch_message(
+        dispatch(
             &linux_state,
             &fs,
-            ReplySink::Mock(sink.clone()),
-            &make_open_msg(Opcode::Opendir, 4, ROOT_INODE.0, 0),
-            None,
-            None,
+            &sink,
             &mut scratch,
+            &make_open_msg(Opcode::Opendir, 4, ROOT_INODE.0, 0),
         );
         assert_eq!(
             sink.take_all().pop().unwrap().error,
@@ -3985,34 +3361,17 @@ mod tests {
         );
 
         // Tiny buffer size (32 B) for readdir and readdirplus on a regular file -> -ENOTDIR.
-        let rd_msg = make_read_msg(5, file_attr.inode.0, 0, 0, 32);
-        let mut readdir_msg = rd_msg.clone();
-        readdir_msg[4..8].copy_from_slice(&(Opcode::Readdir as u32).to_ne_bytes());
-        dispatch_message(
-            &linux_state,
-            &fs,
-            ReplySink::Mock(sink.clone()),
-            &readdir_msg,
-            None,
-            None,
-            &mut scratch,
-        );
+        let readdir_msg =
+            make_read_msg_with_opcode(Opcode::Readdir, 5, file_attr.inode.0, 0, 0, 32);
+        dispatch(&linux_state, &fs, &sink, &mut scratch, &readdir_msg);
         assert_eq!(
             sink.take_all().pop().unwrap().error,
             -FuseErrno::ENOTDIR.to_wire(Dialect::Linux)
         );
 
-        let mut readdirplus_msg = rd_msg;
-        readdirplus_msg[4..8].copy_from_slice(&(Opcode::Readdirplus as u32).to_ne_bytes());
-        dispatch_message(
-            &linux_state,
-            &fs,
-            ReplySink::Mock(sink.clone()),
-            &readdirplus_msg,
-            None,
-            None,
-            &mut scratch,
-        );
+        let readdirplus_msg =
+            make_read_msg_with_opcode(Opcode::Readdirplus, 6, file_attr.inode.0, 0, 0, 32);
+        dispatch(&linux_state, &fs, &sink, &mut scratch, &readdirplus_msg);
         assert_eq!(
             sink.take_all().pop().unwrap().error,
             -FuseErrno::ENOTDIR.to_wire(Dialect::Linux)
@@ -4038,19 +3397,17 @@ mod tests {
         ro_fs.vfs.release(opened.fh).unwrap();
 
         let linux_ro_state = SessionState::new(Dialect::Linux, SessionAcl::All, 501, 1024 * 1024);
-        dispatch_message(
+        dispatch(
             &linux_ro_state,
             &ro_fs,
-            ReplySink::Mock(sink.clone()),
+            &sink,
+            &mut scratch,
             &make_init_msg(
                 1,
                 36,
                 1024 * 1024,
                 init_flags::FUSE_NO_OPEN_SUPPORT | init_flags::FUSE_FLOCK_LOCKS,
             ),
-            None,
-            None,
-            &mut scratch,
         );
         assert_eq!(sink.take_all().pop().unwrap().error, 0);
         assert!(ro_fs.is_no_open_support());
@@ -4063,42 +3420,36 @@ mod tests {
             0
         );
 
-        dispatch_message(
+        dispatch(
             &linux_ro_state,
             &ro_fs,
-            ReplySink::Mock(sink.clone()),
-            &make_open_msg(Opcode::Open, 2, attr.inode.0, 0 /* O_RDONLY */),
-            None,
-            None,
+            &sink,
             &mut scratch,
+            &make_open_msg(Opcode::Open, 2, attr.inode.0, 0 /* O_RDONLY */),
         );
         assert_eq!(
             sink.take_all().pop().unwrap().error,
             -FuseErrno::ENOSYS.to_wire(Dialect::Linux)
         );
 
-        dispatch_message(
+        dispatch(
             &linux_ro_state,
             &ro_fs,
-            ReplySink::Mock(sink.clone()),
-            &make_open_msg(Opcode::Open, 3, attr.inode.0, 1 /* O_WRONLY */),
-            None,
-            None,
+            &sink,
             &mut scratch,
+            &make_open_msg(Opcode::Open, 3, attr.inode.0, 1 /* O_WRONLY */),
         );
         assert_eq!(
             sink.take_all().pop().unwrap().error,
             -FuseErrno::EROFS.to_wire(Dialect::Linux)
         );
 
-        dispatch_message(
+        dispatch(
             &linux_ro_state,
             &ro_fs,
-            ReplySink::Mock(sink.clone()),
-            &make_read_msg(4, attr.inode.0, 0, 0, 64),
-            None,
-            None,
+            &sink,
             &mut scratch,
+            &make_read_msg(4, attr.inode.0, 0, 0, 64),
         );
         let read_rep = sink.take_all().pop().unwrap();
         assert_eq!(read_rep.error, 0);
@@ -4109,14 +3460,12 @@ mod tests {
         fsync_body.extend_from_slice(&0u64.to_ne_bytes()); // fh = 0
         fsync_body.extend_from_slice(&0u32.to_ne_bytes()); // fsync_flags
         fsync_body.extend_from_slice(&0u32.to_ne_bytes()); // padding
-        dispatch_message(
+        dispatch(
             &linux_ro_state,
             &ro_fs,
-            ReplySink::Mock(sink.clone()),
-            &build_msg(Opcode::Fsync, 7, attr.inode.0, &fsync_body),
-            None,
-            None,
+            &sink,
             &mut scratch,
+            &build_msg(Opcode::Fsync, 7, attr.inode.0, &fsync_body),
         );
         assert_eq!(sink.take_all().pop().unwrap().error, 0);
 
@@ -4126,14 +3475,12 @@ mod tests {
         let (_tmp_dro, dro_fs) = make_fs_with_config(darwin_ro_cfg);
         let darwin_ro_state =
             SessionState::new(Dialect::Darwin, SessionAcl::All, 501, 4 * 1024 * 1024);
-        dispatch_message(
+        dispatch(
             &darwin_ro_state,
             &dro_fs,
-            ReplySink::Mock(sink.clone()),
-            &make_init_msg(5, 19, 4 * 1024 * 1024, init_flags::FUSE_NO_OPEN_SUPPORT),
-            None,
-            None,
+            &sink,
             &mut scratch,
+            &make_init_msg(5, 19, 4 * 1024 * 1024, init_flags::FUSE_NO_OPEN_SUPPORT),
         );
         assert_eq!(sink.take_all().pop().unwrap().error, 0);
         assert!(!dro_fs.is_no_open_support());
@@ -4145,14 +3492,12 @@ mod tests {
         // Linux RW mount must NEVER negotiate FUSE_NO_OPEN_SUPPORT.
         let (_tmp_rw, rw_fs) = make_test_fs();
         let linux_rw_state = SessionState::new(Dialect::Linux, SessionAcl::All, 501, 1024 * 1024);
-        dispatch_message(
+        dispatch(
             &linux_rw_state,
             &rw_fs,
-            ReplySink::Mock(sink.clone()),
-            &make_init_msg(6, 36, 1024 * 1024, init_flags::FUSE_NO_OPEN_SUPPORT),
-            None,
-            None,
+            &sink,
             &mut scratch,
+            &make_init_msg(6, 36, 1024 * 1024, init_flags::FUSE_NO_OPEN_SUPPORT),
         );
         assert_eq!(sink.take_all().pop().unwrap().error, 0);
         assert!(!rw_fs.is_no_open_support());
@@ -4180,35 +3525,14 @@ mod tests {
         let mut scratch = Vec::new();
 
         // 1. Darwin open never sets FOPEN_KEEP_CACHE.
-        dispatch_message(
-            &darwin_state,
-            &fs,
-            ReplySink::Mock(sink.clone()),
-            &make_open_msg(Opcode::Open, 1, attr.inode.0, 0),
-            None,
-            None,
-            &mut scratch,
-        );
-        let d_open = sink.take_all().pop().unwrap();
-        assert_eq!(d_open.error, 0);
-        let d_flags = u32::from_ne_bytes(d_open.payload[8..12].try_into().unwrap());
-        let d_fh = u64::from_ne_bytes(d_open.payload[0..8].try_into().unwrap());
+        let (d_fh, d_flags) =
+            dispatch_open(&darwin_state, &fs, &sink, &mut scratch, 1, attr.inode.0, 0);
         assert_eq!(d_flags & FopenFlags::FOPEN_KEEP_CACHE.bits(), 0);
         fs.vfs.release(VfsFileHandle(d_fh)).unwrap();
 
         // 2. First-sight Linux open sets FOPEN_KEEP_CACHE.
-        dispatch_message(
-            &linux_state,
-            &fs,
-            ReplySink::Mock(sink.clone()),
-            &make_open_msg(Opcode::Open, 2, attr.inode.0, 0),
-            None,
-            None,
-            &mut scratch,
-        );
-        let l_open1 = sink.take_all().pop().unwrap();
-        let l_flags1 = u32::from_ne_bytes(l_open1.payload[8..12].try_into().unwrap());
-        let l_fh1 = u64::from_ne_bytes(l_open1.payload[0..8].try_into().unwrap());
+        let (l_fh1, l_flags1) =
+            dispatch_open(&linux_state, &fs, &sink, &mut scratch, 2, attr.inode.0, 0);
         assert_ne!(l_flags1 & FopenFlags::FOPEN_KEEP_CACHE.bits(), 0);
         fs.vfs.release(VfsFileHandle(l_fh1)).unwrap();
 
@@ -4217,55 +3541,27 @@ mod tests {
         fs.vfs.write(wf.fh, 0, b"v2").unwrap();
         fs.vfs.release(wf.fh).unwrap();
 
-        dispatch_message(
-            &linux_state,
-            &fs,
-            ReplySink::Mock(sink.clone()),
-            &make_open_msg(Opcode::Open, 3, attr.inode.0, 0),
-            None,
-            None,
-            &mut scratch,
-        );
-        let l_open2 = sink.take_all().pop().unwrap();
-        let l_flags2 = u32::from_ne_bytes(l_open2.payload[8..12].try_into().unwrap());
-        let l_fh2 = u64::from_ne_bytes(l_open2.payload[0..8].try_into().unwrap());
+        let (l_fh2, l_flags2) =
+            dispatch_open(&linux_state, &fs, &sink, &mut scratch, 3, attr.inode.0, 0);
         assert_eq!(l_flags2 & FopenFlags::FOPEN_KEEP_CACHE.bits(), 0);
         fs.vfs.release(VfsFileHandle(l_fh2)).unwrap();
 
         // 4. Subsequent unchanged Linux open sets FOPEN_KEEP_CACHE again.
-        dispatch_message(
-            &linux_state,
-            &fs,
-            ReplySink::Mock(sink.clone()),
-            &make_open_msg(Opcode::Open, 4, attr.inode.0, 0),
-            None,
-            None,
-            &mut scratch,
-        );
-        let l_open3 = sink.take_all().pop().unwrap();
-        let l_flags3 = u32::from_ne_bytes(l_open3.payload[8..12].try_into().unwrap());
-        let l_fh3 = u64::from_ne_bytes(l_open3.payload[0..8].try_into().unwrap());
+        let (l_fh3, l_flags3) =
+            dispatch_open(&linux_state, &fs, &sink, &mut scratch, 4, attr.inode.0, 0);
         assert_ne!(l_flags3 & FopenFlags::FOPEN_KEEP_CACHE.bits(), 0);
         fs.vfs.release(VfsFileHandle(l_fh3)).unwrap();
 
         // 5. Linux O_TRUNC omits FOPEN_KEEP_CACHE even if write_generation had not bumped yet.
-        dispatch_message(
+        let (l_fh4, l_flags4) = dispatch_open(
             &linux_state,
             &fs,
-            ReplySink::Mock(sink.clone()),
-            &make_open_msg(
-                Opcode::Open,
-                5,
-                attr.inode.0,
-                0x200 | 1, /* O_TRUNC | O_WRONLY */
-            ),
-            None,
-            None,
+            &sink,
             &mut scratch,
+            5,
+            attr.inode.0,
+            0x200 | 1, /* O_TRUNC | O_WRONLY */
         );
-        let l_open4 = sink.take_all().pop().unwrap();
-        let l_flags4 = u32::from_ne_bytes(l_open4.payload[8..12].try_into().unwrap());
-        let l_fh4 = u64::from_ne_bytes(l_open4.payload[0..8].try_into().unwrap());
         assert_eq!(l_flags4 & FopenFlags::FOPEN_KEEP_CACHE.bits(), 0);
         fs.vfs.release(VfsFileHandle(l_fh4)).unwrap();
     }
@@ -4287,14 +3583,12 @@ mod tests {
         let mut scratch = Vec::new();
 
         // Linux positive lookup gets 300s / 300s; negative lookup gets 30s.
-        dispatch_message(
+        dispatch(
             &linux_state,
             &fs,
-            ReplySink::Mock(sink.clone()),
-            &make_lookup_msg(1, ROOT_INODE.0, b"ttl.txt"),
-            None,
-            None,
+            &sink,
             &mut scratch,
+            &make_lookup_msg(1, ROOT_INODE.0, b"ttl.txt"),
         );
         let l_pos = sink.take_all().pop().unwrap();
         assert_eq!(
@@ -4306,14 +3600,12 @@ mod tests {
             SINGLE_WRITER_DEFAULT_TTL.as_secs()
         );
 
-        dispatch_message(
+        dispatch(
             &linux_state,
             &fs,
-            ReplySink::Mock(sink.clone()),
-            &make_lookup_msg(2, ROOT_INODE.0, b"missing.txt"),
-            None,
-            None,
+            &sink,
             &mut scratch,
+            &make_lookup_msg(2, ROOT_INODE.0, b"missing.txt"),
         );
         let l_neg = sink.take_all().pop().unwrap();
         assert_eq!(l_neg.error, 0);
@@ -4327,14 +3619,12 @@ mod tests {
         );
 
         // Darwin positive lookup caps at DARWIN_MAX_TTL (60s).
-        dispatch_message(
+        dispatch(
             &darwin_state,
             &fs,
-            ReplySink::Mock(sink.clone()),
-            &make_lookup_msg(3, ROOT_INODE.0, b"ttl.txt"),
-            None,
-            None,
+            &sink,
             &mut scratch,
+            &make_lookup_msg(3, ROOT_INODE.0, b"ttl.txt"),
         );
         let d_pos = sink.take_all().pop().unwrap();
         assert_eq!(
@@ -4399,15 +3689,7 @@ mod tests {
         open_body.extend_from_slice(&(0x0002u32 | 0x0200u32).to_ne_bytes()); // O_RDWR | O_TRUNC
         open_body.extend_from_slice(&crate::wire::FUSE_OPEN_KILL_SUIDGID.to_ne_bytes());
         let open_dir_msg = build_msg(Opcode::Open, 1, dir_attr.inode.0, &open_body);
-        dispatch_message(
-            &linux_state,
-            &fs,
-            ReplySink::Mock(sink.clone()),
-            &open_dir_msg,
-            None,
-            None,
-            &mut scratch,
-        );
+        dispatch(&linux_state, &fs, &sink, &mut scratch, &open_dir_msg);
         assert_eq!(sink.take_all()[0].error, -(libc::EISDIR));
         assert_eq!(
             fs.vfs.getattr(dir_attr.inode).unwrap().mode & 0o6000,
@@ -4428,15 +3710,7 @@ mod tests {
         open_trunc_only.extend_from_slice(&(0x0002u32 | 0x0200u32).to_ne_bytes());
         open_trunc_only.extend_from_slice(&0u32.to_ne_bytes());
         let open_dir_trunc_msg = build_msg(Opcode::Open, 10, dir_attr.inode.0, &open_trunc_only);
-        dispatch_message(
-            &linux_state,
-            &fs,
-            ReplySink::Mock(sink.clone()),
-            &open_dir_trunc_msg,
-            None,
-            None,
-            &mut scratch,
-        );
+        dispatch(&linux_state, &fs, &sink, &mut scratch, &open_dir_trunc_msg);
         assert_eq!(sink.take_all()[0].error, -(libc::EISDIR));
         assert_eq!(
             fs.vfs
@@ -4458,15 +3732,7 @@ mod tests {
                 b"nope",
             ),
         );
-        dispatch_message(
-            &linux_state,
-            &fs,
-            ReplySink::Mock(sink.clone()),
-            &bad_write_msg,
-            None,
-            None,
-            &mut scratch,
-        );
+        dispatch(&linux_state, &fs, &sink, &mut scratch, &bad_write_msg);
         assert_eq!(sink.take_all()[0].error, -(libc::EBADF));
         assert_eq!(
             fs.vfs.getattr(file_attr.inode).unwrap().mode & 0o6000,
@@ -4483,15 +3749,7 @@ mod tests {
 
         // 3. Succeeding FUSE_OPEN on the regular file clears both suid/sgid and security.capability.
         let open_file_msg = build_msg(Opcode::Open, 3, file_attr.inode.0, &open_body);
-        dispatch_message(
-            &linux_state,
-            &fs,
-            ReplySink::Mock(sink.clone()),
-            &open_file_msg,
-            None,
-            None,
-            &mut scratch,
-        );
+        dispatch(&linux_state, &fs, &sink, &mut scratch, &open_file_msg);
         let ok_reply = sink.take_all().pop().unwrap();
         assert_eq!(ok_reply.error, 0);
         let fh = u64::from_ne_bytes(ok_reply.payload[0..8].try_into().unwrap());

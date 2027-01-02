@@ -178,9 +178,82 @@ pub enum TimeOrNow {
     Now,
 }
 
-/// Raw `FUSE_RENAME2` / Darwin `FUSE_RENAME` flags bitmask.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub struct RenameFlags(u32);
+macro_rules! bitflag_method {
+    (empty) => {
+        pub const fn empty() -> Self {
+            Self(0)
+        }
+    };
+    (from_bits_retain) => {
+        pub const fn from_bits_retain(bits: u32) -> Self {
+            Self(bits)
+        }
+    };
+    (bits) => {
+        pub const fn bits(self) -> u32 {
+            self.0
+        }
+    };
+    (is_empty) => {
+        pub const fn is_empty(self) -> bool {
+            self.0 == 0
+        }
+    };
+    (contains) => {
+        pub const fn contains(self, other: Self) -> bool {
+            (self.0 & other.0) == other.0
+        }
+    };
+    (difference) => {
+        pub const fn difference(self, other: Self) -> Self {
+            Self(self.0 & !other.0)
+        }
+    };
+}
+
+macro_rules! bitflag_newtype {
+    (
+        $(#[$meta:meta])*
+        $name:ident { $($method:ident),* $(,)? }
+    ) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+        pub struct $name(u32);
+
+        impl $name {
+            $( bitflag_method!($method); )*
+        }
+    };
+}
+
+macro_rules! bitflag_bitor {
+    ($name:ident) => {
+        impl BitOr for $name {
+            type Output = Self;
+            fn bitor(self, rhs: Self) -> Self::Output {
+                Self(self.0 | rhs.0)
+            }
+        }
+
+        impl BitOrAssign for $name {
+            fn bitor_assign(&mut self, rhs: Self) {
+                self.0 |= rhs.0;
+            }
+        }
+    };
+}
+
+bitflag_newtype!(
+    /// Raw `FUSE_RENAME2` / Darwin `FUSE_RENAME` flags bitmask.
+    RenameFlags {
+        empty,
+        from_bits_retain,
+        bits,
+        is_empty,
+        contains,
+        difference,
+    }
+);
 
 impl RenameFlags {
     pub const RENAME_NOREPLACE: Self = Self(1 << 0); // Linux
@@ -188,48 +261,17 @@ impl RenameFlags {
     pub const RENAME_WHITEOUT: Self = Self(1 << 2); // Linux
     pub const RENAME_SWAP: Self = Self(1 << 1); // macOS
     pub const RENAME_EXCL: Self = Self(1 << 2); // macOS
-
-    pub const fn empty() -> Self {
-        Self(0)
-    }
-
-    pub const fn from_bits_retain(bits: u32) -> Self {
-        Self(bits)
-    }
-
-    pub const fn bits(self) -> u32 {
-        self.0
-    }
-
-    pub const fn is_empty(self) -> bool {
-        self.0 == 0
-    }
-
-    pub const fn contains(self, other: Self) -> bool {
-        (self.0 & other.0) == other.0
-    }
-
-    pub const fn difference(self, other: Self) -> Self {
-        Self(self.0 & !other.0)
-    }
 }
+bitflag_bitor!(RenameFlags);
 
-impl BitOr for RenameFlags {
-    type Output = Self;
-    fn bitor(self, rhs: Self) -> Self::Output {
-        Self(self.0 | rhs.0)
+bitflag_newtype!(
+    /// `fuse_open_out.open_flags` (`FOPEN_*`).
+    FopenFlags {
+        empty,
+        bits,
+        contains,
     }
-}
-
-impl BitOrAssign for RenameFlags {
-    fn bitor_assign(&mut self, rhs: Self) {
-        self.0 |= rhs.0;
-    }
-}
-
-/// `fuse_open_out.open_flags` (`FOPEN_*`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub struct FopenFlags(u32);
+);
 
 impl FopenFlags {
     pub const FOPEN_DIRECT_IO: Self = Self(1 << 0);
@@ -240,115 +282,55 @@ impl FopenFlags {
     pub const FOPEN_NOFLUSH: Self = Self(1 << 5);
     pub const FOPEN_PARALLEL_DIRECT_WRITES: Self = Self(1 << 6);
     pub const FOPEN_PASSTHROUGH: Self = Self(1 << 7);
-
-    pub const fn empty() -> Self {
-        Self(0)
-    }
-
-    pub const fn bits(self) -> u32 {
-        self.0
-    }
-
-    pub const fn contains(self, other: Self) -> bool {
-        (self.0 & other.0) == other.0
-    }
 }
+bitflag_bitor!(FopenFlags);
 
-impl BitOr for FopenFlags {
-    type Output = Self;
-    fn bitor(self, rhs: Self) -> Self::Output {
-        Self(self.0 | rhs.0)
+bitflag_newtype!(
+    /// `fuse_write_in.write_flags` (`FUSE_WRITE_*`).
+    WriteFlags {
+        empty,
+        from_bits_retain,
+        bits,
+        contains,
     }
-}
-
-impl BitOrAssign for FopenFlags {
-    fn bitor_assign(&mut self, rhs: Self) {
-        self.0 |= rhs.0;
-    }
-}
-
-/// `fuse_write_in.write_flags` (`FUSE_WRITE_*`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub struct WriteFlags(u32);
+);
 
 impl WriteFlags {
     pub const FUSE_WRITE_CACHE: Self = Self(1 << 0);
     pub const FUSE_WRITE_LOCKOWNER: Self = Self(1 << 1);
     pub const FUSE_WRITE_KILL_SUIDGID: Self = Self(1 << 2);
-
-    pub const fn empty() -> Self {
-        Self(0)
-    }
-
-    pub const fn from_bits_retain(bits: u32) -> Self {
-        Self(bits)
-    }
-
-    pub const fn bits(self) -> u32 {
-        self.0
-    }
-
-    pub const fn contains(self, other: Self) -> bool {
-        (self.0 & other.0) == other.0
-    }
 }
 
-/// `fuse_access_in.mask` (`*_OK`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub struct AccessFlags(u32);
+bitflag_newtype!(
+    /// `fuse_access_in.mask` (`*_OK`).
+    AccessFlags {
+        from_bits_retain,
+        contains,
+    }
+);
 
 impl AccessFlags {
     pub const F_OK: Self = Self(0);
     pub const X_OK: Self = Self(1);
     pub const W_OK: Self = Self(2);
     pub const R_OK: Self = Self(4);
-
-    pub const fn from_bits_retain(bits: u32) -> Self {
-        Self(bits)
-    }
-
-    pub const fn contains(self, other: Self) -> bool {
-        (self.0 & other.0) == other.0
-    }
 }
 
-/// Darwin BSD file flags (`UF_*` / `SF_*`) carried in `fuse_attr.flags_darwin` and
-/// `fuse_setattr_in.flags`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub struct BsdFileFlags(u32);
+bitflag_newtype!(
+    /// Darwin BSD file flags (`UF_*` / `SF_*`) carried in `fuse_attr.flags_darwin` and
+    /// `fuse_setattr_in.flags`.
+    BsdFileFlags {
+        empty,
+        from_bits_retain,
+        bits,
+        contains,
+    }
+);
 
 impl BsdFileFlags {
     pub const UF_IMMUTABLE: Self = Self(0x0000_0002);
     pub const UF_HIDDEN: Self = Self(0x0000_8000);
     pub const SF_ARCHIVED: Self = Self(0x0001_0000);
     pub const SF_IMMUTABLE: Self = Self(0x0002_0000);
-
-    pub const fn empty() -> Self {
-        Self(0)
-    }
-
-    pub const fn from_bits_retain(bits: u32) -> Self {
-        Self(bits)
-    }
-
-    pub const fn bits(self) -> u32 {
-        self.0
-    }
-
-    pub const fn contains(self, other: Self) -> bool {
-        (self.0 & other.0) == other.0
-    }
 }
-
-impl BitOr for BsdFileFlags {
-    type Output = Self;
-    fn bitor(self, rhs: Self) -> Self::Output {
-        Self(self.0 | rhs.0)
-    }
-}
-
-impl BitOrAssign for BsdFileFlags {
-    fn bitor_assign(&mut self, rhs: Self) {
-        self.0 |= rhs.0;
-    }
-}
+bitflag_bitor!(BsdFileFlags);
