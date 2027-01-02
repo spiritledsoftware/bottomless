@@ -962,14 +962,13 @@ impl FuseHandler for BottomlessFs {
         }
 
         let inode = InodeId(ino);
-        if kill_suid_gid {
-            let _ = self.clear_killpriv_for_dialect(req.dialect, inode);
-        } else if vfs_flags.contains(VfsOpenFlags::TRUNCATE) {
-            let _ = self.clear_security_capability(req.dialect, inode);
-        }
-
         match self.vfs.open(inode, vfs_flags) {
             Ok(opened) => {
+                if kill_suid_gid {
+                    let _ = self.clear_killpriv_for_dialect(req.dialect, inode);
+                } else if vfs_flags.contains(VfsOpenFlags::TRUNCATE) {
+                    let _ = self.clear_security_capability(req.dialect, inode);
+                }
                 let mut fopen_flags = FopenFlags::empty();
                 // Apply `WriteGenTracker` `FOPEN_KEEP_CACHE` on Linux only (do not assume macFUSE
                 // honors `FOPEN_KEEP_CACHE`). Update tracking on `O_TRUNC` without advertising
@@ -1079,13 +1078,6 @@ impl FuseHandler for BottomlessFs {
         }
 
         let inode = InodeId(ino);
-        if write_in
-            .write_flags
-            .contains(WriteFlags::FUSE_WRITE_KILL_SUIDGID)
-        {
-            let _ = self.clear_killpriv_for_dialect(req.dialect, inode);
-        }
-
         let is_writeback_flush = write_in.write_flags.contains(WriteFlags::FUSE_WRITE_CACHE);
         match self.write_preserving_mtime(
             inode,
@@ -1094,7 +1086,15 @@ impl FuseHandler for BottomlessFs {
             write_in.data,
             is_writeback_flush,
         ) {
-            Ok(written) => reply.written(written),
+            Ok(written) => {
+                if write_in
+                    .write_flags
+                    .contains(WriteFlags::FUSE_WRITE_KILL_SUIDGID)
+                {
+                    let _ = self.clear_killpriv_for_dialect(req.dialect, inode);
+                }
+                reply.written(written);
+            }
             Err(err) => reply.error(vfs_error_to_errno(&err)),
         }
     }
@@ -1137,6 +1137,8 @@ impl FuseHandler for BottomlessFs {
                     if let Ok(refreshed) = self.vfs.getattr(attr.inode) {
                         attr = refreshed;
                     }
+                } else if vfs_flags.contains(VfsOpenFlags::TRUNCATE) {
+                    let _ = self.clear_security_capability(req.dialect, attr.inode);
                 }
                 self.record_parent(attr.inode, attr.kind, parent_id);
                 let mut open_flags = FopenFlags::empty();
@@ -4332,5 +4334,137 @@ mod tests {
             u64::from_ne_bytes(d_pos.payload[24..32].try_into().unwrap()),
             DARWIN_MAX_TTL.as_secs()
         );
+    }
+
+    #[test]
+    fn failed_open_and_write_do_not_mutate_suid_or_security_capability() {
+        use bottomless_core::vfs::XattrFlags;
+
+        let (_tmp, fs) = make_test_fs();
+        let principal = PrincipalId { uid: 501, gid: 20 };
+
+        // Create a directory with suid/sgid and `security.capability` set: opening a directory
+        // via `FUSE_OPEN` with `O_RDWR | O_TRUNC | FUSE_OPEN_KILL_SUIDGID` fails with `EISDIR`
+        // in `LocalVfs::open`, and MUST NOT mutate its mode bits or xattrs.
+        let dir_attr = fs
+            .vfs
+            .mkdir(ROOT_INODE, b"privdir", 0o6755, principal)
+            .unwrap();
+        fs.vfs
+            .setxattr(
+                dir_attr.inode,
+                b"security.capability",
+                b"dir-cap",
+                XattrFlags::CreateOrReplace,
+            )
+            .unwrap();
+
+        let (file_attr, opened) = fs
+            .vfs
+            .create(
+                ROOT_INODE,
+                b"privfile",
+                0o6755,
+                VfsOpenFlags::READ.union(VfsOpenFlags::WRITE),
+                principal,
+            )
+            .unwrap();
+        fs.vfs
+            .setxattr(
+                file_attr.inode,
+                b"security.capability",
+                b"file-cap",
+                XattrFlags::CreateOrReplace,
+            )
+            .unwrap();
+        fs.vfs.release(opened.fh).unwrap();
+
+        let linux_state = SessionState::new(Dialect::Linux, SessionAcl::Owner, 501, 1024 * 1024);
+        let sink = MockSink::new();
+        let mut scratch = Vec::new();
+
+        // 1. Failed FUSE_OPEN (EISDIR) with KILL_SUIDGID + O_TRUNC must preserve suid/sgid & xattr.
+        let mut open_body = Vec::new();
+        open_body.extend_from_slice(&(0x0002u32 | 0x0200u32).to_ne_bytes()); // O_RDWR | O_TRUNC
+        open_body.extend_from_slice(&crate::wire::FUSE_OPEN_KILL_SUIDGID.to_ne_bytes());
+        let open_dir_msg = build_msg(Opcode::Open, 1, dir_attr.inode.0, &open_body);
+        dispatch_message(
+            &linux_state,
+            &fs,
+            ReplySink::Mock(sink.clone()),
+            &open_dir_msg,
+            None,
+            None,
+            &mut scratch,
+        );
+        assert_eq!(sink.take_all()[0].error, -(libc::EISDIR));
+        assert_eq!(
+            fs.vfs.getattr(dir_attr.inode).unwrap().mode & 0o6000,
+            0o6000,
+            "failed open() must not clear suid/sgid bits"
+        );
+        assert_eq!(
+            fs.vfs
+                .getxattr(dir_attr.inode, b"security.capability")
+                .unwrap(),
+            b"dir-cap",
+            "failed open() must not remove security.capability"
+        );
+
+        // 2. Failed FUSE_WRITE (EBADF) with FUSE_WRITE_KILL_SUIDGID must preserve suid/sgid & xattr.
+        let bad_write_msg = build_msg(
+            Opcode::Write,
+            2,
+            file_attr.inode.0,
+            &make_write_body(
+                999_999,
+                0,
+                WriteFlags::FUSE_WRITE_KILL_SUIDGID.bits(),
+                b"nope",
+            ),
+        );
+        dispatch_message(
+            &linux_state,
+            &fs,
+            ReplySink::Mock(sink.clone()),
+            &bad_write_msg,
+            None,
+            None,
+            &mut scratch,
+        );
+        assert_eq!(sink.take_all()[0].error, -(libc::EBADF));
+        assert_eq!(
+            fs.vfs.getattr(file_attr.inode).unwrap().mode & 0o6000,
+            0o6000,
+            "failed write() must not clear suid/sgid bits"
+        );
+        assert_eq!(
+            fs.vfs
+                .getxattr(file_attr.inode, b"security.capability")
+                .unwrap(),
+            b"file-cap",
+            "failed write() must not remove security.capability"
+        );
+
+        // 3. Succeeding FUSE_OPEN on the regular file clears both suid/sgid and security.capability.
+        let open_file_msg = build_msg(Opcode::Open, 3, file_attr.inode.0, &open_body);
+        dispatch_message(
+            &linux_state,
+            &fs,
+            ReplySink::Mock(sink.clone()),
+            &open_file_msg,
+            None,
+            None,
+            &mut scratch,
+        );
+        let ok_reply = sink.take_all().pop().unwrap();
+        assert_eq!(ok_reply.error, 0);
+        let fh = u64::from_ne_bytes(ok_reply.payload[0..8].try_into().unwrap());
+        fs.vfs.release(VfsFileHandle(fh)).unwrap();
+        assert_eq!(fs.vfs.getattr(file_attr.inode).unwrap().mode & 0o6000, 0);
+        assert!(matches!(
+            fs.vfs.getxattr(file_attr.inode, b"security.capability"),
+            Err(VfsError::NoData)
+        ));
     }
 }

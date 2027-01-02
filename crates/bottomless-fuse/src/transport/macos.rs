@@ -157,8 +157,14 @@ impl OwnedMfMessage {
         let mut bufs: *const libc::iovec = std::ptr::null();
         // SAFETY: `self.raw` is a valid retained `MFMessageRef`; `bufs` is a valid out-pointer.
         let count = unsafe { (self.api.MFMessageGetBodyBuffers)(self.raw.as_ptr(), &mut bufs) };
-        if count <= 0 || bufs.is_null() {
+        if count < 0 {
             return Err(io::Error::last_os_error());
+        }
+        if count == 0 || bufs.is_null() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "MFMessageGetBodyBuffers returned no body buffers",
+            ));
         }
         // SAFETY: `MFMessageGetBodyBuffers` returned `count > 0` valid `iovec` entries borrowed
         // from `self.raw` for the lifetime of `&self`.
@@ -721,7 +727,9 @@ fn macos_worker_loop<H: FuseHandler>(
         let action = dispatch_macos_message(&state, &*handler, sink, msg, &mut scratch);
         match action {
             DispatchAction::Continue => {}
-            DispatchAction::InitFailed | DispatchAction::Destroy => {
+            DispatchAction::InitFailed
+            | DispatchAction::Destroy
+            | DispatchAction::TransportError => {
                 state.mark_shutting_down();
                 channel.shutdown();
                 break;
@@ -743,8 +751,21 @@ fn dispatch_macos_message<H: FuseHandler>(
     // Inspect body buffers once; if this is a FUSE_READ with FUSE_DARWIN_REPLY_BUF negotiated,
     // copy the 80-byte header+args onto the stack so `msg` can be moved into `MacOsReplyBuf`.
     let hdr_and_read: [u8; FUSE_IN_HEADER_SIZE + 40] = {
-        let Ok((b0, b1)) = msg.body_buffers() else {
-            return DispatchAction::Continue;
+        let (b0, b1) = match msg.body_buffers() {
+            Ok(bufs) => bufs,
+            Err(err) => {
+                // `hdr.unique` lives inside the body buffer and `MFMount.framework` provides no
+                // per-message cancel/header API, so a FUSE reply cannot be constructed. Abort the
+                // channel instead of silently dropping the message and hanging the kernel caller.
+                eprintln!(
+                    "bottomless-fuse: MFMessageGetBodyBuffers failed ({err}); \
+                     closing macFUSE channel to avoid hanging kernel caller"
+                );
+                if !state.is_initialized() {
+                    state.record_init_error(format!("MFMessageGetBodyBuffers failed: {err}"));
+                }
+                return DispatchAction::TransportError;
+            }
         };
         if b1.is_none()
             && b0.len() >= FUSE_IN_HEADER_SIZE + 40
@@ -761,4 +782,226 @@ fn dispatch_macos_message<H: FuseHandler>(
 
     let rb = msg.into_reply_buf().ok().map(ReplyBufOwner::MacOs);
     dispatch_message(state, handler, sink, &hdr_and_read, None, rb, scratch)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use bottomless_core::clock::SystemClock;
+    use bottomless_core::config::KeyStoreConfig;
+    use bottomless_core::init::{InitOptions, init_volume};
+    use bottomless_core::local_vfs::LocalVfs;
+    use bottomless_core::remote::OpenDalRemoteStore;
+    use bottomless_core::vfs::{CasePolicy, Vfs};
+
+    use super::*;
+    use crate::MountConfig;
+    use crate::fs::BottomlessFs;
+    use crate::reply::mock::MockSink;
+
+    struct FakeMfState {
+        next_msg_mode: AtomicUsize,
+        body_buf_mode: AtomicUsize, // 0 = -1 (EINVAL), 1 = 0 (empty)
+        releases: AtomicUsize,
+        interrupts: AtomicUsize,
+        closes: AtomicUsize,
+    }
+
+    static FAKE_STATE: FakeMfState = FakeMfState {
+        next_msg_mode: AtomicUsize::new(0),
+        body_buf_mode: AtomicUsize::new(0),
+        releases: AtomicUsize::new(0),
+        interrupts: AtomicUsize::new(0),
+        closes: AtomicUsize::new(0),
+    };
+
+    unsafe extern "C" fn fake_release(_: MFTypeRef) {
+        FAKE_STATE.releases.fetch_add(1, Ordering::SeqCst);
+    }
+
+    unsafe extern "C" fn fake_get_body_buffers(
+        _: MFMessageRef,
+        bufs: *mut *const libc::iovec,
+    ) -> libc::ssize_t {
+        if FAKE_STATE.body_buf_mode.load(Ordering::SeqCst) == 0 {
+            unsafe {
+                *libc::__error() = libc::EINVAL;
+            }
+            -1
+        } else {
+            unsafe {
+                *bufs = std::ptr::null();
+            }
+            0
+        }
+    }
+
+    unsafe extern "C" fn fake_get_reply_buffer(
+        _: MFMessageRef,
+        buf: *mut *mut c_void,
+    ) -> libc::ssize_t {
+        unsafe {
+            *buf = std::ptr::null_mut();
+        }
+        0
+    }
+
+    unsafe extern "C" fn fake_channel_create() -> MFChannelRef {
+        std::ptr::without_provenance_mut(0x1000)
+    }
+
+    unsafe extern "C" fn fake_channel_interrupt(_: MFChannelRef) -> bool {
+        FAKE_STATE.interrupts.fetch_add(1, Ordering::SeqCst);
+        true
+    }
+
+    unsafe extern "C" fn fake_channel_copy_next(_: MFChannelRef) -> MFMessageRef {
+        if FAKE_STATE.next_msg_mode.swap(0, Ordering::SeqCst) == 1 {
+            std::ptr::without_provenance_mut(0x2000)
+        } else {
+            unsafe {
+                *libc::__error() = libc::ENODEV;
+            }
+            std::ptr::null_mut()
+        }
+    }
+
+    unsafe extern "C" fn fake_channel_send(
+        _: MFChannelRef,
+        _: *const libc::iovec,
+        _: usize,
+    ) -> libc::ssize_t {
+        0
+    }
+
+    unsafe extern "C" fn fake_channel_close(_: MFChannelRef) -> bool {
+        FAKE_STATE.closes.fetch_add(1, Ordering::SeqCst);
+        true
+    }
+
+    unsafe extern "C" fn fake_mount(
+        _: MFChannelRef,
+        _: *const c_char,
+        _: *const c_char,
+        _: bool,
+    ) -> i32 {
+        MFMOUNT_RESULT_SUCCESS
+    }
+
+    static FAKE_API: MfMountApi = MfMountApi {
+        MFRelease: fake_release,
+        MFMessageGetBodyBuffers: fake_get_body_buffers,
+        MFMessageGetReplyBuffer: fake_get_reply_buffer,
+        MFChannelCreate: fake_channel_create,
+        MFChannelInterrupt: fake_channel_interrupt,
+        MFChannelCopyNextMessage: fake_channel_copy_next,
+        MFChannelSendMessage: fake_channel_send,
+        MFChannelClose: fake_channel_close,
+        MFMount: fake_mount,
+    };
+
+    fn make_test_handler() -> (tempfile::TempDir, BottomlessFs) {
+        let tmp = tempfile::tempdir().unwrap();
+        let config_dir = tmp.path().join("cfg");
+        let data_dir = tmp.path().join("data");
+        let remote = OpenDalRemoteStore::from_uri("memory://").unwrap();
+        let clock = Arc::new(SystemClock::new());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            init_volume(
+                InitOptions {
+                    name: "macos-transport".into(),
+                    remote_uri: "memory://".into(),
+                    config_dir: Some(config_dir),
+                    data_dir: Some(data_dir.clone()),
+                    case_policy: CasePolicy::Sensitive,
+                    allow_spotlight: false,
+                    key_store_config: KeyStoreConfig::Env,
+                    s3_endpoint: None,
+                    s3_region: None,
+                    gdrive_account: None,
+                    tls_policy: None,
+                },
+                &remote,
+                None,
+                clock.as_ref(),
+            )
+            .await
+            .unwrap();
+        });
+        let vfs: Arc<dyn Vfs> = Arc::new(LocalVfs::open(&data_dir, clock.clone()).unwrap());
+        let fs = BottomlessFs::new(vfs, clock, MountConfig::new("macos-transport")).unwrap();
+        (tmp, fs)
+    }
+
+    #[test]
+    fn dispatch_and_worker_loop_abort_channel_on_body_buffers_failure() {
+        let (_tmp, fs) = make_test_handler();
+        let sink = MockSink::new();
+        let mut scratch = Vec::new();
+
+        // 1. Negative return (EINVAL) from MFMessageGetBodyBuffers returns TransportError,
+        //    records init_error while uninitialized, and releases the MFMessageRef.
+        FAKE_STATE.releases.store(0, Ordering::SeqCst);
+        FAKE_STATE.body_buf_mode.store(0, Ordering::SeqCst);
+        let state = SessionState::new(Dialect::Darwin, SessionAcl::All, 501, DEFAULT_MAX_IO_BYTES);
+        let msg = OwnedMfMessage {
+            api: &FAKE_API,
+            raw: NonNull::new(std::ptr::without_provenance_mut(0x2000)).unwrap(),
+        };
+        let action = dispatch_macos_message(
+            &state,
+            &fs,
+            ReplySink::Mock(sink.clone()),
+            msg,
+            &mut scratch,
+        );
+        assert_eq!(action, DispatchAction::TransportError);
+        assert_eq!(FAKE_STATE.releases.load(Ordering::SeqCst), 1);
+        assert!(
+            state
+                .take_init_error()
+                .is_some_and(|m| m.contains("MFMessageGetBodyBuffers")),
+            "uninitialized body_buffers failure should record startup diagnostic"
+        );
+
+        // 2. Zero/null body buffers returns InvalidData -> TransportError (never stale errno).
+        FAKE_STATE.body_buf_mode.store(1, Ordering::SeqCst);
+        let msg_empty = OwnedMfMessage {
+            api: &FAKE_API,
+            raw: NonNull::new(std::ptr::without_provenance_mut(0x2000)).unwrap(),
+        };
+        assert_eq!(
+            msg_empty.body_buffers().unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        let action_empty =
+            dispatch_macos_message(&state, &fs, ReplySink::Mock(sink), msg_empty, &mut scratch);
+        assert_eq!(action_empty, DispatchAction::TransportError);
+        assert_eq!(FAKE_STATE.releases.load(Ordering::SeqCst), 2);
+
+        // 3. Full worker loop tears down the MFChannel and exits cleanly instead of continuing.
+        FAKE_STATE.releases.store(0, Ordering::SeqCst);
+        FAKE_STATE.interrupts.store(0, Ordering::SeqCst);
+        FAKE_STATE.closes.store(0, Ordering::SeqCst);
+        FAKE_STATE.next_msg_mode.store(1, Ordering::SeqCst);
+        let loop_state = Arc::new(SessionState::new(
+            Dialect::Darwin,
+            SessionAcl::All,
+            501,
+            DEFAULT_MAX_IO_BYTES,
+        ));
+        let channel = MfChannel::create(&FAKE_API).unwrap();
+        macos_worker_loop(Arc::clone(&loop_state), Arc::new(fs), Arc::clone(&channel));
+        assert!(loop_state.is_shutting_down());
+        assert_eq!(FAKE_STATE.releases.load(Ordering::SeqCst), 1);
+        assert!(FAKE_STATE.interrupts.load(Ordering::SeqCst) >= 1);
+        assert_eq!(FAKE_STATE.closes.load(Ordering::SeqCst), 1);
+        drop(channel);
+        assert_eq!(FAKE_STATE.releases.load(Ordering::SeqCst), 2);
+    }
 }

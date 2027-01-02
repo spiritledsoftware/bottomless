@@ -434,11 +434,15 @@ final class BottomlessVolume: FSVolume,
         false
     }
 
-    var requestedMountOptions: FSVolume.MountOptions {
+    private var isEffectiveReadOnly: Bool {
         if let active = activeSession() {
-            return bottomless_session_is_readonly(active.session) ? [.readOnly] : []
+            return bottomless_session_is_readonly(active.session)
         }
-        return loadReadOnly ? [.readOnly] : []
+        return loadReadOnly
+    }
+
+    var requestedMountOptions: FSVolume.MountOptions {
+        isEffectiveReadOnly ? [.readOnly] : []
     }
 
     // MARK: - FSVolume.PathConfOperations
@@ -615,6 +619,38 @@ final class BottomlessVolume: FSVolume,
         let sessionPtr = session!
         let backend = LiveFFIVolumeBackend(session: sessionPtr)
         let coordinator = WriteBackCoordinator<BottomlessFSItem>(backend: backend)
+        let rootItem = coordinator.getOrInsertItem(inode: Self.rootCoreInode) {
+            BottomlessFSItem(
+                inode: Self.rootCoreInode,
+                kind: UInt8(BOTTOMLESS_NODE_DIRECTORY),
+                initialXattrEpoch: self.xattrEpoch.current()
+            )
+        }
+        guard let result = FSActivateResult(rootItem: rootItem) else {
+            // Do not install `state.active` or start memory-pressure monitoring if activation
+            // fails; drain any queued hook callbacks and cleanly close the opened Rust session
+            // via `finishTeardown` before failing the activation reply.
+            let err = PosixErrno(EIO).nsError
+            let closeReply = OnceErrorReply { _ in
+                self.fileSystem?.containerStatus = .notReady(status: err)
+                reply.fail(err)
+            }
+            sessionLock.withLockUnchecked { state in
+                state.isClosing = true
+                state.closeWaiters.append(closeReply)
+            }
+            hooksContext.detach()
+            hooksContext.queue.sync(flags: .barrier) {}
+            let closeCtx = VolumeCloseContext(
+                volume: self,
+                hooksRetainedPtr: hooksRetainedPtr,
+                activateScopedURLs: activateScopedURLs
+            )
+            let closeCtxPtr = Unmanaged.passRetained(closeCtx).toOpaque()
+            bottomless_session_close_async(sessionPtr, closeCtxPtr, bottomlessVolumeCloseCallback)
+            return
+        }
+
         coordinator.attachCacheController(self)
         hooksContext.attach(volume: self)
 
@@ -645,18 +681,6 @@ final class BottomlessVolume: FSVolume,
 
         if let volumeName, !volumeName.isEmpty {
             self.name = FSFileName(string: volumeName)
-        }
-
-        let rootItem = coordinator.getOrInsertItem(inode: Self.rootCoreInode) {
-            BottomlessFSItem(
-                inode: Self.rootCoreInode,
-                kind: UInt8(BOTTOMLESS_NODE_DIRECTORY),
-                initialXattrEpoch: self.xattrEpoch.current()
-            )
-        }
-        guard let result = FSActivateResult(rootItem: rootItem) else {
-            reply.fail(PosixErrno(EIO).nsError)
-            return
         }
         reply.succeed(result)
     }
@@ -2158,7 +2182,7 @@ final class BottomlessVolume: FSVolume,
     // MARK: - FSVolume.AccessCheckHandler
 
     var isAccessCheckInhibited: Bool {
-        !loadReadOnly
+        !isEffectiveReadOnly
     }
 
     func checkAccess(

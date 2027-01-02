@@ -69,6 +69,47 @@ pub(crate) fn host_page_size() -> u32 {
     if ps > 0 { ps as u32 } else { 4096 }
 }
 
+/// Spawn `n_threads` worker threads using `spawn_one`, invoking `on_failure` and joining
+/// already-spawned workers (when `on_failure()` returns `true`) if any spawn fails or panics.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn spawn_workers_with_cleanup<F, C>(
+    n_threads: usize,
+    mut spawn_one: F,
+    on_failure: C,
+) -> io::Result<Vec<std::thread::JoinHandle<()>>>
+where
+    F: FnMut(usize) -> io::Result<std::thread::JoinHandle<()>>,
+    C: FnOnce() -> bool,
+{
+    struct SpawnGuard<C: FnOnce() -> bool> {
+        workers: Vec<std::thread::JoinHandle<()>>,
+        on_failure: Option<C>,
+    }
+
+    impl<C: FnOnce() -> bool> Drop for SpawnGuard<C> {
+        fn drop(&mut self) {
+            if let Some(cleanup) = self.on_failure.take()
+                && cleanup()
+            {
+                for w in self.workers.drain(..) {
+                    let _ = w.join();
+                }
+            }
+        }
+    }
+
+    let mut guard = SpawnGuard {
+        workers: Vec::with_capacity(n_threads),
+        on_failure: Some(on_failure),
+    };
+    for idx in 0..n_threads {
+        let handle = spawn_one(idx)?;
+        guard.workers.push(handle);
+    }
+    guard.on_failure = None;
+    Ok(std::mem::take(&mut guard.workers))
+}
+
 /// Active background FUSE session handle owned by [`crate::MountedVolume`].
 pub(crate) struct BackgroundSession {
     #[cfg(target_os = "macos")]
@@ -187,5 +228,77 @@ impl BackgroundSession {
         {
             0
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
+
+    use super::*;
+
+    #[test]
+    fn spawn_workers_with_cleanup_joins_prior_workers_and_cleans_up_on_mid_loop_failure() {
+        let stop = Arc::new((Mutex::new(false), Condvar::new()));
+        let exited = Arc::new(AtomicUsize::new(0));
+        let cleanup_calls = Arc::new(AtomicUsize::new(0));
+
+        let stop_for_cleanup = Arc::clone(&stop);
+        let cleanup_counter = Arc::clone(&cleanup_calls);
+        let res = spawn_workers_with_cleanup(
+            4,
+            |idx| {
+                if idx == 2 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::OutOfMemory,
+                        "injected spawn failure",
+                    ));
+                }
+                let s = Arc::clone(&stop);
+                let ex = Arc::clone(&exited);
+                std::thread::Builder::new()
+                    .name(format!("test-worker-{idx}"))
+                    .spawn(move || {
+                        let (lock, cv) = &*s;
+                        let mut stopped = lock.lock().unwrap();
+                        while !*stopped {
+                            stopped = cv.wait(stopped).unwrap();
+                        }
+                        ex.fetch_add(1, Ordering::SeqCst);
+                    })
+            },
+            move || {
+                cleanup_counter.fetch_add(1, Ordering::SeqCst);
+                let (lock, cv) = &*stop_for_cleanup;
+                *lock.lock().unwrap() = true;
+                cv.notify_all();
+                true
+            },
+        );
+
+        let err = res.expect_err("mid-loop spawn failure must propagate error");
+        assert_eq!(err.kind(), io::ErrorKind::OutOfMemory);
+        assert_eq!(cleanup_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            exited.load(Ordering::SeqCst),
+            2,
+            "both already-spawned workers must be unblocked and joined before returning"
+        );
+
+        // Index-0 failure must still run cleanup (e.g. unmount mounted FUSE filesystem).
+        let zero_cleanup = Arc::new(AtomicBool::new(false));
+        let zc = Arc::clone(&zero_cleanup);
+        let err0 = spawn_workers_with_cleanup(
+            2,
+            |_| Err(io::Error::other("first worker failed")),
+            move || {
+                zc.store(true, Ordering::SeqCst);
+                true
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err0.kind(), io::ErrorKind::Other);
+        assert!(zero_cleanup.load(Ordering::SeqCst));
     }
 }

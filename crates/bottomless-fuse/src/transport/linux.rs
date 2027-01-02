@@ -15,7 +15,9 @@ use crate::dispatch::{DispatchAction, FuseHandler, SessionState, dispatch_messag
 use crate::fs::DEFAULT_MAX_IO_BYTES;
 use crate::platform::unmount_path;
 use crate::reply::ReplySink;
-use crate::transport::{escape_mount_option_value, pack_iovecs, resolve_mountpoint};
+use crate::transport::{
+    escape_mount_option_value, pack_iovecs, resolve_mountpoint, spawn_workers_with_cleanup,
+};
 use crate::types::{MountOption, SessionAcl, SessionConfig};
 use crate::wire::Dialect;
 
@@ -550,29 +552,35 @@ impl LinuxSession {
         let handler = Arc::new(handler);
         let n_threads = config.n_threads.unwrap_or(4).max(1);
 
-        let mut workers = Vec::with_capacity(n_threads);
-        for idx in 0..n_threads {
-            let worker_fd = if config.clone_fd && n_threads > 1 {
-                clone_worker_fd(&master_fd)
-            } else {
-                Arc::clone(&master_fd)
-            };
-            let w_state = Arc::clone(&state);
-            let w_handler = Arc::clone(&handler);
-            let handle = thread::Builder::new()
-                .name(format!("bottomless-fuse-{idx}"))
-                .spawn(move || {
-                    linux_worker_loop(w_state, w_handler, worker_fd);
-                })?;
-            workers.push(handle);
-        }
-
         let teardown = Arc::new(LinuxTeardown {
             mountpoint: canonical_mp.clone(),
-            master_fd,
+            master_fd: Arc::clone(&master_fd),
             _auto_unmount_sock: auto_unmount_sock,
-            state,
+            state: Arc::clone(&state),
         });
+
+        let teardown_cleanup = Arc::clone(&teardown);
+        let workers = spawn_workers_with_cleanup(
+            n_threads,
+            |idx| {
+                let worker_fd = if config.clone_fd && n_threads > 1 {
+                    clone_worker_fd(&master_fd)
+                } else {
+                    Arc::clone(&master_fd)
+                };
+                let w_state = Arc::clone(&state);
+                let w_handler = Arc::clone(&handler);
+                thread::Builder::new()
+                    .name(format!("bottomless-fuse-{idx}"))
+                    .spawn(move || {
+                        linux_worker_loop(w_state, w_handler, worker_fd);
+                    })
+            },
+            move || {
+                teardown_cleanup.force_cleanup_on_drop();
+                poll_fd_dead(&teardown_cleanup.master_fd, LINUX_DROP_POLL_TIMEOUT_MS)
+            },
+        )?;
 
         Ok((
             Self {
@@ -672,7 +680,9 @@ fn linux_worker_loop<H: FuseHandler>(
         );
         match action {
             DispatchAction::Continue => {}
-            DispatchAction::InitFailed | DispatchAction::Destroy => {
+            DispatchAction::InitFailed
+            | DispatchAction::Destroy
+            | DispatchAction::TransportError => {
                 state.mark_shutting_down();
                 break;
             }

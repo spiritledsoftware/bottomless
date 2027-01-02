@@ -399,7 +399,7 @@ impl SessionState {
         self.init_error.lock().take()
     }
 
-    fn record_init_error(&self, msg: String) {
+    pub(crate) fn record_init_error(&self, msg: String) {
         let mut guard = self.init_error.lock();
         if guard.is_none() {
             *guard = Some(msg);
@@ -429,6 +429,10 @@ pub(crate) enum DispatchAction {
     InitFailed,
     /// `FUSE_DESTROY` completed and replied; caller should exit the worker loop cleanly.
     Destroy,
+    /// Unrecoverable transport framing failure (e.g. unreadable `MFMessage` body buffers where
+    /// `hdr.unique` cannot be recovered to reply); caller must tear down the channel/session
+    /// rather than silently dropping the request and hanging the kernel caller.
+    TransportError,
 }
 
 /// Decode and dispatch one raw FUSE message into `handler`.
