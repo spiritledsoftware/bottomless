@@ -1,7 +1,7 @@
 //! End-to-end `bottomless init` workflow.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 use uuid::Uuid;
@@ -132,23 +132,34 @@ pub async fn init_volume(
     })();
 
     if let Err(err) = local_init_res {
-        if let Some(ks) = keystore {
-            let _ = ks.delete_master_key(&volume_id);
-        }
-        if !data_dir_preexisted {
-            let _ = fs::remove_dir_all(&data_dir);
-        }
+        rollback_init(
+            remote,
+            keystore,
+            &volume_id,
+            &data_dir,
+            data_dir_preexisted,
+            None,
+            false,
+            &[],
+        )
+        .await;
         return Err(err);
     }
 
     // 3. Pre-create remote prefixes, write `meta/volume.json`, and write epoch-1 `Lease`.
     let manifest = VolumeManifest::new(volume_id, opts.case_policy, now_ns, &keys);
+    let mut created_prefixes: Vec<&'static str> = Vec::new();
+    let mut manifest_written = false;
+    let mut lease_written_path: Option<String> = None;
+
     let remote_init_res: Result<(), InitError> = async {
         for prefix in REMOTE_PREFIXES {
             remote.create_dir(prefix).await?;
+            created_prefixes.push(prefix);
         }
 
         let manifest_bytes = serde_json::to_vec_pretty(&manifest).map_err(ManifestError::from)?;
+        manifest_written = true;
         remote.put(MANIFEST_REMOTE_PATH, manifest_bytes).await?;
 
         let lease = LeaseRecord {
@@ -158,18 +169,24 @@ pub async fn init_volume(
             acquired_at_ns: now_ns,
         };
         let (lease_remote_path, lease_bytes) = lease.encrypt(&keys)?;
+        lease_written_path = Some(lease_remote_path.clone());
         remote.put(&lease_remote_path, lease_bytes).await?;
         Ok(())
     }
     .await;
 
     if let Err(err) = remote_init_res {
-        if let Some(ks) = keystore {
-            let _ = ks.delete_master_key(&volume_id);
-        }
-        if !data_dir_preexisted {
-            let _ = fs::remove_dir_all(&data_dir);
-        }
+        rollback_init(
+            remote,
+            keystore,
+            &volume_id,
+            &data_dir,
+            data_dir_preexisted,
+            lease_written_path.as_deref(),
+            manifest_written,
+            &created_prefixes,
+        )
+        .await;
         return Err(err);
     }
 
@@ -191,7 +208,20 @@ pub async fn init_volume(
             redirects: Vec::new(),
         },
     );
-    app_config.save(&config_path)?;
+    if let Err(err) = app_config.save(&config_path) {
+        rollback_init(
+            remote,
+            keystore,
+            &volume_id,
+            &data_dir,
+            data_dir_preexisted,
+            lease_written_path.as_deref(),
+            manifest_written,
+            &created_prefixes,
+        )
+        .await;
+        return Err(err.into());
+    }
 
     Ok(InitResult {
         name: opts.name,
@@ -202,4 +232,32 @@ pub async fn init_volume(
         config_path,
         manifest,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn rollback_init(
+    remote: &dyn RemoteStore,
+    keystore: Option<&dyn KeyStore>,
+    volume_id: &VolumeId,
+    data_dir: &Path,
+    data_dir_preexisted: bool,
+    lease_path: Option<&str>,
+    delete_manifest: bool,
+    created_prefixes: &[&str],
+) {
+    if let Some(path) = lease_path {
+        let _ = remote.delete(path).await;
+    }
+    if delete_manifest {
+        let _ = remote.delete(MANIFEST_REMOTE_PATH).await;
+    }
+    for prefix in created_prefixes.iter().rev() {
+        let _ = remote.delete(prefix).await;
+    }
+    if let Some(ks) = keystore {
+        let _ = ks.delete_master_key(volume_id);
+    }
+    if !data_dir_preexisted {
+        let _ = fs::remove_dir_all(data_dir);
+    }
 }

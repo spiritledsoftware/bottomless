@@ -3506,6 +3506,9 @@ impl LocalCache {
             return Ok(());
         }
 
+        let mut unlinked: Vec<ChunkId> = Vec::with_capacity(to_delete.len());
+        let mut first_err: Option<VfsError> = None;
+
         for chunk_id in &to_delete {
             // Hold the chunk's `open_chunk_refs` stripe write lock across `data_cache.evict` +
             // `fd_cache.evict` + `fs::remove_file` so a concurrent reader in
@@ -3518,19 +3521,21 @@ impl LocalCache {
             self.fd_cache.evict(chunk_id);
             let path = self.chunk_path(chunk_id);
             match fs::remove_file(&path) {
-                Ok(()) => {}
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Ok(()) => unlinked.push(*chunk_id),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => unlinked.push(*chunk_id),
                 Err(e) => {
-                    return Err(VfsError::Io(format!(
-                        "unlink chunk {} failed: {e}",
-                        chunk_id.to_hex()
-                    )));
+                    if first_err.is_none() {
+                        first_err = Some(VfsError::Io(format!(
+                            "unlink chunk {} failed: {e}",
+                            chunk_id.to_hex()
+                        )));
+                    }
                 }
             }
         }
 
-        let sm = self.space_manager();
-        {
+        if !unlinked.is_empty() {
+            let sm = self.space_manager();
             let mut conn = self.local_db.lock();
             let removed_deltas = run_immediate_tx_with_retry(&mut conn, "delete_chunks", |tx| {
                 let mut removed_deltas: Vec<(u64, i64, bool)> = Vec::new();
@@ -3538,7 +3543,7 @@ impl LocalCache {
                     "SELECT disk_bytes, state, is_pinned FROM local_chunks WHERE chunk_id = ?1",
                 )?;
                 let mut stmt = tx.prepare_cached("DELETE FROM local_chunks WHERE chunk_id = ?1")?;
-                for chunk_id in &to_delete {
+                for chunk_id in &unlinked {
                     if let Some((disk_bytes, state, is_pinned)) = select_stmt
                         .query_row([chunk_id.as_bytes().as_slice()], |r| {
                             Ok((
@@ -3565,6 +3570,10 @@ impl LocalCache {
                     }
                 }
             }
+        }
+
+        if let Some(err) = first_err {
+            return Err(err);
         }
         Ok(())
     }
@@ -4573,5 +4582,65 @@ mod striped_cache_reconcile_tests {
 
         let paged_ids: Vec<ChunkId> = page1.into_iter().chain(page2).map(|c| c.chunk_id).collect();
         assert_eq!(paged_ids, expected);
+    }
+
+    #[test]
+    fn delete_chunks_reconciles_unlinked_chunks_on_partial_unlink_failure() {
+        use crate::clock::ManualClock;
+        use crate::space_manager::{SpaceManager, SpaceManagerConfig};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let clock = Arc::new(ManualClock::new(10_000));
+        let cache = LocalCache::open(dir.path(), 1_000).unwrap();
+        let sm = Arc::new(
+            SpaceManager::from_local_cache(&cache, clock, SpaceManagerConfig::default()).unwrap(),
+        );
+        cache.attach_space_manager(sm.clone());
+
+        let c1 = ChunkId::from_bytes([1u8; 32]);
+        let c2 = ChunkId::from_bytes([2u8; 32]);
+        let c3 = ChunkId::from_bytes([3u8; 32]);
+        let p1 = vec![0x11u8; 4096];
+        let p2 = vec![0x22u8; 8192];
+        let p3 = vec![0x33u8; 4096];
+
+        cache.write_clean_chunk(c1, &p1, false, 1_000).unwrap();
+        cache.write_clean_chunk(c2, &p2, false, 2_000).unwrap();
+        cache.write_clean_chunk(c3, &p3, false, 3_000).unwrap();
+        assert_eq!(
+            sm.clean_unpinned_bytes(),
+            (p1.len() + p2.len() + p3.len()) as u64
+        );
+
+        // Replace `c2`'s chunk file with a non-empty directory so `fs::remove_file` fails
+        // with a non-NotFound error mid-batch.
+        let c2_path = cache.chunk_path(&c2);
+        fs::remove_file(&c2_path).unwrap();
+        fs::create_dir(&c2_path).unwrap();
+        fs::write(c2_path.join("blocker"), b"x").unwrap();
+
+        let err = cache
+            .delete_chunks(&[c1, c2, c3])
+            .expect_err("mid-batch unlink failure must return error");
+        assert!(err.to_string().contains(&c2.to_hex()));
+
+        // `c1` and `c3` were unlinked and must be removed from both `local.db` and `SpaceManager`.
+        assert!(!cache.chunk_path(&c1).exists());
+        assert!(!cache.chunk_path(&c3).exists());
+        let has_row = |cid: &ChunkId| -> bool {
+            let conn = cache.local_db.lock();
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM local_chunks WHERE chunk_id = ?1)",
+                [cid.as_bytes().as_slice()],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+                != 0
+        };
+        assert!(!has_row(&c1));
+        assert!(!has_row(&c3));
+        // `c2` failed to unlink and must remain tracked in `local.db` and `SpaceManager`.
+        assert!(has_row(&c2));
+        assert_eq!(sm.clean_unpinned_bytes(), p2.len() as u64);
     }
 }

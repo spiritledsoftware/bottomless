@@ -995,8 +995,8 @@ async fn upload_foreground_with_retries(
 
         match with_remote_lane(RemoteLane::Foreground, remote.put_bytes(path, payload)).await {
             Ok(()) => return Ok(()),
-            Err(RemoteError::Unsupported(msg)) => {
-                return Err(RestoreError::Remote(RemoteError::Unsupported(msg)));
+            Err(err) if !err.is_transport_or_availability() => {
+                return Err(RestoreError::Remote(err));
             }
             Err(err) => {
                 if attempt >= BASELINE_UPLOAD_MAX_RETRIES {
@@ -1109,4 +1109,56 @@ where
             "blocking restore task failed: {e}"
         )))
     })?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    use crate::remote::{FaultInjectingRemoteStore, OpenDalRemoteStore};
+
+    #[tokio::test]
+    async fn upload_foreground_with_retries_fails_fast_on_non_transport_errors() {
+        let inner = Arc::new(OpenDalRemoteStore::in_memory().unwrap());
+        let remote = FaultInjectingRemoteStore::new(inner);
+
+        let non_retryable = [
+            RemoteError::InvalidGrant("revoked".into()),
+            RemoteError::PermissionDenied("forbidden".into()),
+            RemoteError::NotFound("missing".into()),
+            RemoteError::Permanent("quota".into()),
+            RemoteError::AlreadyExists("dup".into()),
+            RemoteError::Unsupported("unsupported".into()),
+        ];
+
+        for err in non_retryable {
+            remote.reset_counts();
+            remote.queue_put_errors([err]);
+            let res = upload_foreground_with_retries(
+                &remote,
+                "meta/epochs/000001/snap.bsnap",
+                Bytes::from_static(b"payload"),
+            )
+            .await;
+            assert!(res.is_err());
+            assert_eq!(
+                remote.counts().put,
+                1,
+                "non-transport RemoteError must fail fast without retrying"
+            );
+        }
+
+        // Transient transport failure retries and succeeds on next attempt.
+        remote.reset_counts();
+        remote.queue_put_errors([RemoteError::Backend("transient 503".into())]);
+        upload_foreground_with_retries(
+            &remote,
+            "meta/epochs/000001/snap.bsnap",
+            Bytes::from_static(b"payload"),
+        )
+        .await
+        .expect("transient error must retry and succeed");
+        assert_eq!(remote.counts().put, 2);
+    }
 }

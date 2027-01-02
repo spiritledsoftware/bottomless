@@ -5,9 +5,7 @@ use std::path::{Component, Path, PathBuf};
 
 use bottomless_core::config::{AppConfig, PlatformPaths};
 
-use crate::fskit::{
-    IpcSocketKind, LiveIpcSocket, probe_live_ipc_socket, probe_live_ipc_socket_with_status,
-};
+use crate::fskit::{LiveIpcSocket, probe_live_ipc_socket, probe_live_ipc_socket_with_status};
 
 /// A resolved CLI target identifying both the Volume (and its live IPC socket, if discovered)
 /// and the normalized Volume-relative path (always starting with `/`).
@@ -408,16 +406,10 @@ pub async fn resolve_cli_volume_and_path_with_cwd(
             probe_live_ipc_socket(config_dir.clone(), volume).await?
         };
 
-        let paths = PlatformPaths::resolve(config_dir, None).map_err(|e| e.to_string())?;
-        let fallback_socket = live_socket.unwrap_or(LiveIpcSocket {
-            path: paths.ipc_socket_path(volume),
-            kind: IpcSocketKind::FuseDaemon,
-        });
-
         return Ok(ResolvedVolumePath {
             volume: volume.to_owned(),
             volume_path: normalize_volume_relative_path(raw_path),
-            live_socket: Some(fallback_socket),
+            live_socket,
         });
     }
 

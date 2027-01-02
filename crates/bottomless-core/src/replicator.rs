@@ -2296,6 +2296,7 @@ impl Replicator {
         let clock_notify = self.vfs.clock().change_notifier();
         let join_handle = tokio::spawn(async move {
             let mut consecutive_errors: u32 = 0;
+            let mut consecutive_timer_refresh_errors: u32 = 0;
             let mut retry_at: Option<tokio::time::Instant> = None;
             let mut pack_debounce_deadline: Option<tokio::time::Instant> = None;
             let mut pack_debounce_first_at: Option<tokio::time::Instant> = None;
@@ -2336,7 +2337,9 @@ impl Replicator {
                         .as_ref()
                         .is_none_or(|s| s.active_snap_gen == 0 || s.needs_full_snapshot);
                     if !pending_periodic {
-                        next_periodic_timer = self.refresh_periodic_timer().await;
+                        next_periodic_timer = self
+                            .refresh_periodic_timer(&mut consecutive_timer_refresh_errors)
+                            .await;
                     }
                 }
 
@@ -2364,7 +2367,9 @@ impl Replicator {
                     }
                     if pending_refresh_timer {
                         pending_refresh_timer = false;
-                        next_periodic_timer = self.refresh_periodic_timer().await;
+                        next_periodic_timer = self
+                            .refresh_periodic_timer(&mut consecutive_timer_refresh_errors)
+                            .await;
                     }
                     let now_inst = tokio::time::Instant::now();
                     if retry_at.is_some_and(|t| now_inst < t) {
@@ -2384,7 +2389,9 @@ impl Replicator {
                         if stop {
                             break;
                         }
-                        next_periodic_timer = self.refresh_periodic_timer().await;
+                        next_periodic_timer = self
+                            .refresh_periodic_timer(&mut consecutive_timer_refresh_errors)
+                            .await;
                         continue;
                     }
                     if pending_periodic {
@@ -2400,7 +2407,9 @@ impl Replicator {
                         if stop {
                             break;
                         }
-                        next_periodic_timer = self.refresh_periodic_timer().await;
+                        next_periodic_timer = self
+                            .refresh_periodic_timer(&mut consecutive_timer_refresh_errors)
+                            .await;
                         continue;
                     }
                     break;
@@ -2582,10 +2591,34 @@ impl Replicator {
         Ok(Some(deadline))
     }
 
-    async fn refresh_periodic_timer(&self) -> Option<tokio::time::Instant> {
-        let deadline_ns = self.next_background_wake_ns().await.ok().flatten()?;
-        let now_ns = self.vfs.clock().now_ns();
-        Some(volume_deadline_to_instant(now_ns, deadline_ns))
+    async fn refresh_periodic_timer(
+        &self,
+        consecutive_refresh_errors: &mut u32,
+    ) -> Option<tokio::time::Instant> {
+        match self.next_background_wake_ns().await {
+            Ok(Some(deadline_ns)) => {
+                *consecutive_refresh_errors = 0;
+                let now_ns = self.vfs.clock().now_ns();
+                Some(volume_deadline_to_instant(now_ns, deadline_ns))
+            }
+            Ok(None) => {
+                *consecutive_refresh_errors = 0;
+                None
+            }
+            Err(err) => {
+                let shift = (*consecutive_refresh_errors).min(10);
+                let backoff = BG_ERROR_BACKOFF_MIN
+                    .saturating_mul(1u32 << shift)
+                    .min(BG_ERROR_BACKOFF_MAX);
+                *consecutive_refresh_errors = (*consecutive_refresh_errors).saturating_add(1);
+                tracing::warn!(
+                    error = %err,
+                    backoff_ms = backoff.as_millis() as u64,
+                    "failed to compute next background replication wake deadline; scheduling retry"
+                );
+                Some(tokio::time::Instant::now() + backoff)
+            }
+        }
     }
 
     async fn should_bypass_pack_debounce(&self) -> bool {
@@ -3538,8 +3571,8 @@ impl Replicator {
             .await
             {
                 Ok(()) => return Ok(()),
-                Err(RemoteError::Unsupported(msg)) => {
-                    return Err(ReplicatorError::Remote(RemoteError::Unsupported(msg)));
+                Err(err) if !err.is_transport_or_availability() => {
+                    return Err(ReplicatorError::Remote(err));
                 }
                 Err(err) => {
                     self.lease_manager.invalidate_verify_cache();
@@ -3928,5 +3961,179 @@ mod trailing_wal_race_tests {
         };
         assert!(replayed2.contains(&p_race));
         assert_eq!(dec2.referenced_pack_ids, Some(replayed2));
+    }
+
+    #[tokio::test]
+    async fn upload_with_retries_fails_fast_on_non_transport_errors_and_retries_transient() {
+        use crate::config::KeyStoreConfig;
+        use crate::init::{InitOptions, init_volume};
+        use crate::keystore::{InMemoryKeyStore, KeyStore};
+        use crate::remote::{FaultInjectingRemoteStore, OpenDalRemoteStore};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let clock = Arc::new(ManualClock::new(1_700_000_000_000_000_000));
+        let inner = Arc::new(OpenDalRemoteStore::in_memory().unwrap());
+        let remote = Arc::new(FaultInjectingRemoteStore::new(inner));
+        let keystore = InMemoryKeyStore::new();
+
+        let init = init_volume(
+            InitOptions {
+                name: "rep-retry".to_string(),
+                remote_uri: "memory://".to_string(),
+                config_dir: Some(tmp.path().join("config")),
+                data_dir: Some(data_dir.clone()),
+                case_policy: CasePolicy::Sensitive,
+                allow_spotlight: true,
+                key_store_config: KeyStoreConfig::Env,
+                s3_endpoint: None,
+                s3_region: None,
+                gdrive_account: None,
+                tls_policy: None,
+            },
+            remote.as_ref(),
+            Some(&keystore),
+            clock.as_ref(),
+        )
+        .await
+        .unwrap();
+        let master = keystore.load_master_key(&init.volume_id).unwrap();
+        let keys = VolumeKeys::derive(&master, &init.volume_id);
+        let vfs =
+            Arc::new(LocalVfs::open_with_keys(&data_dir, keys.clone(), clock.clone()).unwrap());
+        let lm = Arc::new(
+            LeaseManager::open(
+                &data_dir,
+                remote.clone(),
+                init.volume_id,
+                keys.clone(),
+                clock.clone(),
+            )
+            .unwrap(),
+        );
+        let rep = Replicator::new(
+            vfs,
+            remote.clone(),
+            lm,
+            ReplicatorConfig {
+                max_upload_retries: 3,
+                retry_base_backoff: Duration::ZERO,
+                ..ReplicatorConfig::default()
+            },
+        );
+
+        let non_retryable = [
+            RemoteError::InvalidGrant("revoked".into()),
+            RemoteError::PermissionDenied("forbidden".into()),
+            RemoteError::NotFound("missing".into()),
+            RemoteError::Permanent("quota".into()),
+            RemoteError::AlreadyExists("dup".into()),
+            RemoteError::Unsupported("nope".into()),
+        ];
+        for err in non_retryable {
+            remote.reset_counts();
+            remote.queue_put_errors([err]);
+            let res = rep
+                .upload_with_retries("meta/epochs/000001/test.bwal", Bytes::from_static(b"data"))
+                .await;
+            assert!(res.is_err());
+            assert_eq!(
+                remote.counts().put,
+                1,
+                "non-transport RemoteError must fail fast on attempt 1 without retries"
+            );
+        }
+
+        // Transient transport/rate-limit errors must retry and succeed once remote recovers.
+        remote.reset_counts();
+        remote.queue_put_errors([
+            RemoteError::Backend("transient 503".into()),
+            RemoteError::RateLimited {
+                message: "429".into(),
+                retry_after_secs: Some(1),
+            },
+        ]);
+        rep.upload_with_retries("meta/epochs/000001/test.bwal", Bytes::from_static(b"data"))
+            .await
+            .expect("transient errors must retry until success");
+        assert_eq!(remote.counts().put, 3);
+    }
+
+    #[tokio::test]
+    async fn refresh_periodic_timer_schedules_backoff_on_local_db_error_and_recovers() {
+        use crate::config::KeyStoreConfig;
+        use crate::init::{InitOptions, init_volume};
+        use crate::keystore::{InMemoryKeyStore, KeyStore};
+        use crate::remote::OpenDalRemoteStore;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let clock = Arc::new(ManualClock::new(1_700_000_000_000_000_000));
+        let remote = Arc::new(OpenDalRemoteStore::in_memory().unwrap());
+        let keystore = InMemoryKeyStore::new();
+
+        let init = init_volume(
+            InitOptions {
+                name: "rep-timer".to_string(),
+                remote_uri: "memory://".to_string(),
+                config_dir: Some(tmp.path().join("config")),
+                data_dir: Some(data_dir.clone()),
+                case_policy: CasePolicy::Sensitive,
+                allow_spotlight: true,
+                key_store_config: KeyStoreConfig::Env,
+                s3_endpoint: None,
+                s3_region: None,
+                gdrive_account: None,
+                tls_policy: None,
+            },
+            remote.as_ref(),
+            Some(&keystore),
+            clock.as_ref(),
+        )
+        .await
+        .unwrap();
+        let master = keystore.load_master_key(&init.volume_id).unwrap();
+        let keys = VolumeKeys::derive(&master, &init.volume_id);
+        let vfs =
+            Arc::new(LocalVfs::open_with_keys(&data_dir, keys.clone(), clock.clone()).unwrap());
+        let lm = Arc::new(
+            LeaseManager::open(
+                &data_dir,
+                remote.clone(),
+                init.volume_id,
+                keys.clone(),
+                clock.clone(),
+            )
+            .unwrap(),
+        );
+        let rep = Replicator::new(vfs, remote, lm, ReplicatorConfig::default());
+
+        // Temporarily rename `local_state` so `read_replication_state()` fails with a SQLite error.
+        let conn = crate::db::open_local_db(&data_dir.join("local.db")).unwrap();
+        conn.execute_batch("ALTER TABLE local_state RENAME TO local_state_hidden;")
+            .unwrap();
+
+        let mut errs = 0u32;
+        let t1 = rep.refresh_periodic_timer(&mut errs).await;
+        assert!(
+            t1.is_some(),
+            "local DB error must schedule a retry timer instead of killing the periodic loop"
+        );
+        assert_eq!(errs, 1);
+
+        let before_t2 = tokio::time::Instant::now();
+        let t2 = rep.refresh_periodic_timer(&mut errs).await.unwrap();
+        assert_eq!(errs, 2);
+        assert!(
+            t2.saturating_duration_since(before_t2) >= BG_ERROR_BACKOFF_MIN,
+            "repeated refresh errors must back off"
+        );
+
+        // Restore `local_state` and verify error counter resets cleanly on recovery.
+        conn.execute_batch("ALTER TABLE local_state_hidden RENAME TO local_state;")
+            .unwrap();
+        let recovered = rep.refresh_periodic_timer(&mut errs).await;
+        assert!(recovered.is_some());
+        assert_eq!(errs, 0);
     }
 }

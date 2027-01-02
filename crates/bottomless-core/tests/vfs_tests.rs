@@ -6,7 +6,7 @@ use std::time::Duration;
 use bottomless_core::clock::{Clock, ManualClock};
 use bottomless_core::config::KeyStoreConfig;
 use bottomless_core::crypto::{MasterKey, VolumeId, VolumeKeys};
-use bottomless_core::db::{init_meta_db, open_meta_db};
+use bottomless_core::db::{init_meta_db, open_local_db, open_meta_db};
 use bottomless_core::init::{InitOptions, init_volume};
 use bottomless_core::keystore::InMemoryKeyStore;
 use bottomless_core::lease::LeaseManager;
@@ -1374,4 +1374,107 @@ fn handleless_try_read_inode_into_and_lazy_flock_release_invariants() {
     vfs.release(h_locked.fh).unwrap();
     vfs.flock(h_probe.fh, FlockOp::exclusive(true)).unwrap();
     vfs.release(h_probe.fh).unwrap();
+}
+
+#[test]
+fn recover_surviving_work_files_uses_current_clock_for_dirty_chunk_timestamps() {
+    let (dir, clock, vfs) = setup_vfs(CasePolicy::Sensitive);
+    let owner = PrincipalId { uid: 501, gid: 20 };
+
+    // Create a staged (> 4 KiB) file, backdate its mtime to an ancient timestamp, and fsync so
+    // `work/<inode>.dat` and `active_write_files` survive without sealing.
+    let (attr, open) = vfs
+        .create(ROOT_INODE, b"backdated.bin", 0o644, OpenFlags::WRITE, owner)
+        .unwrap();
+    let payload = vec![0x5Au8; 16 * 1024];
+    vfs.write(open.fh, 0, &payload).unwrap();
+    let ancient_mtime_ns = 123_456_789i64;
+    vfs.setattr(
+        attr.inode,
+        SetAttr {
+            mtime_ns: Some(ancient_mtime_ns),
+            ..SetAttr::default()
+        },
+    )
+    .unwrap();
+    vfs.fsync(open.fh, false).unwrap();
+
+    // Simulate crash (drop without release/seal) and reopen at a much newer recovery clock.
+    drop(vfs);
+    let recovery_now_ns = 1_800_000_000_000_000_000i64;
+    clock.set_ns(recovery_now_ns);
+    let recovered_vfs = LocalVfs::open(dir.path(), clock.clone()).unwrap();
+
+    // Inode mtime must preserve the user's backdated mtime, while dirty chunk timestamps use `recovery_now_ns`.
+    let recovered_attr = recovered_vfs.getattr(attr.inode).unwrap();
+    assert_eq!(recovered_attr.mtime_ns, ancient_mtime_ns);
+
+    let exts = recovered_vfs.meta_store().read_extents(attr.inode).unwrap();
+    assert_eq!(exts.len(), 1);
+    let cid = exts[0].chunk_id.expect("recovered chunk id");
+    let local_conn = open_local_db(&dir.path().join("local.db")).unwrap();
+    let (dirty_since_ns, last_access_ns): (i64, i64) = local_conn
+        .query_row(
+            "SELECT dirty_since_ns, last_access_ns FROM local_chunks WHERE chunk_id = ?1",
+            [cid.as_bytes().as_slice()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(dirty_since_ns, recovery_now_ns);
+    assert_eq!(last_access_ns, recovery_now_ns);
+}
+
+#[test]
+fn create_truncating_existing_chunked_file_records_fs_mutation_and_preserves_readonly_seal_deadline()
+ {
+    let (_dir, clock, vfs) = setup_vfs(CasePolicy::Sensitive);
+    let owner = PrincipalId { uid: 501, gid: 20 };
+
+    // 1. Seed a committed chunked file (> 4 KiB).
+    let (attr, open) = vfs
+        .create(ROOT_INODE, b"chunked.bin", 0o644, OpenFlags::WRITE, owner)
+        .unwrap();
+    let payload = vec![0x3Cu8; 16 * 1024];
+    vfs.write(open.fh, 0, &payload).unwrap();
+    vfs.release(open.fh).unwrap();
+    vfs.seal_all_now().unwrap();
+
+    // 2. `create` with `!is_new && O_TRUNC` on the chunked file must emit an fsmonitor mutation.
+    let token_before = vfs.meta_store().fsmonitor_current_token();
+    let (trunc_attr, trunc_open) = vfs
+        .create(
+            ROOT_INODE,
+            b"chunked.bin",
+            0o644,
+            OpenFlags::WRITE.union(OpenFlags::TRUNCATE),
+            owner,
+        )
+        .unwrap();
+    assert_eq!(trunc_attr.inode, attr.inode);
+    assert_eq!(trunc_attr.size, 0);
+    let snap = vfs.meta_store().fsmonitor_since(Some(&token_before), None);
+    assert!(
+        snap.paths.iter().any(|p| p == "chunked.bin"),
+        "create(!is_new, O_TRUNC) on chunked file must record fs mutation: {snap:?}"
+    );
+    vfs.release(trunc_open.fh).unwrap();
+
+    // 3. Releasing the writer armed `seal_after_ns`. Calling `create` with non-writable `O_TRUNC`
+    //    must NOT clear that seal deadline, so advancing past debounce still seals the file.
+    let (_ro_attr, ro_open) = vfs
+        .create(
+            ROOT_INODE,
+            b"chunked.bin",
+            0o644,
+            OpenFlags::READ.union(OpenFlags::TRUNCATE),
+            owner,
+        )
+        .unwrap();
+    vfs.release(ro_open.fh).unwrap();
+    clock.advance_ns(DEFAULT_SEAL_DEBOUNCE_NS + 1_000_000);
+    let sealed = vfs.seal_due_inodes().unwrap();
+    assert_eq!(
+        sealed, 1,
+        "non-writable create(O_TRUNC) must not suppress debounced sealing"
+    );
 }
