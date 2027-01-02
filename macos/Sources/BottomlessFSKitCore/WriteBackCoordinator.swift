@@ -340,75 +340,30 @@ public final class WriteBackCoordinator<ItemRef: Sendable>: @unchecked Sendable 
                 return .failure(errno)
             case .success(let opened):
                 let (outcome, handleToRelease): (Result<CacheCoherencyType, PosixErrno>, UInt64?) = tableShards[shardIdx].withLock { tableState in
-                    guard var record = tableState.table[inode] else {
-                        // Item was reclaimed while backend.open was running; release and report ENOENT.
+                    // `opShardLocks[shardIdx]` serializes all transitions out of `.closed`, so
+                    // while `backend.open` ran the item could only have been removed by `reclaim`
+                    // (or reclaimed and re-inserted as `.closed`).
+                    guard var record = tableState.table[inode], record.state == .closed else {
                         return (.failure(PosixErrno(ENOENT)), opened.fh)
                     }
-                    if record.state == .closed {
-                        record.state = wantWrite
-                            ? .openReadWrite(fh: opened.fh)
-                            : .openRead(fh: opened.fh)
-                        record.writeGeneration = opened.writeGeneration
-                        tableState.table[inode] = record
-                        if wantWrite {
-                            writableInodesLock.withLock { _ = $0.insert(inode) }
-                        }
-                        return (
-                            .success(
-                                grantedCoherency(
-                                    wantWrite: wantWrite,
-                                    requestedCacheMode: requestedCacheMode,
-                                    isFenced: isFenced
-                                )
-                            ),
-                            nil
-                        )
+                    record.state = wantWrite
+                        ? .openReadWrite(fh: opened.fh)
+                        : .openRead(fh: opened.fh)
+                    record.writeGeneration = opened.writeGeneration
+                    tableState.table[inode] = record
+                    if wantWrite {
+                        writableInodesLock.withLock { _ = $0.insert(inode) }
                     }
-                    // Defensive fallback if state changed concurrently: release redundant handle
-                    // and compute coherency strictly from the actual state.
-                    switch record.state {
-                    case .openReadWrite:
-                        return (
-                            .success(
-                                grantedCoherency(
-                                    wantWrite: true,
-                                    requestedCacheMode: requestedCacheMode,
-                                    isFenced: isFenced
-                                )
-                            ),
-                            opened.fh
-                        )
-                    case .openRead:
-                        if wantWrite {
-                            return (.failure(PosixErrno(EAGAIN)), opened.fh)
-                        }
-                        return (
-                            .success(
-                                grantedCoherency(
-                                    wantWrite: false,
-                                    requestedCacheMode: requestedCacheMode,
-                                    isFenced: isFenced
-                                )
-                            ),
-                            opened.fh
-                        )
-                    case .drainingFence:
-                        if wantWrite {
-                            return (.failure(PosixErrno(EROFS)), opened.fh)
-                        }
-                        return (
-                            .success(
-                                grantedCoherency(
-                                    wantWrite: false,
-                                    requestedCacheMode: requestedCacheMode,
-                                    isFenced: true
-                                )
-                            ),
-                            opened.fh
-                        )
-                    case .closed:
-                        return (.failure(PosixErrno(EIO)), opened.fh)
-                    }
+                    return (
+                        .success(
+                            grantedCoherency(
+                                wantWrite: wantWrite,
+                                requestedCacheMode: requestedCacheMode,
+                                isFenced: isFenced
+                            )
+                        ),
+                        nil
+                    )
                 }
                 if let stale = handleToRelease {
                     _ = backend.release(fh: stale)
@@ -465,10 +420,7 @@ public final class WriteBackCoordinator<ItemRef: Sendable>: @unchecked Sendable 
         requestedCacheMode: DataCacheMode = .readWriteWithCache,
         isFenced: Bool
     ) -> Result<CacheCoherencyType, PosixErrno> {
-        if wantWrite && isFenced {
-            return .failure(PosixErrno(EROFS))
-        }
-        return openItem(
+        openItem(
             inode: inode,
             wantWrite: wantWrite,
             requestedCacheMode: requestedCacheMode,
@@ -740,40 +692,26 @@ public final class WriteBackCoordinator<ItemRef: Sendable>: @unchecked Sendable 
                 guard var record = state.table[inode] else {
                     return (.failure(PosixErrno(ENOENT)), opened.fh)
                 }
-                if record.state == .openRead(fh: expectedOldFh) {
-                    record.state = .openReadWrite(fh: opened.fh)
-                    record.writeGeneration = opened.writeGeneration
-                    state.table[inode] = record
-                    writableInodesLock.withLock { _ = $0.insert(inode) }
-                    let releaseFh = scheduleRelease(fh: expectedOldFh)
-                    return (
-                        .success(
-                            grantedCoherency(
-                                wantWrite: true,
-                                requestedCacheMode: requestedCacheMode,
-                                isFenced: isFenced
-                            )
-                        ),
-                        releaseFh
-                    )
-                }
-                switch record.state {
-                case .openReadWrite:
-                    return (
-                        .success(
-                            grantedCoherency(
-                                wantWrite: true,
-                                requestedCacheMode: requestedCacheMode,
-                                isFenced: isFenced
-                            )
-                        ),
-                        opened.fh
-                    )
-                case .drainingFence:
-                    return (.failure(PosixErrno(EROFS)), opened.fh)
-                case .openRead, .closed:
+                guard record.state == .openRead(fh: expectedOldFh) else {
+                    // `reclaim` + `getOrInsertItem` replaced the item with a fresh `.closed`
+                    // record while `backend.open` was running; release `opened.fh` and retry.
                     return (.failure(PosixErrno(EAGAIN)), opened.fh)
                 }
+                record.state = .openReadWrite(fh: opened.fh)
+                record.writeGeneration = opened.writeGeneration
+                state.table[inode] = record
+                writableInodesLock.withLock { _ = $0.insert(inode) }
+                let releaseFh = scheduleRelease(fh: expectedOldFh)
+                return (
+                    .success(
+                        grantedCoherency(
+                            wantWrite: true,
+                            requestedCacheMode: requestedCacheMode,
+                            isFenced: isFenced
+                        )
+                    ),
+                    releaseFh
+                )
             }
             if let fh = handleToRelease {
                 _ = backend.release(fh: fh)

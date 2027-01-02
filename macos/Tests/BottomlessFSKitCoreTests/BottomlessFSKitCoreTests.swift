@@ -21,6 +21,7 @@ private final class MockVolumeBackend: VolumeBackend, @unchecked Sendable {
     }
 
     private let state = OSAllocatedUnfairLock(initialState: State())
+    var onOpen: ((UInt64, UInt32) -> Void)?
     var onDowngradeReadonly: ((UInt64) -> Void)?
 
     var events: [Event] {
@@ -38,6 +39,7 @@ private final class MockVolumeBackend: VolumeBackend, @unchecked Sendable {
     }
 
     func open(inode: UInt64, openFlags: UInt32) -> Result<OpenHandleResult, PosixErrno> {
+        onOpen?(inode, openFlags)
         return state.withLock { s in
             let fh = s.nextFh
             s.nextFh += 1
@@ -189,6 +191,58 @@ struct WriteBackHandleMachineTests {
             .open(inode: 7, flags: BOTTOMLESS_OPEN_READ | BOTTOMLESS_OPEN_WRITE, assignedFh: 101),
             .release(fh: 100),
         ])
+    }
+
+    @Test("openItem and upgradeItem release newly opened handles when reclaimed mid-open")
+    func openAndUpgradeReleaseHandlesOnConcurrentReclaim() {
+        let backend = MockVolumeBackend()
+        let coordinator = WriteBackCoordinator<UInt64>(backend: backend)
+
+        // 1. Reclaim while openItem is inside backend.open -> returns ENOENT and releases handle.
+        _ = coordinator.getOrInsertItem(inode: 11) { 11 }
+        backend.onOpen = { inode, _ in
+            if inode == 11 {
+                _ = coordinator.reclaim(inode: 11) { _ in true }
+            }
+        }
+        let openRes = coordinator.openItem(
+            inode: 11,
+            wantWrite: true,
+            requestedCacheMode: .readWriteWithCache,
+            isFenced: false
+        )
+        #expect(openRes == .failure(PosixErrno(ENOENT)))
+        #expect(backend.activeHandleCount == 0)
+        #expect(coordinator.hasWritableInodes == false)
+
+        // 2. Reclaim + re-insert while upgradeItem is inside backend.open -> returns EAGAIN,
+        //    leaves replacement item .closed, and releases both old and new handles.
+        backend.onOpen = nil
+        _ = coordinator.getOrInsertItem(inode: 12) { 12 }
+        #expect(
+            coordinator.openItem(
+                inode: 12,
+                wantWrite: false,
+                requestedCacheMode: .readWithCache,
+                isFenced: false
+            ) == .success(.readCache)
+        )
+        backend.onOpen = { inode, flags in
+            if inode == 12 && (flags & BOTTOMLESS_OPEN_WRITE) != 0 {
+                _ = coordinator.reclaim(inode: 12) { _ in true }
+                _ = coordinator.getOrInsertItem(inode: 12) { 12 }
+            }
+        }
+        let upgradeRes = coordinator.upgradeItem(
+            inode: 12,
+            wantWrite: true,
+            requestedCacheMode: .readWriteWithCache,
+            isFenced: false
+        )
+        #expect(upgradeRes == .failure(PosixErrno(EAGAIN)))
+        #expect(coordinator.state(for: 12) == .closed)
+        #expect(backend.activeHandleCount == 0)
+        #expect(coordinator.hasWritableInodes == false)
     }
 }
 

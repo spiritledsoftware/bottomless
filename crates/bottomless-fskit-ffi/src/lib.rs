@@ -544,6 +544,45 @@ pub unsafe extern "C" fn bottomless_session_open_async(
     }));
 }
 
+fn close_from_slot(
+    slot: &parking_lot::Mutex<Option<Arc<BottomlessSession>>>,
+    empty_rc: i32,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if let Some(owned) = slot.lock().take() {
+            let rc = owned.close();
+            drop(owned);
+            rc
+        } else {
+            empty_rc
+        }
+    }))
+    .unwrap_or(libc::EIO)
+}
+
+fn close_session_with_spawner<F>(
+    owned: Arc<BottomlessSession>,
+    ctx_send: SendPtr,
+    cb: BottomlessStatusCallback,
+    spawn: F,
+) where
+    F: FnOnce(Box<dyn FnOnce() + Send + 'static>) -> std::io::Result<()>,
+{
+    let slot = Arc::new(parking_lot::Mutex::new(Some(owned)));
+    let slot_for_thread = Arc::clone(&slot);
+    let spawn_res = spawn(Box::new(move || {
+        let rc = close_from_slot(&slot_for_thread, 0);
+        let c = ctx_send;
+        cb(c.0, rc);
+    }));
+    if spawn_res.is_err() {
+        // Fall back to synchronous close so background tasks, SQLite handles, and `VolumeLock`
+        // are cleanly shut down instead of leaking/dropping an unclosed session.
+        let rc = close_from_slot(&slot, libc::EIO);
+        cb(ctx_send.0, rc);
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bottomless_session_close_async(
     session: *mut BottomlessSession,
@@ -557,21 +596,12 @@ pub unsafe extern "C" fn bottomless_session_close_async(
             cb(ctx_send.0, libc::EINVAL);
             return;
         };
-        let spawn_res = std::thread::Builder::new()
-            .name("bottomless-fskit-close".into())
-            .spawn(move || {
-                let rc = catch_unwind(AssertUnwindSafe(|| {
-                    let rc = owned.close();
-                    drop(owned);
-                    rc
-                }))
-                .unwrap_or(libc::EIO);
-                let c = ctx_send;
-                cb(c.0, rc);
-            });
-        if spawn_res.is_err() {
-            cb(ctx_send.0, libc::ENOMEM);
-        }
+        close_session_with_spawner(owned, ctx_send, cb, |job| {
+            std::thread::Builder::new()
+                .name("bottomless-fskit-close".into())
+                .spawn(job)
+                .map(|_| ())
+        });
     }));
 }
 
@@ -1909,4 +1939,95 @@ pub unsafe extern "C" fn bottomless_vfs_removexattr(
             Err(e) => vfs_err_to_errno(&e),
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+
+    use bottomless_core::clock::SystemClock;
+    use bottomless_core::config::KeyStoreConfig;
+    use bottomless_core::crypto::MasterKey;
+    use bottomless_core::init::{InitOptions, init_volume};
+    use bottomless_core::keystore::InMemoryKeyStore;
+    use bottomless_core::remote::OpenDalRemoteStore;
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::session::VolumeLock;
+
+    extern "C" fn capture_status_cb(ctx: *mut c_void, errno_code: i32) {
+        let tx = unsafe { Box::from_raw(ctx.cast::<mpsc::Sender<i32>>()) };
+        let _ = tx.send(errno_code);
+    }
+
+    #[test]
+    fn close_async_spawn_failure_closes_session_synchronously_and_releases_lock() {
+        let tmp = TempDir::new().unwrap();
+        let remote_dir = tmp.path().join("remote");
+        std::fs::create_dir_all(&remote_dir).unwrap();
+        let data_dir = tmp.path().join("data");
+        let config_dir = tmp.path().join("config");
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let remote = OpenDalRemoteStore::from_fs(&remote_dir).unwrap();
+        let ks = InMemoryKeyStore::new();
+        let clock = SystemClock::new();
+        let init = rt
+            .block_on(init_volume(
+                InitOptions {
+                    name: "close-fallback".into(),
+                    remote_uri: format!("file://{}", remote_dir.display()),
+                    config_dir: Some(config_dir),
+                    data_dir: Some(data_dir.clone()),
+                    case_policy: CasePolicy::Sensitive,
+                    allow_spotlight: false,
+                    key_store_config: KeyStoreConfig::Env,
+                    s3_endpoint: None,
+                    s3_region: None,
+                    gdrive_account: None,
+                    tls_policy: None,
+                },
+                &remote,
+                Some(&ks),
+                &clock,
+            ))
+            .unwrap();
+        let master_key = MasterKey::from_recovery_key(&init.recovery_key).unwrap();
+
+        let session = Arc::new(
+            BottomlessSession::open_local_for_test(
+                &data_dir,
+                &remote_dir,
+                "close-fallback".into(),
+                init.volume_id,
+                master_key,
+                None,
+                false,
+                OwnedCacheHooks::default(),
+            )
+            .unwrap(),
+        );
+        assert_eq!(VolumeLock::acquire(&data_dir).err(), Some(libc::EBUSY));
+
+        // Hold an extra `Arc` clone across `close_session_with_spawner` so `VolumeLock::acquire`
+        // strictly proves `BottomlessSession::close()` ran rather than sole-`Arc` drop.
+        let _keep_alive = Arc::clone(&session);
+        let (tx, rx) = mpsc::channel::<i32>();
+        let ctx = SendPtr(Box::into_raw(Box::new(tx)).cast::<c_void>());
+        close_session_with_spawner(session, ctx, capture_status_cb, |_| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::OutOfMemory,
+                "injected thread spawn failure",
+            ))
+        });
+
+        assert_eq!(rx.recv().unwrap(), 0);
+        // Synchronous fallback close must have released `VolumeLock` while `_keep_alive` is live.
+        assert!(VolumeLock::acquire(&data_dir).is_ok());
+        drop(_keep_alive);
+    }
 }

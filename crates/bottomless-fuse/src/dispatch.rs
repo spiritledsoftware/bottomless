@@ -399,7 +399,7 @@ impl SessionState {
         self.init_error.lock().take()
     }
 
-    fn record_init_error(&self, msg: String) {
+    pub(crate) fn record_init_error(&self, msg: String) {
         let mut guard = self.init_error.lock();
         if guard.is_none() {
             *guard = Some(msg);
