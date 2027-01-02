@@ -418,7 +418,7 @@ dependencies = [
 
 [[package]]
 name = "bottomless-cli"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "blake3",
  "bottomless-core",
@@ -440,7 +440,7 @@ dependencies = [
 
 [[package]]
 name = "bottomless-core"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "argon2",
  "async-trait",
@@ -486,7 +486,7 @@ dependencies = [
 
 [[package]]
 name = "bottomless-fskit-ffi"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "async-trait",
  "bottomless-core",
@@ -501,7 +501,7 @@ dependencies = [
 
 [[package]]
 name = "bottomless-fuse"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "bottomless-core",
  "libc",
