@@ -1139,11 +1139,12 @@ struct SealInput<'a> {
 }
 
 /// Compute the sealed representation ([`SealPlan::Inline`] or [`SealPlan::Chunks`]) for a
-/// [`StagedFile`], invoking `ensure_chunks(&chunk_ids)` to hydrate missing base `Chunk`s. Pre-collects all evicted base `Chunk`s overlapping `rechunk_ranges` (plus
-/// FastCDC's contiguous non-hole `CHUNK_MAX_BYTES` lookahead window) into a single batched call
-/// before `StreamCDC` runs, while retaining a single-`Chunk` fallback inside `StreamCDC` for rare
-/// FastCDC non-resync overshoot past the pre-collected window. Untouched spliced prefix extents and
-/// suffix extents beyond FastCDC's lookahead window are never hydrated.
+/// [`StagedFile`], invoking `ensure_chunks(&chunk_ids)` to hydrate missing base `Chunk`s.
+/// Pre-collects all evicted base `Chunk`s overlapping `rechunk_ranges` (plus FastCDC's contiguous
+/// non-hole `CHUNK_MAX_BYTES` lookahead window) into a single batched call before `StreamCDC` runs,
+/// while retaining a single-`Chunk` fallback inside `StreamCDC` for rare FastCDC non-resync
+/// overshoot past the pre-collected window. Untouched spliced prefix extents and suffix extents
+/// beyond FastCDC's lookahead window are never hydrated.
 pub fn compute_sealed_extents_with_hydrate<F>(
     stage: &StagedFile,
     local_cache: &LocalCache,

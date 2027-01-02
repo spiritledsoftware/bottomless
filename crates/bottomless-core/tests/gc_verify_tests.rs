@@ -116,8 +116,7 @@ fn open_services(env: &TestEnv) -> TestServices {
             env.keys.clone(),
             env.clock.clone(),
         )
-        .unwrap()
-        .with_settle_window(Duration::ZERO),
+        .unwrap(),
     );
     let packer = Arc::new(
         Packer::new(
@@ -1091,8 +1090,7 @@ async fn fencing_at_step6_before_remote_delete_and_before_orphan_delete_halts_wi
                 env.keys.clone(),
                 env.clock.clone(),
             )
-            .unwrap()
-            .with_settle_window(Duration::ZERO),
+            .unwrap(),
         );
         let gc_wrapped = PackGc::new(
             vfs.clone(),
@@ -1925,8 +1923,7 @@ async fn gc_step6_and_orphan_sweep_zero_replay_authenticated_pack_refs_and_local
                 env.keys.clone(),
                 env.clock.clone(),
             )
-            .unwrap()
-            .with_settle_window(Duration::ZERO),
+            .unwrap(),
         );
         let packer = Arc::new(
             Packer::new(
@@ -2612,8 +2609,7 @@ async fn verify_volume_rejects_negative_and_out_of_range_meta_db_chunk_integers(
             env.keys.clone(),
             env.clock.clone(),
         )
-        .unwrap()
-        .with_settle_window(Duration::ZERO),
+        .unwrap(),
     );
     let packer = Packer::new(
         vfs.clone(),

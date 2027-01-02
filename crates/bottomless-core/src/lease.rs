@@ -438,7 +438,6 @@ pub struct LeaseManager {
     fenced: Arc<AtomicBool>,
     defer_verified_at_until_attach: bool,
     verify_cache_ttl_ns: i64,
-    settle_window: Duration,
     verify_generation: AtomicU64,
     verify_lock: AsyncMutex<()>,
     state: Mutex<LeaseRuntimeState>,
@@ -551,7 +550,6 @@ impl LeaseManager {
             fenced: Arc::new(AtomicBool::new(local_state.lease_fenced)),
             defer_verified_at_until_attach,
             verify_cache_ttl_ns: DEFAULT_LEASE_VERIFY_CACHE_TTL_NS,
-            settle_window: DEFAULT_LEASE_SETTLE_WINDOW,
             verify_generation: AtomicU64::new(0),
             verify_lock: AsyncMutex::new(()),
             state: Mutex::new(LeaseRuntimeState {
@@ -597,12 +595,6 @@ impl LeaseManager {
     /// Override the burst-verification cache TTL (default `30s`).
     pub fn with_verify_cache_ttl(mut self, ttl: Duration) -> Self {
         self.verify_cache_ttl_ns = i64::try_from(ttl.as_nanos()).unwrap_or(i64::MAX);
-        self
-    }
-
-    /// Override the settle window used by [`acquire_next_epoch`].
-    pub fn with_settle_window(mut self, settle_window: Duration) -> Self {
-        self.settle_window = settle_window;
         self
     }
 

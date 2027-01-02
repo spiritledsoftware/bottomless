@@ -126,8 +126,7 @@ fn open_vfs_and_services(
             env.keys.clone(),
             env.clock.clone(),
         )
-        .unwrap()
-        .with_settle_window(Duration::ZERO),
+        .unwrap(),
     );
     let packer_cfg = PackerConfig {
         retry_base_backoff: Duration::ZERO,
@@ -1720,8 +1719,7 @@ async fn commit_arriving_during_wal_parse_or_upload_forces_next_pass() {
             env.keys.clone(),
             env.clock.clone(),
         )
-        .unwrap()
-        .with_settle_window(Duration::ZERO),
+        .unwrap(),
     );
     let replicator = Arc::new(Replicator::new(
         vfs.clone(),
@@ -2409,8 +2407,7 @@ async fn unlocked_snapshot_prune_does_not_block_concurrent_wal_shipping_flush_or
             env.keys.clone(),
             env.clock.clone(),
         )
-        .unwrap()
-        .with_settle_window(Duration::ZERO),
+        .unwrap(),
     );
     let replicator = Arc::new(Replicator::new(
         vfs.clone(),
