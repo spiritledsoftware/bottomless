@@ -118,6 +118,63 @@ fn test_gdrive_credentials() -> GdriveCredentials {
     }
 }
 
+fn gdrive_store_with_options<T: HttpTransport>(
+    root: &str,
+    limiter: PriorityLimiterConfig,
+    transport: T,
+    local_db_path: Option<std::path::PathBuf>,
+    path_cache_capacity: Option<usize>,
+) -> OpenDalRemoteStore {
+    OpenDalRemoteStore::from_gdrive_config(GdriveStoreConfig {
+        root: root.to_string(),
+        credentials: test_gdrive_credentials(),
+        limiter,
+        tls_policy: TlsPolicy::PreferPq,
+        custom_transport: Some(HttpTransporter::new(transport)),
+        local_db_path,
+        path_cache_capacity,
+    })
+    .unwrap()
+}
+
+fn gdrive_store<T: HttpTransport>(
+    root: &str,
+    limiter: PriorityLimiterConfig,
+    transport: T,
+) -> OpenDalRemoteStore {
+    gdrive_store_with_options(root, limiter, transport, None, None)
+}
+
+fn is_oauth_token_request(uri: &str) -> bool {
+    uri.contains("oauth2.googleapis.com/token")
+}
+
+fn oauth_token_response(access_token: &str) -> Response<HttpBody> {
+    let body = format!(r#"{{"access_token":"{access_token}","expires_in":3600}}"#);
+    json_response(StatusCode::OK, &body, None)
+}
+
+fn drive_query_param(uri: &str, key: &str) -> String {
+    let Some((_, query)) = uri.split_once('?') else {
+        return String::new();
+    };
+    for (k, v) in url::form_urlencoded::parse(query.as_bytes()) {
+        if k == key {
+            return v.into_owned();
+        }
+    }
+    String::new()
+}
+
+fn drive_path_id(req: &Request<Buffer>) -> String {
+    req.uri()
+        .path()
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .to_string()
+}
+
 // ---------------------------------------------------------------------------
 // 1. Quota-unit pacing, oversized compact-header batch non-deadlock, ADR-0002 identity header
 // ---------------------------------------------------------------------------
@@ -199,12 +256,8 @@ async fn gdrive_quota_unit_pacing_oversized_batch_and_identity_encoding() {
     // is ALWAYS sent on encrypted `alt=media` Range-GETs (ADR-0002).
     let drive_transport = ScriptedHttpTransport::new(|req| {
         let uri = req.uri().to_string();
-        if uri.contains("oauth2.googleapis.com/token") {
-            return Ok(json_response(
-                StatusCode::OK,
-                r#"{"access_token":"tok-1","expires_in":3600}"#,
-                None,
-            ));
+        if is_oauth_token_request(&uri) {
+            return Ok(oauth_token_response("tok-1"));
         }
         if uri.contains("alt=media") {
             return Ok(bytes_response(StatusCode::PARTIAL_CONTENT, vec![0xAA; 16]));
@@ -218,16 +271,11 @@ async fn gdrive_quota_unit_pacing_oversized_batch_and_identity_encoding() {
         }
         Ok(json_response(StatusCode::OK, r#"{"id":"id-1"}"#, None))
     });
-    let store = OpenDalRemoteStore::from_gdrive_config(GdriveStoreConfig {
-        root: "/".to_string(),
-        credentials: test_gdrive_credentials(),
-        limiter: PriorityLimiterConfig::GDRIVE_DEFAULT,
-        tls_policy: TlsPolicy::PreferPq,
-        custom_transport: Some(HttpTransporter::new(drive_transport.clone())),
-        local_db_path: None,
-        path_cache_capacity: None,
-    })
-    .unwrap();
+    let store = gdrive_store(
+        "/",
+        PriorityLimiterConfig::GDRIVE_DEFAULT,
+        drive_transport.clone(),
+    );
 
     let got = store.get_range("packs/p.bpack", 0..16).await.unwrap();
     assert_eq!(got, vec![0xAA; 16]);
@@ -540,16 +588,8 @@ async fn gdrive_transient_retries_non_idempotent_safety_and_error_classification
     let drive_calls = Arc::new(AtomicUsize::new(0));
     let dc = drive_calls.clone();
     let drive_inner = ScriptedHttpTransport::new(move |req| {
-        if req
-            .uri()
-            .to_string()
-            .contains("oauth2.googleapis.com/token")
-        {
-            return Ok(json_response(
-                StatusCode::OK,
-                r#"{"access_token":"tok-e2e","expires_in":3600}"#,
-                None,
-            ));
+        if is_oauth_token_request(&req.uri().to_string()) {
+            return Ok(oauth_token_response("tok-e2e"));
         }
         dc.fetch_add(1, Ordering::SeqCst);
         Ok(dq
@@ -558,10 +598,9 @@ async fn gdrive_transient_retries_non_idempotent_safety_and_error_classification
             .unwrap_or_else(|| json_response(StatusCode::OK, r#"{"files":[]}"#, None)))
     });
 
-    let gdrive_store = OpenDalRemoteStore::from_gdrive_config(GdriveStoreConfig {
-        root: "/".to_string(),
-        credentials: test_gdrive_credentials(),
-        limiter: PriorityLimiterConfig {
+    let gdrive_store = gdrive_store(
+        "/",
+        PriorityLimiterConfig {
             requests_per_sec: 4_800.0,
             burst_capacity: 3_200.0,
             max_retries: 2,
@@ -570,12 +609,8 @@ async fn gdrive_transient_retries_non_idempotent_safety_and_error_classification
             cost_model: QuotaCostModel::GdriveQuotaUnits,
             recovery_rate_per_sec: 0.04,
         },
-        tls_policy: TlsPolicy::PreferPq,
-        custom_transport: Some(HttpTransporter::new(drive_inner)),
-        local_db_path: None,
-        path_cache_capacity: None,
-    })
-    .unwrap();
+        drive_inner,
+    );
 
     // 1) dailyLimitExceeded (403) & storageQuotaExceeded (429) -> RemoteError::Permanent, 0 retries.
     for (status, body) in [
@@ -834,12 +869,8 @@ async fn hydrator_retries_transient_errors_avoids_amplification_and_fails_fast_o
     let attempts_cb = media_503_attempts.clone();
     let failing_drive = ScriptedHttpTransport::new(move |req| {
         let uri = req.uri().to_string();
-        if uri.contains("oauth2.googleapis.com/token") {
-            return Ok(json_response(
-                StatusCode::OK,
-                r#"{"access_token":"tok-amp","expires_in":3600}"#,
-                None,
-            ));
+        if is_oauth_token_request(&uri) {
+            return Ok(oauth_token_response("tok-amp"));
         }
         if uri.contains("alt=media") {
             attempts_cb.fetch_add(1, Ordering::SeqCst);
@@ -858,26 +889,19 @@ async fn hydrator_retries_transient_errors_avoids_amplification_and_fails_fast_o
         }
         Ok(json_response(StatusCode::OK, r#"{"id":"pack-id-1"}"#, None))
     });
-    let gdrive_remote: Arc<dyn RemoteStore> = Arc::new(
-        OpenDalRemoteStore::from_gdrive_config(GdriveStoreConfig {
-            root: "/".to_string(),
-            credentials: test_gdrive_credentials(),
-            limiter: PriorityLimiterConfig {
-                requests_per_sec: 4_800.0,
-                burst_capacity: 3_200.0,
-                max_retries: 2,
-                base_backoff: Duration::from_millis(5),
-                max_backoff: Duration::from_millis(20),
-                cost_model: QuotaCostModel::GdriveQuotaUnits,
-                recovery_rate_per_sec: 0.04,
-            },
-            tls_policy: TlsPolicy::PreferPq,
-            custom_transport: Some(HttpTransporter::new(failing_drive)),
-            local_db_path: None,
-            path_cache_capacity: None,
-        })
-        .unwrap(),
-    );
+    let gdrive_remote: Arc<dyn RemoteStore> = Arc::new(gdrive_store(
+        "/",
+        PriorityLimiterConfig {
+            requests_per_sec: 4_800.0,
+            burst_capacity: 3_200.0,
+            max_retries: 2,
+            base_backoff: Duration::from_millis(5),
+            max_backoff: Duration::from_millis(20),
+            cost_model: QuotaCostModel::GdriveQuotaUnits,
+            recovery_rate_per_sec: 0.04,
+        },
+        failing_drive,
+    ));
 
     drop(packer);
     drop(vfs);
@@ -944,12 +968,8 @@ async fn gdrive_resumable_recovery_pregen_ids_308_dropped_200_404_409_and_no_amp
         let headers = req.headers().clone();
         let body = req.into_body().to_bytes();
 
-        if uri.contains("oauth2.googleapis.com/token") {
-            return Ok(json_response(
-                StatusCode::OK,
-                r#"{"access_token":"tok-resumable","expires_in":3600}"#,
-                None,
-            ));
+        if is_oauth_token_request(&uri) {
+            return Ok(oauth_token_response("tok-resumable"));
         }
 
         let mut s = st.lock();
@@ -1199,26 +1219,19 @@ async fn gdrive_resumable_recovery_pregen_ids_308_dropped_200_404_409_and_no_amp
         panic!("unexpected Drive request: {method} {uri}");
     });
 
-    let gdrive_store = Arc::new(
-        OpenDalRemoteStore::from_gdrive_config(GdriveStoreConfig {
-            root: "/".to_string(),
-            credentials: test_gdrive_credentials(),
-            limiter: PriorityLimiterConfig {
-                requests_per_sec: 100_000.0,
-                burst_capacity: 100_000.0,
-                max_retries: 3,
-                base_backoff: Duration::from_millis(2),
-                max_backoff: Duration::from_millis(10),
-                cost_model: QuotaCostModel::GdriveQuotaUnits,
-                recovery_rate_per_sec: 0.04,
-            },
-            tls_policy: TlsPolicy::PreferPq,
-            custom_transport: Some(HttpTransporter::new(transport)),
-            local_db_path: None,
-            path_cache_capacity: None,
-        })
-        .unwrap(),
-    );
+    let gdrive_store = Arc::new(gdrive_store(
+        "/",
+        PriorityLimiterConfig {
+            requests_per_sec: 100_000.0,
+            burst_capacity: 100_000.0,
+            max_retries: 3,
+            base_backoff: Duration::from_millis(2),
+            max_backoff: Duration::from_millis(10),
+            cost_model: QuotaCostModel::GdriveQuotaUnits,
+            recovery_rate_per_sec: 0.04,
+        },
+        transport,
+    ));
 
     // Scenario 1: 429 during full PUT -> ZERO full-body transport replay, 1 probe -> 308 ->
     // resume from 256 KiB-aligned offset 524_288 -> bit-exact payload on server.
@@ -1531,14 +1544,10 @@ async fn gdrive_resumable_negative_409_strict_2xx_308_no_range_401_refresh_and_s
 
         let mut s = st.lock();
 
-        if uri.contains("oauth2.googleapis.com/token") {
+        if is_oauth_token_request(&uri) {
             s.token_fetches += 1;
             let tok = format!("tok-{}", s.token_fetches);
-            return Ok(json_response(
-                StatusCode::OK,
-                &format!(r#"{{"access_token":"{tok}","expires_in":3600}}"#),
-                None,
-            ));
+            return Ok(oauth_token_response(&tok));
         }
 
         if method == Method::GET && uri.contains("/files/generateIds") {
@@ -1753,10 +1762,9 @@ async fn gdrive_resumable_negative_409_strict_2xx_308_no_range_401_refresh_and_s
         panic!("unexpected request: {method} {uri}");
     });
 
-    let store = OpenDalRemoteStore::from_gdrive_config(GdriveStoreConfig {
-        root: "/".to_string(),
-        credentials: test_gdrive_credentials(),
-        limiter: PriorityLimiterConfig {
+    let store = gdrive_store(
+        "/",
+        PriorityLimiterConfig {
             requests_per_sec: 100_000.0,
             burst_capacity: 100_000.0,
             max_retries: 3,
@@ -1765,12 +1773,8 @@ async fn gdrive_resumable_negative_409_strict_2xx_308_no_range_401_refresh_and_s
             cost_model: QuotaCostModel::GdriveQuotaUnits,
             recovery_rate_per_sec: 0.04,
         },
-        tls_policy: TlsPolicy::PreferPq,
-        custom_transport: Some(HttpTransporter::new(transport)),
-        local_db_path: None,
-        path_cache_capacity: None,
-    })
-    .unwrap();
+        transport,
+    );
 
     // (a1) Strict 409 verification: missing size, wrong size, trashed, wrong name, wrong parent -> AlreadyExists.
     for mode in [
@@ -1920,12 +1924,8 @@ async fn gdrive_list_caches_duplicate_ids_delete_consumes_without_list_and_bypas
         let method = req.method().clone();
         let uri = req.uri().to_string();
 
-        if uri.contains("oauth2.googleapis.com/token") {
-            return Ok(json_response(
-                StatusCode::OK,
-                r#"{"access_token":"tok-del","expires_in":3600}"#,
-                None,
-            ));
+        if is_oauth_token_request(&uri) {
+            return Ok(oauth_token_response("tok-del"));
         }
 
         if method == Method::DELETE {
@@ -2088,16 +2088,11 @@ async fn gdrive_list_caches_duplicate_ids_delete_consumes_without_list_and_bypas
         panic!("unexpected Drive request: {method} {uri}");
     });
 
-    let store = OpenDalRemoteStore::from_gdrive_config(GdriveStoreConfig {
-        root: "/".to_string(),
-        credentials: test_gdrive_credentials(),
-        limiter: PriorityLimiterConfig::GDRIVE_DEFAULT,
-        tls_policy: TlsPolicy::PreferPq,
-        custom_transport: Some(HttpTransporter::new(transport.clone())),
-        local_db_path: None,
-        path_cache_capacity: None,
-    })
-    .unwrap();
+    let store = gdrive_store(
+        "/",
+        PriorityLimiterConfig::GDRIVE_DEFAULT,
+        transport.clone(),
+    );
 
     // 1. `list("wal/")` populates both duplicate IDs for `0000000001.bwal` across pages.
     let listed = store.list("wal/").await.unwrap();
@@ -2242,12 +2237,8 @@ async fn gdrive_list_caches_duplicate_ids_delete_consumes_without_list_and_bypas
             async fn fetch(&self, req: Request<Buffer>) -> opendal::Result<Response<HttpBody>> {
                 let method = req.method().clone();
                 let uri = req.uri().to_string();
-                if uri.contains("oauth2.googleapis.com/token") {
-                    return Ok(json_response(
-                        StatusCode::OK,
-                        r#"{"access_token":"tok-ov","expires_in":3600}"#,
-                        None,
-                    ));
+                if is_oauth_token_request(&uri) {
+                    return Ok(oauth_token_response("tok-ov"));
                 }
                 if method == Method::POST && uri.contains("upload/drive/v3/files") {
                     return Ok(json_response(
@@ -2257,23 +2248,11 @@ async fn gdrive_list_caches_duplicate_ids_delete_consumes_without_list_and_bypas
                     ));
                 }
                 if method == Method::DELETE {
-                    let id = req
-                        .uri()
-                        .path()
-                        .rsplit('/')
-                        .next()
-                        .unwrap_or("")
-                        .to_string();
+                    let id = drive_path_id(&req);
                     self.deleted_ids.lock().push(id);
                     return Ok(bytes_response(StatusCode::NO_CONTENT, Vec::new()));
                 }
-                let query = req.uri().query().unwrap_or("");
-                let mut q_param = String::new();
-                for (k, v) in url::form_urlencoded::parse(query.as_bytes()) {
-                    if k == "q" {
-                        q_param = v.into_owned();
-                    }
-                }
+                let q_param = drive_query_param(&uri, "q");
                 self.list_queries.lock().push(q_param.clone());
                 if q_param.contains("name = 'packs'")
                     && q_param.contains("mimeType = 'application/vnd.google-apps.folder'")
@@ -2311,18 +2290,11 @@ async fn gdrive_list_caches_duplicate_ids_delete_consumes_without_list_and_bypas
             list_queries: Arc::new(Mutex::new(Vec::new())),
             deleted_ids: Arc::new(Mutex::new(Vec::new())),
         };
-        let ov_store = Arc::new(
-            OpenDalRemoteStore::from_gdrive_config(GdriveStoreConfig {
-                root: "/".to_string(),
-                credentials: test_gdrive_credentials(),
-                limiter: PriorityLimiterConfig::GDRIVE_DEFAULT,
-                tls_policy: TlsPolicy::PreferPq,
-                custom_transport: Some(HttpTransporter::new(ov.clone())),
-                local_db_path: None,
-                path_cache_capacity: None,
-            })
-            .unwrap(),
-        );
+        let ov_store = Arc::new(gdrive_store(
+            "/",
+            PriorityLimiterConfig::GDRIVE_DEFAULT,
+            ov.clone(),
+        ));
 
         let list_entered = ov.list_entered.notified();
         let list_task = {
@@ -2372,12 +2344,8 @@ async fn gdrive_list_caches_duplicate_ids_delete_consumes_without_list_and_bypas
         let fp_transport = ScriptedHttpTransport::new(move |req| {
             let method = req.method().clone();
             let uri = req.uri().to_string();
-            if uri.contains("oauth2.googleapis.com/token") {
-                return Ok(json_response(
-                    StatusCode::OK,
-                    r#"{"access_token":"tok-fp","expires_in":3600}"#,
-                    None,
-                ));
+            if is_oauth_token_request(&uri) {
+                return Ok(oauth_token_response("tok-fp"));
             }
             if method == Method::POST && uri.contains("upload/drive/v3/files") {
                 // Simulate server persisting a duplicate before returning HTTP 500.
@@ -2388,23 +2356,11 @@ async fn gdrive_list_caches_duplicate_ids_delete_consumes_without_list_and_bypas
                 ));
             }
             if method == Method::DELETE {
-                let id = req
-                    .uri()
-                    .path()
-                    .rsplit('/')
-                    .next()
-                    .unwrap_or("")
-                    .to_string();
+                let id = drive_path_id(&req);
                 fp_cb.lock().deleted_ids.push(id);
                 return Ok(bytes_response(StatusCode::NO_CONTENT, Vec::new()));
             }
-            let query = req.uri().query().unwrap_or("");
-            let mut q_param = String::new();
-            for (k, v) in url::form_urlencoded::parse(query.as_bytes()) {
-                if k == "q" {
-                    q_param = v.into_owned();
-                }
-            }
+            let q_param = drive_query_param(&uri, "q");
             fp_cb.lock().list_queries.push(q_param.clone());
             if q_param.contains("name = 'packs'")
                 && q_param.contains("mimeType = 'application/vnd.google-apps.folder'")
@@ -2432,19 +2388,14 @@ async fn gdrive_list_caches_duplicate_ids_delete_consumes_without_list_and_bypas
             Ok(json_response(StatusCode::OK, r#"{"files":[]}"#, None))
         });
 
-        let fp_store = OpenDalRemoteStore::from_gdrive_config(GdriveStoreConfig {
-            root: "/".to_string(),
-            credentials: test_gdrive_credentials(),
-            limiter: PriorityLimiterConfig {
+        let fp_store = gdrive_store(
+            "/",
+            PriorityLimiterConfig {
                 max_retries: 0,
                 ..PriorityLimiterConfig::GDRIVE_DEFAULT
             },
-            tls_policy: TlsPolicy::PreferPq,
-            custom_transport: Some(HttpTransporter::new(fp_transport)),
-            local_db_path: None,
-            path_cache_capacity: None,
-        })
-        .unwrap();
+            fp_transport,
+        );
 
         // Populate `path_cache` with `complete_for_delete: true`.
         let listed_fp = fp_store.list("packs/").await.unwrap();
@@ -2498,12 +2449,8 @@ async fn gdrive_path_cache_ram_lru_bounds_and_folder_retention() {
     let transport = ScriptedHttpTransport::new(move |req| {
         let method = req.method().clone();
         let uri = req.uri().to_string();
-        if uri.contains("oauth2.googleapis.com/token") {
-            return Ok(json_response(
-                StatusCode::OK,
-                r#"{"access_token":"tok-lru","expires_in":3600}"#,
-                None,
-            ));
+        if is_oauth_token_request(&uri) {
+            return Ok(oauth_token_response("tok-lru"));
         }
         if method == Method::POST && uri.contains("upload/drive/v3/files") {
             let body = req.into_body().to_bytes();
@@ -2525,13 +2472,7 @@ async fn gdrive_path_cache_ram_lru_bounds_and_folder_retention() {
             ));
         }
         if method == Method::GET && uri.contains("alt=media") {
-            let id = req
-                .uri()
-                .path()
-                .rsplit('/')
-                .next()
-                .unwrap_or("")
-                .to_string();
+            let id = drive_path_id(&req);
             state_cb.lock().media_ids.push(id.clone());
             return Ok(bytes_response(
                 StatusCode::PARTIAL_CONTENT,
@@ -2539,13 +2480,7 @@ async fn gdrive_path_cache_ram_lru_bounds_and_folder_retention() {
             ));
         }
         if method == Method::GET && uri.contains("/drive/v3/files?") {
-            let query = req.uri().query().unwrap_or("");
-            let mut q_param = String::new();
-            for (k, v) in url::form_urlencoded::parse(query.as_bytes()) {
-                if k == "q" {
-                    q_param = v.into_owned();
-                }
-            }
+            let q_param = drive_query_param(&uri, "q");
             let mut st = state_cb.lock();
             st.list_queries.push(q_param.clone());
             if q_param.contains("name = 'packs'")
@@ -2573,16 +2508,13 @@ async fn gdrive_path_cache_ram_lru_bounds_and_folder_retention() {
         panic!("unexpected Drive request: {method} {uri}");
     });
 
-    let store = OpenDalRemoteStore::from_gdrive_config(GdriveStoreConfig {
-        root: "/".to_string(),
-        credentials: test_gdrive_credentials(),
-        limiter: PriorityLimiterConfig::GDRIVE_DEFAULT,
-        tls_policy: TlsPolicy::PreferPq,
-        custom_transport: Some(HttpTransporter::new(transport)),
-        local_db_path: None,
-        path_cache_capacity: Some(3),
-    })
-    .unwrap();
+    let store = gdrive_store_with_options(
+        "/",
+        PriorityLimiterConfig::GDRIVE_DEFAULT,
+        transport,
+        None,
+        Some(3),
+    );
 
     // Populate 3 Packs into a capacity-3 RAM LRU: order (LRU -> MRU) = p1, p2, p3.
     for name in ["p1.bpack", "p2.bpack", "p3.bpack"] {
@@ -2673,12 +2605,8 @@ async fn gdrive_persistent_path_cache_reopen_changes_sync_and_invalidation() {
     let transport = ScriptedHttpTransport::new(move |req| {
         let method = req.method().clone();
         let uri = req.uri().to_string();
-        if uri.contains("oauth2.googleapis.com/token") {
-            return Ok(json_response(
-                StatusCode::OK,
-                r#"{"access_token":"tok-persist","expires_in":3600}"#,
-                None,
-            ));
+        if is_oauth_token_request(&uri) {
+            return Ok(oauth_token_response("tok-persist"));
         }
 
         let phase = state_cb.lock().phase;
@@ -2818,25 +2746,13 @@ async fn gdrive_persistent_path_cache_reopen_changes_sync_and_invalidation() {
         }
 
         if method == Method::DELETE {
-            let id = req
-                .uri()
-                .path()
-                .rsplit('/')
-                .next()
-                .unwrap_or("")
-                .to_string();
+            let id = drive_path_id(&req);
             state_cb.lock().deleted_ids.push(id);
             return Ok(bytes_response(StatusCode::NO_CONTENT, Vec::new()));
         }
 
         if method == Method::GET && uri.contains("alt=media") {
-            let id = req
-                .uri()
-                .path()
-                .rsplit('/')
-                .next()
-                .unwrap_or("")
-                .to_string();
+            let id = drive_path_id(&req);
             state_cb.lock().media_ids.push(id.clone());
             return Ok(bytes_response(
                 StatusCode::PARTIAL_CONTENT,
@@ -2845,13 +2761,7 @@ async fn gdrive_persistent_path_cache_reopen_changes_sync_and_invalidation() {
         }
 
         if method == Method::GET && uri.contains("/drive/v3/files?") {
-            let query = req.uri().query().unwrap_or("");
-            let mut q_param = String::new();
-            for (k, v) in url::form_urlencoded::parse(query.as_bytes()) {
-                if k == "q" {
-                    q_param = v.into_owned();
-                }
-            }
+            let q_param = drive_query_param(&uri, "q");
             state_cb.lock().list_queries.push(q_param.clone());
 
             // Root & folder lookups
@@ -2994,16 +2904,13 @@ async fn gdrive_persistent_path_cache_reopen_changes_sync_and_invalidation() {
 
     // Phase 1: Initial open seeds `startPageToken = "tok-1"` and persists folders & files.
     {
-        let store1 = OpenDalRemoteStore::from_gdrive_config(GdriveStoreConfig {
-            root: "/vol-a".to_string(),
-            credentials: test_gdrive_credentials(),
-            limiter: PriorityLimiterConfig::GDRIVE_DEFAULT,
-            tls_policy: TlsPolicy::PreferPq,
-            custom_transport: Some(HttpTransporter::new(transport.clone())),
-            local_db_path: Some(local_db_path.clone()),
-            path_cache_capacity: Some(16),
-        })
-        .unwrap();
+        let store1 = gdrive_store_with_options(
+            "/vol-a",
+            PriorityLimiterConfig::GDRIVE_DEFAULT,
+            transport.clone(),
+            Some(local_db_path.clone()),
+            Some(16),
+        );
 
         let packs = store1.list("packs/").await.unwrap();
         assert_eq!(packs.len(), 5);
@@ -3026,16 +2933,13 @@ async fn gdrive_persistent_path_cache_reopen_changes_sync_and_invalidation() {
         st.deleted_ids.clear();
     }
     {
-        let store2 = OpenDalRemoteStore::from_gdrive_config(GdriveStoreConfig {
-            root: "/vol-a".to_string(),
-            credentials: test_gdrive_credentials(),
-            limiter: PriorityLimiterConfig::GDRIVE_DEFAULT,
-            tls_policy: TlsPolicy::PreferPq,
-            custom_transport: Some(HttpTransporter::new(transport.clone())),
-            local_db_path: Some(local_db_path.clone()),
-            path_cache_capacity: Some(16),
-        })
-        .unwrap();
+        let store2 = gdrive_store_with_options(
+            "/vol-a",
+            PriorityLimiterConfig::GDRIVE_DEFAULT,
+            transport.clone(),
+            Some(local_db_path.clone()),
+            Some(16),
+        );
 
         // Cold Pack Range-GET on unchanged `p1.bpack` -> 0 `files.list` RTTs!
         let p1_bytes = store2.get_range("packs/p1.bpack", 0..16).await.unwrap();
@@ -3119,16 +3023,13 @@ async fn gdrive_persistent_path_cache_reopen_changes_sync_and_invalidation() {
         st.media_ids.clear();
     }
     {
-        let store_b = OpenDalRemoteStore::from_gdrive_config(GdriveStoreConfig {
-            root: "/vol-b".to_string(),
-            credentials: test_gdrive_credentials(),
-            limiter: PriorityLimiterConfig::GDRIVE_DEFAULT,
-            tls_policy: TlsPolicy::PreferPq,
-            custom_transport: Some(HttpTransporter::new(transport.clone())),
-            local_db_path: Some(local_db_path.clone()),
-            path_cache_capacity: Some(16),
-        })
-        .unwrap();
+        let store_b = gdrive_store_with_options(
+            "/vol-b",
+            PriorityLimiterConfig::GDRIVE_DEFAULT,
+            transport.clone(),
+            Some(local_db_path.clone()),
+            Some(16),
+        );
 
         let b_bytes = store_b.get_range("packs/p1.bpack", 0..32).await.unwrap();
         assert_eq!(
@@ -3147,16 +3048,13 @@ async fn gdrive_persistent_path_cache_reopen_changes_sync_and_invalidation() {
         st.media_ids.clear();
     }
     {
-        let store3 = OpenDalRemoteStore::from_gdrive_config(GdriveStoreConfig {
-            root: "/vol-a".to_string(),
-            credentials: test_gdrive_credentials(),
-            limiter: PriorityLimiterConfig::GDRIVE_DEFAULT,
-            tls_policy: TlsPolicy::PreferPq,
-            custom_transport: Some(HttpTransporter::new(transport.clone())),
-            local_db_path: Some(local_db_path.clone()),
-            path_cache_capacity: Some(16),
-        })
-        .unwrap();
+        let store3 = gdrive_store_with_options(
+            "/vol-a",
+            PriorityLimiterConfig::GDRIVE_DEFAULT,
+            transport.clone(),
+            Some(local_db_path.clone()),
+            Some(16),
+        );
 
         let bytes = store3.get_range("packs/p1.bpack", 0..32).await.unwrap();
         assert_eq!(
@@ -3194,19 +3092,16 @@ async fn gdrive_persistent_path_cache_reopen_changes_sync_and_invalidation() {
         st.media_ids.clear();
     }
     {
-        let store4 = OpenDalRemoteStore::from_gdrive_config(GdriveStoreConfig {
-            root: "/vol-a".to_string(),
-            credentials: test_gdrive_credentials(),
-            limiter: PriorityLimiterConfig {
+        let store4 = gdrive_store_with_options(
+            "/vol-a",
+            PriorityLimiterConfig {
                 max_retries: 0,
                 ..PriorityLimiterConfig::GDRIVE_DEFAULT
             },
-            tls_policy: TlsPolicy::PreferPq,
-            custom_transport: Some(HttpTransporter::new(transport)),
-            local_db_path: Some(local_db_path),
-            path_cache_capacity: Some(16),
-        })
-        .unwrap();
+            transport,
+            Some(local_db_path),
+            Some(16),
+        );
 
         let bytes = store4.get_range("packs/p1.bpack", 0..32).await.unwrap();
         assert_eq!(
@@ -3292,25 +3187,15 @@ async fn gdrive_verify_lease_uncached_bypasses_persistent_cache_and_changes_list
     let transport = ScriptedHttpTransport::new(move |req| {
         let method = req.method().clone();
         let uri = req.uri().to_string();
-        if uri.contains("oauth2.googleapis.com/token") {
-            return Ok(json_response(
-                StatusCode::OK,
-                r#"{"access_token":"tok-lease","expires_in":3600}"#,
-                None,
-            ));
+        if is_oauth_token_request(&uri) {
+            return Ok(oauth_token_response("tok-lease"));
         }
         if uri.contains("/drive/v3/changes") {
             t_cb.lock().changes_called += 1;
             panic!("verify_lease_uncached must NEVER invoke changes.list / startPageToken: {uri}");
         }
         if method == Method::GET && uri.contains("alt=media") {
-            let id = req
-                .uri()
-                .path()
-                .rsplit('/')
-                .next()
-                .unwrap_or("")
-                .to_string();
+            let id = drive_path_id(&req);
             assert!(
                 !id.starts_with("poisoned-"),
                 "verify_lease_uncached must never read poisoned cached Lease file_id '{id}'"
@@ -3325,13 +3210,7 @@ async fn gdrive_verify_lease_uncached_bypasses_persistent_cache_and_changes_list
             return Ok(bytes_response(StatusCode::NOT_FOUND, Vec::new()));
         }
         if method == Method::GET && uri.contains("/drive/v3/files?") {
-            let query = req.uri().query().unwrap_or("");
-            let mut q_param = String::new();
-            for (k, v) in url::form_urlencoded::parse(query.as_bytes()) {
-                if k == "q" {
-                    q_param = v.into_owned();
-                }
-            }
+            let q_param = drive_query_param(&uri, "q");
             assert!(
                 !q_param.contains("poisoned-"),
                 "unsynced local.db must NEVER be trusted for Lease ancestor folders: {q_param}"
@@ -3427,18 +3306,13 @@ async fn gdrive_verify_lease_uncached_bypasses_persistent_cache_and_changes_list
         panic!("unexpected Drive request: {method} {uri}");
     });
 
-    let remote: Arc<dyn RemoteStore> = Arc::new(
-        OpenDalRemoteStore::from_gdrive_config(GdriveStoreConfig {
-            root: "/".to_string(),
-            credentials: test_gdrive_credentials(),
-            limiter: PriorityLimiterConfig::GDRIVE_DEFAULT,
-            tls_policy: TlsPolicy::PreferPq,
-            custom_transport: Some(HttpTransporter::new(transport)),
-            local_db_path: Some(local_db_path),
-            path_cache_capacity: Some(16),
-        })
-        .unwrap(),
-    );
+    let remote: Arc<dyn RemoteStore> = Arc::new(gdrive_store_with_options(
+        "/",
+        PriorityLimiterConfig::GDRIVE_DEFAULT,
+        transport,
+        Some(local_db_path),
+        Some(16),
+    ));
 
     // 1. Unsynced poisoned `local.db` MUST NOT be trusted: resolves live from `"root"` (never
     //    querying `poisoned-*`), never calls `changes.list`, downloads `live-lease-b-id` directly
@@ -3663,7 +3537,7 @@ async fn gdrive_cold_mount_manifest_fast_path_empty_changes_and_encrypted_token_
     let transport = ScriptedHttpTransport::new(move |req| {
         let method = req.method().clone();
         let uri = req.uri().to_string();
-        if uri.contains("oauth2.googleapis.com/token") {
+        if is_oauth_token_request(&uri) {
             let mut st = st_cb.lock();
             st.token_requests += 1;
             let body = format!(
@@ -3713,13 +3587,7 @@ async fn gdrive_cold_mount_manifest_fast_path_empty_changes_and_encrypted_token_
             return Ok(json_response(StatusCode::OK, &body, None));
         }
         if method == Method::GET && uri.contains("alt=media") {
-            let id = req
-                .uri()
-                .path()
-                .rsplit('/')
-                .next()
-                .unwrap_or("")
-                .to_string();
+            let id = drive_path_id(&req);
             let mut st = st_cb.lock();
             st.media_ids.push(id.clone());
             // Simulate Drive's real behavior: trashed `id-vol-v1` would STILL return 200 OK if
@@ -3739,13 +3607,7 @@ async fn gdrive_cold_mount_manifest_fast_path_empty_changes_and_encrypted_token_
             return Ok(bytes_response(StatusCode::NOT_FOUND, Vec::new()));
         }
         if method == Method::GET && uri.contains("/drive/v3/files?") {
-            let query = req.uri().query().unwrap_or("");
-            let mut q_param = String::new();
-            for (k, v) in url::form_urlencoded::parse(query.as_bytes()) {
-                if k == "q" {
-                    q_param = v.into_owned();
-                }
-            }
+            let q_param = drive_query_param(&uri, "q");
             let mut st = st_cb.lock();
             st.list_queries.push(q_param.clone());
             if q_param.contains("name = 'bottomless'") && q_param.contains("'root' in parents") {
@@ -3829,16 +3691,13 @@ async fn gdrive_cold_mount_manifest_fast_path_empty_changes_and_encrypted_token_
     // Session 1: warm `local.db` path cache (`meta`, `meta/leases`, `meta/volume.json`,
     // `packs/p1.bpack`) and persist AEAD-encrypted OAuth2 access token.
     {
-        let s1 = OpenDalRemoteStore::from_gdrive_config(GdriveStoreConfig {
-            root: "/bottomless/vol1".to_string(),
-            credentials: test_gdrive_credentials(),
-            limiter: PriorityLimiterConfig::GDRIVE_DEFAULT,
-            tls_policy: TlsPolicy::PreferPq,
-            custom_transport: Some(HttpTransporter::new(transport.clone())),
-            local_db_path: Some(local_db_path.clone()),
-            path_cache_capacity: Some(16),
-        })
-        .unwrap();
+        let s1 = gdrive_store_with_options(
+            "/bottomless/vol1",
+            PriorityLimiterConfig::GDRIVE_DEFAULT,
+            transport.clone(),
+            Some(local_db_path.clone()),
+            Some(16),
+        );
         s1.prime_auth().await.unwrap();
         assert_eq!(s1.get("meta/volume.json").await.unwrap(), manifest_bytes);
         let w = bottomless_core::lease::fetch_winning_lease(&s1, volume_id, &keys)
@@ -3875,16 +3734,13 @@ async fn gdrive_cold_mount_manifest_fast_path_empty_changes_and_encrypted_token_
         st.media_ids.clear();
     }
     {
-        let s2 = OpenDalRemoteStore::from_gdrive_config(GdriveStoreConfig {
-            root: "/bottomless/vol1".to_string(),
-            credentials: test_gdrive_credentials(),
-            limiter: PriorityLimiterConfig::GDRIVE_DEFAULT,
-            tls_policy: TlsPolicy::PreferPq,
-            custom_transport: Some(HttpTransporter::new(transport.clone())),
-            local_db_path: Some(local_db_path.clone()),
-            path_cache_capacity: Some(16),
-        })
-        .unwrap();
+        let s2 = gdrive_store_with_options(
+            "/bottomless/vol1",
+            PriorityLimiterConfig::GDRIVE_DEFAULT,
+            transport.clone(),
+            Some(local_db_path.clone()),
+            Some(16),
+        );
 
         s2.prime_auth().await.unwrap();
         let (manifest_res, lease_res) = tokio::join!(
@@ -3970,16 +3826,13 @@ async fn gdrive_cold_mount_manifest_fast_path_empty_changes_and_encrypted_token_
         st.list_queries.clear();
     }
     {
-        let s3 = OpenDalRemoteStore::from_gdrive_config(GdriveStoreConfig {
-            root: "/bottomless/vol1".to_string(),
-            credentials: test_gdrive_credentials(),
-            limiter: PriorityLimiterConfig::GDRIVE_DEFAULT,
-            tls_policy: TlsPolicy::PreferPq,
-            custom_transport: Some(HttpTransporter::new(transport.clone())),
-            local_db_path: Some(local_db_path.clone()),
-            path_cache_capacity: Some(16),
-        })
-        .unwrap();
+        let s3 = gdrive_store_with_options(
+            "/bottomless/vol1",
+            PriorityLimiterConfig::GDRIVE_DEFAULT,
+            transport.clone(),
+            Some(local_db_path.clone()),
+            Some(16),
+        );
         s3.prime_auth().await.unwrap();
         let (got, lease_w) = tokio::join!(
             s3.get("meta/volume.json"),
@@ -4019,16 +3872,13 @@ async fn gdrive_cold_mount_manifest_fast_path_empty_changes_and_encrypted_token_
         st.token_requests = 0;
     }
     {
-        let s4 = OpenDalRemoteStore::from_gdrive_config(GdriveStoreConfig {
-            root: "/bottomless/vol1".to_string(),
-            credentials: test_gdrive_credentials(),
-            limiter: PriorityLimiterConfig::GDRIVE_DEFAULT,
-            tls_policy: TlsPolicy::PreferPq,
-            custom_transport: Some(HttpTransporter::new(transport)),
-            local_db_path: Some(local_db_path),
-            path_cache_capacity: Some(16),
-        })
-        .unwrap();
+        let s4 = gdrive_store_with_options(
+            "/bottomless/vol1",
+            PriorityLimiterConfig::GDRIVE_DEFAULT,
+            transport,
+            Some(local_db_path),
+            Some(16),
+        );
         s4.prime_auth().await.unwrap();
         assert_eq!(
             state.lock().token_requests,
@@ -4058,12 +3908,8 @@ async fn gdrive_root_mydrive_opaque_id_retention_and_collision_invalidation() {
     let transport = ScriptedHttpTransport::new(move |req| {
         let method = req.method().clone();
         let uri = req.uri().to_string();
-        if uri.contains("oauth2.googleapis.com/token") {
-            return Ok(json_response(
-                StatusCode::OK,
-                r#"{"access_token":"tok-mydrive","expires_in":3600}"#,
-                None,
-            ));
+        if is_oauth_token_request(&uri) {
+            return Ok(oauth_token_response("tok-mydrive"));
         }
         if method == Method::GET && uri.contains("/drive/v3/files/root?") {
             state_cb.lock().root_get_calls += 1;
@@ -4119,13 +3965,7 @@ async fn gdrive_root_mydrive_opaque_id_retention_and_collision_invalidation() {
             ));
         }
         if method == Method::GET && uri.contains("alt=media") {
-            let id = req
-                .uri()
-                .path()
-                .rsplit('/')
-                .next()
-                .unwrap_or("")
-                .to_string();
+            let id = drive_path_id(&req);
             state_cb.lock().media_ids.push(id.clone());
             return Ok(bytes_response(
                 StatusCode::OK,
@@ -4133,13 +3973,7 @@ async fn gdrive_root_mydrive_opaque_id_retention_and_collision_invalidation() {
             ));
         }
         if method == Method::GET && uri.contains("/drive/v3/files?") {
-            let query = req.uri().query().unwrap_or("");
-            let mut q_param = String::new();
-            for (k, v) in url::form_urlencoded::parse(query.as_bytes()) {
-                if k == "q" {
-                    q_param = v.into_owned();
-                }
-            }
+            let q_param = drive_query_param(&uri, "q");
             let reopened = state_cb.lock().reopened;
             state_cb.lock().list_queries.push(q_param.clone());
 
@@ -4204,16 +4038,13 @@ async fn gdrive_root_mydrive_opaque_id_retention_and_collision_invalidation() {
 
     // Session 1: populate `packs/p1.bpack` and `meta/volume.json` under `root = "/"`.
     {
-        let store1 = OpenDalRemoteStore::from_gdrive_config(GdriveStoreConfig {
-            root: "/".to_string(),
-            credentials: test_gdrive_credentials(),
-            limiter: PriorityLimiterConfig::GDRIVE_DEFAULT,
-            tls_policy: TlsPolicy::PreferPq,
-            custom_transport: Some(HttpTransporter::new(transport.clone())),
-            local_db_path: Some(local_db_path.clone()),
-            path_cache_capacity: Some(16),
-        })
-        .unwrap();
+        let store1 = gdrive_store_with_options(
+            "/",
+            PriorityLimiterConfig::GDRIVE_DEFAULT,
+            transport.clone(),
+            Some(local_db_path.clone()),
+            Some(16),
+        );
         assert_eq!(store1.list("packs/").await.unwrap(), vec!["packs/p1.bpack"]);
         assert_eq!(
             store1.list("meta/").await.unwrap(),
@@ -4236,16 +4067,13 @@ async fn gdrive_root_mydrive_opaque_id_retention_and_collision_invalidation() {
         st.root_get_calls = 0;
     }
     {
-        let store2 = OpenDalRemoteStore::from_gdrive_config(GdriveStoreConfig {
-            root: "/".to_string(),
-            credentials: test_gdrive_credentials(),
-            limiter: PriorityLimiterConfig::GDRIVE_DEFAULT,
-            tls_policy: TlsPolicy::PreferPq,
-            custom_transport: Some(HttpTransporter::new(transport)),
-            local_db_path: Some(local_db_path),
-            path_cache_capacity: Some(16),
-        })
-        .unwrap();
+        let store2 = gdrive_store_with_options(
+            "/",
+            PriorityLimiterConfig::GDRIVE_DEFAULT,
+            transport,
+            Some(local_db_path),
+            Some(16),
+        );
 
         let p1 = store2.get_range("packs/p1.bpack", 0..16).await.unwrap();
         assert_eq!(p1, b"body:id-p1");
@@ -4308,12 +4136,8 @@ async fn gdrive_root_ancestor_move_rename_and_trash_wipes_scope() {
     let transport = ScriptedHttpTransport::new(move |req| {
         let method = req.method().clone();
         let uri = req.uri().to_string();
-        if uri.contains("oauth2.googleapis.com/token") {
-            return Ok(json_response(
-                StatusCode::OK,
-                r#"{"access_token":"tok-anc","expires_in":3600}"#,
-                None,
-            ));
+        if is_oauth_token_request(&uri) {
+            return Ok(oauth_token_response("tok-anc"));
         }
         if method == Method::GET && uri.contains("/drive/v3/files/root?") {
             return Ok(json_response(
@@ -4388,13 +4212,7 @@ async fn gdrive_root_ancestor_move_rename_and_trash_wipes_scope() {
             return Ok(json_response(StatusCode::OK, body, None));
         }
         if method == Method::GET && uri.contains("alt=media") {
-            let id = req
-                .uri()
-                .path()
-                .rsplit('/')
-                .next()
-                .unwrap_or("")
-                .to_string();
+            let id = drive_path_id(&req);
             state_cb.lock().media_ids.push(id.clone());
             return Ok(bytes_response(
                 StatusCode::PARTIAL_CONTENT,
@@ -4402,13 +4220,7 @@ async fn gdrive_root_ancestor_move_rename_and_trash_wipes_scope() {
             ));
         }
         if method == Method::GET && uri.contains("/drive/v3/files?") {
-            let query = req.uri().query().unwrap_or("");
-            let mut q_param = String::new();
-            for (k, v) in url::form_urlencoded::parse(query.as_bytes()) {
-                if k == "q" {
-                    q_param = v.into_owned();
-                }
-            }
+            let q_param = drive_query_param(&uri, "q");
             state_cb.lock().list_queries.push(q_param.clone());
 
             // Single-segment root `/vol-a`
@@ -4549,31 +4361,25 @@ async fn gdrive_root_ancestor_move_rename_and_trash_wipes_scope() {
 
     // 1. Single-segment `/vol-a` moved to `/archive/vol-a` -> entire scope wiped & re-resolved.
     {
-        let s1 = OpenDalRemoteStore::from_gdrive_config(GdriveStoreConfig {
-            root: "/vol-a".to_string(),
-            credentials: test_gdrive_credentials(),
-            limiter: PriorityLimiterConfig::GDRIVE_DEFAULT,
-            tls_policy: TlsPolicy::PreferPq,
-            custom_transport: Some(HttpTransporter::new(transport.clone())),
-            local_db_path: Some(local_db_path.clone()),
-            path_cache_capacity: Some(16),
-        })
-        .unwrap();
+        let s1 = gdrive_store_with_options(
+            "/vol-a",
+            PriorityLimiterConfig::GDRIVE_DEFAULT,
+            transport.clone(),
+            Some(local_db_path.clone()),
+            Some(16),
+        );
         assert_eq!(s1.list("packs/").await.unwrap(), vec!["packs/p1.bpack"]);
     }
     state.lock().scenario = Scenario::MoveSingleRoot;
     state.lock().list_queries.clear();
     {
-        let s2 = OpenDalRemoteStore::from_gdrive_config(GdriveStoreConfig {
-            root: "/vol-a".to_string(),
-            credentials: test_gdrive_credentials(),
-            limiter: PriorityLimiterConfig::GDRIVE_DEFAULT,
-            tls_policy: TlsPolicy::PreferPq,
-            custom_transport: Some(HttpTransporter::new(transport.clone())),
-            local_db_path: Some(local_db_path.clone()),
-            path_cache_capacity: Some(16),
-        })
-        .unwrap();
+        let s2 = gdrive_store_with_options(
+            "/vol-a",
+            PriorityLimiterConfig::GDRIVE_DEFAULT,
+            transport.clone(),
+            Some(local_db_path.clone()),
+            Some(16),
+        );
         let bytes = s2.get_range("packs/p1.bpack", 0..32).await.unwrap();
         assert_eq!(
             bytes, b"pack:id-single-v2",
@@ -4584,30 +4390,24 @@ async fn gdrive_root_ancestor_move_rename_and_trash_wipes_scope() {
     // 2. Multi-segment `/bottomless/vol-a`: rename intermediate ancestor `bottomless` -> wipe.
     state.lock().scenario = Scenario::SeedMulti;
     {
-        let m1 = OpenDalRemoteStore::from_gdrive_config(GdriveStoreConfig {
-            root: "/bottomless/vol-a".to_string(),
-            credentials: test_gdrive_credentials(),
-            limiter: PriorityLimiterConfig::GDRIVE_DEFAULT,
-            tls_policy: TlsPolicy::PreferPq,
-            custom_transport: Some(HttpTransporter::new(transport.clone())),
-            local_db_path: Some(local_db_path.clone()),
-            path_cache_capacity: Some(16),
-        })
-        .unwrap();
+        let m1 = gdrive_store_with_options(
+            "/bottomless/vol-a",
+            PriorityLimiterConfig::GDRIVE_DEFAULT,
+            transport.clone(),
+            Some(local_db_path.clone()),
+            Some(16),
+        );
         assert_eq!(m1.list("packs/").await.unwrap(), vec!["packs/p1.bpack"]);
     }
     state.lock().scenario = Scenario::RenameMultiAncestor;
     {
-        let m2 = OpenDalRemoteStore::from_gdrive_config(GdriveStoreConfig {
-            root: "/bottomless/vol-a".to_string(),
-            credentials: test_gdrive_credentials(),
-            limiter: PriorityLimiterConfig::GDRIVE_DEFAULT,
-            tls_policy: TlsPolicy::PreferPq,
-            custom_transport: Some(HttpTransporter::new(transport.clone())),
-            local_db_path: Some(local_db_path.clone()),
-            path_cache_capacity: Some(16),
-        })
-        .unwrap();
+        let m2 = gdrive_store_with_options(
+            "/bottomless/vol-a",
+            PriorityLimiterConfig::GDRIVE_DEFAULT,
+            transport.clone(),
+            Some(local_db_path.clone()),
+            Some(16),
+        );
         let bytes = m2.get_range("packs/p1.bpack", 0..32).await.unwrap();
         assert_eq!(
             bytes, b"pack:id-multi-v2",
@@ -4618,16 +4418,13 @@ async fn gdrive_root_ancestor_move_rename_and_trash_wipes_scope() {
     // 3. Multi-segment `/bottomless/vol-a`: trash intermediate ancestor `bottomless` -> wipe.
     state.lock().scenario = Scenario::TrashMultiAncestor;
     {
-        let m3 = OpenDalRemoteStore::from_gdrive_config(GdriveStoreConfig {
-            root: "/bottomless/vol-a".to_string(),
-            credentials: test_gdrive_credentials(),
-            limiter: PriorityLimiterConfig::GDRIVE_DEFAULT,
-            tls_policy: TlsPolicy::PreferPq,
-            custom_transport: Some(HttpTransporter::new(transport)),
-            local_db_path: Some(local_db_path),
-            path_cache_capacity: Some(16),
-        })
-        .unwrap();
+        let m3 = gdrive_store_with_options(
+            "/bottomless/vol-a",
+            PriorityLimiterConfig::GDRIVE_DEFAULT,
+            transport,
+            Some(local_db_path),
+            Some(16),
+        );
         let bytes = m3.get_range("packs/p1.bpack", 0..32).await.unwrap();
         assert_eq!(
             bytes, b"pack:id-multi-v3",
@@ -4656,12 +4453,8 @@ async fn gdrive_ram_lru_eviction_l2_local_db_hit_and_delete_live_fallback() {
     let transport = ScriptedHttpTransport::new(move |req| {
         let method = req.method().clone();
         let uri = req.uri().to_string();
-        if uri.contains("oauth2.googleapis.com/token") {
-            return Ok(json_response(
-                StatusCode::OK,
-                r#"{"access_token":"tok-l2","expires_in":3600}"#,
-                None,
-            ));
+        if is_oauth_token_request(&uri) {
+            return Ok(oauth_token_response("tok-l2"));
         }
         if method == Method::GET && uri.contains("/drive/v3/files/root?") {
             return Ok(json_response(
@@ -4685,24 +4478,12 @@ async fn gdrive_ram_lru_eviction_l2_local_db_hit_and_delete_live_fallback() {
             ));
         }
         if method == Method::DELETE {
-            let id = req
-                .uri()
-                .path()
-                .rsplit('/')
-                .next()
-                .unwrap_or("")
-                .to_string();
+            let id = drive_path_id(&req);
             state_cb.lock().deleted_ids.push(id);
             return Ok(bytes_response(StatusCode::NO_CONTENT, Vec::new()));
         }
         if method == Method::GET && uri.contains("alt=media") {
-            let id = req
-                .uri()
-                .path()
-                .rsplit('/')
-                .next()
-                .unwrap_or("")
-                .to_string();
+            let id = drive_path_id(&req);
             state_cb.lock().media_ids.push(id.clone());
             return Ok(bytes_response(
                 StatusCode::PARTIAL_CONTENT,
@@ -4710,13 +4491,7 @@ async fn gdrive_ram_lru_eviction_l2_local_db_hit_and_delete_live_fallback() {
             ));
         }
         if method == Method::GET && uri.contains("/drive/v3/files?") {
-            let query = req.uri().query().unwrap_or("");
-            let mut q_param = String::new();
-            for (k, v) in url::form_urlencoded::parse(query.as_bytes()) {
-                if k == "q" {
-                    q_param = v.into_owned();
-                }
-            }
+            let q_param = drive_query_param(&uri, "q");
             state_cb.lock().list_queries.push(q_param.clone());
             if q_param.contains("name = 'packs'")
                 && q_param.contains("mimeType = 'application/vnd.google-apps.folder'")
@@ -4761,16 +4536,13 @@ async fn gdrive_ram_lru_eviction_l2_local_db_hit_and_delete_live_fallback() {
 
     // Populate 4 Packs into a capacity-2 RAM LRU + `local.db`.
     // RAM LRU can hold at most 2 entries; all 4 persist in `local.db`.
-    let store = OpenDalRemoteStore::from_gdrive_config(GdriveStoreConfig {
-        root: "/".to_string(),
-        credentials: test_gdrive_credentials(),
-        limiter: PriorityLimiterConfig::GDRIVE_DEFAULT,
-        tls_policy: TlsPolicy::PreferPq,
-        custom_transport: Some(HttpTransporter::new(transport)),
-        local_db_path: Some(local_db_path),
-        path_cache_capacity: Some(2),
-    })
-    .unwrap();
+    let store = gdrive_store_with_options(
+        "/",
+        PriorityLimiterConfig::GDRIVE_DEFAULT,
+        transport,
+        Some(local_db_path),
+        Some(2),
+    );
 
     let listed = store.list("packs/").await.unwrap();
     assert_eq!(listed.len(), 4);

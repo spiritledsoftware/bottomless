@@ -93,6 +93,15 @@ const BG_ERROR_BACKOFF_MIN: Duration = Duration::from_millis(500);
 /// Maximum exponential backoff on consecutive background `tick()` failures (`30s`).
 const BG_ERROR_BACKOFF_MAX: Duration = Duration::from_secs(30);
 
+fn next_bg_error_backoff(consecutive_errors: &mut u32) -> Duration {
+    let shift = (*consecutive_errors).min(10);
+    let backoff = BG_ERROR_BACKOFF_MIN
+        .saturating_mul(1u32 << shift)
+        .min(BG_ERROR_BACKOFF_MAX);
+    *consecutive_errors = (*consecutive_errors).saturating_add(1);
+    backoff
+}
+
 /// Callback overriding host free-space detection for deterministic tests.
 pub type HostFreeSpaceFn = Arc<dyn Fn() -> u64 + Send + Sync>;
 
@@ -626,18 +635,10 @@ impl Packer {
                         && last_observed_commits.is_some();
                     pending_pass = false;
                     if skip_idle {
-                        match self.next_scheduled_wake_ns().await {
-                            Ok(Some(deadline_ns)) => {
-                                let now_ns = self.vfs.clock().now_ns();
-                                next_timer = Some(volume_deadline_to_instant(now_ns, deadline_ns));
-                            }
-                            Ok(None) => next_timer = None,
+                        match self.next_wake_instant().await {
+                            Ok(timer) => next_timer = timer,
                             Err(_) => {
-                                let shift = consecutive_errors.min(10);
-                                let backoff = BG_ERROR_BACKOFF_MIN
-                                    .saturating_mul(1u32 << shift)
-                                    .min(BG_ERROR_BACKOFF_MAX);
-                                consecutive_errors = consecutive_errors.saturating_add(1);
+                                let backoff = next_bg_error_backoff(&mut consecutive_errors);
                                 retry_at = Some(tokio::time::Instant::now() + backoff);
                             }
                         }
@@ -652,19 +653,10 @@ impl Packer {
                             consecutive_errors = 0;
                             retry_at = None;
                             last_observed_commits = Some(commits_now);
-                            match self.next_scheduled_wake_ns().await {
-                                Ok(Some(deadline_ns)) => {
-                                    let now_ns = self.vfs.clock().now_ns();
-                                    next_timer =
-                                        Some(volume_deadline_to_instant(now_ns, deadline_ns));
-                                }
-                                Ok(None) => next_timer = None,
+                            match self.next_wake_instant().await {
+                                Ok(timer) => next_timer = timer,
                                 Err(_) => {
-                                    let shift = consecutive_errors.min(10);
-                                    let backoff = BG_ERROR_BACKOFF_MIN
-                                        .saturating_mul(1u32 << shift)
-                                        .min(BG_ERROR_BACKOFF_MAX);
-                                    consecutive_errors = consecutive_errors.saturating_add(1);
+                                    let backoff = next_bg_error_backoff(&mut consecutive_errors);
                                     retry_at = Some(tokio::time::Instant::now() + backoff);
                                     next_timer = None;
                                     pending_pass = true;
@@ -681,11 +673,7 @@ impl Packer {
                             if let Some(lm) = &self.lease_manager {
                                 lm.invalidate_verify_cache();
                             }
-                            let shift = consecutive_errors.min(10);
-                            let backoff = BG_ERROR_BACKOFF_MIN
-                                .saturating_mul(1u32 << shift)
-                                .min(BG_ERROR_BACKOFF_MAX);
-                            consecutive_errors = consecutive_errors.saturating_add(1);
+                            let backoff = next_bg_error_backoff(&mut consecutive_errors);
                             retry_at = Some(tokio::time::Instant::now() + backoff);
                             next_timer = None;
                             pending_pass = true;
@@ -741,6 +729,16 @@ impl Packer {
     /// Compute the next Volume-clock deadline (ns) at which a coalescing threshold
     /// (`quiet_window_ns` cumulative `pack_target` or oldest `max_dirty_age_ns`) becomes due,
     /// or `None` when there are no `Dirty Chunks` to wait on.
+    async fn next_wake_instant(&self) -> Result<Option<tokio::time::Instant>, PackerError> {
+        match self.next_scheduled_wake_ns().await? {
+            Some(deadline_ns) => {
+                let now_ns = self.vfs.clock().now_ns();
+                Ok(Some(volume_deadline_to_instant(now_ns, deadline_ns)))
+            }
+            None => Ok(None),
+        }
+    }
+
     async fn next_scheduled_wake_ns(&self) -> Result<Option<i64>, PackerError> {
         let vfs = self.vfs.clone();
         let quiet_window_ns = self.config.quiet_window_ns;
@@ -1008,30 +1006,17 @@ impl Packer {
                         return Err(PackerError::LeaseFenced);
                     }
 
-                    let pack_id = encoded.pack_id;
-                    let total_bytes = encoded.bytes.len() as u64;
-                    let payload_raw_bytes = encoded.payload_raw_bytes;
-                    let entries = encoded.entries;
-                    let remote_path = pack_remote_path(epoch, pack_id);
-
-                    upload_bytes_with_retries(
+                    let uploaded = upload_encoded_pack(
                         &remote,
                         &config,
                         lease_manager.as_ref(),
                         circuit_breaker.as_ref(),
                         auth_error.as_ref(),
-                        &remote_path,
-                        Bytes::from(encoded.bytes),
+                        epoch,
+                        encoded,
                     )
                     .await?;
-
-                    Ok(Some(PreparedUploadedPack {
-                        pack_id,
-                        epoch,
-                        total_bytes,
-                        payload_raw_bytes,
-                        entries,
-                    }))
+                    Ok(Some(uploaded))
                 });
             }
 
@@ -1048,39 +1033,11 @@ impl Packer {
                         join_set.abort_all();
                         continue;
                     }
-                    let vfs = self.vfs.clone();
-                    let pack_id = uploaded.pack_id;
-                    let total_bytes = uploaded.total_bytes;
-                    match spawn_blocking_vfs(move || {
-                        let now_ns = vfs.clock().now_ns();
-                        vfs.meta_store().commit_pack(CommitPackRequest {
-                            pack_id: uploaded.pack_id,
-                            created_epoch: uploaded.epoch,
-                            total_bytes: uploaded.total_bytes,
-                            payload_raw_bytes: uploaded.payload_raw_bytes,
-                            created_at_ns: now_ns,
-                            entries: uploaded.entries,
-                        })
-                    })
-                    .await
-                    {
-                        Ok(commit_outcome) => {
-                            summary.packs_uploaded += 1;
-                            summary.chunks_packed += commit_outcome.packed_chunk_ids.len();
-                            summary.bytes_uploaded =
-                                summary.bytes_uploaded.saturating_add(total_bytes);
-                            summary.promoted_inodes += commit_outcome.promoted_inodes.len();
-                            summary.pack_ids.push(pack_id);
-                            if let Some(notify) = &self.pack_commit_notify {
-                                notify.notify_one();
-                            }
+                    if let Err(err) = self.commit_uploaded_pack(uploaded, &mut *summary).await {
+                        if first_err.is_none() {
+                            first_err = Some(err);
                         }
-                        Err(err) => {
-                            if first_err.is_none() {
-                                first_err = Some(err);
-                            }
-                            join_set.abort_all();
-                        }
+                        join_set.abort_all();
                     }
                 }
                 Ok(Ok(None)) => {}
@@ -1142,39 +1099,41 @@ impl Packer {
         self.ensure_not_fenced().await?;
         self.verify_lease_for_upload().await?;
 
-        let pack_id = encoded.pack_id;
-        let total_bytes = encoded.bytes.len() as u64;
-        let payload_raw_bytes = encoded.payload_raw_bytes;
-        let entries = encoded.entries;
-        let remote_path = pack_remote_path(epoch, pack_id);
-
-        upload_bytes_with_retries(
+        let uploaded = upload_encoded_pack(
             &self.remote,
             &self.config,
             self.lease_manager.as_ref(),
             self.circuit_breaker.as_ref(),
             self.auth_error.as_ref(),
-            &remote_path,
-            Bytes::from(encoded.bytes),
+            epoch,
+            encoded,
         )
         .await?;
 
         self.ensure_not_fenced().await?;
+        self.commit_uploaded_pack(uploaded, summary).await
+    }
 
+    async fn commit_uploaded_pack(
+        &self,
+        uploaded: PreparedUploadedPack,
+        summary: &mut PackerRunSummary,
+    ) -> Result<(), PackerError> {
         let vfs = self.vfs.clone();
+        let pack_id = uploaded.pack_id;
+        let total_bytes = uploaded.total_bytes;
         let commit_outcome = spawn_blocking_vfs(move || {
             let now_ns = vfs.clock().now_ns();
             vfs.meta_store().commit_pack(CommitPackRequest {
-                pack_id,
-                created_epoch: epoch,
-                total_bytes,
-                payload_raw_bytes,
+                pack_id: uploaded.pack_id,
+                created_epoch: uploaded.epoch,
+                total_bytes: uploaded.total_bytes,
+                payload_raw_bytes: uploaded.payload_raw_bytes,
                 created_at_ns: now_ns,
-                entries,
+                entries: uploaded.entries,
             })
         })
         .await?;
-
         summary.packs_uploaded += 1;
         summary.chunks_packed += commit_outcome.packed_chunk_ids.len();
         summary.bytes_uploaded = summary.bytes_uploaded.saturating_add(total_bytes);
@@ -1252,6 +1211,40 @@ fn prepare_encoded_pack(
     let encoded = enc.finish()?;
     let epoch = vfs.local_cache().lease_epoch()?;
     Ok(Some((epoch, encoded)))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn upload_encoded_pack(
+    remote: &Arc<dyn RemoteStore>,
+    config: &PackerConfig,
+    lease_manager: Option<&Arc<LeaseManager>>,
+    circuit_breaker: Option<&Arc<CircuitBreaker>>,
+    auth_error: Option<&Arc<RwLock<Option<String>>>>,
+    epoch: u64,
+    encoded: crate::bpack::EncodedPack,
+) -> Result<PreparedUploadedPack, PackerError> {
+    let pack_id = encoded.pack_id;
+    let total_bytes = encoded.bytes.len() as u64;
+    let payload_raw_bytes = encoded.payload_raw_bytes;
+    let entries = encoded.entries;
+    let remote_path = pack_remote_path(epoch, pack_id);
+    upload_bytes_with_retries(
+        remote,
+        config,
+        lease_manager,
+        circuit_breaker,
+        auth_error,
+        &remote_path,
+        Bytes::from(encoded.bytes),
+    )
+    .await?;
+    Ok(PreparedUploadedPack {
+        pack_id,
+        epoch,
+        total_bytes,
+        payload_raw_bytes,
+        entries,
+    })
 }
 
 async fn upload_bytes_with_retries(

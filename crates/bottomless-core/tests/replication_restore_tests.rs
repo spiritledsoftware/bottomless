@@ -1,3 +1,6 @@
+mod common;
+use common::delegate_remote_store;
+
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
@@ -15,7 +18,7 @@ use bottomless_core::lease::{LeaseManager, acquire_next_epoch, read_local_lease_
 use bottomless_core::local_vfs::LocalVfs;
 use bottomless_core::packer::{Packer, PackerConfig};
 use bottomless_core::remote::{
-    BackendProfile, FaultInjectingRemoteStore, OpenDalRemoteStore, RemoteStore,
+    BackendProfile, FaultInjectingRemoteStore, OpenDalRemoteStore, RemoteError, RemoteStore,
 };
 use bottomless_core::replicator::{
     BSNAP_FRAME_RAW_BYTES, BWAL_V2_AAD_MAGIC, DEFAULT_ONLINE_CHECKPOINT_INTERVAL_NS, Replicator,
@@ -86,6 +89,21 @@ async fn setup_volume(name: &str) -> TestEnv {
         clock,
         remote,
     }
+}
+
+fn restore_opts(
+    name: &str,
+    recovery_key: &str,
+    config_dir: std::path::PathBuf,
+    data_dir: std::path::PathBuf,
+    allow_partial_wal: bool,
+) -> RestoreOptions {
+    let mut opts = RestoreOptions::new(name, "memory://").with_recovery_key(recovery_key);
+    opts.config_dir = Some(config_dir);
+    opts.data_dir = Some(data_dir);
+    opts.allow_partial_wal = allow_partial_wal;
+    opts.settle_window = Duration::ZERO;
+    opts
 }
 
 fn open_vfs_and_services(
@@ -589,11 +607,13 @@ async fn mid_snapshot_crash_leaves_needs_full_snapshot_and_retains_only_two_comp
             }
         }
         let mid_tmp = tempdir().unwrap();
-        let mut mid_opts = RestoreOptions::new("mid-snap-incomplete", "memory://")
-            .with_recovery_key(env.recovery_key.clone());
-        mid_opts.config_dir = Some(mid_tmp.path().join("cfg"));
-        mid_opts.data_dir = Some(mid_tmp.path().join("data"));
-        mid_opts.settle_window = Duration::ZERO;
+        let mid_opts = restore_opts(
+            "mid-snap-incomplete",
+            &env.recovery_key,
+            mid_tmp.path().join("cfg"),
+            mid_tmp.path().join("data"),
+            false,
+        );
         let mid_report = restore_volume(mid_opts, &snap_clone, None, env.clock.as_ref())
             .await
             .unwrap();
@@ -668,11 +688,13 @@ async fn mid_snapshot_crash_leaves_needs_full_snapshot_and_retains_only_two_comp
 
     // Restore now picks gen 4!
     let restore_tmp = tempdir().unwrap();
-    let mut r_opts = RestoreOptions::new("mid-snap-restored", "memory://")
-        .with_recovery_key(env.recovery_key.clone());
-    r_opts.config_dir = Some(restore_tmp.path().join("cfg"));
-    r_opts.data_dir = Some(restore_tmp.path().join("data"));
-    r_opts.settle_window = Duration::ZERO;
+    let r_opts = restore_opts(
+        "mid-snap-restored",
+        &env.recovery_key,
+        restore_tmp.path().join("cfg"),
+        restore_tmp.path().join("data"),
+        false,
+    );
     let report = restore_volume(r_opts, env.remote.as_ref(), None, env.clock.as_ref())
         .await
         .unwrap();
@@ -754,11 +776,13 @@ async fn restore_reconcile_rolls_back_otrunc_and_inline_to_chunk_crashes_and_unl
     // Restore onto a fresh host!
     let restore_tmp = tempdir().unwrap();
     let restored_data_dir = restore_tmp.path().join("restored_data");
-    let mut r_opts = RestoreOptions::new("reconcile-restored", "memory://")
-        .with_recovery_key(env.recovery_key.clone());
-    r_opts.config_dir = Some(restore_tmp.path().join("cfg"));
-    r_opts.data_dir = Some(restored_data_dir.clone());
-    r_opts.settle_window = Duration::ZERO;
+    let r_opts = restore_opts(
+        "reconcile-restored",
+        &env.recovery_key,
+        restore_tmp.path().join("cfg"),
+        restored_data_dir.clone(),
+        false,
+    );
 
     let report = restore_volume(r_opts, env.remote.as_ref(), None, env.clock.as_ref())
         .await
@@ -835,11 +859,13 @@ async fn bwal_sequence_gap_fails_loud_and_succeeds_with_allow_partial_wal() {
 
     // Default restore MUST fail loud with `WalSequenceGap { expected: 2, found: 3 }`.
     let t1 = tempdir().unwrap();
-    let mut opts_strict = RestoreOptions::new("strict-restore", "memory://")
-        .with_recovery_key(env.recovery_key.clone());
-    opts_strict.config_dir = Some(t1.path().join("cfg"));
-    opts_strict.data_dir = Some(t1.path().join("data"));
-    opts_strict.settle_window = Duration::ZERO;
+    let opts_strict = restore_opts(
+        "strict-restore",
+        &env.recovery_key,
+        t1.path().join("cfg"),
+        t1.path().join("data"),
+        false,
+    );
     let err = restore_volume(opts_strict, env.remote.as_ref(), None, env.clock.as_ref())
         .await
         .unwrap_err();
@@ -856,12 +882,13 @@ async fn bwal_sequence_gap_fails_loud_and_succeeds_with_allow_partial_wal() {
 
     // With `allow_partial_wal = true`, restore replays seq 1, stops cleanly at gap 2, and succeeds!
     let t2 = tempdir().unwrap();
-    let mut opts_partial = RestoreOptions::new("partial-restore", "memory://")
-        .with_recovery_key(env.recovery_key.clone());
-    opts_partial.config_dir = Some(t2.path().join("cfg"));
-    opts_partial.data_dir = Some(t2.path().join("data"));
-    opts_partial.allow_partial_wal = true;
-    opts_partial.settle_window = Duration::ZERO;
+    let opts_partial = restore_opts(
+        "partial-restore",
+        &env.recovery_key,
+        t2.path().join("cfg"),
+        t2.path().join("data"),
+        true,
+    );
     let report = restore_volume(opts_partial, env.remote.as_ref(), None, env.clock.as_ref())
         .await
         .unwrap();
@@ -1019,11 +1046,13 @@ async fn full_end_to_end_wipe_and_restore_preserves_all_posix_types_byte_for_byt
     // Restore onto a fresh local directory!
     let restore_tmp = tempdir().unwrap();
     let restored_data = restore_tmp.path().join("restored-data");
-    let mut r_opts = RestoreOptions::new("e2e-restored", "memory://")
-        .with_recovery_key(env.recovery_key.clone());
-    r_opts.config_dir = Some(restore_tmp.path().join("cfg"));
-    r_opts.data_dir = Some(restored_data.clone());
-    r_opts.settle_window = Duration::ZERO;
+    let r_opts = restore_opts(
+        "e2e-restored",
+        &env.recovery_key,
+        restore_tmp.path().join("cfg"),
+        restored_data.clone(),
+        false,
+    );
 
     let report = restore_volume(r_opts, env.remote.as_ref(), None, env.clock.as_ref())
         .await
@@ -1311,11 +1340,13 @@ async fn wal_stage_partial_reuse_flushes_both_staged_seq1_and_newer_frames_as_se
     // Restore verifies both `batch1.txt` and `batch2.txt` survived cleanly!
     drop(vfs);
     let restore_tmp = tempdir().unwrap();
-    let mut r_opts = RestoreOptions::new("wal-stage-restored", "memory://")
-        .with_recovery_key(env.recovery_key.clone());
-    r_opts.config_dir = Some(restore_tmp.path().join("cfg"));
-    r_opts.data_dir = Some(restore_tmp.path().join("data"));
-    r_opts.settle_window = Duration::ZERO;
+    let r_opts = restore_opts(
+        "wal-stage-restored",
+        &env.recovery_key,
+        restore_tmp.path().join("cfg"),
+        restore_tmp.path().join("data"),
+        false,
+    );
     let report = restore_volume(r_opts, env.remote.as_ref(), None, env.clock.as_ref())
         .await
         .unwrap();
@@ -1379,11 +1410,13 @@ async fn unsealed_fsync_crash_ocreat_otrunc_unlink_and_committed_zero_byte_rollb
 
     let restore_tmp = tempdir().unwrap();
     let restored_data = restore_tmp.path().join("data");
-    let mut r_opts = RestoreOptions::new("semantics-restored", "memory://")
-        .with_recovery_key(env.recovery_key.clone());
-    r_opts.config_dir = Some(restore_tmp.path().join("cfg"));
-    r_opts.data_dir = Some(restored_data.clone());
-    r_opts.settle_window = Duration::ZERO;
+    let r_opts = restore_opts(
+        "semantics-restored",
+        &env.recovery_key,
+        restore_tmp.path().join("cfg"),
+        restored_data.clone(),
+        false,
+    );
     let report = restore_volume(r_opts, env.remote.as_ref(), None, env.clock.as_ref())
         .await
         .unwrap();
@@ -1642,19 +1675,19 @@ impl std::fmt::Debug for HookedBwalPutRemote {
     }
 }
 
-#[async_trait::async_trait]
-impl RemoteStore for HookedBwalPutRemote {
-    fn profile(&self) -> bottomless_core::remote::BackendProfile {
-        self.inner.profile()
-    }
-    async fn create_dir(&self, path: &str) -> Result<(), bottomless_core::remote::RemoteError> {
-        self.inner.create_dir(path).await
-    }
-    async fn put(
-        &self,
-        path: &str,
-        data: Vec<u8>,
-    ) -> Result<(), bottomless_core::remote::RemoteError> {
+delegate_remote_store!(
+    HookedBwalPutRemote,
+    inner,
+    [
+        create_dir,
+        put_if_not_exists,
+        get,
+        get_range,
+        exists,
+        list,
+        delete
+    ],
+    async fn put(&self, path: &str, data: Vec<u8>) -> Result<(), RemoteError> {
         if path.ends_with(".bwal")
             && let Some(hook) = self.on_first_bwal_put.lock().take()
         {
@@ -1662,36 +1695,7 @@ impl RemoteStore for HookedBwalPutRemote {
         }
         self.inner.put(path, data).await
     }
-    async fn put_if_not_exists(
-        &self,
-        path: &str,
-        data: Vec<u8>,
-    ) -> Result<bool, bottomless_core::remote::RemoteError> {
-        self.inner.put_if_not_exists(path, data).await
-    }
-    async fn get(&self, path: &str) -> Result<Vec<u8>, bottomless_core::remote::RemoteError> {
-        self.inner.get(path).await
-    }
-    async fn get_range(
-        &self,
-        path: &str,
-        range: std::ops::Range<u64>,
-    ) -> Result<Vec<u8>, bottomless_core::remote::RemoteError> {
-        self.inner.get_range(path, range).await
-    }
-    async fn exists(&self, path: &str) -> Result<bool, bottomless_core::remote::RemoteError> {
-        self.inner.exists(path).await
-    }
-    async fn list(
-        &self,
-        prefix: &str,
-    ) -> Result<Vec<String>, bottomless_core::remote::RemoteError> {
-        self.inner.list(prefix).await
-    }
-    async fn delete(&self, path: &str) -> Result<(), bottomless_core::remote::RemoteError> {
-        self.inner.delete(path).await
-    }
-}
+);
 
 #[tokio::test]
 async fn commit_arriving_during_wal_parse_or_upload_forces_next_pass() {
@@ -1751,11 +1755,13 @@ async fn commit_arriving_during_wal_parse_or_upload_forces_next_pass() {
     // Verify both files survive full restore from remote!
     drop(vfs);
     let restore_tmp = tempdir().unwrap();
-    let mut r_opts = RestoreOptions::new("race-restored", "memory://")
-        .with_recovery_key(env.recovery_key.clone());
-    r_opts.config_dir = Some(restore_tmp.path().join("cfg"));
-    r_opts.data_dir = Some(restore_tmp.path().join("data"));
-    r_opts.settle_window = Duration::ZERO;
+    let r_opts = restore_opts(
+        "race-restored",
+        &env.recovery_key,
+        restore_tmp.path().join("cfg"),
+        restore_tmp.path().join("data"),
+        false,
+    );
     let report = restore_volume(r_opts, env.remote.as_ref(), None, env.clock.as_ref())
         .await
         .unwrap();
@@ -2321,11 +2327,13 @@ async fn incremental_wal_parser_parity_across_steady_writes_uncommitted_frames_a
     drop(vfs);
 
     let restore_tmp = tempdir().unwrap();
-    let mut r_opts = RestoreOptions::new("inc-wal-restored", "memory://")
-        .with_recovery_key(env.recovery_key.clone());
-    r_opts.config_dir = Some(restore_tmp.path().join("cfg"));
-    r_opts.data_dir = Some(restore_tmp.path().join("data"));
-    r_opts.settle_window = Duration::ZERO;
+    let r_opts = restore_opts(
+        "inc-wal-restored",
+        &env.recovery_key,
+        restore_tmp.path().join("cfg"),
+        restore_tmp.path().join("data"),
+        false,
+    );
     let report = restore_volume(r_opts, env.remote.as_ref(), None, env.clock.as_ref())
         .await
         .unwrap();
@@ -2343,7 +2351,6 @@ async fn incremental_wal_parser_parity_across_steady_writes_uncommitted_frames_a
 
 #[tokio::test]
 async fn unlocked_snapshot_prune_does_not_block_concurrent_wal_shipping_flush_or_shutdown() {
-    use bottomless_core::remote::RemoteError;
     use parking_lot::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering};
     use tokio::sync::Notify;
@@ -2356,36 +2363,18 @@ async fn unlocked_snapshot_prune_does_not_block_concurrent_wal_shipping_flush_or
         delete_events: Mutex<Vec<(&'static str, String)>>,
     }
 
-    #[async_trait::async_trait]
-    impl RemoteStore for BlockingDeleteRemote {
-        fn profile(&self) -> BackendProfile {
-            self.inner.profile()
-        }
-        async fn create_dir(&self, path: &str) -> Result<(), RemoteError> {
-            self.inner.create_dir(path).await
-        }
-        async fn put(&self, path: &str, data: Vec<u8>) -> Result<(), RemoteError> {
-            self.inner.put(path, data).await
-        }
-        async fn put_if_not_exists(&self, path: &str, data: Vec<u8>) -> Result<bool, RemoteError> {
-            self.inner.put_if_not_exists(path, data).await
-        }
-        async fn get(&self, path: &str) -> Result<Vec<u8>, RemoteError> {
-            self.inner.get(path).await
-        }
-        async fn get_range(
-            &self,
-            path: &str,
-            range: std::ops::Range<u64>,
-        ) -> Result<Vec<u8>, RemoteError> {
-            self.inner.get_range(path, range).await
-        }
-        async fn exists(&self, path: &str) -> Result<bool, RemoteError> {
-            self.inner.exists(path).await
-        }
-        async fn list(&self, prefix: &str) -> Result<Vec<String>, RemoteError> {
-            self.inner.list(prefix).await
-        }
+    delegate_remote_store!(
+        BlockingDeleteRemote,
+        inner,
+        [
+            create_dir,
+            put,
+            put_if_not_exists,
+            get,
+            get_range,
+            exists,
+            list
+        ],
         async fn delete(&self, path: &str) -> Result<(), RemoteError> {
             self.delete_events.lock().push(("start", path.to_string()));
             if self.arm_block.swap(false, Ordering::SeqCst) {
@@ -2396,7 +2385,7 @@ async fn unlocked_snapshot_prune_does_not_block_concurrent_wal_shipping_flush_or
             self.delete_events.lock().push(("end", path.to_string()));
             res
         }
-    }
+    );
 
     let env = setup_volume("unlocked-prune").await;
     let delete_entered = Arc::new(Notify::new());
@@ -2641,11 +2630,13 @@ async fn unlocked_snapshot_prune_does_not_block_concurrent_wal_shipping_flush_or
     drop(vfs);
 
     let restore_tmp = tempdir().unwrap();
-    let mut r_opts = RestoreOptions::new("unlocked-prune-restored", "memory://")
-        .with_recovery_key(env.recovery_key.clone());
-    r_opts.config_dir = Some(restore_tmp.path().join("cfg"));
-    r_opts.data_dir = Some(restore_tmp.path().join("data"));
-    r_opts.settle_window = Duration::ZERO;
+    let r_opts = restore_opts(
+        "unlocked-prune-restored",
+        &env.recovery_key,
+        restore_tmp.path().join("cfg"),
+        restore_tmp.path().join("data"),
+        false,
+    );
     let report = restore_volume(r_opts, env.remote.as_ref(), None, env.clock.as_ref())
         .await
         .unwrap();
@@ -2797,11 +2788,13 @@ async fn parallel_multi_mib_bsnap_round_trips_via_restore_volume_and_rejects_tam
 
     let restore_tmp = tempdir().unwrap();
     let restored_data = restore_tmp.path().join("restored");
-    let mut r_opts = RestoreOptions::new("parallel-bsnap-restored", "memory://")
-        .with_recovery_key(env.recovery_key.clone());
-    r_opts.config_dir = Some(restore_tmp.path().join("cfg"));
-    r_opts.data_dir = Some(restored_data.clone());
-    r_opts.settle_window = Duration::ZERO;
+    let r_opts = restore_opts(
+        "parallel-bsnap-restored",
+        &env.recovery_key,
+        restore_tmp.path().join("cfg"),
+        restored_data.clone(),
+        false,
+    );
 
     let report = restore_volume(r_opts, env.remote.as_ref(), None, env.clock.as_ref())
         .await
@@ -2840,11 +2833,13 @@ async fn parallel_multi_mib_bsnap_round_trips_via_restore_volume_and_rejects_tam
     env.remote.put(&d2_path, bad_d2).await.unwrap();
 
     let tamper_tmp = tempdir().unwrap();
-    let mut bad_opts = RestoreOptions::new("parallel-bsnap-tampered", "memory://")
-        .with_recovery_key(env.recovery_key.clone());
-    bad_opts.config_dir = Some(tamper_tmp.path().join("cfg"));
-    bad_opts.data_dir = Some(tamper_tmp.path().join("data"));
-    bad_opts.settle_window = Duration::ZERO;
+    let bad_opts = restore_opts(
+        "parallel-bsnap-tampered",
+        &env.recovery_key,
+        tamper_tmp.path().join("cfg"),
+        tamper_tmp.path().join("data"),
+        false,
+    );
     let err = restore_volume(bad_opts, env.remote.as_ref(), None, env.clock.as_ref())
         .await
         .unwrap_err();
@@ -2927,11 +2922,13 @@ async fn crash_after_needs_full_snapshot_and_passive_pre_checkpoint_forces_full_
     fs::remove_dir_all(&env.data_dir).unwrap();
     let restore_tmp = tempdir().unwrap();
     let restored_data = restore_tmp.path().join("restored");
-    let mut r_opts = RestoreOptions::new("crash-passive-restored", "memory://")
-        .with_recovery_key(env.recovery_key.clone());
-    r_opts.config_dir = Some(restore_tmp.path().join("cfg"));
-    r_opts.data_dir = Some(restored_data.clone());
-    r_opts.settle_window = Duration::ZERO;
+    let r_opts = restore_opts(
+        "crash-passive-restored",
+        &env.recovery_key,
+        restore_tmp.path().join("cfg"),
+        restored_data.clone(),
+        false,
+    );
 
     let report = restore_volume(r_opts, env.remote.as_ref(), None, env.clock.as_ref())
         .await
@@ -2982,33 +2979,19 @@ impl OutOfOrderBwalRemoteStore {
     }
 }
 
-#[async_trait::async_trait]
-impl RemoteStore for OutOfOrderBwalRemoteStore {
-    fn profile(&self) -> BackendProfile {
-        self.inner.profile()
-    }
-
-    async fn create_dir(&self, path: &str) -> Result<(), bottomless_core::remote::RemoteError> {
-        self.inner.create_dir(path).await
-    }
-
-    async fn put(
-        &self,
-        path: &str,
-        data: Vec<u8>,
-    ) -> Result<(), bottomless_core::remote::RemoteError> {
-        self.inner.put(path, data).await
-    }
-
-    async fn put_if_not_exists(
-        &self,
-        path: &str,
-        data: Vec<u8>,
-    ) -> Result<bool, bottomless_core::remote::RemoteError> {
-        self.inner.put_if_not_exists(path, data).await
-    }
-
-    async fn get(&self, path: &str) -> Result<Vec<u8>, bottomless_core::remote::RemoteError> {
+delegate_remote_store!(
+    OutOfOrderBwalRemoteStore,
+    inner,
+    [
+        create_dir,
+        put,
+        put_if_not_exists,
+        get_range,
+        exists,
+        list,
+        delete
+    ],
+    async fn get(&self, path: &str) -> Result<Vec<u8>, RemoteError> {
         if let Some(stem) = path
             .rsplit('/')
             .next()
@@ -3047,30 +3030,7 @@ impl RemoteStore for OutOfOrderBwalRemoteStore {
         }
         self.inner.get(path).await
     }
-
-    async fn get_range(
-        &self,
-        path: &str,
-        range: std::ops::Range<u64>,
-    ) -> Result<Vec<u8>, bottomless_core::remote::RemoteError> {
-        self.inner.get_range(path, range).await
-    }
-
-    async fn exists(&self, path: &str) -> Result<bool, bottomless_core::remote::RemoteError> {
-        self.inner.exists(path).await
-    }
-
-    async fn list(
-        &self,
-        prefix: &str,
-    ) -> Result<Vec<String>, bottomless_core::remote::RemoteError> {
-        self.inner.list(prefix).await
-    }
-
-    async fn delete(&self, path: &str) -> Result<(), bottomless_core::remote::RemoteError> {
-        self.inner.delete(path).await
-    }
-}
+);
 
 async fn clone_remote_epoch1(src: &dyn RemoteStore, holder_id: Uuid) -> Arc<OpenDalRemoteStore> {
     let dst = Arc::new(OpenDalRemoteStore::in_memory().unwrap());
@@ -3398,11 +3358,13 @@ async fn bwal_v2_and_manifest_pack_refs_tamper_downgrade_and_restore_baseline() 
     // Restore into epoch 2: baseline snapshot manifest MUST also carry exact `referenced_pack_ids`.
     drop(vfs);
     let restore_tmp = tempdir().unwrap();
-    let mut r_opts = RestoreOptions::new("opt17-restored", "memory://")
-        .with_recovery_key(env.recovery_key.clone());
-    r_opts.config_dir = Some(restore_tmp.path().join("cfg"));
-    r_opts.data_dir = Some(restore_tmp.path().join("data"));
-    r_opts.settle_window = Duration::ZERO;
+    let r_opts = restore_opts(
+        "opt17-restored",
+        &env.recovery_key,
+        restore_tmp.path().join("cfg"),
+        restore_tmp.path().join("data"),
+        false,
+    );
     let r_rep = restore_volume(r_opts, env.remote.as_ref(), None, env.clock.as_ref())
         .await
         .unwrap();

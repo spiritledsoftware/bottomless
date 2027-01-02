@@ -1,3 +1,6 @@
+mod common;
+use common::delegate_remote_store;
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -136,17 +139,148 @@ fn open_services(env: &TestEnv) -> TestServices {
             ..Default::default()
         },
     ));
-    let pack_gc = Arc::new(PackGc::new(
+    let pack_gc = Arc::new(make_pack_gc(
+        env,
         vfs.clone(),
-        env.remote.clone(),
         lease_manager.clone(),
         replicator.clone(),
-        GcConfig {
+    ));
+    (vfs, lease_manager, packer, replicator, pack_gc)
+}
+
+fn default_gc_config() -> GcConfig {
+    GcConfig {
+        retry_base_backoff: Duration::ZERO,
+        ..Default::default()
+    }
+}
+
+fn make_pack_gc(
+    env: &TestEnv,
+    vfs: Arc<LocalVfs>,
+    lm: Arc<LeaseManager>,
+    rep: Arc<Replicator>,
+) -> PackGc {
+    PackGc::new(vfs, env.remote.clone(), lm, rep, default_gc_config())
+}
+
+fn fail_at_hook(point: GcStepPoint) -> bottomless_core::gc::GcStepHook {
+    Arc::new(move |pt| {
+        if pt == point {
+            Err(GcError::InjectedFault(pt))
+        } else {
+            Ok(())
+        }
+    })
+}
+
+fn delete_local_pack(meta_db_path: &std::path::Path, pack_id: PackId) {
+    let meta_conn = open_meta_db(meta_db_path).unwrap();
+    meta_conn
+        .execute(
+            "DELETE FROM chunks WHERE pack_id = ?1",
+            [pack_id.as_bytes().as_slice()],
+        )
+        .unwrap();
+    meta_conn
+        .execute(
+            "DELETE FROM packs WHERE pack_id = ?1",
+            [pack_id.as_bytes().as_slice()],
+        )
+        .unwrap();
+}
+
+fn build_orphan_pack(
+    keys: &VolumeKeys,
+    epoch: u64,
+    now_ns: i64,
+    seed: u8,
+) -> (PackId, String, Vec<u8>) {
+    let orphan_id = PackId::new_v7_at_ns(now_ns - DEFAULT_GC_MIN_PACK_AGE_NS - 10_000);
+    let orphan_path = pack_remote_path(epoch, orphan_id);
+    let data = vec![seed; 4096];
+    let enc = encode_pack(keys, orphan_id, &[(keys.chunk_id(&data), &data)]).unwrap();
+    (orphan_id, orphan_path, enc.bytes)
+}
+
+async fn put_aged_orphan_pack(
+    remote: &dyn RemoteStore,
+    keys: &VolumeKeys,
+    epoch: u64,
+    now_ns: i64,
+    seed: u8,
+) -> (PackId, String) {
+    let (orphan_id, orphan_path, bytes) = build_orphan_pack(keys, epoch, now_ns, seed);
+    remote.put(&orphan_path, bytes).await.unwrap();
+    (orphan_id, orphan_path)
+}
+
+fn restore_options(
+    name: &str,
+    recovery_key: &str,
+    config_dir: std::path::PathBuf,
+    data_dir: std::path::PathBuf,
+    key_store_config: KeyStoreConfig,
+) -> RestoreOptions {
+    let mut opts = RestoreOptions::new(name, "memory://").with_recovery_key(recovery_key);
+    opts.config_dir = Some(config_dir);
+    opts.data_dir = Some(data_dir);
+    opts.key_store_config = key_store_config;
+    opts.settle_window = Duration::ZERO;
+    opts
+}
+
+struct LegacyGcStack {
+    vfs: Arc<LocalVfs>,
+    lm: Arc<LeaseManager>,
+    packer: Arc<Packer>,
+    rep: Arc<Replicator>,
+    pack_gc: Arc<PackGc>,
+}
+
+fn open_legacy_gc_stack(env: &TestEnv) -> LegacyGcStack {
+    let vfs = Arc::new(
+        LocalVfs::open_with_keys(&env.data_dir, env.keys.clone(), env.clock.clone()).unwrap(),
+    );
+    let lm = Arc::new(
+        LeaseManager::open(
+            &env.data_dir,
+            env.remote.clone(),
+            env.volume_id,
+            env.keys.clone(),
+            env.clock.clone(),
+        )
+        .unwrap(),
+    );
+    let packer = Arc::new(
+        Packer::new(
+            vfs.clone(),
+            env.remote.clone(),
+            PackerConfig {
+                retry_base_backoff: Duration::ZERO,
+                ..Default::default()
+            },
+        )
+        .with_lease_manager(lm.clone()),
+    );
+    let rep = Arc::new(Replicator::new(
+        vfs.clone(),
+        env.remote.clone(),
+        lm.clone(),
+        ReplicatorConfig {
             retry_base_backoff: Duration::ZERO,
+            online_checkpoint_interval_ns: i64::MAX,
             ..Default::default()
         },
     ));
-    (vfs, lease_manager, packer, replicator, pack_gc)
+    let pack_gc = Arc::new(make_pack_gc(env, vfs.clone(), lm.clone(), rep.clone()));
+    LegacyGcStack {
+        vfs,
+        lm,
+        packer,
+        rep,
+        pack_gc,
+    }
 }
 
 fn write_chunked_file(vfs: &LocalVfs, name: &str, fill: u8, len: usize) -> Vec<u8> {
@@ -274,23 +408,8 @@ async fn crash_injection_every_gc_transition() {
 
     // 1. Crash at BeforeCutover: P_old must roll back to Active (state = 0).
     let fail_before_cutover = Arc::new(
-        PackGc::new(
-            vfs.clone(),
-            env.remote.clone(),
-            lm.clone(),
-            rep.clone(),
-            GcConfig {
-                retry_base_backoff: Duration::ZERO,
-                ..Default::default()
-            },
-        )
-        .with_step_hook(Arc::new(|pt| {
-            if pt == GcStepPoint::BeforeCutover {
-                Err(GcError::InjectedFault(pt))
-            } else {
-                Ok(())
-            }
-        })),
+        make_pack_gc(&env, vfs.clone(), lm.clone(), rep.clone())
+            .with_step_hook(fail_at_hook(GcStepPoint::BeforeCutover)),
     );
     let err = fail_before_cutover.run(false).await.unwrap_err();
     assert!(matches!(
@@ -304,23 +423,8 @@ async fn crash_injection_every_gc_transition() {
 
     // 2. Crash at AfterCutoverBeforeWalFlush (3->4): P_old is DrainingGrace with grace_until_ns = NULL.
     let fail_3_to_4 = Arc::new(
-        PackGc::new(
-            vfs.clone(),
-            env.remote.clone(),
-            lm.clone(),
-            rep.clone(),
-            GcConfig {
-                retry_base_backoff: Duration::ZERO,
-                ..Default::default()
-            },
-        )
-        .with_step_hook(Arc::new(|pt| {
-            if pt == GcStepPoint::AfterCutoverBeforeWalFlush {
-                Err(GcError::InjectedFault(pt))
-            } else {
-                Ok(())
-            }
-        })),
+        make_pack_gc(&env, vfs.clone(), lm.clone(), rep.clone())
+            .with_step_hook(fail_at_hook(GcStepPoint::AfterCutoverBeforeWalFlush)),
     );
     let err = fail_3_to_4.run(false).await.unwrap_err();
     assert!(matches!(
@@ -338,23 +442,8 @@ async fn crash_injection_every_gc_transition() {
 
     // 3. Resume and crash at AfterWalFlushBeforeGraceStamp (4->5): WAL flushed, grace still NULL.
     let fail_4_to_5 = Arc::new(
-        PackGc::new(
-            vfs.clone(),
-            env.remote.clone(),
-            lm.clone(),
-            rep.clone(),
-            GcConfig {
-                retry_base_backoff: Duration::ZERO,
-                ..Default::default()
-            },
-        )
-        .with_step_hook(Arc::new(|pt| {
-            if pt == GcStepPoint::AfterWalFlushBeforeGraceStamp {
-                Err(GcError::InjectedFault(pt))
-            } else {
-                Ok(())
-            }
-        })),
+        make_pack_gc(&env, vfs.clone(), lm.clone(), rep.clone())
+            .with_step_hook(fail_at_hook(GcStepPoint::AfterWalFlushBeforeGraceStamp)),
     );
     let err = fail_4_to_5.run(false).await.unwrap_err();
     assert!(matches!(
@@ -370,23 +459,8 @@ async fn crash_injection_every_gc_transition() {
 
     // 4. Resume and crash at AfterGraceStampBeforeDelete (5->6): grace_until_ns is now stamped!
     let fail_5_to_6 = Arc::new(
-        PackGc::new(
-            vfs.clone(),
-            env.remote.clone(),
-            lm.clone(),
-            rep.clone(),
-            GcConfig {
-                retry_base_backoff: Duration::ZERO,
-                ..Default::default()
-            },
-        )
-        .with_step_hook(Arc::new(|pt| {
-            if pt == GcStepPoint::AfterGraceStampBeforeDelete {
-                Err(GcError::InjectedFault(pt))
-            } else {
-                Ok(())
-            }
-        })),
+        make_pack_gc(&env, vfs.clone(), lm.clone(), rep.clone())
+            .with_step_hook(fail_at_hook(GcStepPoint::AfterGraceStampBeforeDelete)),
     );
     let err = fail_5_to_6.run(false).await.unwrap_err();
     assert!(matches!(
@@ -408,23 +482,8 @@ async fn crash_injection_every_gc_transition() {
     rep.force_snapshot().await.unwrap();
 
     let fail_before_del = Arc::new(
-        PackGc::new(
-            vfs.clone(),
-            env.remote.clone(),
-            lm.clone(),
-            rep.clone(),
-            GcConfig {
-                retry_base_backoff: Duration::ZERO,
-                ..Default::default()
-            },
-        )
-        .with_step_hook(Arc::new(|pt| {
-            if pt == GcStepPoint::BeforeRemoteDelete {
-                Err(GcError::InjectedFault(pt))
-            } else {
-                Ok(())
-            }
-        })),
+        make_pack_gc(&env, vfs.clone(), lm.clone(), rep.clone())
+            .with_step_hook(fail_at_hook(GcStepPoint::BeforeRemoteDelete)),
     );
     let err = fail_before_del.run(false).await.unwrap_err();
     assert!(matches!(
@@ -439,16 +498,7 @@ async fn crash_injection_every_gc_transition() {
     );
 
     // Clean recovery completes Step 6 deletion.
-    let clean_gc = PackGc::new(
-        vfs.clone(),
-        env.remote.clone(),
-        lm.clone(),
-        rep.clone(),
-        GcConfig {
-            retry_base_backoff: Duration::ZERO,
-            ..Default::default()
-        },
-    );
+    let clean_gc = make_pack_gc(&env, vfs.clone(), lm.clone(), rep.clone());
     let final_rep = clean_gc.run(false).await.unwrap();
     assert_eq!(final_rep.packs_deleted, 1);
     assert!(
@@ -498,22 +548,14 @@ async fn concurrent_unlink_during_step2_repack() {
     let vfs_hook = vfs.clone();
     let did_unlink = Arc::new(AtomicBool::new(false));
     let did_unlink_clone = did_unlink.clone();
-    let pack_gc = PackGc::new(
-        vfs.clone(),
-        env.remote.clone(),
-        lm.clone(),
-        rep.clone(),
-        GcConfig {
-            retry_base_backoff: Duration::ZERO,
-            ..Default::default()
-        },
-    )
-    .with_step_hook(Arc::new(move |pt| {
-        if pt == GcStepPoint::BeforeCutover && !did_unlink_clone.swap(true, Ordering::SeqCst) {
-            vfs_hook.unlink(ROOT_INODE, b"race_unlink.bin").unwrap();
-        }
-        Ok(())
-    }));
+    let pack_gc = make_pack_gc(&env, vfs.clone(), lm.clone(), rep.clone()).with_step_hook(
+        Arc::new(move |pt| {
+            if pt == GcStepPoint::BeforeCutover && !did_unlink_clone.swap(true, Ordering::SeqCst) {
+                vfs_hook.unlink(ROOT_INODE, b"race_unlink.bin").unwrap();
+            }
+            Ok(())
+        }),
+    );
 
     let report = pack_gc.run(false).await.unwrap();
     assert!(did_unlink.load(Ordering::SeqCst));
@@ -607,12 +649,13 @@ async fn concurrent_restore_from_older_retained_snapshot_barrier() {
     }
     let s1_tmp = tempdir().unwrap();
     let s1_data = s1_tmp.path().join("data");
-    let mut s1_opts =
-        RestoreOptions::new("restored-s1", "memory://").with_recovery_key(&env.recovery_key);
-    s1_opts.config_dir = Some(s1_tmp.path().join("config"));
-    s1_opts.data_dir = Some(s1_data.clone());
-    s1_opts.key_store_config = KeyStoreConfig::Env;
-    s1_opts.settle_window = Duration::ZERO;
+    let s1_opts = restore_options(
+        "restored-s1",
+        &env.recovery_key,
+        s1_tmp.path().join("config"),
+        s1_data.clone(),
+        KeyStoreConfig::Env,
+    );
     let s1_restored = restore_volume(s1_opts, s1_remote.as_ref(), None, env.clock.as_ref())
         .await
         .unwrap();
@@ -665,12 +708,13 @@ async fn concurrent_restore_from_older_retained_snapshot_barrier() {
     let restore_tmp = tempdir().unwrap();
     let restore_cfg = restore_tmp.path().join("config");
     let restore_data = restore_tmp.path().join("data");
-    let mut opts =
-        RestoreOptions::new("restored-gc", "memory://").with_recovery_key(&env.recovery_key);
-    opts.config_dir = Some(restore_cfg);
-    opts.data_dir = Some(restore_data.clone());
-    opts.key_store_config = KeyStoreConfig::Env;
-    opts.settle_window = Duration::ZERO;
+    let opts = restore_options(
+        "restored-gc",
+        &env.recovery_key,
+        restore_cfg,
+        restore_data.clone(),
+        KeyStoreConfig::Env,
+    );
 
     let restored = restore_volume(opts, env.remote.as_ref(), None, env.clock.as_ref())
         .await
@@ -906,36 +950,18 @@ struct FencingOnNthLeaseListStore {
     fenced: AtomicBool,
 }
 
-#[async_trait::async_trait]
-impl RemoteStore for FencingOnNthLeaseListStore {
-    fn profile(&self) -> BackendProfile {
-        self.inner.profile()
-    }
-
-    async fn put(&self, path: &str, data: Vec<u8>) -> Result<(), RemoteError> {
-        self.inner.put(path, data).await
-    }
-
-    async fn put_if_not_exists(&self, path: &str, data: Vec<u8>) -> Result<bool, RemoteError> {
-        self.inner.put_if_not_exists(path, data).await
-    }
-
-    async fn get(&self, path: &str) -> Result<Vec<u8>, RemoteError> {
-        self.inner.get(path).await
-    }
-
-    async fn get_range(
-        &self,
-        path: &str,
-        range: std::ops::Range<u64>,
-    ) -> Result<Vec<u8>, RemoteError> {
-        self.inner.get_range(path, range).await
-    }
-
-    async fn exists(&self, path: &str) -> Result<bool, RemoteError> {
-        self.inner.exists(path).await
-    }
-
+delegate_remote_store!(
+    FencingOnNthLeaseListStore,
+    inner,
+    [
+        create_dir,
+        put,
+        put_if_not_exists,
+        get,
+        get_range,
+        exists,
+        delete
+    ],
     async fn list(&self, prefix: &str) -> Result<Vec<String>, RemoteError> {
         if prefix == LEASE_REMOTE_PREFIX {
             let n = self.lease_list_calls.fetch_add(1, Ordering::SeqCst) + 1;
@@ -954,15 +980,7 @@ impl RemoteStore for FencingOnNthLeaseListStore {
         }
         self.inner.list(prefix).await
     }
-
-    async fn delete(&self, path: &str) -> Result<(), RemoteError> {
-        self.inner.delete(path).await
-    }
-
-    async fn create_dir(&self, path: &str) -> Result<(), RemoteError> {
-        self.inner.create_dir(path).await
-    }
-}
+);
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fencing_at_step6_before_remote_delete_and_before_orphan_delete_halts_with_zero_deletes() {
@@ -982,16 +1000,7 @@ async fn fencing_at_step6_before_remote_delete_and_before_orphan_delete_halts_wi
         let p_old_path = pack_remote_path(p_old.created_epoch, p_old.pack_id);
 
         env.clock.advance_ns(DEFAULT_GC_MIN_PACK_AGE_NS + 1_000);
-        let gc_base = PackGc::new(
-            vfs.clone(),
-            env.remote.clone(),
-            lm.clone(),
-            rep.clone(),
-            GcConfig {
-                retry_base_backoff: Duration::ZERO,
-                ..Default::default()
-            },
-        );
+        let gc_base = make_pack_gc(&env, vfs.clone(), lm.clone(), rep.clone());
         let r1 = gc_base.run(false).await.unwrap();
         assert_eq!(r1.packs_compacted, 1);
 
@@ -1005,38 +1014,30 @@ async fn fencing_at_step6_before_remote_delete_and_before_orphan_delete_halts_wi
         let keys_for_hook = env.keys.clone();
         let clock_for_hook = env.clock.clone();
         let vol_id = env.volume_id;
-        let fenced_gc = PackGc::new(
-            vfs.clone(),
-            env.remote.clone(),
-            lm.clone(),
-            rep.clone(),
-            GcConfig {
-                retry_base_backoff: Duration::ZERO,
-                ..Default::default()
-            },
-        )
-        .with_step_hook(Arc::new(move |pt| {
-            if pt == GcStepPoint::BeforeRemoteDelete {
-                let r = remote_for_hook.clone();
-                let k = keys_for_hook.clone();
-                let c = clock_for_hook.clone();
-                tokio::task::block_in_place(|| {
-                    tokio::runtime::Handle::current().block_on(async move {
-                        acquire_next_epoch(
-                            r.as_ref(),
-                            vol_id,
-                            &k,
-                            Uuid::new_v4(),
-                            c.as_ref(),
-                            Duration::ZERO,
-                        )
-                        .await
-                        .unwrap();
-                    })
-                });
-            }
-            Ok(())
-        }));
+        let fenced_gc = make_pack_gc(&env, vfs.clone(), lm.clone(), rep.clone()).with_step_hook(
+            Arc::new(move |pt| {
+                if pt == GcStepPoint::BeforeRemoteDelete {
+                    let r = remote_for_hook.clone();
+                    let k = keys_for_hook.clone();
+                    let c = clock_for_hook.clone();
+                    tokio::task::block_in_place(|| {
+                        tokio::runtime::Handle::current().block_on(async move {
+                            acquire_next_epoch(
+                                r.as_ref(),
+                                vol_id,
+                                &k,
+                                Uuid::new_v4(),
+                                c.as_ref(),
+                                Duration::ZERO,
+                            )
+                            .await
+                            .unwrap();
+                        })
+                    });
+                }
+                Ok(())
+            }),
+        );
 
         let deletes_before = env.remote.counts().delete;
         let err = fenced_gc.run(false).await.unwrap_err();
@@ -1098,10 +1099,7 @@ async fn fencing_at_step6_before_remote_delete_and_before_orphan_delete_halts_wi
             wrapped_remote.clone(),
             lm_wrapped,
             rep.clone(),
-            GcConfig {
-                retry_base_backoff: Duration::ZERO,
-                ..Default::default()
-            },
+            default_gc_config(),
         );
 
         let deletes_before = env.remote.counts().delete;
@@ -1139,21 +1137,7 @@ async fn orphan_sweep_preserves_bwal_only_packs_and_corrupt_snapshot_aborts_with
 
     // Remove `p_bwal` from local `meta.db` (simulating a Pack only referenced in S1's `.bwal`
     // chain, not in S1's `.bsnap` and not in local `meta.db`), then age > 24h.
-    {
-        let meta_conn = open_meta_db(&env.data_dir.join("meta.db")).unwrap();
-        meta_conn
-            .execute(
-                "DELETE FROM chunks WHERE pack_id = ?1",
-                [p_bwal.pack_id.as_bytes().as_slice()],
-            )
-            .unwrap();
-        meta_conn
-            .execute(
-                "DELETE FROM packs WHERE pack_id = ?1",
-                [p_bwal.pack_id.as_bytes().as_slice()],
-            )
-            .unwrap();
-    }
+    delete_local_pack(&env.data_dir.join("meta.db"), p_bwal.pack_id);
     env.clock
         .advance_ns(DEFAULT_GC_MIN_PACK_AGE_NS + 3600 * 1_000_000_000);
 
@@ -1168,12 +1152,8 @@ async fn orphan_sweep_preserves_bwal_only_packs_and_corrupt_snapshot_aborts_with
     // 3. Plant an aged unreferenced orphan AND corrupt S1's retained snapshot manifest:
     //    BOTH Step 6 and `sweep_orphans` must abort conservatively with `RetainedSnapshotError`
     //    and ZERO remote `DELETE`s!
-    let orphan_id = PackId::new_v7_at_ns(env.clock.now_ns() - DEFAULT_GC_MIN_PACK_AGE_NS - 10_000);
-    let orphan_path = pack_remote_path(1, orphan_id);
-    let dummy_chunk = vec![3u8; 4096];
-    let dummy_cid = env.keys.chunk_id(&dummy_chunk);
-    let enc = encode_pack(&env.keys, orphan_id, &[(dummy_cid, &dummy_chunk)]).unwrap();
-    env.remote.put(&orphan_path, enc.bytes).await.unwrap();
+    let (_, orphan_path) =
+        put_aged_orphan_pack(env.remote.as_ref(), &env.keys, 1, env.clock.now_ns(), 3).await;
 
     // Tamper S1's `.manifest.json.enc`.
     let snap_prefix = snapshots_prefix(lm.local_epoch(), lm.local_holder_id());
@@ -1318,24 +1298,17 @@ struct PackListModeStore {
     prefix_leading_slash: bool,
 }
 
-#[async_trait::async_trait]
-impl RemoteStore for PackListModeStore {
-    fn profile(&self) -> BackendProfile {
-        self.inner.profile()
-    }
-
-    async fn create_dir(&self, path: &str) -> Result<(), RemoteError> {
-        self.inner.create_dir(path).await
-    }
-
-    async fn put(&self, path: &str, data: Vec<u8>) -> Result<(), RemoteError> {
-        self.inner.put(path, data).await
-    }
-
-    async fn put_if_not_exists(&self, path: &str, data: Vec<u8>) -> Result<bool, RemoteError> {
-        self.inner.put_if_not_exists(path, data).await
-    }
-
+delegate_remote_store!(
+    PackListModeStore,
+    inner,
+    [
+        create_dir,
+        put,
+        put_if_not_exists,
+        get_range,
+        exists,
+        delete
+    ],
     async fn get(&self, path: &str) -> Result<Vec<u8>, RemoteError> {
         if self.fail_get_pack_path.as_deref() == Some(path) {
             return Err(RemoteError::Backend(
@@ -1343,20 +1316,7 @@ impl RemoteStore for PackListModeStore {
             ));
         }
         self.inner.get(path).await
-    }
-
-    async fn get_range(
-        &self,
-        path: &str,
-        range: std::ops::Range<u64>,
-    ) -> Result<Vec<u8>, RemoteError> {
-        self.inner.get_range(path, range).await
-    }
-
-    async fn exists(&self, path: &str) -> Result<bool, RemoteError> {
-        self.inner.exists(path).await
-    }
-
+    },
     async fn list(&self, prefix: &str) -> Result<Vec<String>, RemoteError> {
         if prefix == "packs/" && self.unsupported_packs_list {
             return Err(RemoteError::Unsupported("packs list unsupported".into()));
@@ -1376,11 +1336,7 @@ impl RemoteStore for PackListModeStore {
         }
         Ok(paths)
     }
-
-    async fn delete(&self, path: &str) -> Result<(), RemoteError> {
-        self.inner.delete(path).await
-    }
-}
+);
 
 #[tokio::test]
 async fn verify_volume_single_list_metadata_and_concurrent_full_missing_corrupt_packs() {
@@ -1676,12 +1632,14 @@ async fn repack_coalesces_range_gets_runs_on_background_lane_and_preempts_for_fo
 
     // --- Part 2: Retained-snapshot (.bsnap, .manifest.json.enc, .bwal) & orphan-sweep `packs/`
     //             listing run on RemoteLane::Background ---
-    let orphan_id = PackId::new_v7_at_ns(env.clock.now_ns() - DEFAULT_GC_MIN_PACK_AGE_NS - 10_000);
-    let orphan_path = pack_remote_path(lm.local_epoch(), orphan_id);
-    let dummy_chunk = vec![7u8; 4096];
-    let dummy_cid = env.keys.chunk_id(&dummy_chunk);
-    let enc = encode_pack(&env.keys, orphan_id, &[(dummy_cid, &dummy_chunk)]).unwrap();
-    remote.put(&orphan_path, enc.bytes).await.unwrap();
+    let (_, _orphan_path) = put_aged_orphan_pack(
+        remote.as_ref(),
+        &env.keys,
+        lm.local_epoch(),
+        env.clock.now_ns(),
+        7,
+    )
+    .await;
 
     remote.clear_recorded_ops();
     let sweep_report = pack_gc.run(true).await.unwrap();
@@ -2017,11 +1975,13 @@ async fn gc_step6_and_orphan_sweep_zero_replay_authenticated_pack_refs_and_local
     //    older-epoch generation that Step 6 MUST inspect without downloading `.db.zst.enc`.
     let restore_tmp = tempdir().unwrap();
     let e2_data = restore_tmp.path().join("e2-data");
-    let mut r_opts =
-        RestoreOptions::new("gc-opt17-e2", "memory://").with_recovery_key(env.recovery_key.clone());
-    r_opts.config_dir = Some(restore_tmp.path().join("cfg"));
-    r_opts.data_dir = Some(e2_data.clone());
-    r_opts.settle_window = Duration::ZERO;
+    let r_opts = restore_options(
+        "gc-opt17-e2",
+        &env.recovery_key,
+        restore_tmp.path().join("cfg"),
+        e2_data.clone(),
+        KeyStoreConfig::Keychain,
+    );
     let r_rep = restore_volume(r_opts, env.remote.as_ref(), None, env.clock.as_ref())
         .await
         .unwrap();
@@ -2051,16 +2011,7 @@ async fn gc_step6_and_orphan_sweep_zero_replay_authenticated_pack_refs_and_local
             ..Default::default()
         },
     ));
-    let gc2 = Arc::new(PackGc::new(
-        vfs2.clone(),
-        env.remote.clone(),
-        lm2.clone(),
-        rep2.clone(),
-        GcConfig {
-            retry_base_backoff: Duration::ZERO,
-            ..Default::default()
-        },
-    ));
+    let gc2 = Arc::new(make_pack_gc(&env, vfs2.clone(), lm2.clone(), rep2.clone()));
 
     // Delete `drop_snap.bin`, compact `p_snap` in Epoch 2, advance past 24h grace, and take an
     // Epoch 2 snapshot post-dating cutover while Epoch 1's S1 still retains `p_snap`.
@@ -2127,30 +2078,9 @@ async fn gc_step6_and_orphan_sweep_zero_replay_authenticated_pack_refs_and_local
     // 5. Orphan sweep: remove `p_bwal` from Epoch 2 local `meta.db` and plant an aged orphan;
     //    `p_bwal` MUST be preserved (via cached Epoch 1 `.bwal` v2 #1) with ZERO `.bsnap` downloads,
     //    while `p_orphan` is swept.
-    {
-        let meta_conn = open_meta_db(&e2_data.join("meta.db")).unwrap();
-        meta_conn
-            .execute(
-                "DELETE FROM chunks WHERE pack_id = ?1",
-                [p_bwal.pack_id.as_bytes().as_slice()],
-            )
-            .unwrap();
-        meta_conn
-            .execute(
-                "DELETE FROM packs WHERE pack_id = ?1",
-                [p_bwal.pack_id.as_bytes().as_slice()],
-            )
-            .unwrap();
-    }
-    let orphan_id = PackId::new_v7_at_ns(env.clock.now_ns() - DEFAULT_GC_MIN_PACK_AGE_NS - 10_000);
-    let orphan_path = pack_remote_path(2, orphan_id);
-    let dummy = vec![7u8; 4096];
-    let enc_orphan =
-        encode_pack(&env.keys, orphan_id, &[(env.keys.chunk_id(&dummy), &dummy)]).unwrap();
-    env.remote
-        .put(&orphan_path, enc_orphan.bytes)
-        .await
-        .unwrap();
+    delete_local_pack(&e2_data.join("meta.db"), p_bwal.pack_id);
+    let (_, orphan_path) =
+        put_aged_orphan_pack(env.remote.as_ref(), &env.keys, 2, env.clock.now_ns(), 7).await;
 
     env.remote.clear_recorded_ops();
     let r_sweep = gc2.run(true).await.unwrap();
@@ -2210,50 +2140,13 @@ async fn gc_step6_and_orphan_sweep_zero_replay_authenticated_pack_refs_and_local
 #[tokio::test]
 async fn gc_legacy_manifest_and_legacy_bwal_v1_fallback_and_tampered_bwal_v2_abort() {
     let env = setup_env("gc-opt17-legacy-fallback").await;
-    let vfs = Arc::new(
-        LocalVfs::open_with_keys(&env.data_dir, env.keys.clone(), env.clock.clone()).unwrap(),
-    );
-    let lm = Arc::new(
-        LeaseManager::open(
-            &env.data_dir,
-            env.remote.clone(),
-            env.volume_id,
-            env.keys.clone(),
-            env.clock.clone(),
-        )
-        .unwrap(),
-    );
-    let packer = Arc::new(
-        Packer::new(
-            vfs.clone(),
-            env.remote.clone(),
-            PackerConfig {
-                retry_base_backoff: Duration::ZERO,
-                ..Default::default()
-            },
-        )
-        .with_lease_manager(lm.clone()),
-    );
-    let rep = Arc::new(Replicator::new(
-        vfs.clone(),
-        env.remote.clone(),
-        lm.clone(),
-        ReplicatorConfig {
-            retry_base_backoff: Duration::ZERO,
-            online_checkpoint_interval_ns: i64::MAX,
-            ..Default::default()
-        },
-    ));
-    let pack_gc = Arc::new(PackGc::new(
-        vfs.clone(),
-        env.remote.clone(),
-        lm.clone(),
-        rep.clone(),
-        GcConfig {
-            retry_base_backoff: Duration::ZERO,
-            ..Default::default()
-        },
-    ));
+    let LegacyGcStack {
+        vfs,
+        lm,
+        packer,
+        rep,
+        pack_gc,
+    } = open_legacy_gc_stack(&env);
 
     // 1. Create S1 (`P_base`) and `.bwal` #1 (`P_bwal`), then rewrite both remote objects into
     //    genuine legacy format (manifest with `referenced_pack_ids = None`, `.bwal` v1).
@@ -2313,21 +2206,7 @@ async fn gc_legacy_manifest_and_legacy_bwal_v1_fallback_and_tampered_bwal_v2_abo
 
     // Drop `p_bwal` from local `meta.db` and age > 24h so ONLY retained S1's legacy `.bwal` v1
     // references `p_bwal`.
-    {
-        let meta_conn = open_meta_db(&env.data_dir.join("meta.db")).unwrap();
-        meta_conn
-            .execute(
-                "DELETE FROM chunks WHERE pack_id = ?1",
-                [p_bwal.pack_id.as_bytes().as_slice()],
-            )
-            .unwrap();
-        meta_conn
-            .execute(
-                "DELETE FROM packs WHERE pack_id = ?1",
-                [p_bwal.pack_id.as_bytes().as_slice()],
-            )
-            .unwrap();
-    }
+    delete_local_pack(&env.data_dir.join("meta.db"), p_bwal.pack_id);
     env.clock
         .advance_ns(DEFAULT_GC_MIN_PACK_AGE_NS + 3600 * 1_000_000_000);
 
@@ -2411,50 +2290,13 @@ async fn gc_legacy_manifest_and_legacy_bwal_v1_fallback_and_tampered_bwal_v2_abo
 #[tokio::test]
 async fn gc_modern_manifest_with_legacy_bwal_v1_falls_back_and_preserves_pack() {
     let env = setup_env("gc-opt17-modern-manifest-legacy-bwal").await;
-    let vfs = Arc::new(
-        LocalVfs::open_with_keys(&env.data_dir, env.keys.clone(), env.clock.clone()).unwrap(),
-    );
-    let lm = Arc::new(
-        LeaseManager::open(
-            &env.data_dir,
-            env.remote.clone(),
-            env.volume_id,
-            env.keys.clone(),
-            env.clock.clone(),
-        )
-        .unwrap(),
-    );
-    let packer = Arc::new(
-        Packer::new(
-            vfs.clone(),
-            env.remote.clone(),
-            PackerConfig {
-                retry_base_backoff: Duration::ZERO,
-                ..Default::default()
-            },
-        )
-        .with_lease_manager(lm.clone()),
-    );
-    let rep = Arc::new(Replicator::new(
-        vfs.clone(),
-        env.remote.clone(),
-        lm.clone(),
-        ReplicatorConfig {
-            retry_base_backoff: Duration::ZERO,
-            online_checkpoint_interval_ns: i64::MAX,
-            ..Default::default()
-        },
-    ));
-    let pack_gc = Arc::new(PackGc::new(
-        vfs.clone(),
-        env.remote.clone(),
-        lm.clone(),
-        rep.clone(),
-        GcConfig {
-            retry_base_backoff: Duration::ZERO,
-            ..Default::default()
-        },
-    ));
+    let LegacyGcStack {
+        vfs,
+        lm,
+        packer,
+        rep,
+        pack_gc,
+    } = open_legacy_gc_stack(&env);
 
     // 1. Create a modern S1 (`SnapshotManifest::referenced_pack_ids == Some(...)`) and `.bwal` #1,
     //    then replace ONLY `.bwal` #1 with a legacy `.bwal` v1 (`referenced_pack_ids == None`).
@@ -2503,35 +2345,14 @@ async fn gc_modern_manifest_with_legacy_bwal_v1_falls_back_and_preserves_pack() 
     let p_bwal_path = pack_remote_path(p_bwal.created_epoch, p_bwal.pack_id);
 
     // Drop `p_bwal` from local `meta.db` and age > 24h so ONLY the legacy `.bwal` v1 references it.
-    {
-        let meta_conn = open_meta_db(&env.data_dir.join("meta.db")).unwrap();
-        meta_conn
-            .execute(
-                "DELETE FROM chunks WHERE pack_id = ?1",
-                [p_bwal.pack_id.as_bytes().as_slice()],
-            )
-            .unwrap();
-        meta_conn
-            .execute(
-                "DELETE FROM packs WHERE pack_id = ?1",
-                [p_bwal.pack_id.as_bytes().as_slice()],
-            )
-            .unwrap();
-    }
+    delete_local_pack(&env.data_dir.join("meta.db"), p_bwal.pack_id);
     env.clock
         .advance_ns(DEFAULT_GC_MIN_PACK_AGE_NS + 3600 * 1_000_000_000);
 
     // 2. First orphan sweep sees modern manifest + legacy `.bwal` v1 -> MUST fall back to `.bsnap`
     //    + `.bwal` replay, preserve `p_bwal`, and sweep an aged unreferenced orphan.
-    let orphan_id = PackId::new_v7_at_ns(env.clock.now_ns() - DEFAULT_GC_MIN_PACK_AGE_NS - 10_000);
-    let orphan_path = pack_remote_path(epoch, orphan_id);
-    let dummy = vec![9u8; 4096];
-    let enc_orphan =
-        encode_pack(&env.keys, orphan_id, &[(env.keys.chunk_id(&dummy), &dummy)]).unwrap();
-    env.remote
-        .put(&orphan_path, enc_orphan.bytes)
-        .await
-        .unwrap();
+    let (_, orphan_path) =
+        put_aged_orphan_pack(env.remote.as_ref(), &env.keys, epoch, env.clock.now_ns(), 9).await;
 
     env.remote.enable_op_recording(true);
     env.remote.clear_recorded_ops();

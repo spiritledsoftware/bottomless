@@ -338,6 +338,77 @@ impl KeyfileKeyStore {
         PathBuf::from(os)
     }
 
+    fn ensure_parent_dir(path: &Path) -> Result<(), KeyStoreError> {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent)?;
+        Ok(())
+    }
+
+    fn argon2_params_json() -> Argon2ParamsJson {
+        Argon2ParamsJson {
+            algorithm: "argon2id".to_string(),
+            m_cost_kib: ARGON2_M_COST_KIB,
+            t_cost: ARGON2_T_COST,
+            p_cost: ARGON2_P_COST,
+        }
+    }
+
+    fn kek_cache_key(salt: &[u8; 16]) -> KekCacheKey {
+        KekCacheKey {
+            algorithm: Algorithm::Argon2id,
+            version: Version::V0x13,
+            m_cost_kib: ARGON2_M_COST_KIB,
+            t_cost: ARGON2_T_COST,
+            p_cost: ARGON2_P_COST,
+            salt: salt.to_vec(),
+        }
+    }
+
+    fn derive_fresh_kek(&self, salt: &[u8; 16]) -> Result<CachedKek, KeyStoreError> {
+        self.derive_kek(salt, ARGON2_M_COST_KIB, ARGON2_T_COST, ARGON2_P_COST)
+    }
+
+    /// Encrypt `plaintext`, build the JSON payload, atomically write it to `path`, and cache
+    /// the derived KEK under `salt`.
+    #[allow(clippy::too_many_arguments)]
+    fn write_encrypted_payload<T: Serialize>(
+        &self,
+        path: &Path,
+        salt: &[u8; 16],
+        kek: CachedKek,
+        aad: &[u8],
+        plaintext: &[u8],
+        tmp_prefix: &str,
+        build_payload: impl FnOnce(Argon2ParamsJson, String, String) -> T,
+    ) -> Result<(), KeyStoreError> {
+        let ciphertext = encrypt_aead(&kek, aad, plaintext)?;
+        let payload = build_payload(
+            Self::argon2_params_json(),
+            hex::encode(salt),
+            hex::encode(ciphertext),
+        );
+        let json = serde_json::to_vec_pretty(&payload)
+            .map_err(|e| KeyStoreError::Keyfile(e.to_string()))?;
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let tmp_path = parent.join(format!("{tmp_prefix}{}.tmp", Uuid::new_v4()));
+        if let Err(err) = write_new_restricted_file(&tmp_path, &json) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err.into());
+        }
+        if let Err(err) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err.into());
+        }
+        self.kek_cache.insert(Self::kek_cache_key(salt), kek);
+        Ok(())
+    }
+
     fn secrets_aad_for(
         version: u32,
         m_cost_kib: u32,
@@ -410,16 +481,12 @@ impl KeyfileKeyStore {
         map: &BTreeMap<String, Zeroizing<String>>,
     ) -> Result<(), KeyStoreError> {
         let path = self.secrets_path();
-        let parent = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        fs::create_dir_all(parent)?;
+        Self::ensure_parent_dir(&path)?;
 
         let mut salt = [0u8; 16];
         fill_os_random(&mut salt);
 
-        let kek = self.derive_kek(&salt, ARGON2_M_COST_KIB, ARGON2_T_COST, ARGON2_P_COST)?;
+        let kek = self.derive_fresh_kek(&salt)?;
         let aad = Self::secrets_aad_for(
             SECRETS_FILE_FORMAT_VERSION,
             ARGON2_M_COST_KIB,
@@ -432,59 +499,31 @@ impl KeyfileKeyStore {
         let plaintext = Zeroizing::new(
             serde_json::to_vec(&plain_ref).map_err(|e| KeyStoreError::Keyfile(e.to_string()))?,
         );
-        let ciphertext = encrypt_aead(&kek, &aad, &plaintext)?;
-
-        let payload = EncryptedSecretsFile {
-            version: SECRETS_FILE_FORMAT_VERSION,
-            kdf: Argon2ParamsJson {
-                algorithm: "argon2id".to_string(),
-                m_cost_kib: ARGON2_M_COST_KIB,
-                t_cost: ARGON2_T_COST,
-                p_cost: ARGON2_P_COST,
-            },
-            salt_hex: hex::encode(salt),
-            ciphertext_hex: hex::encode(ciphertext),
-        };
-        let json = serde_json::to_vec_pretty(&payload)
-            .map_err(|e| KeyStoreError::Keyfile(e.to_string()))?;
-
-        let tmp_path = parent.join(format!(".bottomless-secrets-{}.tmp", Uuid::new_v4()));
-        if let Err(err) = write_new_restricted_file(&tmp_path, &json) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(err.into());
-        }
-        if let Err(err) = fs::rename(&tmp_path, &path) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(err.into());
-        }
-        self.kek_cache.insert(
-            KekCacheKey {
-                algorithm: Algorithm::Argon2id,
-                version: Version::V0x13,
-                m_cost_kib: ARGON2_M_COST_KIB,
-                t_cost: ARGON2_T_COST,
-                p_cost: ARGON2_P_COST,
-                salt: salt.to_vec(),
-            },
+        self.write_encrypted_payload(
+            &path,
+            &salt,
             kek,
-        );
-        Ok(())
+            &aad,
+            &plaintext,
+            ".bottomless-secrets-",
+            |kdf, salt_hex, ciphertext_hex| EncryptedSecretsFile {
+                version: SECRETS_FILE_FORMAT_VERSION,
+                kdf,
+                salt_hex,
+                ciphertext_hex,
+            },
+        )
     }
 }
 
 impl KeyStore for KeyfileKeyStore {
     fn store_master_key(&self, volume_id: &VolumeId, key: &MasterKey) -> Result<(), KeyStoreError> {
-        let parent = self
-            .path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        fs::create_dir_all(parent)?;
+        Self::ensure_parent_dir(&self.path)?;
 
         let mut salt = [0u8; 16];
         fill_os_random(&mut salt);
 
-        let kek = self.derive_kek(&salt, ARGON2_M_COST_KIB, ARGON2_T_COST, ARGON2_P_COST)?;
+        let kek = self.derive_fresh_kek(&salt)?;
         let aad = Self::aad_for(
             KEYFILE_FORMAT_VERSION,
             volume_id,
@@ -493,45 +532,22 @@ impl KeyStore for KeyfileKeyStore {
             ARGON2_P_COST,
             &salt,
         );
-        let ciphertext = encrypt_aead(&kek, &aad, key.as_bytes())?;
-
-        let payload = EncryptedKeyfile {
-            version: KEYFILE_FORMAT_VERSION,
-            volume_id: *volume_id,
-            kdf: Argon2ParamsJson {
-                algorithm: "argon2id".to_string(),
-                m_cost_kib: ARGON2_M_COST_KIB,
-                t_cost: ARGON2_T_COST,
-                p_cost: ARGON2_P_COST,
-            },
-            salt_hex: hex::encode(salt),
-            ciphertext_hex: hex::encode(ciphertext),
-        };
-        let json = serde_json::to_vec_pretty(&payload)
-            .map_err(|e| KeyStoreError::Keyfile(e.to_string()))?;
-
         // Write atomically via a brand-new uniquely named 0600 temp file (`create_new(true)`).
-        let tmp_path = parent.join(format!(".bottomless-key-{}.tmp", Uuid::new_v4()));
-        if let Err(err) = write_new_restricted_file(&tmp_path, &json) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(err.into());
-        }
-        if let Err(err) = fs::rename(&tmp_path, &self.path) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(err.into());
-        }
-        self.kek_cache.insert(
-            KekCacheKey {
-                algorithm: Algorithm::Argon2id,
-                version: Version::V0x13,
-                m_cost_kib: ARGON2_M_COST_KIB,
-                t_cost: ARGON2_T_COST,
-                p_cost: ARGON2_P_COST,
-                salt: salt.to_vec(),
-            },
+        self.write_encrypted_payload(
+            &self.path,
+            &salt,
             kek,
-        );
-        Ok(())
+            &aad,
+            key.as_bytes(),
+            ".bottomless-key-",
+            |kdf, salt_hex, ciphertext_hex| EncryptedKeyfile {
+                version: KEYFILE_FORMAT_VERSION,
+                volume_id: *volume_id,
+                kdf,
+                salt_hex,
+                ciphertext_hex,
+            },
+        )
     }
 
     fn load_master_key(&self, volume_id: &VolumeId) -> Result<MasterKey, KeyStoreError> {

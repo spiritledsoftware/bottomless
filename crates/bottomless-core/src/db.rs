@@ -341,21 +341,32 @@ pub fn open_meta_db(path: &Path) -> Result<Connection, DbError> {
     Ok(conn)
 }
 
-/// Apply additive schema migrations to an existing `meta.db` if needed.
-fn migrate_meta_db(conn: &Connection) -> Result<(), DbError> {
-    let table_exists: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'pending_pin_propagations')",
-        [],
+fn table_exists(conn: &Connection, table: &str) -> Result<bool, DbError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+        [table],
         |r| r.get(0),
-    )?;
-    if !table_exists {
-        return Ok(());
-    }
-    let cols: Vec<String> = conn
-        .prepare("PRAGMA table_info(pending_pin_propagations)")?
+    )?)
+}
+
+fn table_column_names(conn: &Connection, table: &str) -> Result<Vec<String>, DbError> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    Ok(stmt
         .query_map([], |r| r.get::<_, String>(1))?
         .filter_map(Result::ok)
-        .collect();
+        .collect())
+}
+
+fn column_exists(conn: &Connection, table: &str, column: &str) -> Result<bool, DbError> {
+    Ok(table_column_names(conn, table)?.iter().any(|c| c == column))
+}
+
+/// Apply additive schema migrations to an existing `meta.db` if needed.
+fn migrate_meta_db(conn: &Connection) -> Result<(), DbError> {
+    if !table_exists(conn, "pending_pin_propagations")? {
+        return Ok(());
+    }
+    let cols = table_column_names(conn, "pending_pin_propagations")?;
     if !cols.iter().any(|c| c == "last_cookie") {
         conn.execute(
             "ALTER TABLE pending_pin_propagations ADD COLUMN last_cookie INTEGER NOT NULL DEFAULT 0",
@@ -390,11 +401,7 @@ pub fn open_local_db(path: &Path) -> Result<Connection, DbError> {
 
 fn ensure_gdrive_cache_schema(conn: &Connection) -> Result<(), DbError> {
     conn.execute_batch(GDRIVE_CACHE_SCHEMA)?;
-    let cols: Vec<String> = conn
-        .prepare("PRAGMA table_info(gdrive_change_state)")?
-        .query_map([], |r| r.get::<_, String>(1))?
-        .filter_map(Result::ok)
-        .collect();
+    let cols = table_column_names(conn, "gdrive_change_state")?;
     if !cols.iter().any(|c| c == "mydrive_root_id") {
         conn.execute(
             "ALTER TABLE gdrive_change_state ADD COLUMN mydrive_root_id TEXT NOT NULL DEFAULT ''",
@@ -426,12 +433,7 @@ pub(crate) fn open_local_db_normal(path: &Path) -> Result<Connection, DbError> {
          PRAGMA cache_size = -4096;
          PRAGMA temp_store = MEMORY;",
     )?;
-    let has_local_state: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'local_state')",
-        [],
-        |r| r.get(0),
-    )?;
-    if !has_local_state {
+    if !table_exists(&conn, "local_state")? {
         return Err(DbError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "local.db is not initialized (missing local_state table)",
@@ -443,18 +445,8 @@ pub(crate) fn open_local_db_normal(path: &Path) -> Result<Connection, DbError> {
 
 /// Apply additive schema migrations to an existing `local.db` if needed.
 fn migrate_local_db(conn: &Connection) -> Result<(), DbError> {
-    let table_exists: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'local_state')",
-        [],
-        |r| r.get(0),
-    )?;
-    if table_exists {
-        let has_last_checkpoint: bool = conn
-            .prepare("PRAGMA table_info(local_state)")?
-            .query_map([], |r| r.get::<_, String>(1))?
-            .filter_map(Result::ok)
-            .any(|col| col == "last_checkpoint_ts_ns");
-        if !has_last_checkpoint {
+    if table_exists(conn, "local_state")? {
+        if !column_exists(conn, "local_state", "last_checkpoint_ts_ns")? {
             conn.execute(
                 "ALTER TABLE local_state ADD COLUMN last_checkpoint_ts_ns INTEGER NOT NULL DEFAULT 0",
                 [],
@@ -462,12 +454,7 @@ fn migrate_local_db(conn: &Connection) -> Result<(), DbError> {
         }
         ensure_gdrive_cache_schema(conn)?;
         conn.execute_batch(RETAINED_SNAPSHOT_PACKS_SCHEMA)?;
-        let has_first_frame: bool = conn
-            .prepare("PRAGMA table_info(retained_snapshot_packs)")?
-            .query_map([], |r| r.get::<_, String>(1))?
-            .filter_map(Result::ok)
-            .any(|col| col == "first_frame");
-        if !has_first_frame {
+        if !column_exists(conn, "retained_snapshot_packs", "first_frame")? {
             conn.execute(
                 "ALTER TABLE retained_snapshot_packs ADD COLUMN first_frame INTEGER NOT NULL DEFAULT 0",
                 [],
@@ -475,17 +462,8 @@ fn migrate_local_db(conn: &Connection) -> Result<(), DbError> {
         }
     }
 
-    let local_chunks_exists: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'local_chunks')",
-        [],
-        |r| r.get(0),
-    )?;
-    if local_chunks_exists {
-        let local_chunk_cols: Vec<String> = conn
-            .prepare("PRAGMA table_info(local_chunks)")?
-            .query_map([], |r| r.get::<_, String>(1))?
-            .filter_map(Result::ok)
-            .collect();
+    if table_exists(conn, "local_chunks")? {
+        let local_chunk_cols = table_column_names(conn, "local_chunks")?;
         for col in ["hint_parent_inode", "hint_inode", "hint_logical_offset"] {
             if !local_chunk_cols.iter().any(|c| c == col) {
                 conn.execute(
@@ -618,13 +596,24 @@ pub fn init_meta_db(
     Ok(conn)
 }
 
-/// Initialize a fresh `local.db` with schema and epoch-1 Lease metadata.
-pub fn init_local_db(path: &Path, holder_id: Uuid, now_ns: i64) -> Result<Connection, DbError> {
-    let mut conn = open_local_db(path)?;
+fn bootstrap_local_db(path: &Path) -> Result<Connection, DbError> {
+    let conn = open_local_db(path)?;
     conn.execute_batch(LOCAL_DB_SCHEMA)?;
     ensure_gdrive_cache_schema(&conn)?;
     conn.execute_batch(RETAINED_SNAPSHOT_PACKS_SCHEMA)?;
+    // Migrate pre-existing local.db tables that predate `active_write_files.stage_meta`.
+    if !column_exists(&conn, "active_write_files", "stage_meta")? {
+        conn.execute(
+            "ALTER TABLE active_write_files ADD COLUMN stage_meta TEXT",
+            [],
+        )?;
+    }
+    Ok(conn)
+}
 
+/// Initialize a fresh `local.db` with schema and epoch-1 Lease metadata.
+pub fn init_local_db(path: &Path, holder_id: Uuid, now_ns: i64) -> Result<Connection, DbError> {
+    let mut conn = bootstrap_local_db(path)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute(
         "INSERT INTO local_state (
@@ -641,22 +630,7 @@ pub fn init_local_db(path: &Path, holder_id: Uuid, now_ns: i64) -> Result<Connec
 
 /// Open `local.db`, creating its schema and default `local_state` row if missing.
 pub fn ensure_local_db(path: &Path, now_ns: i64) -> Result<Connection, DbError> {
-    let mut conn = open_local_db(path)?;
-    conn.execute_batch(LOCAL_DB_SCHEMA)?;
-    ensure_gdrive_cache_schema(&conn)?;
-    conn.execute_batch(RETAINED_SNAPSHOT_PACKS_SCHEMA)?;
-    // Migrate pre-existing local.db tables that predate `active_write_files.stage_meta`.
-    let has_stage_meta: bool = conn
-        .prepare("PRAGMA table_info(active_write_files)")?
-        .query_map([], |r| r.get::<_, String>(1))?
-        .filter_map(Result::ok)
-        .any(|col| col == "stage_meta");
-    if !has_stage_meta {
-        conn.execute(
-            "ALTER TABLE active_write_files ADD COLUMN stage_meta TEXT",
-            [],
-        )?;
-    }
+    let mut conn = bootstrap_local_db(path)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute(
         "INSERT OR IGNORE INTO local_state (

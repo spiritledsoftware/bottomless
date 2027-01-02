@@ -656,16 +656,16 @@ impl PackGc {
         Ok(())
     }
 
-    async fn verify_lease_uncached(&self) -> Result<(), GcError> {
-        match self.lease_manager.verify_lease_uncached().await {
-            Ok(_) => {
+    fn adapt_lease_result<T>(&self, res: Result<T, LeaseError>) -> Result<T, GcError> {
+        match res {
+            Ok(val) => {
                 if let Some(ref slot) = self.auth_error {
                     *slot.write() = None;
                 }
                 if let Some(ref cb) = self.circuit_breaker {
                     cb.record_external_success();
                 }
-                Ok(())
+                Ok(val)
             }
             Err(LeaseError::Fenced { .. }) => Err(GcError::LeaseFenced),
             Err(LeaseError::Remote(rerr)) => {
@@ -681,60 +681,21 @@ impl PackGc {
             }
             Err(e) => Err(GcError::Lease(e)),
         }
+    }
+
+    async fn verify_lease_uncached(&self) -> Result<(), GcError> {
+        let res = self.lease_manager.verify_lease_uncached().await.map(|_| ());
+        self.adapt_lease_result(res)
     }
 
     async fn verify_lease_for_upload(&self) -> Result<(), GcError> {
-        match self.lease_manager.verify_lease_for_upload().await {
-            Ok(()) => {
-                if let Some(ref slot) = self.auth_error {
-                    *slot.write() = None;
-                }
-                if let Some(ref cb) = self.circuit_breaker {
-                    cb.record_external_success();
-                }
-                Ok(())
-            }
-            Err(LeaseError::Fenced { .. }) => Err(GcError::LeaseFenced),
-            Err(LeaseError::Remote(rerr)) => {
-                if let RemoteError::InvalidGrant(ref msg) = rerr
-                    && let Some(ref slot) = self.auth_error
-                {
-                    *slot.write() = Some(format!("invalid_grant: {msg}"));
-                }
-                if let Some(ref cb) = self.circuit_breaker {
-                    cb.record_external_remote_error(&rerr);
-                }
-                Err(GcError::Lease(LeaseError::Remote(rerr)))
-            }
-            Err(e) => Err(GcError::Lease(e)),
-        }
+        let res = self.lease_manager.verify_lease_for_upload().await;
+        self.adapt_lease_result(res)
     }
 
     async fn delete_batch_checked(&self, paths: &[&str]) -> Result<usize, GcError> {
-        match self.lease_manager.delete_batch_checked(paths).await {
-            Ok(n) => {
-                if let Some(ref slot) = self.auth_error {
-                    *slot.write() = None;
-                }
-                if let Some(ref cb) = self.circuit_breaker {
-                    cb.record_external_success();
-                }
-                Ok(n)
-            }
-            Err(LeaseError::Fenced { .. }) => Err(GcError::LeaseFenced),
-            Err(LeaseError::Remote(rerr)) => {
-                if let RemoteError::InvalidGrant(ref msg) = rerr
-                    && let Some(ref slot) = self.auth_error
-                {
-                    *slot.write() = Some(format!("invalid_grant: {msg}"));
-                }
-                if let Some(ref cb) = self.circuit_breaker {
-                    cb.record_external_remote_error(&rerr);
-                }
-                Err(GcError::Lease(LeaseError::Remote(rerr)))
-            }
-            Err(e) => Err(GcError::Lease(e)),
-        }
+        let res = self.lease_manager.delete_batch_checked(paths).await;
+        self.adapt_lease_result(res)
     }
 
     async fn list_packs_by_state(&self, state: i64) -> Result<Vec<PackRow>, GcError> {
