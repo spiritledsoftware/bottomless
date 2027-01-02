@@ -96,4 +96,4 @@ mkdir -p ~/work
 bottomless mount work ~/work --daemon
 ```
 
-`restore` verifies the manifest MAC, acquires the next monotonic **Lease** epoch (fencing the old machine into local read-only mode), replays the latest encrypted snapshot and contiguous `.bwal` logs, runs `PRAGMA quick_check`, and mounts immediately without downloading cold file **Chunks** until you read or **Hydrate** them.
+`restore` verifies the manifest MAC, acquires the next monotonic **Lease** epoch (fencing the old machine into local read-only mode), replays the latest encrypted snapshot and contiguous `.bwal` logs, runs `PRAGMA quick_check`, and the subsequent `bottomless mount` starts immediately without downloading cold file **Chunks** until you read or **Hydrate** them.

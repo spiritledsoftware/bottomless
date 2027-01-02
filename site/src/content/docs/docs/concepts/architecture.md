@@ -11,7 +11,7 @@ SQLite (`rusqlite`, bundled) is intentionally split into two WAL-mode databases 
 
 1. **`meta.db` (replicated Volume metadata)**
    - Stores `inodes`, `dentries` (with monotonic `cookie` and NFC-normalized `name_folded`), `inline_payloads`, `symlinks`, `xattrs`, committed `file_extents`, sealed `pending_file_extents`, `chunks`, `packs`, and `pins`.
-   - Configured with `journal_mode = WAL`, `wal_autocheckpoint = 0`, `SQLITE_FCNTL_PERSIST_WAL = 1`, `mmap_size = 256 MiB`, one dedicated group-commit writer thread (batching up to 64 queued non-fsync writes per transaction), and a read-only connection pool (`min(cpus, 8)`).
+   - Configured with `journal_mode = WAL`, `wal_autocheckpoint = 0`, `SQLITE_FCNTL_PERSIST_WAL = 1`, `mmap_size = 256 MiB`, one dedicated group-commit writer thread (batching up to 64 queued non-fsync writes per transaction), and a read-only connection pool (`clamp(1, 16)` — one read-only connection per CPU, capped at 16).
 2. **`local.db` (host-local state, never replicated)**
    - Tracks `local_state` (current **Lease** epoch, `lease_fenced`, WAL replication cursors, `needs_full_snapshot`), `local_chunks` (clean vs. dirty state, LRU access timestamps, pin mirror), and `active_write_files`.
    - Reconciles deterministically against `meta.db` and the local `chunks/` directory on mount.
@@ -22,7 +22,7 @@ Reads on hot paths (`lookup`, `getattr`, `readdir`, small-file reads) bypass SQL
 
 - Per-shard `AtomicU64` seqlock epochs ensure a write burst in one directory never invalidates concurrent cache fills in unrelated directories.
 - Negative `ENOENT` dentry lookups are cached so repeated `PATH` or header probes stay in memory.
-- A 64-shard `128 MiB` RAM `ChunkDataCache` serves repeated **Chunk** reads without re-issuing disk `pread` calls.
+- An 8-shard `128 MiB` RAM `ChunkDataCache` serves repeated **Chunk** reads without re-issuing disk `pread` calls.
 
 ## Hybrid storage: Inline Payloads vs. FastCDC Packs
 

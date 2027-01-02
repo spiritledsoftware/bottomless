@@ -10,7 +10,7 @@ Mount a POSIX **Volume** backed by S3, Cloudflare R2, Backblaze B2, MinIO, Googl
 - **Zero-knowledge & offline-first:** Remote storage never sees plaintext bytes, filenames, directory trees, or plain content hashes. Local `fsync` works offline, cold **Hydrate** misses fail in `< 1 ms` with `EIO`, and a monotonic **Lease** fences stale hosts into local read-only (`EROFS`).
 - **Post-quantum ready at rest and in transit:** Everything stored on disk or remotely uses 256-bit symmetric crypto (`XChaCha20-Poly1305`, keyed `BLAKE3`, `Argon2id`) with zero asymmetric primitives. Outbound HTTPS enforces TLS 1.3 minimum over `aws-lc-rs` and prefers hybrid `X25519MLKEM768` key exchange, with opt-in `--tls-policy strict-pq` (or `BOTTOMLESS_TLS_POLICY=strict-pq`) to forbid classical fallback.
 
-**Current status (`v0.1.1`):** Single-writer per **Volume** by design (see [ADR-0001](docs/adr/0001-single-host-local-first-fencing-lease.md)). Supports macOS `26.4+`/`27+` (`macFUSE 5.5+` FSKit, plus an in-tree native macOS 27 FSKit V3 `.appex`) and unprivileged Linux FUSE3. Windows seams (`Vfs`, `KeyStore`, `RemoteStore`) are in-tree and tracked for a future release.
+**Current status (`v0.5.0`):** Single-writer per **Volume** by design (see [ADR-0001](docs/adr/0001-single-host-local-first-fencing-lease.md)). Supports macOS `26.4+`/`27+` (`macFUSE 5.5+` FSKit, plus an in-tree native macOS 27 FSKit V3 `.appex`) and unprivileged Linux FUSE3. Windows seams (`Vfs`, `KeyStore`, `RemoteStore`) are in-tree and tracked for a future release.
 
 Documentation: **[bottomless.spiritledsoftware.com](https://bottomless.spiritledsoftware.com)**
 
@@ -130,7 +130,7 @@ BOTTOMLESS_RECOVERY_KEY="bkey1..." bottomless restore \
 | **Local metadata** | Split SQLite WAL databases (`meta.db` replicated, `local.db` host-local) fronted by a 64-shard in-memory hot cache and group-commit writer. |
 | **Hybrid storage** | Files `<= 4 KiB` live as **Inline Payloads** in `meta.db`; larger files are content-addressed with FastCDC (`128 KiB` to `2 MiB`), compressed with Zstd, and coalesced into `.bpack` **Packs**. |
 | **Client-side encryption & PQ TLS** | Day-one 256-bit symmetric `XChaCha20-Poly1305` with contextual AAD and keyed `BLAKE3` `ChunkId` derivation (zero asymmetric crypto at rest). Outbound HTTPS enforces TLS 1.3 with hybrid `X25519MLKEM768` preferred and opt-in `strict-pq` mode. |
-| **Bounded Local Cache** | Dual-guard budget (cache cap + host free-space floor) with 64-shard `128 MiB` RAM `Chunk` cache, content-addressed cross-repo SSD deduplication, FD cache, LRU **Evict**, and inode-anchored **Pin** refcounting. |
+| **Bounded Local Cache** | Dual-guard budget (cache cap + host free-space floor) with 8-shard `128 MiB` RAM `Chunk` cache, content-addressed cross-repo SSD deduplication, FD cache, LRU **Evict**, and inode-anchored **Pin** refcounting. |
 | **Single-writer Lease** | Monotonic fencing epochs (`meta/leases/`) prevent split-brain writes and guard every remote `DELETE` during 6-step **Pack** compaction and orphan sweeps. |
 | **Offline-first** | Local reads/writes and `fsync` stay fast while offline; a transport-only circuit breaker fails uncached remote **Hydrate** misses immediately and resumes `.bwal`/`.bsnap` replication on reconnect. |
 | **Daemon & services** | `bottomless mount --daemon`, guided `bottomless setup`, and `bottomless service install/uninstall/status/template` for `launchd` (macOS) and `systemd --user` (Linux). |
@@ -151,7 +151,7 @@ BOTTOMLESS_RECOVERY_KEY="bkey1..." bottomless restore \
 - **User docs:** [bottomless.spiritledsoftware.com/docs/](https://bottomless.spiritledsoftware.com/docs/)
 - **System design:** [docs/DESIGN.md](docs/DESIGN.md)
 - **Canonical glossary:** [GLOSSARY.md](GLOSSARY.md)
-- **Architecture Decision Records:** [docs/adr/](docs/adr/) (`0001` through `0013`)
+- **Architecture Decision Records:** [docs/adr/](docs/adr/) (`0001`–`0002`, `0004`–`0013`; 12 ADRs)
 - **Primary-source OS/API research:** [docs/research/](docs/research/)
 
 ---

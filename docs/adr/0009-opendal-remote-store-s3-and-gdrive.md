@@ -2,6 +2,8 @@
 
 Remote storage sits behind a small `RemoteStore` seam in `bottomless-core` implemented with Apache OpenDAL (`opendal`), supporting S3-compatible stores (Cloudflare R2, Backblaze B2, AWS S3, MinIO), Google Drive (`gdrive`), local filesystem (`file://`), and in-memory backends in v1. Using `opendal` instead of S3-only `object_store` unlocks consumer high-capacity storage like 20 TB Google One/Ultra Drive alongside S3/R2—made practical by our 16–24 MiB encrypted Packs (avoiding Drive's per-request rate limits) and native HTTP range reads—while keeping per-backend tuning profiles (Pack size, concurrency, retry/backoff, and Lease acquisition) encapsulated at the seam.
 
+> **Superseded in part:** Google Drive now uses the direct API v3 client in `crates/bottomless-core/src/gdrive_direct.rs` with its own persistent `local.db` path/token caches and OAuth2 refresh (`120s` safety margin), and `file://` uses the direct POSIX `pread` backend; OpenDAL `0.60.0` remains for S3-compatible/B2 and in-memory backends plus HTTP transport.
+
 ## Considered Options
 
 - **Apache Arrow `object_store` (S3/GCS/Azure/Local only):** Narrower dependency footprint, but lacks Google Drive, OneDrive, Dropbox, SFTP, and WebDAV, forcing either S3-only lock-in or a hand-rolled Google Drive OAuth2/range-GET client.

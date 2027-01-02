@@ -46,7 +46,7 @@ bottomless doctor
 - **macOS (`26.4+` / `27+`):** Prebuilt releases mount through `macFUSE 5.5+` (FSKit backend). If macFUSE is not installed or its extension is disabled:
   1. Install it (`brew install --cask macfuse`) with the user's approval (if `doctor` reports an uninstalled Homebrew Caskroom `.pkg`, run the exact `sudo installer -pkg ... -target /` command it prints).
   2. Have the user enable the macFUSE File System Extension via `bottomless doctor --open-settings` (opens **System Settings → File System Extensions** directly).
-  3. Re-run `bottomless doctor` until `Auto Backend: fuse` (or `fskit` if a signed `/Applications/Bottomless.app` is installed) is ready.
+  3. Re-run `bottomless doctor` until `Auto Backend: fuse` (or `fskit` when running the signed `/Applications/Bottomless.app/Contents/MacOS/bottomless` binary on macOS 27+ with `BottomlessFS.appex` enabled) is ready.
 - **Linux:** Ensure `fuse3` (`fusermount3`) is installed and `/dev/fuse` is accessible (`sudo apt-get install -y fuse3`, `sudo dnf install -y fuse3`, or `sudo pacman -S fuse3`).
 
 **Done when:** `bottomless doctor` confirms a working mount backend on this host.
@@ -71,7 +71,7 @@ Fetch the chosen provider's guide before configuring it.
 - Never print, log, or paste AWS keys, Google OAuth client secrets, keyfile passphrases, or `bkey1...` recovery keys into chat, shell history, `config.toml`, or checked-in files.
 - For S3/R2/B2, have the user export `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` (or configure `~/.aws/credentials`) in their own secret manager or environment.
 - For Google Drive, run `bottomless auth gdrive --volume <name>` (official release/Homebrew binaries use the built-in verified `drive.file` Desktop OAuth2 client; pass `--client-id`/`--client-secret` only if the user prefers a BYO Google Cloud app, and remind BYO users to retain their client credentials for `restore` and publish out of Testing mode to avoid 7-day refresh-token expiry). For headless/SSH sessions, `--no-browser` accepts pasting the redirected callback URL on stdin.
-- On headless Linux without a Secret Service daemon, pass `--key-store keyfile --keyfile <path>` (encrypted with Argon2id via `BOTTOMLESS_KEYFILE_PASSPHRASE`) or `--key-store env`.
+- On headless Linux without a Secret Service daemon, pass `--key-store keyfile --keyfile <path>` (encrypted with Argon2id via `BOTTOMLESS_KEYFILE_PASSPHRASE`). For Volume master-key commands (`init`/`mount`/`restore`), `--key-store env` with `BOTTOMLESS_RECOVERY_KEY` is also supported, but `--key-store env` is read-only and rejected by `auth gdrive`.
 
 ## 5. Initialize (or restore) the Volume
 
