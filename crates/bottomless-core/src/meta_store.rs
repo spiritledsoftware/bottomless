@@ -874,7 +874,6 @@ pub enum WriteOutcome {
         entry: CachedInode,
         is_new: bool,
     },
-    Written(u32),
     WrittenWithAttr {
         written: u32,
         attr: FileAttr,
@@ -1366,29 +1365,6 @@ impl MetaStore {
         Ok(self
             .lookup_dentry_miss(parent, name_folded)?
             .map(|(id, kind, _)| (id, kind)))
-    }
-
-    /// Look up `(parent, name_folded)` and return the canonical stored `dentries.name`.
-    ///
-    /// Serves both positive and negative (`ENOENT`) hits directly from [`HotCache`] for all
-    /// [`CasePolicy`] values and Unicode filenames (storing an optional canonical name in
-    /// [`CachedDentryEntry`] whenever `dentries.name != dentries.name_folded`).
-    ///
-    /// # Precondition
-    /// Same as [`Self::lookup_dentry`]: callers MUST verify `parent` is a `NodeKind::Directory`
-    /// before populating negative entries into `HotCache::dentry_shards`.
-    pub fn lookup_dentry_with_name(
-        &self,
-        parent: InodeId,
-        name_folded: &str,
-    ) -> Result<Option<(InodeId, NodeKind, String)>, VfsError> {
-        if let Some(hit) = self.cache.get_dentry(parent, name_folded) {
-            return Ok(hit.map(|entry| {
-                let canonical = entry.canonical_name_or(name_folded).to_owned();
-                (entry.inode, entry.kind, canonical)
-            }));
-        }
-        self.lookup_dentry_miss(parent, name_folded)
     }
 
     pub fn readdir(&self, parent: InodeId, offset: u64) -> Result<Vec<DirEntry>, VfsError> {

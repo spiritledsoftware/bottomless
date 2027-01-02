@@ -40,14 +40,6 @@ pub struct PinBudgetEstimate {
     pub dirty_unpinned_bytes: u64,
 }
 
-impl PinBudgetEstimate {
-    /// Total clean+evicted unpinned bytes in the target subtree that would become non-evictable.
-    pub const fn clean_and_evicted_unpinned_bytes(&self) -> u64 {
-        self.cached_clean_unpinned_bytes
-            .saturating_add(self.evicted_unpinned_bytes)
-    }
-}
-
 /// Estimate the unpinned Clean, Evicted, and Dirty `Chunk` bytes under `target`.
 pub fn estimate_pin_budget(
     meta: &MetaStore,
@@ -220,12 +212,6 @@ impl PinPropagator {
             pin_admission_lock: Mutex::new(()),
             batch_size: PIN_PROPAGATION_BATCH_SIZE,
         }
-    }
-
-    /// Override the per-batch inode limit (defaults to `2,000`).
-    pub fn with_batch_size(mut self, batch_size: usize) -> Self {
-        self.batch_size = batch_size.max(1);
-        self
     }
 
     pub fn wake_notify(&self) -> &Arc<Notify> {

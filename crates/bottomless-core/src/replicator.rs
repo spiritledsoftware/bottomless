@@ -31,7 +31,7 @@ enum LeaseCheckMode {
 use crate::local_cache::{LocalCache, LocalReplicationState};
 use crate::local_vfs::LocalVfs;
 use crate::manifest::{LeaseRecord, epoch_prefix};
-use crate::remote::{BackendProfile, RemoteError, RemoteLane, RemoteStore, with_remote_lane};
+use crate::remote::{RemoteError, RemoteLane, RemoteStore, with_remote_lane};
 use crate::vfs::VfsError;
 
 /// SQLite WAL header magic for little-endian frame checksums (`0x377f0682`).
@@ -88,9 +88,6 @@ fn compress_replication_zstd(data: &[u8]) -> Result<Vec<u8>, io::Error> {
 
 /// Safety cap on a single decompressed `.bwal` batch (`128 MiB`) to prevent decompression bombs.
 pub const MAX_BWAL_DECOMPRESSED_BYTES: usize = 128 * 1024 * 1024;
-
-/// Default incremental `.bwal` shipping interval (`5s`, `DESIGN.md` §8).
-pub const DEFAULT_WAL_SHIP_INTERVAL_NS: i64 = 5_000_000_000;
 
 /// Default WAL growth threshold triggering incremental `.bwal` shipping (`2 MiB`, `DESIGN.md` §8).
 pub const DEFAULT_WAL_SHIP_GROWTH_BYTES: u64 = 2 * 1024 * 1024;
@@ -1425,17 +1422,6 @@ impl Default for ReplicatorConfig {
     }
 }
 
-impl ReplicatorConfig {
-    /// Construct a concrete configuration pinned to a specific [`BackendProfile`].
-    pub fn for_profile(profile: BackendProfile) -> Self {
-        Self {
-            wal_ship_interval_ns: Some(profile.wal_ship_interval_ns),
-            pack_commit_debounce: Some(Duration::from_millis(profile.pack_commit_debounce_ms)),
-            ..Self::default()
-        }
-    }
-}
-
 /// Summary returned by [`Replicator`] passes (`tick`, `flush`, `on_pack_commit`, `force_snapshot`).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ReplicatorRunSummary {
@@ -2113,7 +2099,7 @@ impl Replicator {
     }
 
     /// Effective incremental `.bwal` shipping interval (honoring explicit config override or the
-    /// active `RemoteStore`'s [`BackendProfile`]).
+    /// active `RemoteStore`'s [`crate::remote::BackendProfile`]).
     pub fn effective_wal_ship_interval_ns(&self) -> i64 {
         self.config
             .wal_ship_interval_ns
@@ -2121,7 +2107,7 @@ impl Replicator {
     }
 
     /// Effective trailing debounce window applied to `pack_commit_notify` bursts (honoring
-    /// explicit config override or the active `RemoteStore`'s [`BackendProfile`]).
+    /// explicit config override or the active `RemoteStore`'s [`crate::remote::BackendProfile`]).
     pub fn effective_pack_commit_debounce(&self) -> Duration {
         self.config
             .pack_commit_debounce

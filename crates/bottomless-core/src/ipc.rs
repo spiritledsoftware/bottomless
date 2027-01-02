@@ -523,7 +523,7 @@ impl VolumeIpcHandler {
     }
 
     /// Attach a [`Replicator`] so live IPC `flush` also ships metadata `.bwal`/snapshots after
-    /// `Packer::flush_cancellable` completes.
+    /// `Packer::flush_cancellable_with_lease_token` completes.
     pub fn with_replicator(mut self, replicator: Arc<Replicator>) -> Self {
         self.replicator = Some(replicator);
         self

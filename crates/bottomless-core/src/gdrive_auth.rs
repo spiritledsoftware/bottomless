@@ -346,15 +346,6 @@ pub fn load_gdrive_credentials(
     Ok(parsed?)
 }
 
-/// Delete Google Drive OAuth credentials from [`KeyStore`] (idempotent if absent).
-pub fn delete_gdrive_credentials(
-    keystore: &dyn KeyStore,
-    account: &str,
-) -> Result<(), GdriveAuthError> {
-    keystore.delete_secret(account)?;
-    Ok(())
-}
-
 /// PKCE `S256` code verifier and derived challenge (RFC 7636).
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct PkceChallenge {
@@ -455,13 +446,6 @@ impl LoopbackRedirectListener {
 
     pub fn redirect_uri(&self) -> &str {
         &self.redirect_uri
-    }
-
-    /// Wait for the browser OAuth2 redirect using [`DEFAULT_OAUTH_CALLBACK_TIMEOUT`], verify
-    /// `expected_state`, and return the authorization `code`.
-    pub async fn wait_for_code(self, expected_state: &str) -> Result<String, GdriveAuthError> {
-        self.wait_for_code_with_timeout(expected_state, DEFAULT_OAUTH_CALLBACK_TIMEOUT)
-            .await
     }
 
     /// Wait for the browser OAuth2 `/callback` redirect up to `timeout`, ignoring empty
@@ -1096,30 +1080,6 @@ pub async fn exchange_authorization_code_with_tls_policy(
         code,
         redirect_uri,
         code_verifier,
-    )
-    .await
-}
-
-/// Exchange an OAuth2 authorization code using Bottomless's hardened TLS 1.3 (`aws-lc-rs`) HTTP
-/// transport (honoring `BOTTOMLESS_TLS_POLICY`, defaulting to [`TlsPolicy::PreferPq`]).
-pub async fn exchange_authorization_code_default(
-    token_endpoint: &str,
-    client_id: &str,
-    client_secret: &str,
-    code: &str,
-    redirect_uri: &str,
-    code_verifier: &str,
-) -> Result<TokenExchangeResult, GdriveAuthError> {
-    let tls_policy =
-        TlsPolicy::resolve(None, None, None).map_err(|e| GdriveAuthError::Http(e.to_string()))?;
-    exchange_authorization_code_with_tls_policy(
-        token_endpoint,
-        client_id,
-        client_secret,
-        code,
-        redirect_uri,
-        code_verifier,
-        tls_policy,
     )
     .await
 }

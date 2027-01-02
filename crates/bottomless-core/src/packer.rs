@@ -474,21 +474,6 @@ impl Packer {
             .await
     }
 
-    /// Cancellable variant of [`Self::flush`] reporting `(packs_uploaded, bytes_uploaded)` after
-    /// each Pack commit and aborting between Pack uploads if `cancelled` becomes `true`.
-    pub async fn flush_cancellable<F>(
-        &self,
-        cancelled: &AtomicBool,
-        on_progress: F,
-    ) -> Result<PackerRunSummary, PackerError>
-    where
-        F: FnMut(u64, u64),
-    {
-        self.flush_cancellable_with_lease_token(cancelled, on_progress)
-            .await
-            .map(|(summary, _)| summary)
-    }
-
     /// Cancellable variant of [`Self::flush`] that also returns the [`LeaseVerificationToken`]
     /// produced by its leading live uncached `Lease` verification, allowing an immediately
     /// following [`crate::replicator::Replicator::flush_with_lease_token`] inside a single

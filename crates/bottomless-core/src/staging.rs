@@ -1002,26 +1002,6 @@ impl StagedFile {
         Ok(())
     }
 
-    /// Read up to `size` bytes starting at `offset`, combining dirty ranges in `work/<inode>.dat`,
-    /// untouched base extents in `LocalCache`, and sparse zero holes.
-    pub fn read_at(
-        &self,
-        offset: u64,
-        size: usize,
-        local_cache: &LocalCache,
-    ) -> Result<Vec<u8>, VfsError> {
-        read_staged_at(
-            &self.file,
-            self.staged_size,
-            self.valid_base_len,
-            &self.base_extents,
-            &self.dirty_ranges,
-            offset,
-            size,
-            local_cache,
-        )
-    }
-
     /// Capture an immutable [`SealSnapshot`] so Phase 2 of batched sealing can run completely
     /// outside per-inode stage locks while keeping the working file descriptor open via `Arc`.
     pub(crate) fn snapshot_for_seal(&self) -> SealSnapshot {
@@ -1088,62 +1068,6 @@ impl StagedFile {
             }
         }
     }
-}
-
-/// Read up to `size` bytes from an immutable extent list served via `LocalCache`.
-pub fn read_from_extents(
-    extents: &[FileExtent],
-    file_size: u64,
-    offset: u64,
-    size: usize,
-    local_cache: &LocalCache,
-) -> Result<Vec<u8>, VfsError> {
-    if offset >= file_size || size == 0 {
-        return Ok(Vec::new());
-    }
-    let to_read = (file_size - offset).min(size as u64) as usize;
-    let mut out = vec![0u8; to_read];
-
-    let mut pos = offset;
-    let end = offset + to_read as u64;
-    while pos < end {
-        let out_idx = (pos - offset) as usize;
-        let remaining = end - pos;
-        if let Some(ext) = find_extent_containing(extents, pos) {
-            let take = (ext.end() - pos).min(remaining) as usize;
-            if let Some(chunk_id) = ext.chunk_id {
-                let chunk_off = ext.chunk_offset as u64 + (pos - ext.logical_offset);
-                local_cache.read_chunk_exact(
-                    &chunk_id,
-                    chunk_off,
-                    &mut out[out_idx..out_idx + take],
-                )?;
-            }
-            pos += take as u64;
-        } else {
-            // Gap between extents or past last extent is a sparse zero hole.
-            let next_start = extents
-                .iter()
-                .find(|e| e.logical_offset > pos)
-                .map_or(end, |e| e.logical_offset.min(end));
-            pos = next_start.max(pos + 1);
-        }
-    }
-
-    Ok(out)
-}
-
-/// Compute the sealed representation ([`SealPlan::Inline`] or [`SealPlan::Chunks`]) for a
-/// [`StagedFile`], using:
-/// - Pure-append optimization (materializing only the tail `Chunk`, leaving prefix untouched)
-/// - Bounded resynchronizing FastCDC re-chunking on mid-file/header edits
-/// - Sparse hole emission (`chunk_id = None`) without reading or hashing zero pages
-pub fn compute_sealed_extents(
-    stage: &StagedFile,
-    local_cache: &LocalCache,
-    keys: &VolumeKeys,
-) -> Result<SealPlan, VfsError> {
-    compute_sealed_extents_with_hydrate(stage, local_cache, keys, &|_| Ok(()))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1214,12 +1138,13 @@ struct SealInput<'a> {
     dirty_ranges: &'a [(u64, u64)],
 }
 
-/// Like [`compute_sealed_extents`], but invokes `ensure_chunks(&chunk_ids)` to hydrate missing
-/// base `Chunk`s. Pre-collects all evicted base `Chunk`s overlapping `rechunk_ranges` (plus
-/// FastCDC's contiguous non-hole `CHUNK_MAX_BYTES` lookahead window) into a single batched call
-/// before `StreamCDC` runs, while retaining a single-`Chunk` fallback inside `StreamCDC` for rare
-/// FastCDC non-resync overshoot past the pre-collected window. Untouched spliced prefix extents and
-/// suffix extents beyond FastCDC's lookahead window are never hydrated.
+/// Compute the sealed representation ([`SealPlan::Inline`] or [`SealPlan::Chunks`]) for a
+/// [`StagedFile`], invoking `ensure_chunks(&chunk_ids)` to hydrate missing base `Chunk`s.
+/// Pre-collects all evicted base `Chunk`s overlapping `rechunk_ranges` (plus FastCDC's contiguous
+/// non-hole `CHUNK_MAX_BYTES` lookahead window) into a single batched call before `StreamCDC` runs,
+/// while retaining a single-`Chunk` fallback inside `StreamCDC` for rare FastCDC non-resync
+/// overshoot past the pre-collected window. Untouched spliced prefix extents and suffix extents
+/// beyond FastCDC's lookahead window are never hydrated.
 pub fn compute_sealed_extents_with_hydrate<F>(
     stage: &StagedFile,
     local_cache: &LocalCache,
