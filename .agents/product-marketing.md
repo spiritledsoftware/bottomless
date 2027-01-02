@@ -159,8 +159,8 @@ Mounts run without root on Linux, stay durable locally when offline, and fail co
 **Metrics:**
 - **0 remote Pack PUTs** for an ephemeral `cargo build && rm -rf target` completing inside the 10s quiet window (asserted automatically in `scripts/bench_fuse.sh`).
 - **`< 1 ms` offline fail-fast (`EIO`)** on uncached remote **Hydrate** misses once the transport-only circuit breaker trips after 3 consecutive network/availability errors.
-- **64-shard `HotCache` + 64-shard `128 MiB` RAM `ChunkDataCache`**, `<= 4 KiB` **Inline Payloads**, `128 KiB` to `2 MiB` FastCDC **Chunks**, `16 MiB` (S3/R2/B2) / `24 MiB` (Google Drive) `.bpack` **Packs**.
-- **Release status:** `v0.1.1` shipped 2026-12-12, dual-licensed MIT / Apache-2.0, 4 storage URI schemes (`s3://`, `b2://`, `gdrive://`, `file://`), 10 published ADRs (`0001`–`0011`), 3 primary-source OS/API research docs.
+- **64-shard `HotCache` + 8-shard `128 MiB` RAM `ChunkDataCache`**, `<= 4 KiB` **Inline Payloads**, `128 KiB` to `2 MiB` FastCDC **Chunks**, `16 MiB` (S3/R2/B2) / `24 MiB` (Google Drive) `.bpack` **Packs**.
+- **Release status:** `v0.5.0` shipped 2026-12-30, dual-licensed MIT / Apache-2.0, 4 storage URI schemes (`s3://`, `b2://`, `gdrive://`, `file://`), 12 published ADRs (`0001`–`0002`, `0004`–`0013`), 4 primary-source OS/API research docs.
 - **Measured macOS `macFUSE 5.5.0` baseline (`v0.1.1`, Apple M1, macOS `27.2.1`, `scripts/bench_fuse.sh --quick`, `file://` remote):**
   - 32 MiB sequential read: **214.41 MiB/s** cached (~90% of native SSD's `237.23 MiB/s`), **162.96 MiB/s** cold `Hydrate`.
   - Random 4 KiB read (32 reads avg): **0.091 ms** (91 µs) cached, **2.994 ms** cold (vs `0.003 ms` native SSD).

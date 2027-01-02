@@ -18,7 +18,7 @@ Lock-free atomic byte counters track `clean_unpinned_bytes`, `clean_pinned_bytes
 - **Sync reclaim**: triggers at `98%` or at the floor.
 - **Exhaustion safety**: if only **Dirty Chunks** or **Pinned** **Chunks** remain and space cannot be reclaimed, writes fail cleanly with `ENOSPC` rather than filling your root disk.
 
-Before any cached **Chunk** file is unlinked during **Evict**, Bottomless evicts its handle from both the 64-shard `128 MiB` RAM `ChunkDataCache` and the read-only Chunk FD cache (skipping any `ChunkId` currently held in `open_chunk_refs`) so APFS and ext4 reclaim blocks immediately.
+Before any cached **Chunk** file is unlinked during **Evict**, Bottomless evicts its handle from both the 8-shard `128 MiB` RAM `ChunkDataCache` and the 64-shard read-only Chunk FD cache (skipping any `ChunkId` currently held in `open_chunk_refs`) so APFS and ext4 reclaim blocks immediately.
 
 ## Inode-anchored Pins
 
@@ -40,5 +40,5 @@ Pins are anchored to inodes rather than path strings:
 When an application reads an uncached **Chunk**:
 
 1. **Singleflight deduplication**: concurrent reads of the same `ChunkId` share a single remote Range-GET via a detached Tokio `watch` channel.
-2. **Pack-locality coalescing**: sequential reads and `bottomless hydrate` coalesce nearby **Chunks** inside the same `.bpack` (up to `16 MiB` windows) to cut HTTP round-trips dramatically.
+2. **Pack-locality coalescing**: sequential reads and `bottomless hydrate` coalesce nearby **Chunks** inside the same `.bpack` (up to the backend `pack_target_bytes` — `8 MiB` local, `16 MiB` S3/B2, `24 MiB` Google Drive — plus `64 KiB` record-framing headroom) to cut HTTP round-trips dramatically.
 3. **Offline fail-fast**: a transport-only circuit breaker (`Closed` → `Open` → `HalfOpen`) trips after 3 consecutive network/availability errors (DNS, timeout, TLS reset, HTTP `5xx`/`429`) — never on `404`, `403`, or AEAD/BLAKE3 verification failures — so offline reads of uncached files fail in `< 1 ms` with `EIO` instead of hanging your editor.

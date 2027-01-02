@@ -40,6 +40,6 @@ Keep this recovery key in a password manager or offline secret vault. It is requ
 
 | Backend | Flag | How it works |
 | --- | --- | --- |
-| **OS Keychain** (default) | `--key-store keychain` | macOS Keychain (`apple-native`) or Linux Secret Service (`async-secret-service`, pure Rust with zero `libdbus-1-dev` dependency). |
+| **OS Keychain** (default) | `--key-store keychain` | macOS Keychain (`apple-native-keyring-store`) or Linux Secret Service (`zbus-secret-service-keyring-store`, pure Rust via `zbus`/`secret-service` with zero `libdbus-1-dev` dependency). |
 | **Encrypted Keyfile** | `--key-store keyfile --keyfile <path>` | Headless-friendly `0600` JSON file encrypted with Argon2id (`m=64 MiB, t=3, p=4`) + `XChaCha20-Poly1305`. Passphrase is read from `BOTTOMLESS_KEYFILE_PASSPHRASE` (or `--passphrase-env`). |
 | **Environment Variable** | `--key-store env` | Reads the `bkey1...` recovery key directly from `BOTTOMLESS_RECOVERY_KEY` (useful for CI and ephemeral headless runs). |

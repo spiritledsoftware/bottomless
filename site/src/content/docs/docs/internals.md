@@ -6,7 +6,7 @@ description: Workspace crate architecture, system design document, Architecture 
 Bottomless is structured around four explicit seams (`Vfs`, `RemoteStore`, `KeyStore`, `Clock`) across four workspace crates:
 
 - **`crates/bottomless-core`**: Volume lifecycle, split SQLite metadata (`meta.db` + `local.db`), 64-shard hot cache, cryptography & `.bpack` codec, FastCDC chunking & coalescing Packer, **Local Cache** & dual-guard LRU eviction, `singleflight` **Hydrate**, WAL/snapshot replication & `restore`, 6-step **Pack** GC, and `verify`.
-- **`crates/bottomless-fuse`**: Thin `fuser` mount adapter mapping Linux FUSE3 and macOS macFUSE `5.5+` FSKit (`MFMount.framework`) onto `bottomless-core`'s `Vfs` seam.
+- **`crates/bottomless-fuse`**: In-house zero-external-FUSE-dependency mount adapter (Linux FUSE3 `/dev/fuse` + `fusermount3`/direct `mount(2)` and macOS macFUSE `5.5+` FSKit via `MFMount.framework`; ADR-0012) mapping onto `bottomless-core`'s `Vfs` seam.
 - **`crates/bottomless-fskit-ffi`** & **`macos/`**: C99 FFI bridge and native Swift macOS 27.0+ FSKit V3 `.appex` (`BottomlessFS.appex`) with `FSVolumeDataCacheHandler` `WriteBack` caching.
 - **`crates/bottomless-cli`**: The `bottomless` CLI binary, detached `--daemon` runner, `launchd`/`systemd --user` service template generator, `doctor`, and Unix stream socket IPC client.
 
@@ -27,9 +27,12 @@ Bottomless is structured around four explicit seams (`Vfs`, `RemoteStore`, `KeyS
 - **ADR-0009**: [OpenDAL RemoteStore for S3 and Google Drive](https://github.com/spiritledsoftware/bottomless/blob/main/docs/adr/0009-opendal-remote-store-s3-and-gdrive.md)
 - **ADR-0010**: [Native macOS FSKit V3 `.appex` adapter](https://github.com/spiritledsoftware/bottomless/blob/main/docs/adr/0010-native-macos-fskit-appex-adapter.md)
 - **ADR-0011**: [macOS FSKit sandbox, KeyStore, and IPC](https://github.com/spiritledsoftware/bottomless/blob/main/docs/adr/0011-macos-fskit-sandbox-keystore-and-ipc.md)
+- **ADR-0012**: [In-house Linux FUSE3 and macOS MFMount adapter](https://github.com/spiritledsoftware/bottomless/blob/main/docs/adr/0012-in-house-fuse3-and-mfmount-adapter.md)
+- **ADR-0013**: [Post-quantum TLS hardening and aws-lc-rs pinning](https://github.com/spiritledsoftware/bottomless/blob/main/docs/adr/0013-post-quantum-tls-hardening-and-aws-lc-rs-pinning.md)
 
 ## Primary-source research (`docs/research/`)
 
 - [`0001-storage-and-chunking-apis.md`](https://github.com/spiritledsoftware/bottomless/blob/main/docs/research/0001-storage-and-chunking-apis.md)
 - [`0002-fuse-passthrough-and-macfuse5.md`](https://github.com/spiritledsoftware/bottomless/blob/main/docs/research/0002-fuse-passthrough-and-macfuse5.md)
 - [`0003-macos-fskit-and-fileprovider-appex.md`](https://github.com/spiritledsoftware/bottomless/blob/main/docs/research/0003-macos-fskit-and-fileprovider-appex.md)
+- [`0004-in-house-fuse3-and-mfmount-abi.md`](https://github.com/spiritledsoftware/bottomless/blob/main/docs/research/0004-in-house-fuse3-and-mfmount-abi.md)

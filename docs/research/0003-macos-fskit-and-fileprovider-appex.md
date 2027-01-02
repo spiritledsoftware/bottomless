@@ -68,3 +68,5 @@ Headers path: `/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk/System/Librar
 - **CLT-only Swift 6 verification (no `Xcode.app`):** Verified directly on macOS `27.2.1` with Swift `6.4.2`:
   - `swiftc -swift-version 6 -parse-as-library -framework FSKit` (and `swift build` automatically) compiles `@main struct ...: UnaryFileSystemExtension` cleanly, synthesizing `LC_MAIN` calling `ExtensionFoundation.AppExtension.main()` (`_$s19ExtensionFoundation03AppA0PAAE4mainyyKFZ`) and auto-linking `FSKit.framework` + `ExtensionFoundation.framework` with zero `-Xlinker -e` flags (matching `macfuse.appex` symbol-for-symbol).
   - Linking `crates/bottomless-core`'s Rust `staticlib` into Swift on `arm64-apple-macosx27.0` requires `-framework Security -framework CoreFoundation` (plus default `-lSystem`).
+
+> **Note (2026 update):** The in-repo Rust staticlib linked into Swift is `crates/bottomless-fskit-ffi` (`libbottomless_fskit_ffi.a`, which wraps `bottomless-core`); `bottomless-core` itself has no `staticlib` crate type.

@@ -28,7 +28,7 @@ Only the latest release gets fixes, and `main`. There are no release branches.
 `bottomless` encrypts file data and metadata client-side before writing to remote object storage and exposes a local
 POSIX filesystem over FUSE (and macOS FSKit). These are in scope, among others:
 
-- cryptographic or integrity flaws in `.bpack`, `.bwal`, `.bsnap`, or `meta/volume.json` AEAD framing, AAD bindings, or keyed BLAKE3 derivation ([ADR-0002](docs/adr/0002-day-one-client-side-aead-and-keyed-blake3.md));
+- cryptographic or integrity flaws in `.bpack`, `.bwal`, or `.bsnap` AEAD framing, AAD bindings, or keyed BLAKE3 derivation, or in `meta/volume.json` keyed BLAKE3 `key_check_tag` manifest authentication ([ADR-0002](docs/adr/0002-day-one-client-side-aead-and-keyed-blake3.md));
 - key material or OAuth/S3 credential leakage into `config.toml`, CLI output, logs, command-line arguments, or remote objects;
 - `Lease` fencing bypasses that allow a fenced writer to overwrite or delete newer-epoch remote `Packs` or snapshots ([ADR-0001](docs/adr/0001-single-host-local-first-fencing-lease.md));
 - another local user accessing a Volume's IPC Unix socket, `Local Cache` files, or keyfile;

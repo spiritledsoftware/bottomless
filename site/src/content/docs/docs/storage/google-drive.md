@@ -3,7 +3,7 @@ title: Google Drive
 description: Authenticate Google Drive via OAuth2 PKCE and mount an encrypted Volume using the direct Drive v3 client.
 ---
 
-Bottomless ships a direct Google Drive v3 client (`gdrive://`) with persistent file-ID caching, 1-RTT multipart uploads (`<= 5 MiB`), 2-RTT single-PUT resumable uploads (`> 5 MiB`), and a two-lane AIMD rate limiter (`40 req/s` ceiling, halving immediately on HTTP `429` or `rateLimitExceeded` while letting foreground **Hydrate** and `verify_lease()` calls preempt background **Pack** uploads).
+Bottomless ships a direct Google Drive v3 client (`gdrive://`) with persistent file-ID caching, 1-RTT multipart uploads (`<= 5 MiB`), 2-RTT single-PUT resumable uploads (`> 5 MiB`), and a two-lane AIMD quota-unit rate limiter (`4,800` units/s ceiling, `3,200`-unit burst, `+4%/s` recovery, halving on HTTP `429`/`403` rate-limit reasons or `backendError`, while letting foreground **Hydrate** and `verify_lease()` calls preempt background **Pack** uploads).
 
 ## 1. Authenticate with PKCE (`bottomless auth gdrive`)
 
@@ -21,7 +21,7 @@ Credentials (including the OAuth refresh token) are saved strictly inside your c
 
 ## 2. Optional: Bring-your-own (BYO) Google Cloud OAuth2 client
 
-Self-hosted users and source builds (`cargo install`) can override the built-in client with their own Google Cloud Desktop OAuth2 credentials:
+Self-hosted users and source builds (`cargo install`) must supply their own Google Cloud Desktop OAuth2 credentials (the built-in client is compiled only into official release binaries):
 
 1. Open [Google Cloud Console](https://console.cloud.google.com/) and create or select a project.
 2. Enable the **Google Drive API**.
@@ -38,8 +38,8 @@ bottomless auth gdrive \
 :::caution[`drive.file` client ID affinity]
 Under Google's `drive.file` scope, files created by one OAuth `client_id` are only visible to that **same** `client_id`.
 
-- If you use Bottomless's official built-in OAuth client, future `bottomless restore` runs on official release binaries automatically use the same `client_id`.
-- If you use a BYO `--client-id` / `--client-secret`, save them alongside your `bkey1...` recovery key so future `bottomless restore` runs on new machines can see your encrypted objects.
+- If you use Bottomless's official built-in OAuth client, re-running `bottomless auth gdrive --volume <name>` on a new machine uses the same built-in `client_id` before `bottomless restore`.
+- If you use a BYO `--client-id` / `--client-secret`, save them alongside your `bkey1...` recovery key and run `bottomless auth gdrive --volume <name> --client-id ... --client-secret ...` on the new machine before `bottomless restore` so the stored credentials use the same `client_id`.
 :::
 
 ## 3. Initialize and mount the Volume

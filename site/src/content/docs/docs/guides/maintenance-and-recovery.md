@@ -11,7 +11,7 @@ Over time, overwriting or deleting files leaves dead **Chunks** inside immutable
 bottomless gc work
 ```
 
-Compaction targets Packs that have `live_chunks == 0`, `< 50%` live bytes (`>= 24h` old), or `>= 4` small Packs (`< 25%` of `pack_target`, `>= 24h` old):
+Compaction targets Packs that have `live_chunks == 0`, `< 50%` live bytes (`>= 24h` old), or a History-Aware Rewriting fragmentation score `>= 0.50` (`>= 24h` old, even when live bytes are `>= 50%`), or `>= 4` small Packs (`< 25%` of `pack_target`, `>= 24h` old):
 
 1. Runs an uncached `verify_lease()`.
 2. Repacks live **Chunks** in memory into a new `P_new` (without polluting your **Local Cache** LRU).
@@ -34,7 +34,7 @@ The orphan sweep only deletes unreferenced remote `.bpack` objects whose `create
 
 ## Auditing Volume integrity (`bottomless verify`)
 
-Run a quick structural audit (manifest MAC, **Lease** ownership, and `HEAD` existence of every live **Pack**):
+Run a quick structural audit (manifest MAC, **Lease** ownership, and remote existence of every live **Pack** via one `list("packs/")` scan, falling back to per-Pack `exists()` for `<= 2` Packs or backends without listing):
 
 ```sh
 bottomless verify work

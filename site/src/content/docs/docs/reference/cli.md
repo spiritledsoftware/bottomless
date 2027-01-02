@@ -32,8 +32,9 @@ bottomless init --remote <URI> [OPTIONS]
 | `--case-policy <sensitive\|insensitive>` | `sensitive` | Filename case sensitivity policy for the **Volume**. |
 | `--allow-spotlight` | `false` | Opt out of seeding `.metadata_never_index` at the Volume root. |
 | `--key-store <keychain\|keyfile\|env>` | `keychain` | `KeyStore` backend for the master key. |
-| `--keyfile <PATH>` | none | Path to Argon2id-encrypted keyfile (when `--key-store keyfile`). |
+| `--keyfile <PATH>` | `<config-dir>/<name>.key.json` | Path to Argon2id-encrypted keyfile (auto-derived when `--key-store keyfile`). |
 | `--passphrase-env <VAR>` | `BOTTOMLESS_KEYFILE_PASSPHRASE` | Env var holding the keyfile passphrase. |
+| `--tls-policy <prefer-pq\|strict-pq>` | `prefer-pq` | Outbound HTTPS TLS policy (persisted per **Volume** in `config.toml`; honors `BOTTOMLESS_TLS_POLICY`). |
 | `--config-dir <PATH>` | platform default | Override configuration directory (`BOTTOMLESS_CONFIG_DIR`). |
 
 ---
@@ -43,8 +44,10 @@ bottomless init --remote <URI> [OPTIONS]
 Interactive guided onboarding wizard: runs `bottomless doctor` preflight, configures your Volume and remote storage, runs inline Google Drive OAuth when needed, initializes the Volume with Recovery Key confirmation, safely prepares the mountpoint, and either installs a login service or mounts as `--daemon`.
 
 ```sh
-bottomless setup [--no-browser] [--config-dir <PATH>]
+bottomless setup [--no-browser] [--tls-policy <prefer-pq|strict-pq>] [--config-dir <PATH>]
 ```
+
+`--tls-policy <prefer-pq|strict-pq>` sets the outbound HTTPS TLS policy used by the wizard (default `prefer-pq`; honors `BOTTOMLESS_TLS_POLICY`).
 
 ---
 
@@ -61,10 +64,11 @@ bottomless auth gdrive [OPTIONS]
 | `--client-id <ID>` | built-in / `BOTTOMLESS_GDRIVE_CLIENT_ID` | Optional BYO OAuth2 Desktop client ID (keep for future `restore`). |
 | `--client-secret <SECRET>` | built-in / `BOTTOMLESS_GDRIVE_CLIENT_SECRET` | Optional BYO OAuth2 Desktop client secret. |
 | `--volume <NAME>` | `default` | Volume or profile name under which credentials are saved in `KeyStore`. |
-| `--key-store <keychain\|keyfile\|env>` | `keychain` | `KeyStore` backend for persisting OAuth credentials. |
-| `--keyfile <PATH>` | none | Keyfile path when using `--key-store keyfile`. |
+| `--key-store <keychain\|keyfile\|env>` | `keychain` | `KeyStore` backend for persisting OAuth credentials (`--key-store env` is read-only and rejected). |
+| `--keyfile <PATH>` | `<config-dir>/<volume>.key.json` | Keyfile path (auto-derived when `--key-store keyfile`). |
 | `--passphrase-env <VAR>` | `BOTTOMLESS_KEYFILE_PASSPHRASE` | Env var holding keyfile passphrase. |
 | `--no-browser` | `false` | Print the authorization URL instead of launching the browser (accepts pasted callback URL on stdin). |
+| `--tls-policy <prefer-pq\|strict-pq>` | `prefer-pq` | Outbound HTTPS TLS policy for OAuth2 endpoints (honors `BOTTOMLESS_TLS_POLICY`). |
 | `--config-dir <PATH>` | platform default | Override configuration directory. |
 
 ---
@@ -83,6 +87,7 @@ bottomless mount <VOLUME> --mountpoint <PATH> [OPTIONS]
 | `--mountpoint <PATH>` | positional | Alternative flag form for the mountpoint directory. |
 | `--readonly` | `false` | Mount the **Volume** read-only. |
 | `--backend <auto\|fskit\|fuse>` | config / `auto` | Choose mount adapter (`auto` prefers native macOS 27 FSKit when signed/enabled, otherwise FUSE). |
+| `--tls-policy <prefer-pq\|strict-pq>` | config / `prefer-pq` | Outbound HTTPS TLS policy override (honors `BOTTOMLESS_TLS_POLICY`). |
 | `--daemon` | `false` | Detach via `setsid`, log to `--log-file`, and wait until the IPC socket responds. |
 | `--log-file <PATH>` | `<volume_data_dir>/daemon.log` | Log file path for `--daemon` stdout/stderr. |
 | `--passphrase-env <VAR>` | `BOTTOMLESS_KEYFILE_PASSPHRASE` | Env var holding keyfile passphrase. |
@@ -102,7 +107,7 @@ bottomless unmount <TARGET> [--config-dir <PATH>]
 
 ## `bottomless status`
 
-Query live cache usage, dirty bytes, replication lag, and **Lease** state from a mounted **Volume**.
+Query live cache usage, dirty bytes, circuit breaker, **Lease** state, Pins, hydration settings, and redirects from a mounted **Volume**.
 
 ```sh
 bottomless status <VOLUME> [--json] [--config-dir <PATH>]
@@ -115,8 +120,10 @@ bottomless status <VOLUME> [--json] [--config-dir <PATH>]
 Seal staged writes and upload all **Dirty Chunks** and metadata `.bwal`/`.bsnap` updates to remote storage. Works against both a live mounted **Volume** (over IPC) and an unmounted local **Volume**.
 
 ```sh
-bottomless flush <VOLUME> [--json] [--passphrase-env <VAR>] [--config-dir <PATH>]
+bottomless flush <VOLUME> [--tls-policy <prefer-pq|strict-pq>] [--json] [--passphrase-env <VAR>] [--config-dir <PATH>]
 ```
+
+`--tls-policy` overrides the outbound HTTPS TLS policy (default `prefer-pq`; honors `BOTTOMLESS_TLS_POLICY`).
 
 ---
 
@@ -158,7 +165,7 @@ bottomless evict <VOLUME> --target-bytes <BYTES> [--json] [--config-dir <PATH>]
 
 ## `bottomless restore`
 
-Restore a **Volume** from remote object storage onto this host, acquiring the next monotonic **Lease** epoch. Provide your `bkey1...` recovery key via `BOTTOMLESS_RECOVERY_KEY` (or interactive prompt / keyfile).
+Restore a **Volume** from remote object storage onto this host, acquiring the next monotonic **Lease** epoch. Provide your `bkey1...` recovery key via `BOTTOMLESS_RECOVERY_KEY` (or a configured `--key-store keyfile` / OS KeyStore that already holds the master key).
 
 ```sh
 bottomless restore --remote <URI> [OPTIONS]
@@ -173,9 +180,10 @@ bottomless restore --remote <URI> [OPTIONS]
 | `--gdrive-account <NAME>` | none | Non-secret Google Drive `KeyStore` account name. |
 | `--data-dir <PATH>` | platform default | Override local Volume data directory. |
 | `--key-store <keychain\|keyfile\|env>` | `keychain` | `KeyStore` backend for storing/loading the master key. |
-| `--keyfile <PATH>` | none | Keyfile path when using `--key-store keyfile`. |
+| `--keyfile <PATH>` | `<config-dir>/<name>.key.json` | Keyfile path (auto-derived when `--key-store keyfile`). |
 | `--passphrase-env <VAR>` | `BOTTOMLESS_KEYFILE_PASSPHRASE` | Env var holding keyfile passphrase. |
 | `--allow-partial-wal` | `false` | Stop WAL replay at a `.bwal` sequence gap instead of failing. |
+| `--tls-policy <prefer-pq\|strict-pq>` | `prefer-pq` | Outbound HTTPS TLS policy (persisted per **Volume** in `config.toml`; honors `BOTTOMLESS_TLS_POLICY`). |
 | `--config-dir <PATH>` | platform default | Override configuration directory. |
 
 ---
@@ -185,18 +193,22 @@ bottomless restore --remote <URI> [OPTIONS]
 Run 6-step epoch-safe **Pack** compaction and optionally sweep unreferenced orphan `.bpack` objects.
 
 ```sh
-bottomless gc <VOLUME> [--sweep-orphans] [--json] [--passphrase-env <VAR>] [--config-dir <PATH>]
+bottomless gc <VOLUME> [--sweep-orphans] [--tls-policy <prefer-pq|strict-pq>] [--json] [--passphrase-env <VAR>] [--config-dir <PATH>]
 ```
+
+`--tls-policy` overrides the outbound HTTPS TLS policy (default `prefer-pq`; honors `BOTTOMLESS_TLS_POLICY`).
 
 ---
 
 ## `bottomless verify`
 
-Audit `meta/volume.json` MAC, remote **Lease** status, and **Pack** existence (`HEAD`), or verify every live **Chunk**'s AEAD tag and BLAKE3 digest with `--full`.
+Audit `meta/volume.json` MAC, remote **Lease** status, and remote **Pack** existence (`list("packs/")`, falling back to `HEAD`/`exists()` for `<= 2` Packs or unsupported backends), or verify every live **Chunk**'s AEAD tag and BLAKE3 digest with `--full`.
 
 ```sh
-bottomless verify <VOLUME> [--full] [--json] [--passphrase-env <VAR>] [--config-dir <PATH>]
+bottomless verify <VOLUME> [--full] [--tls-policy <prefer-pq|strict-pq>] [--json] [--passphrase-env <VAR>] [--config-dir <PATH>]
 ```
+
+`--tls-policy` overrides the outbound HTTPS TLS policy (default `prefer-pq`; honors `BOTTOMLESS_TLS_POLICY`).
 
 ---
 
@@ -216,8 +228,8 @@ bottomless service template --platform <macos|linux> --volume <VOLUME> [OPTIONS]
 | `--platform <macos\|linux>` | *(required for `template`)* | Target platform (`macos` for `launchd` plist, `linux` for `systemd --user` unit). `install`/`uninstall`/`status` auto-detect the host platform. |
 | `--volume <NAME>` | positional (`install`) / required (`template`) | Configured **Volume** name. |
 | `--mountpoint <PATH>` | `~/bottomless/<volume>` | Mountpoint directory (safely prepared leaf-only on `install`). |
-| `--binary <PATH>` | current executable | Path to `bottomless` binary. |
-| `--log-file <PATH>` | `<volume_data_dir>/daemon.log` | Daemon log file path (macOS `launchd`). |
+| `--binary <PATH>` | current executable (prefers signed `/Applications/Bottomless.app/Contents/MacOS/bottomless` on macOS when present) | Path to `bottomless` binary. |
+| `--log-file <PATH>` | macOS: `<volume_data_dir>/daemon.log`; Linux: unset (journald) | Daemon log file path (macOS `launchd` `StandardOutPath`/`StandardErrorPath`; Linux systemd `StandardOutput=append:`/`StandardError=append:`). |
 | `--config-dir <PATH>` | resolved config dir (env: `BOTTOMLESS_CONFIG_DIR`) | Embed `--config-dir` (absolutized) in service arguments. Automatically emitted when `BOTTOMLESS_CONFIG_DIR`, `XDG_CONFIG_HOME`, or a non-default config directory is active. |
 | `--readonly` | `false` | Mount read-only. |
 | `--backend <auto\|fskit\|fuse>` | none | Embed `--backend` override. |
@@ -234,3 +246,66 @@ bottomless doctor [--open-settings] [--config-dir <PATH>] [--json]
 ```
 
 Pass `--open-settings` on macOS to open **System Settings → File System Extensions** (`x-apple.systempreferences:com.apple.ExtensionsPreferences?extensionPointIdentifier=com.apple.fskit.fsmodule`) directly. Pass `--json` for machine-readable diagnostics.
+
+---
+
+## `bottomless upgrade`
+
+Upgrade a standalone `install.sh`, Homebrew, or Cargo install to the latest GitHub Release (or a specific release tag). Standalone binaries download and SHA-256-verify the release tarball, smoke-test the staged binary, and replace the executable atomically; Homebrew delegates to `brew upgrade`/`brew reinstall`; Cargo delegates to `cargo install` unless `--from-release` is passed; macOS `.app` bundles permit `--check` only. Also prints restart hints for mounted **Volumes** still running the previous binary.
+
+```sh
+bottomless upgrade [OPTIONS]
+```
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--check` | `false` | Check whether a newer release is available without modifying anything. |
+| `--version <TAG>` | `latest` | Install a specific release version or tag (e.g. `v0.5.0` or `0.5.0`). Homebrew installs cannot pin versions. |
+| `--force` | `false` | Reinstall even if already on the target version. |
+| `--from-release` | `false` | Download the prebuilt GitHub Release binary even for Cargo installs. |
+| `--config-dir <PATH>` | platform default | Override configuration directory when checking for live mounted **Volumes** (`BOTTOMLESS_CONFIG_DIR`). |
+| `--tls-policy <prefer-pq\|strict-pq>` | `prefer-pq` | Outbound HTTPS TLS policy (honors `BOTTOMLESS_TLS_POLICY`). |
+| `--json` | `false` | Emit machine-readable JSON output. |
+
+---
+
+## `bottomless redirect add|remove|list`
+
+Wire host-local symlink redirections for build directories inside a mounted **Volume** (for example keeping `target/` or `node_modules/` on local disk instead of in the **Local Cache**). Redirections are persisted per **Volume** as `[[volumes.<name>.redirects]]` entries in `config.toml`.
+
+```sh
+bottomless redirect add <SUBDIR> [--volume <NAME>] [--config-dir <PATH>] [--mountpoint <PATH>] [--cache-dir <PATH>]
+bottomless redirect remove <SUBDIR> [--volume <NAME>] [--config-dir <PATH>] [--mountpoint <PATH>]
+bottomless redirect list [--volume <NAME>] [--config-dir <PATH>] [--mountpoint <PATH>] [--json]
+```
+
+| Flag / argument | Default | Description |
+| --- | --- | --- |
+| `<SUBDIR>` | *(required)* | **Volume**-relative directory to redirect (e.g. `target` or `node_modules`). |
+| `--volume <NAME>` | only configured **Volume** (`add`/`remove`); all configured **Volumes** (`list`) | **Volume** name from `config.toml`. |
+| `--config-dir <PATH>` | platform default | Override configuration directory (`BOTTOMLESS_CONFIG_DIR`). |
+| `--mountpoint <PATH>` | live daemon report | Override the mounted **Volume** mountpoint path. |
+| `--cache-dir <PATH>` | platform cache dir (`BOTTOMLESS_REDIRECT_CACHE_DIR`) | Override host-local redirect cache root (`add` only). |
+| `--json` | `false` | Emit machine-readable JSON output (`list` only). |
+
+`redirect add` creates the host-local target directory, wires `<mountpoint>/<subdir>` as a symlink, and saves the entry. `redirect remove` removes the configured symlink and config entry while leaving host-local redirected data intact.
+
+---
+
+## `bottomless fsmonitor`
+
+Git `core.fsmonitor` Hook v2 backend querying the mounted daemon's in-memory metadata mutation ring over Unix IPC.
+
+```sh
+bottomless fsmonitor <VOLUME> <VERSION> [TOKEN] [--prefix <PREFIX>] [--config-dir <PATH>]
+```
+
+| Flag / argument | Default | Description |
+| --- | --- | --- |
+| `<VOLUME>` | *(required)* | **Volume** name in `config.toml`. |
+| `<VERSION>` | *(required)* | Git `core.fsmonitor` hook protocol version (must be `2`). |
+| `[TOKEN]` | none | Opaque token supplied by Git from the previous fsmonitor query. |
+| `--prefix <PREFIX>` | auto-detected from cwd | Optional **Volume**-relative repository subdirectory prefix. |
+| `--config-dir <PATH>` | platform default | Override configuration directory (`BOTTOMLESS_CONFIG_DIR`). |
+
+Outputs `<new_token>\0<path1>\0<path2>\0...` on stdout, or `<new_token>\0/\0` on ring overflow, daemon restart, or IPC error so `git status` always falls back cleanly to a full scan.

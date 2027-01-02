@@ -19,6 +19,15 @@ description: config.toml schema, default platform paths on macOS and Linux, and 
 # Optional global default mount backend: "auto", "fskit", or "fuse"
 default_backend = "auto"
 
+# Optional global default outbound TLS policy: "prefer-pq" (default) or "strict-pq"
+# tls_policy = "prefer-pq"
+
+# Optional global hydration tuning defaults:
+# [hydration]
+# adaptive_read_around = true
+# sibling_prefetch = true
+# read_around_max_span_bytes = 25165824
+
 [volumes.work]
 volume_id = "0195c1e4-..."
 remote_uri = "s3://my-r2-storage/work"
@@ -30,6 +39,17 @@ s3_region = "auto"
 # gdrive_account = "personal"
 # Optional per-Volume backend override:
 # default_backend = "fuse"
+# Optional per-Volume outbound TLS policy override:
+# tls_policy = "strict-pq"
+# Optional per-Volume hydration tuning overrides:
+# [volumes.work.hydration]
+# adaptive_read_around = true
+# sibling_prefetch = true
+# read_around_max_span_bytes = 25165824
+# Host-local build directory redirections (wired with `bottomless redirect add`):
+# [[volumes.work.redirects]]
+# subdir = "target"
+# target = "/Users/you/Library/Caches/bottomless/redirects/<volume_id>/<hash12>/target"
 
 [volumes.work.key_store]
 kind = "keychain" # "keychain", "env", or "keyfile" (with `path = "..."`)
@@ -46,6 +66,8 @@ kind = "keychain" # "keychain", "env", or "keyfile" (with `path = "..."`)
 | Variable | Purpose |
 | --- | --- |
 | `BOTTOMLESS_CONFIG_DIR` | Override the directory containing `config.toml`. |
+| `BOTTOMLESS_TLS_POLICY` | Outbound HTTPS TLS policy (`prefer-pq` default or `strict-pq`); overrides config `tls_policy`, overridden by `--tls-policy`. |
+| `BOTTOMLESS_REDIRECT_CACHE_DIR` | Override host-local redirect cache root for `bottomless redirect add` (default platform cache dir). |
 | `BOTTOMLESS_RECOVERY_KEY` | Supply the `bkey1...` recovery key for `--key-store env` or `bottomless restore`. |
 | `BOTTOMLESS_KEYFILE_PASSPHRASE` | Default passphrase env var for `--key-store keyfile` (overridable via `--passphrase-env`). |
 | `BOTTOMLESS_GDRIVE_CLIENT_ID` | Optional BYO OAuth2 client ID override for `bottomless auth gdrive` / `init` / `setup` (defaults to the built-in official client in release binaries). |
