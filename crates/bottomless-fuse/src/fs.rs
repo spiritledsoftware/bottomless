@@ -1679,21 +1679,6 @@ fn bsd_flags_to_inode_flags(flags: BsdFileFlags) -> InodeFlags {
     out
 }
 
-/// Translate raw host OS `O_*` flags to [`VfsOpenFlags`].
-///
-/// When `strip_append` is `true` (Linux `FUSE_WRITEBACK_CACHE`), `O_APPEND` is stripped because
-/// the kernel already computes explicit EOF write offsets and flushes dirty pages starting at
-/// page-aligned offsets.
-pub fn translate_open_flags(raw: i32, strip_append: bool) -> VfsOpenFlags {
-    translate_open_flags_for_dialect(Dialect::host(), raw, strip_append)
-}
-
-/// Validate FUSE rename flags for the host dialect and return whether no-replace semantics
-/// were requested.
-pub fn parse_rename_flags(flags: RenameFlags) -> Result<bool, FuseErrno> {
-    parse_rename_flags_for_dialect(Dialect::host(), flags)
-}
-
 #[cfg(test)]
 mod tests {
     use std::pin::Pin;

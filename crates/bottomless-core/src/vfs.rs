@@ -214,13 +214,6 @@ pub struct OwnerUpdate {
 }
 
 impl OwnerUpdate {
-    pub const fn from_principal(principal: PrincipalId) -> Self {
-        Self {
-            uid: Some(principal.uid),
-            gid: Some(principal.gid),
-        }
-    }
-
     pub const fn uid(uid: u32) -> Self {
         Self {
             uid: Some(uid),

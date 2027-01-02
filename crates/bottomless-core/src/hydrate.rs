@@ -27,12 +27,6 @@ use crate::remote::{
 use crate::space_manager::SpaceManager;
 use crate::vfs::{FileExtent, InodeId, VfsError};
 
-/// Maximum inter-chunk gap coalesced into a single Range-GET on S3 / local remotes (`256 KiB`).
-pub const S3_COALESCE_MAX_GAP_BYTES: u64 = BackendProfile::S3.max_coalesce_gap_bytes;
-
-/// Maximum inter-chunk gap coalesced into a single Range-GET on Google Drive (`512 KiB`).
-pub const GDRIVE_COALESCE_MAX_GAP_BYTES: u64 = BackendProfile::GDRIVE.max_coalesce_gap_bytes;
-
 /// Maximum total byte span of a single coalesced Range-GET (`24 MiB`, matching Google Drive's
 /// `pack_target_bytes`).
 pub const MAX_COALESCED_RANGE_BYTES: u64 = BackendProfile::GDRIVE.pack_target_bytes;
@@ -102,12 +96,6 @@ impl From<crate::config::HydrationConfig> for HydrateSettings {
         }
     }
 }
-
-/// Maximum sequential prefetch window in Chunks on S3 / local remotes (`1 -> 2 -> 4`).
-pub const S3_MAX_PREFETCH_WINDOW: usize = BackendProfile::S3.max_prefetch_window;
-
-/// Maximum sequential prefetch window in Chunks on Google Drive (`1 -> 2 -> 4 -> 8`).
-pub const GDRIVE_MAX_PREFETCH_WINDOW: usize = BackendProfile::GDRIVE.max_prefetch_window;
 
 /// Tolerance for slightly out-of-order async kernel readahead windows (`2 MiB`).
 const SEQUENTIAL_REORDER_TOLERANCE_BYTES: u64 = 2 * 1024 * 1024;
@@ -458,29 +446,6 @@ impl ReadAheadTracker {
                 active_prefetch_tasks: 0,
             },
         );
-    }
-
-    /// Record a read of `[offset, offset + len)` on `inode` and return the number of upcoming
-    /// Chunks to prefetch (`0` on initial or non-sequential reads, escalating `1 -> 2 -> 4 [-> 8]`).
-    pub fn record_read(&self, inode: InodeId, offset: u64, len: u64) -> usize {
-        if len == 0 {
-            return 0;
-        }
-        let end = offset.saturating_add(len);
-        let mut map = self.inodes.lock();
-        if let Some(state) = map.get_mut(&inode) {
-            if Self::is_sequential_advance(state.last_end, offset, end) {
-                let next_window = self.next_window_chunks(state.window_chunks);
-                state.last_end = state.last_end.max(end);
-                state.window_chunks = next_window;
-                return next_window;
-            }
-            Self::reset_for_seek(state, end);
-            0
-        } else {
-            Self::insert_fresh_state(&mut map, inode, end);
-            0
-        }
     }
 
     /// Record a read on `inode` and decide whether the per-stream `active_prefetch` cursor is

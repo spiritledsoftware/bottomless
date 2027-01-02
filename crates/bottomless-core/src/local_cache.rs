@@ -468,33 +468,6 @@ impl ChunkFdCache {
         }
     }
 
-    /// Perform a positional `pread` on a cached `Chunk` file, computing the path lazily on miss.
-    pub fn read_at_with<F>(
-        &self,
-        chunk_id: &ChunkId,
-        make_path: F,
-        offset: u64,
-        buf: &mut [u8],
-    ) -> io::Result<usize>
-    where
-        F: FnOnce() -> PathBuf,
-    {
-        let file = self.get_or_open_with(chunk_id, make_path)?;
-        file.read_at(buf, offset)
-    }
-
-    /// Perform a positional `pread` on a cached `Chunk` file.
-    pub fn read_at(
-        &self,
-        chunk_id: &ChunkId,
-        path: &Path,
-        offset: u64,
-        buf: &mut [u8],
-    ) -> io::Result<usize> {
-        let file = self.get_or_open(chunk_id, path)?;
-        file.read_at(buf, offset)
-    }
-
     /// Evict and drop any cached `File` handle for `chunk_id`.
     ///
     /// Callers MUST invoke this **before** unlinking the underlying `Chunk` file so APFS/ext4
@@ -1095,26 +1068,6 @@ impl LocalCache {
             .map(|&(cid, data)| (cid, data, sync_mode, ChunkLocalityHint::default()))
             .collect();
         self.write_dirty_chunks_batch_with_modes_and_hints(&with_modes_and_hints, now_ns)
-    }
-
-    /// Write a batch of `Dirty Chunks` with per-chunk [`ChunkSyncMode`] durability (upgrading any
-    /// deduplicated `ChunkId` to [`ChunkSyncMode::Full`] if any caller in the batch requested it).
-    ///
-    /// Opens temp files directly with mode `0400` to avoid a separate `fchmod(2)` syscall and only
-    /// syncs bucket directories touched by [`ChunkSyncMode::Full`] chunks.
-    pub fn write_dirty_chunks_batch_with_modes(
-        &self,
-        chunks: &[(ChunkId, &[u8], ChunkSyncMode)],
-        now_ns: i64,
-    ) -> Result<usize, VfsError> {
-        if chunks.is_empty() {
-            return Ok(0);
-        }
-        let with_hints: Vec<(ChunkId, &[u8], ChunkSyncMode, ChunkLocalityHint)> = chunks
-            .iter()
-            .map(|&(cid, data, mode)| (cid, data, mode, ChunkLocalityHint::default()))
-            .collect();
-        self.write_dirty_chunks_batch_with_modes_and_hints(&with_hints, now_ns)
     }
 
     /// Like [`Self::write_dirty_chunks_batch`], also recording `(parent_inode, inode,

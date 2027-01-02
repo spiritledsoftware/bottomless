@@ -165,19 +165,6 @@ impl CodecPool {
         self.dispatch_indices(items.len(), &|idx| f(&items[idx]));
     }
 
-    /// Fallibly execute `f(item)` for every element of `items` in parallel.
-    ///
-    /// Short-circuits unclaimed higher-index items once any item returns `Err`, returning the
-    /// lowest-index error deterministically.
-    pub fn par_try_for_each<T, E, F>(&self, items: &[T], f: F) -> Result<(), E>
-    where
-        T: Sync,
-        E: Send,
-        F: Fn(&T) -> Result<(), E> + Sync,
-    {
-        self.dispatch_try_indices(items.len(), |idx| f(&items[idx]))
-    }
-
     /// Fallibly map `f(item)` over `items` in parallel, preserving input order.
     ///
     /// Short-circuits unclaimed higher-index items once any item returns `Err`, returning the

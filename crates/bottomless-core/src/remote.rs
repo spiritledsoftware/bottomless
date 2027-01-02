@@ -2077,7 +2077,7 @@ impl OpenDalRemoteStore {
     /// Construct an [`OpenDalRemoteStore`] from a remote URI (`file://`, `memory://`, `s3://`,
     /// `b2://`, or `gdrive://`).
     ///
-    /// For `gdrive://`, use [`Self::from_uri_with_keystore`] or [`Self::from_config`] so OAuth
+    /// For `gdrive://`, use [`Self::from_uri_with_keystore`] or [`Self::from_config_with_tls_policy`] so OAuth
     /// credentials can be loaded from [`KeyStore`].
     pub fn from_uri(uri: &str) -> Result<Self, RemoteError> {
         Self::from_uri_with_keystore(uri, None, None, None, None, None)
@@ -2104,17 +2104,6 @@ impl OpenDalRemoteStore {
         } else {
             gdrive_keystore_account(&raw_account)
         }
-    }
-
-    /// Construct an [`OpenDalRemoteStore`] from a [`VolumeConfig`] and optional [`KeyStore`].
-    pub fn from_config(
-        vol_cfg: &VolumeConfig,
-        volume_name: &str,
-        keystore: Option<&dyn KeyStore>,
-    ) -> Result<Self, RemoteError> {
-        let tls_policy = TlsPolicy::resolve(None, vol_cfg.tls_policy, None)
-            .map_err(|e| RemoteError::Permanent(e.to_string()))?;
-        Self::from_config_with_tls_policy(vol_cfg, volume_name, keystore, tls_policy)
     }
 
     /// Construct an [`OpenDalRemoteStore`] from a [`VolumeConfig`], optional [`KeyStore`], and an
@@ -2897,11 +2886,6 @@ impl FaultInjectingRemoteStore {
     /// Enqueue a sequence of [`RemoteError`]s to return on subsequent `get_range` calls.
     pub fn queue_get_range_errors(&self, errors: impl IntoIterator<Item = RemoteError>) {
         self.range_fault_queue.lock().extend(errors);
-    }
-
-    /// Clear any queued `get_range` errors.
-    pub fn clear_get_range_errors(&self) {
-        self.range_fault_queue.lock().clear();
     }
 
     /// Inject an optional artificial delay on `get_range` calls (useful for singleflight tests).

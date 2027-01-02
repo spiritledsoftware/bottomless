@@ -600,7 +600,7 @@ impl LeaseManager {
         self
     }
 
-    /// Override the settle window used by [`Self::acquire_next_epoch_for`].
+    /// Override the settle window used by [`acquire_next_epoch`].
     pub fn with_settle_window(mut self, settle_window: Duration) -> Self {
         self.settle_window = settle_window;
         self
@@ -662,19 +662,6 @@ impl LeaseManager {
             winner_epoch,
             winner_holder,
         }
-    }
-
-    /// Acquire the next epoch on this manager's remote store (helper for `restore`/tests).
-    pub async fn acquire_next_epoch_for(&self, holder_id: Uuid) -> Result<LeaseRecord, LeaseError> {
-        acquire_next_epoch(
-            self.remote.as_ref(),
-            self.volume_id,
-            &self.keys,
-            holder_id,
-            self.clock.as_ref(),
-            self.settle_window,
-        )
-        .await
     }
 
     /// Uncached Lease verification: short-circuits if already fenced locally, otherwise ALWAYS

@@ -23,7 +23,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 use crate::config::MAX_FSKIT_SOCKET_PATH_BYTES;
 use crate::crypto::fill_os_random;
 
-/// Default timeout for [`BootstrapServer::serve_once_default`].
+/// Default timeout for [`BootstrapServer::serve_once`] and [`BootstrapClient::exchange`].
 pub const DEFAULT_BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Maximum size of the nonce line sent by [`BootstrapClient`].
@@ -234,11 +234,6 @@ impl BootstrapServer {
         &self.nonce
     }
 
-    /// Wait up to [`DEFAULT_BOOTSTRAP_TIMEOUT`] for a single peer connection and deliver `payload`.
-    pub fn serve_once_default(self, payload: BootstrapSecretPayload) -> Result<(), BootstrapError> {
-        self.serve_once(payload, DEFAULT_BOOTSTRAP_TIMEOUT)
-    }
-
     /// Wait up to `timeout` for a single peer connection, verify peer UID == `geteuid()` and
     /// matching nonce, write `payload` once, flush, close, and unlink the socket and nonce file
     /// on drop.
@@ -304,16 +299,6 @@ impl BootstrapServer {
 pub struct BootstrapClient;
 
 impl BootstrapClient {
-    /// Read and immediately unlink `<socket_dir>/b-<bootstrap_id>.n`, then exchange over
-    /// `<socket_dir>/b-<bootstrap_id>.s` (ADR-0011).
-    pub fn exchange_by_id(
-        socket_dir: &Path,
-        bootstrap_id: &str,
-    ) -> Result<BootstrapSecretPayload, BootstrapError> {
-        let socket_path = socket_dir.join(format!("b-{bootstrap_id}.s"));
-        Self::exchange_with_nonce_file(&socket_path)
-    }
-
     /// Read and immediately unlink the sibling `.n` nonce file next to `socket_path`
     /// (`b-<id>.s` -> `b-<id>.n`), then perform [`Self::exchange`].
     pub fn exchange_with_nonce_file(
